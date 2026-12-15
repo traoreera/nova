@@ -1820,3 +1820,57 @@ fn f(o: Outer) {
         "{errors:?}"
     );
 }
+
+fn check_full(source: &str) -> Vec<nova_frontend::diagnostic::Diagnostic> {
+    let file = SourceFile::new("test.nova", source.to_string());
+    let output = parse(&file);
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    let (program, _) = resolve::collect(&output.file);
+    types::check(&output.file, &program)
+}
+
+#[test]
+fn litteral_par_defaut_incompatible_explique_l_annotation() {
+    // §22.6 : `let s = 1` reste `i32` même si `s` sert plus loin comme
+    // `i64` ; le diagnostic doit expliquer pourquoi et comment corriger
+    let diags = check_full(
+        r#"
+fn pick(a: &i64) -> i64 {
+    return *a
+}
+fn main() {
+    let s = 1
+    let x = 2
+    let x = 5
+    let n = pick(&s) + pick(&x)
+}
+"#,
+    );
+    assert_eq!(diags.len(), 2, "{diags:?}");
+    let help0 = diags[0].help.as_deref().unwrap_or("");
+    assert!(
+        help0.contains("'s' a pris le type 'i32' par défaut"),
+        "{help0}"
+    );
+    assert!(help0.contains("let s: i64"), "{help0}");
+    // liaison masquée : le nom affiché est celui de la source
+    let help1 = diags[1].help.as_deref().unwrap_or("");
+    assert!(help1.contains("let x: i64"), "{help1}");
+}
+
+#[test]
+fn incompatibilite_sans_litteral_par_defaut_n_ajoute_pas_d_aide() {
+    let diags = check_full(
+        r#"
+fn pick(a: &i64) -> i64 {
+    return *a
+}
+fn main() {
+    let s: i32 = 1
+    let n = pick(&s)
+}
+"#,
+    );
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert!(diags[0].help.is_none(), "{diags:?}");
+}

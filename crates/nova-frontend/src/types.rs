@@ -383,6 +383,12 @@ struct FnChecker<'a> {
     bounds: HashMap<String, Vec<crate::resolve::BoundRef>>,
     /// interfaces visibles dans le fichier (`None` : toutes)
     visible: Option<&'a HashSet<String>>,
+    /// liaisons `let x = 1` sans annotation dont le type vient du défaut d'un
+    /// littéral (`i32`/`f64`, §22.6) : nom → type par défaut
+    literal_defaulted: HashMap<String, Ty>,
+    /// utilisations de ces liaisons (étendue, nom), pour expliquer une
+    /// incompatibilité numérique qui en découle
+    defaulted_uses: Vec<(Span, String)>,
 }
 
 /// Clé, dans `TypeEnv`, d'une coercion `&T → &dyn I` acceptée sur l'expression
@@ -1264,6 +1270,8 @@ fn check_function(
         callee_span: None,
         bounds: local_bounds(bounds, type_params),
         visible,
+        literal_defaulted: HashMap::new(),
+        defaulted_uses: Vec::new(),
     };
     if let Some(return_type) = &function.return_type {
         let rty = checker.ret_ty.clone();
@@ -1614,7 +1622,14 @@ impl<'a> FnChecker<'a> {
                             v
                         }
                     }
-                    (None, v) => v,
+                    (None, v) => {
+                        if is_unsuffixed_numeric_literal(value) {
+                            self.literal_defaulted.insert(name.name.clone(), v.clone());
+                        } else {
+                            self.literal_defaulted.remove(&name.name);
+                        }
+                        v
+                    }
                 };
                 self.declare(&name.name, name.span, final_ty);
             }
@@ -2232,7 +2247,11 @@ impl<'a> FnChecker<'a> {
         if segments.len() == 1 {
             let name = segments[0];
             if let Some(binding) = self.lookup(name) {
-                return binding.ty.clone();
+                let ty = binding.ty.clone();
+                if self.literal_defaulted.contains_key(name) {
+                    self.defaulted_uses.push((span, name.to_string()));
+                }
+                return ty;
             }
             // variante non qualifiée (Option/Result intégrés ou enum local)
             if let Some(ty) = self.unqualified_variant(name, span, expected) {
@@ -4510,6 +4529,7 @@ impl<'a> FnChecker<'a> {
         if contains_type_param(expected) {
             return;
         }
+        let help = self.defaulted_literal_help(span, actual, expected);
         self.diagnostic(
             span,
             format!(
@@ -4518,8 +4538,48 @@ impl<'a> FnChecker<'a> {
                 actual.display(),
                 expected.display()
             ),
-            None,
+            help.as_deref(),
         );
+    }
+
+    /// Aide pour une incompatibilité numérique due à une liaison `let x = 1`
+    /// restée au type par défaut du littéral : le type attendu plus loin ne
+    /// remonte pas jusqu'au `let` (§22.6 : « sinon `i32` »).
+    fn defaulted_literal_help(&self, span: Span, actual: &Ty, expected: &Ty) -> Option<String> {
+        fn numeric_core(ty: &Ty) -> Option<&Ty> {
+            match ty {
+                Ty::Ref { inner, .. } => numeric_core(inner),
+                Ty::Int { .. } | Ty::Float { .. } => Some(ty),
+                _ => None,
+            }
+        }
+        let (found, wanted) = (numeric_core(actual)?, numeric_core(expected)?);
+        let (_, name) = self.defaulted_uses.iter().rev().find(|(use_span, name)| {
+            use_span.start >= span.start
+                && use_span.end <= span.end
+                && self.literal_defaulted.get(name) == Some(found)
+        })?;
+        let shown = name;
+        Some(format!(
+            "'{shown}' a pris le type '{}' par défaut (littéral sans suffixe) : \
+             annoter la déclaration, `let {shown}: {} = …`, ou suffixer le littéral",
+            found.display(),
+            wanted.display()
+        ))
+    }
+}
+
+/// Littéral numérique sans suffixe (éventuellement négatif ou parenthésé) :
+/// son type est celui du contexte, sinon `i32`/`f64`.
+fn is_unsuffixed_numeric_literal(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Paren(inner) => is_unsuffixed_numeric_literal(inner),
+        ExprKind::Unary { expr, .. } => is_unsuffixed_numeric_literal(expr),
+        ExprKind::Literal(Literal::Integer { text, .. }) => split_int_suffix(text).1.is_none(),
+        ExprKind::Literal(Literal::Float { text, .. }) => {
+            !(text.ends_with("f32") || text.ends_with("f64"))
+        }
+        _ => false,
     }
 }
 
