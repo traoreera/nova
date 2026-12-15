@@ -202,54 +202,12 @@ fn load_file(
             continue;
         }
 
-        let flat_path = module_dir.join(format!("{}.{SOURCE_EXTENSION}", declaration.name.name));
-        let directory_path = module_dir.join(&declaration.name.name).join(module_index());
-        let flat_exists = flat_path.is_file();
-        let directory_exists = directory_path.is_file();
-        let child_path = match (flat_exists, directory_exists) {
-            (true, true) => {
+        let child_path = match module_file(&module_dir, &declaration) {
+            Ok(path) => path,
+            Err(diagnostic) => {
                 project.diagnostics.push(LocatedDiagnostic {
                     source: source.clone(),
-                    diagnostic: Diagnostic::new(
-                        DiagnosticPhase::Semantic,
-                        declaration.span,
-                        format!(
-                            "module '{}' est ambigu : {} et {} existent",
-                            declaration.name.name,
-                            flat_path.display(),
-                            directory_path.display()
-                        ),
-                    ),
-                });
-                continue;
-            }
-            (true, false) => flat_path,
-            (false, true) => directory_path,
-            (false, false) => {
-                let mut diagnostic = Diagnostic::new(
-                    DiagnosticPhase::Semantic,
-                    declaration.span,
-                    format!(
-                        "fichier du module '{}' introuvable (attendu {} ou {})",
-                        declaration.name.name,
-                        flat_path.display(),
-                        directory_path.display()
-                    ),
-                );
-                // un fichier à l'ancienne extension : indiquer le renommage
-                let legacy = [
-                    flat_path.with_extension(LEGACY_EXTENSION),
-                    directory_path.with_extension(LEGACY_EXTENSION),
-                ];
-                if let Some(old) = legacy.iter().find(|p| p.is_file()) {
-                    diagnostic = diagnostic.with_help(format!(
-                        "{} existe : les sources NOVA portent désormais l'extension .{SOURCE_EXTENSION}",
-                        old.display()
-                    ));
-                }
-                project.diagnostics.push(LocatedDiagnostic {
-                    source: source.clone(),
-                    diagnostic,
+                    diagnostic: *diagnostic,
                 });
                 continue;
             }
@@ -280,6 +238,52 @@ fn load_file(
             visited,
             project,
         );
+    }
+}
+
+/// Fichier d'un module déclaré par `mod foo;` dans `module_dir` :
+/// `foo.nx` ou `foo/mod.nx`, l'un des deux exactement. Sinon, le diagnostic
+/// (ambiguïté, ou fichier introuvable avec une aide si un `foo.nova` de
+/// l'ancienne extension existe).
+fn module_file(module_dir: &Path, declaration: &ModDecl) -> Result<PathBuf, Box<Diagnostic>> {
+    let name = &declaration.name.name;
+    let flat_path = module_dir.join(format!("{name}.{SOURCE_EXTENSION}"));
+    let directory_path = module_dir.join(name).join(module_index());
+    match (flat_path.is_file(), directory_path.is_file()) {
+        (true, true) => Err(Box::new(Diagnostic::new(
+            DiagnosticPhase::Semantic,
+            declaration.span,
+            format!(
+                "module '{name}' est ambigu : {} et {} existent",
+                flat_path.display(),
+                directory_path.display()
+            ),
+        ))),
+        (true, false) => Ok(flat_path),
+        (false, true) => Ok(directory_path),
+        (false, false) => {
+            let mut diagnostic = Diagnostic::new(
+                DiagnosticPhase::Semantic,
+                declaration.span,
+                format!(
+                    "fichier du module '{name}' introuvable (attendu {} ou {})",
+                    flat_path.display(),
+                    directory_path.display()
+                ),
+            );
+            // un fichier à l'ancienne extension : indiquer le renommage
+            let legacy = [
+                flat_path.with_extension(LEGACY_EXTENSION),
+                directory_path.with_extension(LEGACY_EXTENSION),
+            ];
+            if let Some(old) = legacy.iter().find(|p| p.is_file()) {
+                diagnostic = diagnostic.with_help(format!(
+                    "{} existe : les sources NOVA portent désormais l'extension .{SOURCE_EXTENSION}",
+                    old.display()
+                ));
+            }
+            Err(Box::new(diagnostic))
+        }
     }
 }
 
