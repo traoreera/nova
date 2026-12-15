@@ -997,36 +997,7 @@ impl<'a> Parser<'a> {
                 })
             }
             // `fn(A, B) -> R` : pointeur de fonction (sans capture)
-            TokenKind::Keyword(Keyword::Fn) => {
-                self.bump();
-                self.expect_punct(Punctuation::LeftParen, "'('")?;
-                let mut params = Vec::new();
-                if !self.at_punct(Punctuation::RightParen) {
-                    loop {
-                        params.push(self.parse_type()?);
-                        if self.at_punct(Punctuation::Comma) {
-                            self.bump();
-                            if self.at_punct(Punctuation::RightParen) {
-                                break;
-                            }
-                            continue;
-                        }
-                        break;
-                    }
-                }
-                self.expect_punct(Punctuation::RightParen, "')'")?;
-                let ret = if self.at_punct(Punctuation::Arrow) {
-                    self.bump();
-                    Some(Box::new(self.parse_type()?))
-                } else {
-                    None
-                };
-                Ok(Type::FnPtr {
-                    params,
-                    ret,
-                    span: self.node_span(start),
-                })
-            }
+            TokenKind::Keyword(Keyword::Fn) => self.parse_fn_ptr_type(start),
             // `&&T` : le lexeur produit `&&` ; c'est une référence vers une
             // référence, on coupe en deux `&`
             TokenKind::Punctuation(Punctuation::AmpersandAmpersand) => {
@@ -1069,57 +1040,97 @@ impl<'a> Parser<'a> {
                     span: self.node_span(start),
                 })
             }
-            TokenKind::Punctuation(Punctuation::LeftBracket) => {
-                self.bump();
-                let elem = self.parse_type()?;
-                self.expect_punct(Punctuation::Semicolon, "';'")?;
-                let len_token = if self.at_kind(TokenKind::IntegerLiteral) {
-                    self.bump()
-                } else {
-                    self.expected_error("taille de tableau");
-                    return Err(());
-                };
-                self.expect_punct(Punctuation::RightBracket, "']'")?;
-                Ok(Type::Array {
-                    elem: Box::new(elem),
-                    len: len_token.lexeme.clone(),
-                    len_span: len_token.span,
-                    span: self.node_span(start),
-                })
-            }
-            TokenKind::Identifier => {
-                let name = self.cur().lexeme.clone();
-                match name.as_str() {
-                    "i8" | "i16" | "i32" | "i64" | "i128" | "u8" | "u16" | "u32" | "u64"
-                    | "u128" | "isize" | "usize" => {
-                        let token = self.bump();
-                        Ok(Type::Int {
-                            name: token.lexeme.clone(),
-                            span: token.span,
-                        })
-                    }
-                    "f32" | "f64" => {
-                        let token = self.bump();
-                        Ok(Type::Float {
-                            name: token.lexeme.clone(),
-                            span: token.span,
-                        })
-                    }
-                    "string" => {
-                        let token = self.bump();
-                        Ok(Type::String { span: token.span })
-                    }
-                    "str" => {
-                        let token = self.bump();
-                        Ok(Type::Str { span: token.span })
-                    }
-                    _ => self.parse_path_type(),
-                }
-            }
+            TokenKind::Punctuation(Punctuation::LeftBracket) => self.parse_array_type(start),
+            TokenKind::Identifier => self.parse_named_type(),
             _ => {
                 self.expected_error("type");
                 Err(())
             }
+        }
+    }
+
+    /// `fn(A, B) -> R` : type pointeur de fonction (le mot-clé `fn` est le
+    /// jeton courant).
+    fn parse_fn_ptr_type(&mut self, start: usize) -> Result<Type, ()> {
+        self.bump();
+        self.expect_punct(Punctuation::LeftParen, "'('")?;
+        let mut params = Vec::new();
+        if !self.at_punct(Punctuation::RightParen) {
+            loop {
+                params.push(self.parse_type()?);
+                if self.at_punct(Punctuation::Comma) {
+                    self.bump();
+                    if self.at_punct(Punctuation::RightParen) {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+        self.expect_punct(Punctuation::RightParen, "')'")?;
+        let ret = if self.at_punct(Punctuation::Arrow) {
+            self.bump();
+            Some(Box::new(self.parse_type()?))
+        } else {
+            None
+        };
+        Ok(Type::FnPtr {
+            params,
+            ret,
+            span: self.node_span(start),
+        })
+    }
+
+    /// `[T; N]` : type tableau de taille fixe (le `[` est le jeton courant).
+    fn parse_array_type(&mut self, start: usize) -> Result<Type, ()> {
+        self.bump();
+        let elem = self.parse_type()?;
+        self.expect_punct(Punctuation::Semicolon, "';'")?;
+        let len_token = if self.at_kind(TokenKind::IntegerLiteral) {
+            self.bump()
+        } else {
+            self.expected_error("taille de tableau");
+            return Err(());
+        };
+        self.expect_punct(Punctuation::RightBracket, "']'")?;
+        Ok(Type::Array {
+            elem: Box::new(elem),
+            len: len_token.lexeme.clone(),
+            len_span: len_token.span,
+            span: self.node_span(start),
+        })
+    }
+
+    /// Type désigné par un identifiant : primitif numérique ou textuel, sinon
+    /// chemin de type.
+    fn parse_named_type(&mut self) -> Result<Type, ()> {
+        let name = self.cur().lexeme.clone();
+        match name.as_str() {
+            "i8" | "i16" | "i32" | "i64" | "i128" | "u8" | "u16" | "u32" | "u64" | "u128"
+            | "isize" | "usize" => {
+                let token = self.bump();
+                Ok(Type::Int {
+                    name: token.lexeme.clone(),
+                    span: token.span,
+                })
+            }
+            "f32" | "f64" => {
+                let token = self.bump();
+                Ok(Type::Float {
+                    name: token.lexeme.clone(),
+                    span: token.span,
+                })
+            }
+            "string" => {
+                let token = self.bump();
+                Ok(Type::String { span: token.span })
+            }
+            "str" => {
+                let token = self.bump();
+                Ok(Type::Str { span: token.span })
+            }
+            _ => self.parse_path_type(),
         }
     }
 

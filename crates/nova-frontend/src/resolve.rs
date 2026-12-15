@@ -319,111 +319,13 @@ pub fn collect(file: &AstFile) -> (Program, Vec<Diagnostic>) {
     for item in &file.items {
         match item {
             TopLevelItem::Struct(decl) => {
-                validate_attributes(&decl.attributes, &["repr", "align"], &mut diagnostics);
-                if program.structs.contains_key(&decl.name.name) {
-                    diagnostics.push(Diagnostic::new(
-                        DiagnosticPhase::Semantic,
-                        decl.name.span,
-                        format!("déclaration en double de la structure '{}'", decl.name.name),
-                    ));
-                    continue;
-                }
-                let fields = decl
-                    .fields
-                    .iter()
-                    .map(|f| (f.name.name.clone(), crate::types::ty_of(&f.ty)))
-                    .collect();
-                let type_params = type_param_names(&decl.type_params);
-                let repr_c = decl.attributes.iter().any(|a| a.name.name == "repr");
-                if repr_c && !type_params.is_empty() {
-                    diagnostics.push(Diagnostic::new(
-                        DiagnosticPhase::Semantic,
-                        decl.name.span,
-                        "@repr(C) ne peut pas être appliqué à une structure générique",
-                    ));
-                }
-                let align = decl
-                    .attributes
-                    .iter()
-                    .find(|attribute| attribute.name.name == "align")
-                    .and_then(attribute_alignment);
-                program.structs.insert(
-                    decl.name.name.clone(),
-                    StructInfo {
-                        name: decl.name.name.clone(),
-                        type_params,
-                        fields,
-                        repr_c,
-                        align,
-                    },
-                );
+                collect_struct(&mut program, decl, &mut diagnostics);
             }
             TopLevelItem::Enum(decl) => {
-                let variants = decl
-                    .variants
-                    .iter()
-                    .map(|v| {
-                        (
-                            v.name.name.clone(),
-                            v.fields
-                                .as_ref()
-                                .map(|fs| fs.iter().map(crate::types::ty_of).collect())
-                                .unwrap_or_default(),
-                        )
-                    })
-                    .collect();
-                let type_params = type_param_names(&decl.type_params);
-                program.enums.insert(
-                    decl.name.name.clone(),
-                    EnumInfo {
-                        name: decl.name.name.clone(),
-                        type_params,
-                        variants,
-                    },
-                );
+                collect_enum(&mut program, decl);
             }
             TopLevelItem::Interface(decl) => {
-                if program.interfaces.contains_key(&decl.name.name) {
-                    diagnostics.push(Diagnostic::new(
-                        DiagnosticPhase::Semantic,
-                        decl.name.span,
-                        format!("déclaration en double de l'interface '{}'", decl.name.name),
-                    ));
-                    continue;
-                }
-                let iface_params = type_param_names(&decl.type_params);
-                let mut seen: Vec<&str> = Vec::new();
-                let methods = decl
-                    .methods
-                    .iter()
-                    .filter_map(|method| {
-                        if seen.contains(&method.name.name.as_str()) {
-                            diagnostics.push(Diagnostic::new(
-                                DiagnosticPhase::Semantic,
-                                method.name.span,
-                                format!(
-                                    "méthode '{}' déclarée deux fois dans l'interface '{}'",
-                                    method.name.name, decl.name.name
-                                ),
-                            ));
-                            return None;
-                        }
-                        seen.push(method.name.name.as_str());
-                        let sig = signature_of(method, false, false, &[], None, &[]);
-                        Some((method.name.name.clone(), sig, method.body.is_some()))
-                    })
-                    .collect();
-                program
-                    .interface_spans
-                    .insert(decl.name.name.clone(), decl.name.span);
-                program.interfaces.insert(
-                    decl.name.name.clone(),
-                    InterfaceInfo {
-                        name: decl.name.name.clone(),
-                        type_params: iface_params,
-                        methods,
-                    },
-                );
+                collect_interface(&mut program, decl, &mut diagnostics);
             }
             _ => {}
         }
@@ -452,68 +354,196 @@ pub fn collect(file: &AstFile) -> (Program, Vec<Diagnostic>) {
                 );
             }
             TopLevelItem::Impl(imp) => {
-                // clé des méthodes : nom du type (chemin) ou type primitif
-                // (`impl Ord for i64` → "i64")
-                let key = crate::types::impl_type_name(&imp.ty);
-                if key.is_empty() {
-                    diagnostics.push(
-                        Diagnostic::new(
-                            DiagnosticPhase::Semantic,
-                            imp.ty.span(),
-                            "un `impl` ne peut cibler qu'un struct, un enum ou un type primitif",
-                        )
-                        .with_help(
-                            "pas d'`impl` pour une référence, un pointeur, un tableau ou un \
-                             pointeur de fonction : l'écrire pour le type pointé",
-                        ),
-                    );
-                    continue;
-                }
-                let type_name = Some(key);
-                let impl_params = type_param_names(&imp.type_params);
-                let impl_bounds = bounds_of(&imp.type_params);
-                // (nom d'interface, identifiant de slot) de cet `impl`
-                let mut provider: Option<(String, String)> = None;
-                if let Some(interface) = &imp.interface {
-                    if let Some(bound) = bound_ref_of(interface) {
-                        let slot_id = interface_slot_id(&bound.interface, &bound.args);
-                        provider = Some((bound.interface.clone(), slot_id.clone()));
-                        program.impls.push(ImplInfo {
-                            interface: bound.interface,
-                            interface_args: bound.args,
-                            target: crate::types::ty_of(&imp.ty),
-                            impl_params: impl_params.clone(),
-                            bounds: impl_bounds.clone(),
-                            span: imp.span,
-                            slot_id,
-                        });
-                    }
-                }
-                for method in &imp.methods {
-                    validate_attributes(
-                        &method.attributes,
-                        &["extern", "export"],
-                        &mut diagnostics,
-                    );
-                    collect_function(
-                        &mut program,
-                        method,
-                        &ImplContext {
-                            type_key: type_name.as_deref(),
-                            provider: provider.as_ref(),
-                            params: &impl_params,
-                            self_ty: Some(&imp.ty),
-                            bounds: &impl_bounds,
-                        },
-                        &mut diagnostics,
-                    );
-                }
+                collect_impl(&mut program, imp, &mut diagnostics);
             }
             _ => {}
         }
     }
     program.call_origins = crate::ownership::collect_call_origin_summaries(file);
     (program, diagnostics)
+}
+
+/// Premier passage : enregistre une structure (champs, `@repr(C)`, `@align`).
+fn collect_struct(
+    program: &mut Program,
+    decl: &crate::ast::StructDecl,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    validate_attributes(&decl.attributes, &["repr", "align"], diagnostics);
+    if program.structs.contains_key(&decl.name.name) {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticPhase::Semantic,
+            decl.name.span,
+            format!("déclaration en double de la structure '{}'", decl.name.name),
+        ));
+        return;
+    }
+    let fields = decl
+        .fields
+        .iter()
+        .map(|f| (f.name.name.clone(), crate::types::ty_of(&f.ty)))
+        .collect();
+    let type_params = type_param_names(&decl.type_params);
+    let repr_c = decl.attributes.iter().any(|a| a.name.name == "repr");
+    if repr_c && !type_params.is_empty() {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticPhase::Semantic,
+            decl.name.span,
+            "@repr(C) ne peut pas être appliqué à une structure générique",
+        ));
+    }
+    let align = decl
+        .attributes
+        .iter()
+        .find(|attribute| attribute.name.name == "align")
+        .and_then(attribute_alignment);
+    program.structs.insert(
+        decl.name.name.clone(),
+        StructInfo {
+            name: decl.name.name.clone(),
+            type_params,
+            fields,
+            repr_c,
+            align,
+        },
+    );
+}
+
+/// Premier passage : enregistre un enum et les types de ses variantes.
+fn collect_enum(program: &mut Program, decl: &crate::ast::EnumDecl) {
+    let variants = decl
+        .variants
+        .iter()
+        .map(|v| {
+            (
+                v.name.name.clone(),
+                v.fields
+                    .as_ref()
+                    .map(|fs| fs.iter().map(crate::types::ty_of).collect())
+                    .unwrap_or_default(),
+            )
+        })
+        .collect();
+    let type_params = type_param_names(&decl.type_params);
+    program.enums.insert(
+        decl.name.name.clone(),
+        EnumInfo {
+            name: decl.name.name.clone(),
+            type_params,
+            variants,
+        },
+    );
+}
+
+/// Premier passage : enregistre une interface et les signatures de ses
+/// méthodes (doublons signalés).
+fn collect_interface(
+    program: &mut Program,
+    decl: &crate::ast::InterfaceDecl,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if program.interfaces.contains_key(&decl.name.name) {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticPhase::Semantic,
+            decl.name.span,
+            format!("déclaration en double de l'interface '{}'", decl.name.name),
+        ));
+        return;
+    }
+    let iface_params = type_param_names(&decl.type_params);
+    let mut seen: Vec<&str> = Vec::new();
+    let methods = decl
+        .methods
+        .iter()
+        .filter_map(|method| {
+            if seen.contains(&method.name.name.as_str()) {
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticPhase::Semantic,
+                    method.name.span,
+                    format!(
+                        "méthode '{}' déclarée deux fois dans l'interface '{}'",
+                        method.name.name, decl.name.name
+                    ),
+                ));
+                return None;
+            }
+            seen.push(method.name.name.as_str());
+            let sig = signature_of(method, false, false, &[], None, &[]);
+            Some((method.name.name.clone(), sig, method.body.is_some()))
+        })
+        .collect();
+    program
+        .interface_spans
+        .insert(decl.name.name.clone(), decl.name.span);
+    program.interfaces.insert(
+        decl.name.name.clone(),
+        InterfaceInfo {
+            name: decl.name.name.clone(),
+            type_params: iface_params,
+            methods,
+        },
+    );
+}
+
+/// Second passage : enregistre un bloc `impl` (et l'`ImplInfo` d'une
+/// interface implémentée) puis chacune de ses méthodes.
+fn collect_impl(
+    program: &mut Program,
+    imp: &crate::ast::ImplDecl,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    // clé des méthodes : nom du type (chemin) ou type primitif
+    // (`impl Ord for i64` → "i64")
+    let key = crate::types::impl_type_name(&imp.ty);
+    if key.is_empty() {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagnosticPhase::Semantic,
+                imp.ty.span(),
+                "un `impl` ne peut cibler qu'un struct, un enum ou un type primitif",
+            )
+            .with_help(
+                "pas d'`impl` pour une référence, un pointeur, un tableau ou un \
+                 pointeur de fonction : l'écrire pour le type pointé",
+            ),
+        );
+        return;
+    }
+    let type_name = Some(key);
+    let impl_params = type_param_names(&imp.type_params);
+    let impl_bounds = bounds_of(&imp.type_params);
+    // (nom d'interface, identifiant de slot) de cet `impl`
+    let mut provider: Option<(String, String)> = None;
+    if let Some(interface) = &imp.interface {
+        if let Some(bound) = bound_ref_of(interface) {
+            let slot_id = interface_slot_id(&bound.interface, &bound.args);
+            provider = Some((bound.interface.clone(), slot_id.clone()));
+            program.impls.push(ImplInfo {
+                interface: bound.interface,
+                interface_args: bound.args,
+                target: crate::types::ty_of(&imp.ty),
+                impl_params: impl_params.clone(),
+                bounds: impl_bounds.clone(),
+                span: imp.span,
+                slot_id,
+            });
+        }
+    }
+    for method in &imp.methods {
+        validate_attributes(&method.attributes, &["extern", "export"], diagnostics);
+        collect_function(
+            program,
+            method,
+            &ImplContext {
+                type_key: type_name.as_deref(),
+                provider: provider.as_ref(),
+                params: &impl_params,
+                self_ty: Some(&imp.ty),
+                bounds: &impl_bounds,
+            },
+            diagnostics,
+        );
+    }
 }
 
 /// Attributs v0.1 : noms connus uniquement, sans doublon et arguments typés.

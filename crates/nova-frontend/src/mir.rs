@@ -857,65 +857,7 @@ impl<'a> FnCtx<'a> {
                 self.emit_let(name.name.clone(), value.clone());
             }
             HirStmt::Assign { target, op, value } => {
-                let value = match op {
-                    None => value.clone(),
-                    Some(op) => {
-                        let binop = match op {
-                            AssignmentOp::Add => BinaryOp::Add,
-                            AssignmentOp::Sub => BinaryOp::Sub,
-                            AssignmentOp::Mul => BinaryOp::Mul,
-                            AssignmentOp::Div => BinaryOp::Div,
-                            AssignmentOp::Rem => BinaryOp::Rem,
-                            AssignmentOp::Assign => unreachable!(),
-                        };
-                        Expr {
-                            span: value.span,
-                            kind: ExprKind::Binary {
-                                left: Box::new(target.clone()),
-                                op: binop,
-                                op_span: value.span,
-                                right: Box::new(value.clone()),
-                            },
-                        }
-                    }
-                };
-                self.consume_moves_in_expr(&value);
-                // réaffectation d'une valeur non copiable sur une
-                // variable simple : la liaison doit être détruite en
-                // fin de portée (ré-enregistrée si elle avait été
-                // déplacée)
-                if let ExprKind::Path(p) = &target.kind {
-                    if p.segments.len() == 1 {
-                        let n = p.segments[0].name.clone();
-                        let owned_ty = self
-                            .bindings
-                            .and_then(|b| b.get(&n))
-                            .is_some_and(|t| !t.is_copyable());
-                        let present = self.scopes.iter().any(|sc| sc.contains(&n));
-                        if !present && (owned_ty || !self.expr_copyable(&value)) {
-                            // réinitialisation d'une liaison déplacée :
-                            // l'ancienne valeur ne doit pas être détruite
-                            // (le flag est faux), la nouvelle l'est dans la
-                            // portée de déclaration
-                            if owned_ty {
-                                self.mark_flagged(&n);
-                            }
-                            let depth = self
-                                .decl_depth
-                                .get(&n)
-                                .copied()
-                                .filter(|d| *d < self.scopes.len())
-                                .unwrap_or(self.scopes.len().saturating_sub(1));
-                            if let Some(scope) = self.scopes.get_mut(depth) {
-                                scope.push(n);
-                            }
-                        }
-                    }
-                }
-                self.emit(MirStatement::Assign {
-                    target: Box::new(target.clone()),
-                    value: Box::new(value),
-                });
+                self.lower_assign(target, op, value);
             }
             HirStmt::Expr(expr) => {
                 if let Some(msg) = self.panic_call(expr) {
@@ -1003,6 +945,70 @@ impl<'a> FnCtx<'a> {
                 self.current = join;
             }
         }
+    }
+
+    /// Affectation (composée ou non) : consomme les déplacements de la valeur
+    /// et ré-enregistre pour destruction une liaison simple réinitialisée.
+    fn lower_assign(&mut self, target: &Expr, op: &Option<AssignmentOp>, value: &Expr) {
+        let value = match op {
+            None => value.clone(),
+            Some(op) => {
+                let binop = match op {
+                    AssignmentOp::Add => BinaryOp::Add,
+                    AssignmentOp::Sub => BinaryOp::Sub,
+                    AssignmentOp::Mul => BinaryOp::Mul,
+                    AssignmentOp::Div => BinaryOp::Div,
+                    AssignmentOp::Rem => BinaryOp::Rem,
+                    AssignmentOp::Assign => unreachable!(),
+                };
+                Expr {
+                    span: value.span,
+                    kind: ExprKind::Binary {
+                        left: Box::new(target.clone()),
+                        op: binop,
+                        op_span: value.span,
+                        right: Box::new(value.clone()),
+                    },
+                }
+            }
+        };
+        self.consume_moves_in_expr(&value);
+        // réaffectation d'une valeur non copiable sur une
+        // variable simple : la liaison doit être détruite en
+        // fin de portée (ré-enregistrée si elle avait été
+        // déplacée)
+        if let ExprKind::Path(p) = &target.kind {
+            if p.segments.len() == 1 {
+                let n = p.segments[0].name.clone();
+                let owned_ty = self
+                    .bindings
+                    .and_then(|b| b.get(&n))
+                    .is_some_and(|t| !t.is_copyable());
+                let present = self.scopes.iter().any(|sc| sc.contains(&n));
+                if !present && (owned_ty || !self.expr_copyable(&value)) {
+                    // réinitialisation d'une liaison déplacée :
+                    // l'ancienne valeur ne doit pas être détruite
+                    // (le flag est faux), la nouvelle l'est dans la
+                    // portée de déclaration
+                    if owned_ty {
+                        self.mark_flagged(&n);
+                    }
+                    let depth = self
+                        .decl_depth
+                        .get(&n)
+                        .copied()
+                        .filter(|d| *d < self.scopes.len())
+                        .unwrap_or(self.scopes.len().saturating_sub(1));
+                    if let Some(scope) = self.scopes.get_mut(depth) {
+                        scope.push(n);
+                    }
+                }
+            }
+        }
+        self.emit(MirStatement::Assign {
+            target: Box::new(target.clone()),
+            value: Box::new(value),
+        });
     }
 
     fn record_loop_exit(&mut self, len: usize) {

@@ -10,8 +10,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
-    AstFile, Block, ElseBranch, Expr, ExprKind, FunctionDecl, Identifier, MatchArmBody, ParamKind,
-    Pattern, ReceiverKind, Statement, StatementKind, TopLevelItem,
+    AstFile, Block, ElseBranch, ExceptClause, Expr, ExprKind, FunctionDecl, Identifier, MatchArm,
+    MatchArmBody, ParamKind, Pattern, ReceiverKind, Statement, StatementKind, TopLevelItem,
 };
 use crate::diagnostic::{Diagnostic, DiagnosticPhase};
 use crate::resolve::Program;
@@ -276,31 +276,8 @@ impl<'a> Analyzer<'a> {
                 crate::ast::TypeParam::Ident(..) => None,
             })
             .collect();
-        let mut input_lifetimes = HashSet::new();
-        let mut invalid_lifetime = false;
-        for param in &function.params {
-            match &param.kind {
-                ParamKind::Receiver(receiver) => {
-                    if let Some(lifetime) = &receiver.lifetime {
-                        input_lifetimes.insert(lifetime.name.clone());
-                        if lifetime.name != "static" && !declared_lifetimes.contains(&lifetime.name)
-                        {
-                            invalid_lifetime = true;
-                        }
-                    }
-                }
-                ParamKind::Named { ty, .. } => {
-                    let mut lifetimes = Vec::new();
-                    collect_reference_lifetimes(ty, &mut lifetimes);
-                    for lifetime in lifetimes.into_iter().flatten() {
-                        if lifetime != "static" && !declared_lifetimes.contains(&lifetime) {
-                            invalid_lifetime = true;
-                        }
-                        input_lifetimes.insert(lifetime);
-                    }
-                }
-            }
-        }
+        let (input_lifetimes, mut invalid_lifetime) =
+            input_lifetimes(function, &declared_lifetimes);
 
         let mut returns_static = false;
         for lifetime in output_lifetimes {
@@ -426,54 +403,7 @@ impl<'a> Analyzer<'a> {
         for param in &function.params {
             match &param.kind {
                 ParamKind::Receiver(receiver) => {
-                    let sig_self_ref = self.program.and_then(|p| {
-                        self.fn_env
-                            .get("self")
-                            .and_then(|t| match t {
-                                crate::types::Ty::Ref { inner, .. } => match inner.as_ref() {
-                                    crate::types::Ty::Adt { name, .. } => Some(name.clone()),
-                                    _ => None,
-                                },
-                                crate::types::Ty::Adt { name, .. } => Some(name.clone()),
-                                _ => None,
-                            })
-                            .and_then(|tn| {
-                                // la clé de la fonction est `Type::slot`
-                                let slot = key.rsplit_once("::").map_or(key, |(_, slot)| slot);
-                                p.methods.get(&(tn, slot.to_string()))
-                            })
-                            .and_then(|s| s.self_ref)
-                    });
-                    let receiver_kind = match sig_self_ref {
-                        Some(true) => ReceiverKind::Ref { mutable: true },
-                        Some(false) => ReceiverKind::Ref { mutable: false },
-                        None => receiver.kind,
-                    };
-                    let copyable = self
-                        .fn_env
-                        .get("self")
-                        .map(|t| t.is_copyable())
-                        .unwrap_or(matches!(receiver_kind, ReceiverKind::Ref { .. }));
-                    let uid = env.next_uid;
-                    env.next_uid += 1;
-                    env.scopes[0].insert(
-                        "self".to_string(),
-                        Binding {
-                            uid,
-                            mutable: matches!(receiver_kind, ReceiverKind::Ref { mutable: true }),
-                            copyable,
-                            state: BindState::Init,
-                            depth: env.depth,
-                            ref_kind: None,
-                            reference_origins: if matches!(receiver_kind, ReceiverKind::Ref { .. })
-                                || self_ty_may_contain_reference
-                            {
-                                vec![ReferenceOrigin::Parameter("self".to_string())]
-                            } else {
-                                Vec::new()
-                            },
-                        },
-                    );
+                    self.declare_self_param(&mut env, receiver, key, self_ty_may_contain_reference);
                 }
                 ParamKind::Named { name, ty } => {
                     let copyable = self
@@ -499,6 +429,65 @@ impl<'a> Analyzer<'a> {
             }
             self.analyze_block(&mut env, body);
         }
+    }
+
+    /// Déclare le receveur `self` (uid suivant, dans l'ordre des paramètres) ;
+    /// sa forme effective vient de la signature enregistrée quand elle existe.
+    fn declare_self_param(
+        &mut self,
+        env: &mut Env,
+        receiver: &crate::ast::Receiver,
+        key: &str,
+        self_ty_may_contain_reference: bool,
+    ) {
+        let sig_self_ref = self.program.and_then(|p| {
+            self.fn_env
+                .get("self")
+                .and_then(|t| match t {
+                    crate::types::Ty::Ref { inner, .. } => match inner.as_ref() {
+                        crate::types::Ty::Adt { name, .. } => Some(name.clone()),
+                        _ => None,
+                    },
+                    crate::types::Ty::Adt { name, .. } => Some(name.clone()),
+                    _ => None,
+                })
+                .and_then(|tn| {
+                    // la clé de la fonction est `Type::slot`
+                    let slot = key.rsplit_once("::").map_or(key, |(_, slot)| slot);
+                    p.methods.get(&(tn, slot.to_string()))
+                })
+                .and_then(|s| s.self_ref)
+        });
+        let receiver_kind = match sig_self_ref {
+            Some(true) => ReceiverKind::Ref { mutable: true },
+            Some(false) => ReceiverKind::Ref { mutable: false },
+            None => receiver.kind,
+        };
+        let copyable = self
+            .fn_env
+            .get("self")
+            .map(|t| t.is_copyable())
+            .unwrap_or(matches!(receiver_kind, ReceiverKind::Ref { .. }));
+        let uid = env.next_uid;
+        env.next_uid += 1;
+        env.scopes[0].insert(
+            "self".to_string(),
+            Binding {
+                uid,
+                mutable: matches!(receiver_kind, ReceiverKind::Ref { mutable: true }),
+                copyable,
+                state: BindState::Init,
+                depth: env.depth,
+                ref_kind: None,
+                reference_origins: if matches!(receiver_kind, ReceiverKind::Ref { .. })
+                    || self_ty_may_contain_reference
+                {
+                    vec![ReferenceOrigin::Parameter("self".to_string())]
+                } else {
+                    Vec::new()
+                },
+            },
+        );
     }
 
     // ----- environnement -----
@@ -712,73 +701,8 @@ impl<'a> Analyzer<'a> {
             ExprKind::Literal(crate::ast::Literal::String { .. }) => {
                 vec![ReferenceOrigin::Static]
             }
-            ExprKind::Path(path) => {
-                if path.segments.len() == 1 {
-                    let name = &path.segments[0].name;
-                    if let Some(binding) = env.lookup(name) {
-                        return if binding.reference_origins.is_empty()
-                            && self.binding_may_contain_reference(name)
-                        {
-                            vec![ReferenceOrigin::Unknown]
-                        } else {
-                            binding.reference_origins.clone()
-                        };
-                    }
-                }
-                // chemin désignant une variante sans payload
-                // (`None`, `E::A`) : aucune référence à suivre
-                if self.is_variant_path(path) {
-                    return vec![ReferenceOrigin::Static];
-                }
-                Vec::new()
-            }
-            ExprKind::Borrow { expr: inner, .. } => {
-                // `&*mem.addr<T>(p, i)` : réemprunt d'un pointeur brut,
-                // durée de vie non bornée (comme `&*ptr` en Rust) — la
-                // validité est la responsabilité du bloc `unsafe`
-                let mut target: &Expr = inner;
-                while let ExprKind::Paren(next) = &target.kind {
-                    target = next;
-                }
-                if let ExprKind::Unary {
-                    op: crate::ast::UnaryOp::Deref,
-                    expr: pointer,
-                    ..
-                } = &target.kind
-                {
-                    if self.is_mem_builtin_call(pointer) {
-                        return vec![ReferenceOrigin::Static];
-                    }
-                }
-                let Some((root, through_deref)) = self.place_root(inner) else {
-                    return vec![ReferenceOrigin::Unknown];
-                };
-                let selects_referent = through_deref
-                    || matches!(
-                        &inner.kind,
-                        ExprKind::FieldAccess { .. } | ExprKind::Index { .. }
-                    );
-                let root_is_reference = self
-                    .fn_env
-                    .get(&root)
-                    .is_some_and(|ty| matches!(ty, crate::types::Ty::Ref { .. }))
-                    || env
-                        .lookup(&root)
-                        .is_some_and(|binding| !binding.reference_origins.is_empty());
-                if selects_referent && root_is_reference {
-                    env.lookup(&root)
-                        .map(|binding| {
-                            if binding.reference_origins.is_empty() {
-                                vec![ReferenceOrigin::Unknown]
-                            } else {
-                                binding.reference_origins.clone()
-                            }
-                        })
-                        .unwrap_or_else(|| vec![ReferenceOrigin::Unknown])
-                } else {
-                    vec![ReferenceOrigin::Local(root)]
-                }
-            }
+            ExprKind::Path(path) => self.path_reference_origins(env, path),
+            ExprKind::Borrow { expr: inner, .. } => self.borrow_reference_origins(env, inner),
             ExprKind::FieldAccess { base, .. } | ExprKind::Index { base, .. } => {
                 self.reference_origins(env, base)
             }
@@ -808,104 +732,189 @@ impl<'a> Analyzer<'a> {
                 ..
             } => self.reference_origins(env, inner),
             ExprKind::Call { callee, args, .. } => {
-                if self.is_mem_builtin_call(expr) {
-                    return vec![ReferenceOrigin::Static];
-                }
-                // appel par pointeur de fonction : `fn(A) -> R` n'exprime aucune
-                // relation de durée de vie, le résultat peut donc dériver de
-                // n'importe lequel de ses arguments (lecture « élision »)
-                if self.is_indirect_call(callee) {
-                    let mut origins = Vec::new();
-                    for arg in args {
-                        let mut argument_origins = self.reference_origins(env, arg);
-                        if argument_origins.is_empty() {
-                            if let Some((root, _)) = self.place_root(arg) {
-                                argument_origins.push(ReferenceOrigin::Local(root));
-                            }
-                        }
-                        extend_unique(&mut origins, argument_origins);
-                    }
-                    // aucun argument ne porte de référence : valeur neuve
-                    if origins.is_empty() {
-                        origins.push(ReferenceOrigin::Static);
-                    }
-                    return origins;
-                }
-                let Some(summary) = self.call_origin_summary(callee) else {
-                    // constructeur de variante d'enum (`Some(v)`,
-                    // `Ok(x)`, `Shape.Circle(r)`) : les origines sont
-                    // celles des arguments du payload
-                    if self.is_variant_call(callee) {
-                        let mut origins = Vec::new();
-                        for arg in args {
-                            extend_unique(&mut origins, self.reference_origins(env, arg));
-                        }
-                        // aucune charge utile porteuse de référence
-                        // (`None`, `Some(5)`) : rien à suivre
-                        if origins.is_empty() {
-                            origins.push(ReferenceOrigin::Static);
-                        }
-                        return origins;
-                    }
-                    return vec![ReferenceOrigin::Unknown];
-                };
-                if !summary.is_known {
-                    return vec![ReferenceOrigin::Unknown];
-                }
-                let mut origins = Vec::new();
-                if summary.returns_static {
-                    origins.push(ReferenceOrigin::Static);
-                }
-                // receveur synthétique pour `recv.méthode(...)` écrit en chemin
-                let path_receiver: Option<Expr> = match &callee.kind {
-                    ExprKind::Path(path) => {
-                        self.receiver_path_call(path, callee.span)
-                            .map(|(recv, _)| Expr {
-                                span: recv.span,
-                                kind: ExprKind::Path(crate::ast::Path {
-                                    span: recv.span,
-                                    segments: vec![recv.clone()],
-                                }),
-                            })
-                    }
-                    _ => None,
-                };
-                let has_receiver =
-                    path_receiver.is_some() || matches!(&callee.kind, ExprKind::FieldAccess { .. });
-                for index in summary.argument_indices.iter().copied() {
-                    let argument = if has_receiver {
-                        if index == 0 {
-                            match &callee.kind {
-                                ExprKind::FieldAccess { base, .. } => Some(base.as_ref()),
-                                _ => path_receiver.as_ref(),
-                            }
-                        } else {
-                            args.get(index - 1)
-                        }
-                    } else {
-                        args.get(index)
-                    };
-                    if let Some(argument) = argument {
-                        let mut argument_origins = self.reference_origins(env, argument);
-                        if argument_origins.is_empty() {
-                            if let Some((root, _)) = self.place_root(argument) {
-                                argument_origins.push(ReferenceOrigin::Local(root));
-                            }
-                        }
-                        extend_unique(&mut origins, argument_origins);
-                    } else {
-                        return vec![ReferenceOrigin::Unknown];
-                    }
-                }
-                // résumé connu sans aucune source (`Vec::new()`) : valeur
-                // neuve, aucune référence à suivre (même règle que `None`)
-                if origins.is_empty() {
-                    origins.push(ReferenceOrigin::Static);
-                }
-                origins
+                self.call_reference_origins(env, expr, callee, args)
             }
             _ => Vec::new(),
         }
+    }
+
+    /// Origines d'un chemin : celles de la liaison, ou `Static` pour une
+    /// variante sans payload.
+    fn path_reference_origins(&self, env: &Env, path: &crate::ast::Path) -> Vec<ReferenceOrigin> {
+        if path.segments.len() == 1 {
+            let name = &path.segments[0].name;
+            if let Some(binding) = env.lookup(name) {
+                return if binding.reference_origins.is_empty()
+                    && self.binding_may_contain_reference(name)
+                {
+                    vec![ReferenceOrigin::Unknown]
+                } else {
+                    binding.reference_origins.clone()
+                };
+            }
+        }
+        // chemin désignant une variante sans payload
+        // (`None`, `E::A`) : aucune référence à suivre
+        if self.is_variant_path(path) {
+            return vec![ReferenceOrigin::Static];
+        }
+        Vec::new()
+    }
+
+    /// Origines de `&inner` : la racine empruntée, ou les origines de la
+    /// référence qu'elle contient quand l'emprunt sélectionne son référent.
+    fn borrow_reference_origins(&self, env: &Env, inner: &Expr) -> Vec<ReferenceOrigin> {
+        // `&*mem.addr<T>(p, i)` : réemprunt d'un pointeur brut,
+        // durée de vie non bornée (comme `&*ptr` en Rust) — la
+        // validité est la responsabilité du bloc `unsafe`
+        let mut target: &Expr = inner;
+        while let ExprKind::Paren(next) = &target.kind {
+            target = next;
+        }
+        if let ExprKind::Unary {
+            op: crate::ast::UnaryOp::Deref,
+            expr: pointer,
+            ..
+        } = &target.kind
+        {
+            if self.is_mem_builtin_call(pointer) {
+                return vec![ReferenceOrigin::Static];
+            }
+        }
+        let Some((root, through_deref)) = self.place_root(inner) else {
+            return vec![ReferenceOrigin::Unknown];
+        };
+        let selects_referent = through_deref
+            || matches!(
+                &inner.kind,
+                ExprKind::FieldAccess { .. } | ExprKind::Index { .. }
+            );
+        let root_is_reference = self
+            .fn_env
+            .get(&root)
+            .is_some_and(|ty| matches!(ty, crate::types::Ty::Ref { .. }))
+            || env
+                .lookup(&root)
+                .is_some_and(|binding| !binding.reference_origins.is_empty());
+        if selects_referent && root_is_reference {
+            env.lookup(&root)
+                .map(|binding| {
+                    if binding.reference_origins.is_empty() {
+                        vec![ReferenceOrigin::Unknown]
+                    } else {
+                        binding.reference_origins.clone()
+                    }
+                })
+                .unwrap_or_else(|| vec![ReferenceOrigin::Unknown])
+        } else {
+            vec![ReferenceOrigin::Local(root)]
+        }
+    }
+
+    /// Origines du résultat d'un appel : builtin `mem.*`, appel indirect,
+    /// constructeur de variante ou résumé d'origines de l'appelé.
+    fn call_reference_origins(
+        &self,
+        env: &Env,
+        expr: &Expr,
+        callee: &Expr,
+        args: &[Expr],
+    ) -> Vec<ReferenceOrigin> {
+        if self.is_mem_builtin_call(expr) {
+            return vec![ReferenceOrigin::Static];
+        }
+        // appel par pointeur de fonction : `fn(A) -> R` n'exprime aucune
+        // relation de durée de vie, le résultat peut donc dériver de
+        // n'importe lequel de ses arguments (lecture « élision »)
+        if self.is_indirect_call(callee) {
+            let mut origins = Vec::new();
+            for arg in args {
+                let mut argument_origins = self.reference_origins(env, arg);
+                if argument_origins.is_empty() {
+                    if let Some((root, _)) = self.place_root(arg) {
+                        argument_origins.push(ReferenceOrigin::Local(root));
+                    }
+                }
+                extend_unique(&mut origins, argument_origins);
+            }
+            // aucun argument ne porte de référence : valeur neuve
+            if origins.is_empty() {
+                origins.push(ReferenceOrigin::Static);
+            }
+            return origins;
+        }
+        let Some(summary) = self.call_origin_summary(callee) else {
+            // constructeur de variante d'enum (`Some(v)`,
+            // `Ok(x)`, `Shape.Circle(r)`) : les origines sont
+            // celles des arguments du payload
+            if self.is_variant_call(callee) {
+                let mut origins = Vec::new();
+                for arg in args {
+                    extend_unique(&mut origins, self.reference_origins(env, arg));
+                }
+                // aucune charge utile porteuse de référence
+                // (`None`, `Some(5)`) : rien à suivre
+                if origins.is_empty() {
+                    origins.push(ReferenceOrigin::Static);
+                }
+                return origins;
+            }
+            return vec![ReferenceOrigin::Unknown];
+        };
+        if !summary.is_known {
+            return vec![ReferenceOrigin::Unknown];
+        }
+        let mut origins = Vec::new();
+        if summary.returns_static {
+            origins.push(ReferenceOrigin::Static);
+        }
+        // receveur synthétique pour `recv.méthode(...)` écrit en chemin
+        let path_receiver: Option<Expr> = match &callee.kind {
+            ExprKind::Path(path) => {
+                self.receiver_path_call(path, callee.span)
+                    .map(|(recv, _)| Expr {
+                        span: recv.span,
+                        kind: ExprKind::Path(crate::ast::Path {
+                            span: recv.span,
+                            segments: vec![recv.clone()],
+                        }),
+                    })
+            }
+            _ => None,
+        };
+        let has_receiver =
+            path_receiver.is_some() || matches!(&callee.kind, ExprKind::FieldAccess { .. });
+        for index in summary.argument_indices.iter().copied() {
+            let argument = if has_receiver {
+                if index == 0 {
+                    match &callee.kind {
+                        ExprKind::FieldAccess { base, .. } => Some(base.as_ref()),
+                        _ => path_receiver.as_ref(),
+                    }
+                } else {
+                    args.get(index - 1)
+                }
+            } else {
+                args.get(index)
+            };
+            if let Some(argument) = argument {
+                let mut argument_origins = self.reference_origins(env, argument);
+                if argument_origins.is_empty() {
+                    if let Some((root, _)) = self.place_root(argument) {
+                        argument_origins.push(ReferenceOrigin::Local(root));
+                    }
+                }
+                extend_unique(&mut origins, argument_origins);
+            } else {
+                return vec![ReferenceOrigin::Unknown];
+            }
+        }
+        // résumé connu sans aucune source (`Vec::new()`) : valeur
+        // neuve, aucune référence à suivre (même règle que `None`)
+        if origins.is_empty() {
+            origins.push(ReferenceOrigin::Static);
+        }
+        origins
     }
 
     /// `true` si le chemin désigne une variante d'enum utilisée sans
@@ -1290,38 +1299,7 @@ impl<'a> Analyzer<'a> {
                 op: crate::ast::UnaryOp::Deref,
                 expr: inner,
                 ..
-            } => {
-                // `*p` n'évalue pas p en position valeur : pas de déplacement
-                let ok = self.eval_place(env, inner);
-                // `let t = *r` / `f(*r)` déplaceraient le contenu
-                // pointé : interdit pour les types non copiables
-                // (la spec interdit de déplacer hors d'un emprunt)
-                if consume {
-                    let mut operand = inner;
-                    while let ExprKind::Paren(i) = &operand.kind {
-                        operand = i;
-                    }
-                    if let ExprKind::Path(path) = &operand.kind {
-                        if path.segments.len() == 1 {
-                            if let Some(ty) = self.fn_env.get(&path.segments[0].name).cloned() {
-                                let pointee = match &ty {
-                                    crate::types::Ty::Ref { inner, .. }
-                                    | crate::types::Ty::RawPtr { inner, .. } => Some(&**inner),
-                                    _ => None,
-                                };
-                                if pointee.is_some_and(|t| !t.is_copyable()) {
-                                    self.diagnostic(
-                                        expr.span,
-                                        "déplacement à travers une référence",
-                                        Some("emprunter ou utiliser un type copiable"),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-                ok
-            }
+            } => self.eval_deref(env, expr, inner, consume),
             ExprKind::Unary { expr: inner, .. } => self.eval_value(env, inner),
             ExprKind::Borrow {
                 mutable,
@@ -1355,6 +1333,41 @@ impl<'a> Analyzer<'a> {
             }
             ExprKind::Paren(inner) => self.eval_expr(env, inner, consume),
         }
+    }
+
+    /// `*p` : lecture de la place pointée ; consommer le contenu d'une
+    /// référence vers un type non copiable est un déplacement interdit.
+    fn eval_deref(&mut self, env: &mut Env, expr: &Expr, inner: &Expr, consume: bool) -> bool {
+        // `*p` n'évalue pas p en position valeur : pas de déplacement
+        let ok = self.eval_place(env, inner);
+        // `let t = *r` / `f(*r)` déplaceraient le contenu
+        // pointé : interdit pour les types non copiables
+        // (la spec interdit de déplacer hors d'un emprunt)
+        if consume {
+            let mut operand = inner;
+            while let ExprKind::Paren(i) = &operand.kind {
+                operand = i;
+            }
+            if let ExprKind::Path(path) = &operand.kind {
+                if path.segments.len() == 1 {
+                    if let Some(ty) = self.fn_env.get(&path.segments[0].name).cloned() {
+                        let pointee = match &ty {
+                            crate::types::Ty::Ref { inner, .. }
+                            | crate::types::Ty::RawPtr { inner, .. } => Some(&**inner),
+                            _ => None,
+                        };
+                        if pointee.is_some_and(|t| !t.is_copyable()) {
+                            self.diagnostic(
+                                expr.span,
+                                "déplacement à travers une référence",
+                                Some("emprunter ou utiliser un type copiable"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        ok
     }
 
     /// Fin de l'appel `recv.méthode(..)` : si le résultat ne peut contenir
@@ -2223,173 +2236,10 @@ impl<'a> Analyzer<'a> {
                 ty,
                 value,
             } => {
-                let mut reference_origins = self.reference_origins(env, value);
-                let heuristic = self.eval_value(env, value);
-                let copyable = self
-                    .fn_env
-                    .get(&name.name)
-                    .map(|t| t.is_copyable())
-                    .unwrap_or(heuristic);
-                env.declare(&name.name, *mutable, copyable);
-                if ty.as_ref().is_some_and(ast_type_contains_reference)
-                    || self.binding_may_contain_reference(&name.name)
-                {
-                    if reference_origins.is_empty() {
-                        reference_origins.push(ReferenceOrigin::Unknown);
-                    }
-                    if reference_origins.contains(&ReferenceOrigin::Unknown) {
-                        self.diagnostic(
-                            value.span,
-                            "la provenance de la référence retournée par cet appel est inconnue",
-                            Some("utiliser une référence dont la durée de vie peut être suivie"),
-                        );
-                    }
-                    self.check_reference_origin_escape(
-                        env,
-                        &reference_origins,
-                        env.depth,
-                        value.span,
-                    );
-                    if let Some(binding) = env.lookup_mut(&name.name) {
-                        binding.reference_origins = reference_origins.clone();
-                    }
-                }
-                if let Some(kind) = borrow_kind_of(value) {
-                    if let Some(binding) = env.lookup_mut(&name.name) {
-                        binding.ref_kind = Some(kind);
-                    }
-                }
-                // seule une liaison qui peut détenir une référence retient les
-                // emprunts de son initialiseur : `let i = self.find(&key)` avec
-                // `i: usize` laisse `key` libre dès la fin du statement
-                let may_carry = ty.as_ref().is_some_and(ast_type_contains_reference)
-                    || !self.binding_known_without_reference(&name.name);
-                if may_carry {
-                    if let Some(binding) = env.lookup(&name.name) {
-                        let (uid, depth) = (binding.uid, binding.depth);
-                        let persisted = self.persist_borrows(env, value, uid, depth);
-                        self.propagate_ref_value(env, value, uid, &reference_origins, persisted);
-                    }
-                }
-                if !copyable {
-                    if let Some(drops) = self.drop_stack.last_mut() {
-                        drops.push(name.name.clone());
-                    }
-                }
+                self.analyze_let(env, *mutable, name, ty, value);
             }
             StatementKind::Assignment { target, value, .. } => {
-                let root = self.place_root(target);
-                if let Some((root_name, through_deref)) = &root {
-                    // écrire à travers `*p` ou `p.champ`/`p.champ[i]` où
-                    // p: &mut T n'exige pas que la liaison soit 'mut' ;
-                    // le type réel de la racine (paramètre &mut inclus)
-                    // fait foi
-                    let via_mut_ref = !through_deref
-                        && (matches!(
-                            target.kind,
-                            ExprKind::FieldAccess { .. } | ExprKind::Index { .. }
-                        ) || matches!(&target.kind, ExprKind::Path(p) if p.segments.len() > 1))
-                        && (env
-                            .lookup(root_name)
-                            .is_some_and(|b| b.ref_kind == Some(RefKind::Mut))
-                            || self.fn_env.get(root_name).is_some_and(|t| {
-                                matches!(
-                                    t,
-                                    crate::types::Ty::Ref { mutable: true, .. }
-                                        | crate::types::Ty::RawPtr { mutable: true, .. }
-                                )
-                            }));
-                    self.check_assignable(
-                        env,
-                        root_name,
-                        target.span,
-                        *through_deref || via_mut_ref,
-                    );
-                } else {
-                    self.diagnostic(
-                        target.span,
-                        "cible d'affectation non résoluble",
-                        Some("variable, champ ou indice"),
-                    );
-                }
-                // `a = v` sur une variable simple réinitialise la
-                // liaison : un état `Moved` est autorisé (spec 22.6)
-                // et `check_assignable` a déjà vérifié mutabilité et
-                // emprunts — pas besoin d'`eval_place` qui signalerait
-                // à tort une « utilisation après déplacement ».
-                let simple_rebind =
-                    matches!(&target.kind, ExprKind::Path(p) if p.segments.len() == 1);
-                if !simple_rebind {
-                    self.eval_place(env, target);
-                }
-                let mut value_origins = self.reference_origins(env, value);
-                let target_contains_reference = self.place_ty(target).is_some_and(|ty| {
-                    semantic_ty_contains_reference(&ty, self.program, &mut HashSet::new())
-                });
-                if let Some((root_name, _)) = &root {
-                    if target_contains_reference {
-                        if value_origins.is_empty() {
-                            value_origins.push(ReferenceOrigin::Unknown);
-                        }
-                        if value_origins.contains(&ReferenceOrigin::Unknown) {
-                            self.diagnostic(
-                                value.span,
-                                "la provenance de la référence retournée par cet appel est inconnue",
-                                Some("utiliser une référence dont la durée de vie peut être suivie"),
-                            );
-                        }
-                        let target_depth = env
-                            .lookup(root_name)
-                            .map(|binding| binding.depth)
-                            .unwrap_or(env.depth);
-                        self.check_reference_origin_escape(
-                            env,
-                            &value_origins,
-                            target_depth,
-                            value.span,
-                        );
-                    }
-                }
-                self.eval_value(env, value);
-                // les porteurs de références suivent la réaffectation :
-                // `x = v` simple remplace tout ce que x détenait ;
-                // `x.f = v` / `*p = v` ne touchent qu'au sous-emplacement
-                if let Some((root_name, _)) = &root {
-                    if let Some(binding) = env.lookup(root_name) {
-                        let (uid, depth) = (binding.uid, binding.depth);
-                        if simple_rebind {
-                            self.release_carrier(env, uid);
-                        }
-                        // une cible qui ne peut rien détenir (`n = f(&x)` avec
-                        // `n: i64`) ne retient pas les emprunts de la valeur
-                        if !self.binding_known_without_reference(root_name) {
-                            let persisted = self.persist_borrows(env, value, uid, depth);
-                            self.propagate_ref_value(env, value, uid, &value_origins, persisted);
-                        }
-                    }
-                }
-                // la cible est réinitialisée par la nouvelle valeur
-                if let Some((root_name, _)) = &root {
-                    if let Some(binding) = env.lookup_mut(root_name) {
-                        binding.state = BindState::Init;
-                        if self.binding_may_contain_reference(root_name) {
-                            if simple_rebind {
-                                binding.reference_origins = if value_origins.is_empty() {
-                                    vec![ReferenceOrigin::Unknown]
-                                } else {
-                                    value_origins
-                                };
-                            } else {
-                                extend_unique(&mut binding.reference_origins, value_origins);
-                            }
-                        } else if simple_rebind {
-                            binding.reference_origins.clear();
-                        }
-                        if let Some(kind) = borrow_kind_of(value) {
-                            binding.ref_kind = Some(kind);
-                        }
-                    }
-                }
+                self.analyze_assignment(env, target, value);
             }
             StatementKind::Return { value } => {
                 if let Some(value) = value {
@@ -2405,28 +2255,7 @@ impl<'a> Analyzer<'a> {
                 then_branch,
                 else_branch,
             } => {
-                self.eval_value(env, condition);
-                // la condition est un booléen : ses emprunts temporaires
-                // (`v.len()`) ne doivent pas bloquer les branches
-                self.clear_temp_borrows(env);
-                let entry = env.scopes.clone();
-                let mut exits = Vec::new();
-                self.analyze_block(env, then_branch);
-                exits.push(env.scopes.clone());
-                env.scopes = entry.clone();
-                match else_branch {
-                    Some(ElseBranch::Block(block)) => {
-                        self.analyze_block(env, block);
-                        exits.push(env.scopes.clone());
-                    }
-                    Some(ElseBranch::If(nested)) => {
-                        self.analyze_statement(env, nested);
-                        exits.push(env.scopes.clone());
-                    }
-                    None => exits.push(entry.clone()),
-                }
-                env.scopes = entry;
-                self.merge_states(env, &exits);
+                self.analyze_if(env, condition, then_branch, else_branch);
             }
             StatementKind::While { condition, body } => {
                 self.eval_value(env, condition);
@@ -2461,93 +2290,301 @@ impl<'a> Analyzer<'a> {
                 self.merge_states(env, &[entry, exit]);
             }
             StatementKind::Match { scrutinee, arms } => {
-                let match_stmt = self.current_stmt;
-                self.eval_value(env, scrutinee);
-                // les payloads liés par les motifs héritent de la
-                // provenance du scrutinee (`Some(v)` ← `o`)
-                let scrutinee_origins = self.reference_origins(env, scrutinee);
-                // Emprunts du scrutinee : ils ne vivent que dans les bras dont
-                // un motif lie une référence — `match m.get(&k) { Some(v) =>
-                // .., None => m.insert(..) }` laisse `m` libre dans `None`.
-                let source_carrier = self.scrutinee_carrier(env, scrutinee, arms, match_stmt);
-                let entry = env.scopes.clone();
-                let mut exits = Vec::new();
-                for arm in arms {
-                    env.scopes = entry.clone();
-                    self.with_scope(env, |this, env| {
-                        for pattern in pattern_bindings(&arm.pattern) {
-                            let copyable = this
-                                .fn_env
-                                .get(&pattern.name)
-                                .map(|t| t.is_copyable())
-                                .unwrap_or(true);
-                            env.declare(&pattern.name, false, copyable);
-                            if !scrutinee_origins.is_empty() {
-                                if let Some(binding) = env.lookup_mut(&pattern.name) {
-                                    binding.reference_origins = scrutinee_origins.clone();
-                                }
-                            }
-                            // `None` est une variante, pas une liaison : seules
-                            // les vraies variables de motif retiennent l'emprunt
-                            let is_variable = !pattern.name.starts_with(|c: char| c.is_uppercase());
-                            if let Some(source) = source_carrier {
-                                if is_variable
-                                    && !this.binding_known_without_reference(&pattern.name)
-                                {
-                                    if let Some(uid) = env.lookup(&pattern.name).map(|b| b.uid) {
-                                        this.copy_carriers(env, source, uid);
-                                        // `Some(v) => m.insert(..)` avec `v` jamais
-                                        // relue : elle ne retient rien
-                                        if !this.used_uids.contains(&uid) {
-                                            this.dead_carriers.insert(uid);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        match &arm.body {
-                            MatchArmBody::Block(block) => this.analyze_block(env, block),
-                            MatchArmBody::Expr(expr) => {
-                                this.eval_value(env, expr);
-                            }
-                        }
-                    });
-                    self.clear_temp_borrows(env);
-                    exits.push(env.scopes.clone());
-                }
-                env.scopes = entry.clone();
-                exits.push(entry);
-                self.merge_states(env, &exits);
+                self.analyze_match(env, scrutinee, arms);
             }
             StatementKind::Break | StatementKind::Continue => {}
             StatementKind::UnsafeBlock(block) => self.analyze_block(env, block),
             StatementKind::Try { body, handlers } => {
-                let entry = env.scopes.clone();
-                self.analyze_block(env, body);
-                let body_exit = env.scopes.clone();
-                let mut exits = vec![body_exit];
-                for handler in handlers {
-                    env.scopes = entry.clone();
-                    self.with_scope(env, |this, env| {
-                        if let Some(binding) = &handler.binding {
-                            let copyable = this
-                                .fn_env
-                                .get(&binding.name)
-                                .map(|t| t.is_copyable())
-                                .unwrap_or(false);
-                            env.declare(&binding.name, false, copyable);
-                        }
-                        this.analyze_block(env, &handler.body);
-                    });
-                    exits.push(env.scopes.clone());
-                }
-                env.scopes = entry;
-                self.merge_states(env, &exits);
+                self.analyze_try(env, body, handlers);
             }
             StatementKind::Raise { value } => {
                 self.eval_value(env, value);
             }
         }
+    }
+
+    /// `let` : déclare la liaison, vérifie la provenance des références qu'elle
+    /// reçoit et lui transmet les emprunts persistants de l'initialiseur.
+    fn analyze_let(
+        &mut self,
+        env: &mut Env,
+        mutable: bool,
+        name: &Identifier,
+        ty: &Option<crate::ast::Type>,
+        value: &Expr,
+    ) {
+        let mut reference_origins = self.reference_origins(env, value);
+        let heuristic = self.eval_value(env, value);
+        let copyable = self
+            .fn_env
+            .get(&name.name)
+            .map(|t| t.is_copyable())
+            .unwrap_or(heuristic);
+        env.declare(&name.name, mutable, copyable);
+        if ty.as_ref().is_some_and(ast_type_contains_reference)
+            || self.binding_may_contain_reference(&name.name)
+        {
+            if reference_origins.is_empty() {
+                reference_origins.push(ReferenceOrigin::Unknown);
+            }
+            if reference_origins.contains(&ReferenceOrigin::Unknown) {
+                self.diagnostic(
+                    value.span,
+                    "la provenance de la référence retournée par cet appel est inconnue",
+                    Some("utiliser une référence dont la durée de vie peut être suivie"),
+                );
+            }
+            self.check_reference_origin_escape(env, &reference_origins, env.depth, value.span);
+            if let Some(binding) = env.lookup_mut(&name.name) {
+                binding.reference_origins = reference_origins.clone();
+            }
+        }
+        if let Some(kind) = borrow_kind_of(value) {
+            if let Some(binding) = env.lookup_mut(&name.name) {
+                binding.ref_kind = Some(kind);
+            }
+        }
+        // seule une liaison qui peut détenir une référence retient les
+        // emprunts de son initialiseur : `let i = self.find(&key)` avec
+        // `i: usize` laisse `key` libre dès la fin du statement
+        let may_carry = ty.as_ref().is_some_and(ast_type_contains_reference)
+            || !self.binding_known_without_reference(&name.name);
+        if may_carry {
+            if let Some(binding) = env.lookup(&name.name) {
+                let (uid, depth) = (binding.uid, binding.depth);
+                let persisted = self.persist_borrows(env, value, uid, depth);
+                self.propagate_ref_value(env, value, uid, &reference_origins, persisted);
+            }
+        }
+        if !copyable {
+            if let Some(drops) = self.drop_stack.last_mut() {
+                drops.push(name.name.clone());
+            }
+        }
+    }
+
+    /// Affectation : mutabilité de la cible, provenance des références écrites,
+    /// puis réinitialisation de la liaison racine.
+    fn analyze_assignment(&mut self, env: &mut Env, target: &Expr, value: &Expr) {
+        let root = self.place_root(target);
+        if let Some((root_name, through_deref)) = &root {
+            // écrire à travers `*p` ou `p.champ`/`p.champ[i]` où
+            // p: &mut T n'exige pas que la liaison soit 'mut' ;
+            // le type réel de la racine (paramètre &mut inclus)
+            // fait foi
+            let via_mut_ref = !through_deref
+                && (matches!(
+                    target.kind,
+                    ExprKind::FieldAccess { .. } | ExprKind::Index { .. }
+                ) || matches!(&target.kind, ExprKind::Path(p) if p.segments.len() > 1))
+                && (env
+                    .lookup(root_name)
+                    .is_some_and(|b| b.ref_kind == Some(RefKind::Mut))
+                    || self.fn_env.get(root_name).is_some_and(|t| {
+                        matches!(
+                            t,
+                            crate::types::Ty::Ref { mutable: true, .. }
+                                | crate::types::Ty::RawPtr { mutable: true, .. }
+                        )
+                    }));
+            self.check_assignable(env, root_name, target.span, *through_deref || via_mut_ref);
+        } else {
+            self.diagnostic(
+                target.span,
+                "cible d'affectation non résoluble",
+                Some("variable, champ ou indice"),
+            );
+        }
+        // `a = v` sur une variable simple réinitialise la
+        // liaison : un état `Moved` est autorisé (spec 22.6)
+        // et `check_assignable` a déjà vérifié mutabilité et
+        // emprunts — pas besoin d'`eval_place` qui signalerait
+        // à tort une « utilisation après déplacement ».
+        let simple_rebind = matches!(&target.kind, ExprKind::Path(p) if p.segments.len() == 1);
+        if !simple_rebind {
+            self.eval_place(env, target);
+        }
+        let mut value_origins = self.reference_origins(env, value);
+        let target_contains_reference = self.place_ty(target).is_some_and(|ty| {
+            semantic_ty_contains_reference(&ty, self.program, &mut HashSet::new())
+        });
+        if let Some((root_name, _)) = &root {
+            if target_contains_reference {
+                if value_origins.is_empty() {
+                    value_origins.push(ReferenceOrigin::Unknown);
+                }
+                if value_origins.contains(&ReferenceOrigin::Unknown) {
+                    self.diagnostic(
+                        value.span,
+                        "la provenance de la référence retournée par cet appel est inconnue",
+                        Some("utiliser une référence dont la durée de vie peut être suivie"),
+                    );
+                }
+                let target_depth = env
+                    .lookup(root_name)
+                    .map(|binding| binding.depth)
+                    .unwrap_or(env.depth);
+                self.check_reference_origin_escape(env, &value_origins, target_depth, value.span);
+            }
+        }
+        self.eval_value(env, value);
+        // les porteurs de références suivent la réaffectation :
+        // `x = v` simple remplace tout ce que x détenait ;
+        // `x.f = v` / `*p = v` ne touchent qu'au sous-emplacement
+        if let Some((root_name, _)) = &root {
+            if let Some(binding) = env.lookup(root_name) {
+                let (uid, depth) = (binding.uid, binding.depth);
+                if simple_rebind {
+                    self.release_carrier(env, uid);
+                }
+                // une cible qui ne peut rien détenir (`n = f(&x)` avec
+                // `n: i64`) ne retient pas les emprunts de la valeur
+                if !self.binding_known_without_reference(root_name) {
+                    let persisted = self.persist_borrows(env, value, uid, depth);
+                    self.propagate_ref_value(env, value, uid, &value_origins, persisted);
+                }
+            }
+        }
+        // la cible est réinitialisée par la nouvelle valeur
+        if let Some((root_name, _)) = &root {
+            if let Some(binding) = env.lookup_mut(root_name) {
+                binding.state = BindState::Init;
+                if self.binding_may_contain_reference(root_name) {
+                    if simple_rebind {
+                        binding.reference_origins = if value_origins.is_empty() {
+                            vec![ReferenceOrigin::Unknown]
+                        } else {
+                            value_origins
+                        };
+                    } else {
+                        extend_unique(&mut binding.reference_origins, value_origins);
+                    }
+                } else if simple_rebind {
+                    binding.reference_origins.clear();
+                }
+                if let Some(kind) = borrow_kind_of(value) {
+                    binding.ref_kind = Some(kind);
+                }
+            }
+        }
+    }
+
+    /// `if` : chaque branche part de l'état d'entrée, puis les états de sortie
+    /// sont fusionnés (une branche absente vaut l'état d'entrée).
+    fn analyze_if(
+        &mut self,
+        env: &mut Env,
+        condition: &Expr,
+        then_branch: &Block,
+        else_branch: &Option<ElseBranch>,
+    ) {
+        self.eval_value(env, condition);
+        // la condition est un booléen : ses emprunts temporaires
+        // (`v.len()`) ne doivent pas bloquer les branches
+        self.clear_temp_borrows(env);
+        let entry = env.scopes.clone();
+        let mut exits = Vec::new();
+        self.analyze_block(env, then_branch);
+        exits.push(env.scopes.clone());
+        env.scopes = entry.clone();
+        match else_branch {
+            Some(ElseBranch::Block(block)) => {
+                self.analyze_block(env, block);
+                exits.push(env.scopes.clone());
+            }
+            Some(ElseBranch::If(nested)) => {
+                self.analyze_statement(env, nested);
+                exits.push(env.scopes.clone());
+            }
+            None => exits.push(entry.clone()),
+        }
+        env.scopes = entry;
+        self.merge_states(env, &exits);
+    }
+
+    /// `match` : chaque bras déclare ses variables de motif (héritant de la
+    /// provenance et des emprunts du scrutinee) puis les sorties sont fusionnées.
+    fn analyze_match(&mut self, env: &mut Env, scrutinee: &Expr, arms: &[MatchArm]) {
+        let match_stmt = self.current_stmt;
+        self.eval_value(env, scrutinee);
+        // les payloads liés par les motifs héritent de la
+        // provenance du scrutinee (`Some(v)` ← `o`)
+        let scrutinee_origins = self.reference_origins(env, scrutinee);
+        // Emprunts du scrutinee : ils ne vivent que dans les bras dont
+        // un motif lie une référence — `match m.get(&k) { Some(v) =>
+        // .., None => m.insert(..) }` laisse `m` libre dans `None`.
+        let source_carrier = self.scrutinee_carrier(env, scrutinee, arms, match_stmt);
+        let entry = env.scopes.clone();
+        let mut exits = Vec::new();
+        for arm in arms {
+            env.scopes = entry.clone();
+            self.with_scope(env, |this, env| {
+                for pattern in pattern_bindings(&arm.pattern) {
+                    let copyable = this
+                        .fn_env
+                        .get(&pattern.name)
+                        .map(|t| t.is_copyable())
+                        .unwrap_or(true);
+                    env.declare(&pattern.name, false, copyable);
+                    if !scrutinee_origins.is_empty() {
+                        if let Some(binding) = env.lookup_mut(&pattern.name) {
+                            binding.reference_origins = scrutinee_origins.clone();
+                        }
+                    }
+                    // `None` est une variante, pas une liaison : seules
+                    // les vraies variables de motif retiennent l'emprunt
+                    let is_variable = !pattern.name.starts_with(|c: char| c.is_uppercase());
+                    if let Some(source) = source_carrier {
+                        if is_variable && !this.binding_known_without_reference(&pattern.name) {
+                            if let Some(uid) = env.lookup(&pattern.name).map(|b| b.uid) {
+                                this.copy_carriers(env, source, uid);
+                                // `Some(v) => m.insert(..)` avec `v` jamais
+                                // relue : elle ne retient rien
+                                if !this.used_uids.contains(&uid) {
+                                    this.dead_carriers.insert(uid);
+                                }
+                            }
+                        }
+                    }
+                }
+                match &arm.body {
+                    MatchArmBody::Block(block) => this.analyze_block(env, block),
+                    MatchArmBody::Expr(expr) => {
+                        this.eval_value(env, expr);
+                    }
+                }
+            });
+            self.clear_temp_borrows(env);
+            exits.push(env.scopes.clone());
+        }
+        env.scopes = entry.clone();
+        exits.push(entry);
+        self.merge_states(env, &exits);
+    }
+
+    /// `try`/`except` : chaque gestionnaire part de l'état d'entrée du `try`.
+    fn analyze_try(&mut self, env: &mut Env, body: &Block, handlers: &[ExceptClause]) {
+        let entry = env.scopes.clone();
+        self.analyze_block(env, body);
+        let body_exit = env.scopes.clone();
+        let mut exits = vec![body_exit];
+        for handler in handlers {
+            env.scopes = entry.clone();
+            self.with_scope(env, |this, env| {
+                if let Some(binding) = &handler.binding {
+                    let copyable = this
+                        .fn_env
+                        .get(&binding.name)
+                        .map(|t| t.is_copyable())
+                        .unwrap_or(false);
+                    env.declare(&binding.name, false, copyable);
+                }
+                this.analyze_block(env, &handler.body);
+            });
+            exits.push(env.scopes.clone());
+        }
+        env.scopes = entry;
+        self.merge_states(env, &exits);
     }
 
     fn check_assignable(&mut self, env: &Env, name: &str, span: Span, skip_mut_check: bool) {
@@ -2883,6 +2920,39 @@ fn ast_type_contains_reference(ty: &crate::ast::Type) -> bool {
         }),
         _ => false,
     }
+}
+
+/// Durées de vie des paramètres (receveur compris) d'une fonction, et si l'une
+/// d'elles n'est ni `'static` ni déclarée.
+fn input_lifetimes(
+    function: &FunctionDecl,
+    declared_lifetimes: &HashSet<String>,
+) -> (HashSet<String>, bool) {
+    let mut input_lifetimes = HashSet::new();
+    let mut invalid_lifetime = false;
+    for param in &function.params {
+        match &param.kind {
+            ParamKind::Receiver(receiver) => {
+                if let Some(lifetime) = &receiver.lifetime {
+                    input_lifetimes.insert(lifetime.name.clone());
+                    if lifetime.name != "static" && !declared_lifetimes.contains(&lifetime.name) {
+                        invalid_lifetime = true;
+                    }
+                }
+            }
+            ParamKind::Named { ty, .. } => {
+                let mut lifetimes = Vec::new();
+                collect_reference_lifetimes(ty, &mut lifetimes);
+                for lifetime in lifetimes.into_iter().flatten() {
+                    if lifetime != "static" && !declared_lifetimes.contains(&lifetime) {
+                        invalid_lifetime = true;
+                    }
+                    input_lifetimes.insert(lifetime);
+                }
+            }
+        }
+    }
+    (input_lifetimes, invalid_lifetime)
 }
 
 fn type_param_names(
