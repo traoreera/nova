@@ -5,7 +5,7 @@ Ce document décrit le langage NOVA tel qu'implémenté par le compilateur de ce
 ## 1. Vue d'ensemble
 
 - Paradigme : impératif, typé statiquement, compilation ahead-of-time vers LLVM IR puis exécutable natif.
-- Fichiers source : `.nova`.
+- Fichiers source : `.nx`.
 - Point d'entrée : `fn main() -> ... { ... }` (le type de retour peut être absent/`void` ou un entier ; le wrapper C retourne `0` pour `void`).
 - Pipeline : lexing/parsing -> résolution/imports -> typage -> ownership -> HIR -> MIR -> LLVM IR -> `llvm-as`/`llc`/`cc`.
 
@@ -136,7 +136,7 @@ match valeur {
 
 ## 6. Modules et imports
 
-- Déclaration de module : `mod foo;` (résolu vers `foo.nova` ou `foo/mod.nova` selon le chargeur de projet).
+- Déclaration de module : `mod foo;` (résolu vers `foo.nx` ou `foo/mod.nx` selon le chargeur de projet).
 - Import : `use chemin::vers::symbole;` et alias `use chemin::vers::symbole as Alias;`.
 - Les chemins sont normalisés en chemins qualifiés après résolution.
 - La bibliothèque standard `std/` est chargée automatiquement (module `std`, surchargeable via `NOVA_STDLIB`). Les `impl` de `std` sont enregistrées globalement ; les fonctions libres s'importent explicitement (`use std::core::option::flatten;`).
@@ -173,8 +173,8 @@ Limites connues (v0.1) : analyse conservative (résumés d'appels approximatifs,
 
 - Export C : `@export("C") fn ...` ou méthode `@export("C")` (nom C non manglé selon la génération d'en-tête/binaire ; les méthodes exportées utilisent `Type_method`, avec receveur pointeur pour `&self`/`&mut self` et valeur pour `self`).
 - Représentation/layout : `@repr(C)`, `@align(N)` pour les structures compatibles.
-- Génération d'en-tête : `nova header fichier.nova -o fichier.h`.
-- Liaison d'unités C/objets/archives : `nova build fichier.nova -o app --link support.c`.
+- Génération d'en-tête : `nova header fichier.nx -o fichier.h`.
+- Liaison d'unités C/objets/archives : `nova build fichier.nx -o app --link support.c`.
 - Les types exposés à l'ABI C doivent être représentables en C ; les cas non supportés sont diagnostiqués.
 
 ## 11. Bibliothèque standard (état v0.1)
@@ -185,7 +185,7 @@ Limites connues (v0.1) : analyse conservative (résumés d'appels approximatifs,
 - `panic(msg)` : builtin.
 - Modules `collections`, `filesystem`, `networking`, `threading`, `crypto` : coquilles/limités selon disponibilité v0.1.
 
-Exemple (`examples/std.nova`, extrait) :
+Exemple (`examples/std.nx`, extrait) :
 ```nova
 use std::core::option::flatten;
 
@@ -198,10 +198,10 @@ fn divide(a: i64, b: i64) -> Result<i64, i64> {
 ## 12. Compilation et cibles
 
 ```sh
-nova check fichier.nova
-nova build fichier.nova -o sortie.ll
-nova build fichier.nova -o programme [--target <triple>] [--cc <cmd>] [--link fichier.c|.o|.a]
-nova header fichier.nova -o sortie.h
+nova check fichier.nx
+nova build fichier.nx -o sortie.ll
+nova build fichier.nx -o programme [--target <triple>] [--cc <cmd>] [--link fichier.c|.o|.a]
+nova header fichier.nx -o sortie.h
 ```
 - Sortie `.ll` : émission LLVM IR uniquement.
 - Sortie binaire : nécessite `llvm-as`, `llc`, `cc`.

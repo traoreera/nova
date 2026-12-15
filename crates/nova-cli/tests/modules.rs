@@ -10,9 +10,9 @@ fn builds_and_runs_imports_with_aliases_and_same_named_functions() {
         .as_nanos();
     let project = std::env::temp_dir().join(format!("nova_modules_{nonce}"));
     fs::create_dir_all(&project).expect("create module project");
-    let root = project.join("main.nova");
-    let left = project.join("left.nova");
-    let right = project.join("right.nova");
+    let root = project.join("main.nx");
+    let left = project.join("left.nx");
+    let right = project.join("right.nx");
     let binary = project.join("program");
     fs::write(
         &root,
@@ -52,8 +52,8 @@ fn loads_nested_module_and_imports_types_and_variants() {
     let project = std::env::temp_dir().join(format!("nova_nested_modules_{nonce}"));
     let geometry = project.join("geometry");
     fs::create_dir_all(&geometry).expect("create nested module directory");
-    let root = project.join("main.nova");
-    let child = geometry.join("mod.nova");
+    let root = project.join("main.nx");
+    let child = geometry.join("mod.nx");
     let binary = project.join("program");
     fs::write(
         &root,
@@ -91,7 +91,7 @@ fn reports_missing_declared_module_at_its_source_location() {
         .as_nanos();
     let project = std::env::temp_dir().join(format!("nova_missing_module_{nonce}"));
     fs::create_dir_all(&project).expect("create missing module project");
-    let root = project.join("main.nova");
+    let root = project.join("main.nx");
     fs::write(&root, "mod missing;\nfn main() -> i32 { return 0 }\n").expect("write crate root");
 
     let check = Command::new(env!("CARGO_BIN_EXE_nova"))
@@ -105,7 +105,7 @@ fn reports_missing_declared_module_at_its_source_location() {
         stderr.contains("fichier du module 'missing' introuvable"),
         "{stderr}"
     );
-    assert!(stderr.contains("main.nova:1:1"), "{stderr}");
+    assert!(stderr.contains("main.nx:1:1"), "{stderr}");
     fs::remove_dir_all(&project).expect("remove missing module project");
 }
 
@@ -118,11 +118,11 @@ fn rejects_ambiguous_module_file_layouts() {
     let project = std::env::temp_dir().join(format!("nova_ambiguous_module_{nonce}"));
     let child_dir = project.join("child");
     fs::create_dir_all(&child_dir).expect("create ambiguous module project");
-    let root = project.join("main.nova");
+    let root = project.join("main.nx");
     fs::write(&root, "mod child;\nfn main() -> i32 {\n    return 0\n}\n")
         .expect("write crate root");
-    fs::write(project.join("child.nova"), "fn first() {}\n").expect("write flat module");
-    fs::write(child_dir.join("mod.nova"), "fn second() {}\n").expect("write directory module");
+    fs::write(project.join("child.nx"), "fn first() {}\n").expect("write flat module");
+    fs::write(child_dir.join("mod.nx"), "fn second() {}\n").expect("write directory module");
 
     let check = Command::new(env!("CARGO_BIN_EXE_nova"))
         .arg("check")
@@ -143,8 +143,8 @@ fn header_includes_exports_from_child_modules() {
         .as_nanos();
     let project = std::env::temp_dir().join(format!("nova_module_header_{nonce}"));
     fs::create_dir_all(&project).expect("create module header project");
-    let root = project.join("main.nova");
-    let child = project.join("api.nova");
+    let root = project.join("main.nx");
+    let child = project.join("api.nx");
     let header = project.join("api.h");
     let c_source = project.join("consumer.c");
     fs::write(&root, "mod api;\n").expect("write crate root");
@@ -201,8 +201,8 @@ fn imports_and_calls_an_associated_function() {
         .as_nanos();
     let project = std::env::temp_dir().join(format!("nova_module_method_{nonce}"));
     fs::create_dir_all(&project).expect("create module method project");
-    let root = project.join("main.nova");
-    let child = project.join("counters.nova");
+    let root = project.join("main.nx");
+    let child = project.join("counters.nx");
     let binary = project.join("program");
     fs::write(
         &root,
@@ -233,4 +233,35 @@ fn imports_and_calls_an_associated_function() {
         .expect("run associated function program");
     assert_eq!(run.status.code(), Some(42));
     fs::remove_dir_all(&project).expect("remove module method project");
+}
+
+#[test]
+fn module_a_l_ancienne_extension_nova_est_signale_pour_migration() {
+    // les sources portent l'extension .nx ; un `foo.nova` restant n'est plus
+    // chargé, mais le diagnostic indique le renommage à faire
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is after UNIX epoch")
+        .as_nanos();
+    let project = std::env::temp_dir().join(format!("nova_legacy_ext_{nonce}"));
+    fs::create_dir_all(&project).expect("create legacy project");
+    let root = project.join("main.nx");
+    fs::write(&root, "mod util;\nfn main() -> i32 { return 0 }\n").expect("write crate root");
+    fs::write(
+        project.join("util.nova"),
+        "fn f() -> i32 {\n    return 1\n}\n",
+    )
+    .expect("write legacy module");
+
+    let check = Command::new(env!("CARGO_BIN_EXE_nova"))
+        .arg("check")
+        .arg(&root)
+        .output()
+        .expect("run nova check");
+    assert!(!check.status.success());
+    let stderr = String::from_utf8_lossy(&check.stderr);
+    assert!(stderr.contains("util.nx"), "{stderr}");
+    assert!(stderr.contains("util.nova existe"), "{stderr}");
+    assert!(stderr.contains("extension .nx"), "{stderr}");
+    fs::remove_dir_all(&project).expect("remove legacy project");
 }

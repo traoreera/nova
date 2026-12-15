@@ -8,7 +8,7 @@ fn build_links_existing_c_translation_unit_for_extern_import() {
         .duration_since(UNIX_EPOCH)
         .expect("system clock is after UNIX epoch")
         .as_nanos();
-    let source = std::env::temp_dir().join(format!("nova_ffi_{nonce}.nova"));
+    let source = std::env::temp_dir().join(format!("nova_ffi_{nonce}.nx"));
     let c_source = std::env::temp_dir().join(format!("nova_ffi_{nonce}.c"));
     let binary = std::env::temp_dir().join(format!("nova_ffi_{nonce}"));
     fs::write(
@@ -56,7 +56,7 @@ fn c_translation_unit_calls_nova_exported_function() {
         .duration_since(UNIX_EPOCH)
         .expect("system clock is after UNIX epoch")
         .as_nanos();
-    let source = std::env::temp_dir().join(format!("nova_export_{nonce}.nova"));
+    let source = std::env::temp_dir().join(format!("nova_export_{nonce}.nx"));
     let c_source = std::env::temp_dir().join(format!("nova_export_{nonce}.c"));
     let binary = std::env::temp_dir().join(format!("nova_export_{nonce}"));
     fs::write(
@@ -111,7 +111,7 @@ fn header_emits_c_declaration_for_exported_function() {
         .duration_since(UNIX_EPOCH)
         .expect("system clock is after UNIX epoch")
         .as_nanos();
-    let source = std::env::temp_dir().join(format!("nova_header_{nonce}.nova"));
+    let source = std::env::temp_dir().join(format!("nova_header_{nonce}.nx"));
     let header = std::env::temp_dir().join(format!("nova_header_{nonce}.h"));
     fs::write(
         &source,
@@ -173,7 +173,7 @@ fn header_emits_aligned_repr_c_struct_and_core_ffi_aliases() {
         .duration_since(UNIX_EPOCH)
         .expect("system clock is after UNIX epoch")
         .as_nanos();
-    let source = std::env::temp_dir().join(format!("nova_header_struct_{nonce}.nova"));
+    let source = std::env::temp_dir().join(format!("nova_header_struct_{nonce}.nx"));
     let header = std::env::temp_dir().join(format!("nova_header_struct_{nonce}.h"));
     let c_source = header.with_extension("c");
     fs::write(
@@ -250,7 +250,7 @@ fn export_c_ne_laisse_pas_traverser_une_exception() {
         .duration_since(UNIX_EPOCH)
         .expect("system clock is after UNIX epoch")
         .as_nanos();
-    let source = std::env::temp_dir().join(format!("nova_ffi_exception_{nonce}.nova"));
+    let source = std::env::temp_dir().join(format!("nova_ffi_exception_{nonce}.nx"));
     let c_source = std::env::temp_dir().join(format!("nova_ffi_exception_{nonce}.c"));
     let binary = std::env::temp_dir().join(format!("nova_ffi_exception_{nonce}"));
     fs::write(
@@ -314,7 +314,7 @@ fn header_emits_c_declaration_for_exported_method() {
         .duration_since(UNIX_EPOCH)
         .expect("system clock is after UNIX epoch")
         .as_nanos();
-    let source = std::env::temp_dir().join(format!("nova_method_header_{nonce}.nova"));
+    let source = std::env::temp_dir().join(format!("nova_method_header_{nonce}.nx"));
     let header = std::env::temp_dir().join(format!("nova_method_header_{nonce}.h"));
     fs::write(
         &source,
@@ -380,7 +380,7 @@ fn c_translation_unit_calls_nova_exported_method() {
         .duration_since(UNIX_EPOCH)
         .expect("system clock is after UNIX epoch")
         .as_nanos();
-    let source = std::env::temp_dir().join(format!("nova_method_export_{nonce}.nova"));
+    let source = std::env::temp_dir().join(format!("nova_method_export_{nonce}.nx"));
     let header = std::env::temp_dir().join(format!("nova_method_export_{nonce}.h"));
     let c_source = std::env::temp_dir().join(format!("nova_method_export_{nonce}.c"));
     let binary = std::env::temp_dir().join(format!("nova_method_export_{nonce}"));

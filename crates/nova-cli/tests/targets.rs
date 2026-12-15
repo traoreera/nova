@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 fn fixture_name(label: &str, nonce: u128) -> (std::path::PathBuf, std::path::PathBuf) {
     (
-        std::env::temp_dir().join(format!("nova_target_{label}_{nonce}.nova")),
+        std::env::temp_dir().join(format!("nova_target_{label}_{nonce}.nx")),
         std::env::temp_dir().join(format!("nova_target_{label}_{nonce}.ll")),
     )
 }

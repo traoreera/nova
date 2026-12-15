@@ -8,7 +8,7 @@ fn exception_levee_dans_une_fonction_est_capturee_par_l_appelant() {
         .duration_since(UNIX_EPOCH)
         .expect("system clock is after UNIX epoch")
         .as_nanos();
-    let source = std::env::temp_dir().join(format!("nova_exception_{nonce}.nova"));
+    let source = std::env::temp_dir().join(format!("nova_exception_{nonce}.nx"));
     let binary = std::env::temp_dir().join(format!("nova_exception_{nonce}"));
     fs::write(
         &source,
@@ -58,7 +58,7 @@ fn exception_non_capturee_par_un_try_interieur_atteint_le_try_exterieur() {
         .duration_since(UNIX_EPOCH)
         .expect("system clock is after UNIX epoch")
         .as_nanos();
-    let source = std::env::temp_dir().join(format!("nova_nested_exception_{nonce}.nova"));
+    let source = std::env::temp_dir().join(format!("nova_nested_exception_{nonce}.nx"));
     let binary = std::env::temp_dir().join(format!("nova_nested_exception_{nonce}"));
     fs::write(
         &source,
@@ -111,7 +111,7 @@ fn exception_non_rattrapee_est_signalee_a_la_frontiere_du_programme() {
         .duration_since(UNIX_EPOCH)
         .expect("system clock is after UNIX epoch")
         .as_nanos();
-    let source = std::env::temp_dir().join(format!("nova_uncaught_exception_{nonce}.nova"));
+    let source = std::env::temp_dir().join(format!("nova_uncaught_exception_{nonce}.nx"));
     let binary = std::env::temp_dir().join(format!("nova_uncaught_exception_{nonce}"));
     fs::write(
         &source,
@@ -151,7 +151,7 @@ fn exception_dans_un_initialiseur_ne_detruit_pas_la_valeur_non_initialisee() {
         .duration_since(UNIX_EPOCH)
         .expect("system clock is after UNIX epoch")
         .as_nanos();
-    let source = std::env::temp_dir().join(format!("nova_init_exception_{nonce}.nova"));
+    let source = std::env::temp_dir().join(format!("nova_init_exception_{nonce}.nx"));
     let binary = std::env::temp_dir().join(format!("nova_init_exception_{nonce}"));
     fs::write(
         &source,
@@ -199,7 +199,7 @@ fn exception_async_remonte_a_travers_await_et_peut_etre_rattrapee() {
         .duration_since(UNIX_EPOCH)
         .expect("system clock is after UNIX epoch")
         .as_nanos();
-    let source = std::env::temp_dir().join(format!("nova_async_exception_{nonce}.nova"));
+    let source = std::env::temp_dir().join(format!("nova_async_exception_{nonce}.nx"));
     let binary = std::env::temp_dir().join(format!("nova_async_exception_{nonce}"));
     fs::write(
         &source,

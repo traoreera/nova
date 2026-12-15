@@ -54,7 +54,7 @@ fn compiler_et_executer(source: &str) -> Execution {
         .as_nanos();
     let numero = COMPTEUR.fetch_add(1, Ordering::SeqCst);
     let base = std::env::temp_dir().join(format!("nova_iface_{nonce}_{numero}"));
-    let fichier = base.with_extension("nova");
+    let fichier = base.with_extension("nx");
     let binaire = base.clone();
     let _nettoyage = Nettoyage(vec![
         fichier.clone(),
@@ -93,7 +93,7 @@ fn doit_etre_refuse(source: &str) -> String {
         .expect("horloge postérieure à l'epoch")
         .as_nanos();
     let numero = COMPTEUR.fetch_add(1, Ordering::SeqCst);
-    let fichier = std::env::temp_dir().join(format!("nova_iface_refus_{nonce}_{numero}.nova"));
+    let fichier = std::env::temp_dir().join(format!("nova_iface_refus_{nonce}_{numero}.nx"));
     let _nettoyage = Nettoyage(vec![fichier.clone()]);
     fs::write(&fichier, source).expect("écriture de la source de test");
     let check = Command::new(env!("CARGO_BIN_EXE_nova"))
@@ -441,7 +441,7 @@ fn interface_et_methodes_par_defaut_venues_d_un_autre_fichier() {
         .as_nanos();
     let projet = std::env::temp_dir().join(format!("nova_iface_modules_{nonce}"));
     fs::create_dir_all(&projet).expect("création du projet");
-    let racine = projet.join("main.nova");
+    let racine = projet.join("main.nx");
     let binaire = projet.join("programme");
     fs::write(
         &racine,
@@ -464,9 +464,9 @@ fn main() -> i32 {
 }
 "#,
     )
-    .expect("écriture de main.nova");
+    .expect("écriture de main.nx");
     fs::write(
-        projet.join("ordering.nova"),
+        projet.join("ordering.nx"),
         r#"interface Ord {
     fn less(&self, other: &Self) -> bool
 
@@ -476,7 +476,7 @@ fn main() -> i32 {
 }
 "#,
     )
-    .expect("écriture de ordering.nova");
+    .expect("écriture de ordering.nx");
     let build = Command::new(env!("CARGO_BIN_EXE_nova"))
         .arg("build")
         .arg(&racine)
@@ -1153,17 +1153,14 @@ fn le_binaire_refuse_la_meme_interface_implementee_deux_fois_dans_deux_modules()
         .as_nanos();
     let projet = std::env::temp_dir().join(format!("nova_iface_double_{nonce}"));
     fs::create_dir_all(&projet).expect("création du projet");
-    let racine = projet.join("main.nova");
+    let racine = projet.join("main.nx");
     fs::write(
         &racine,
         "mod other;\nuse std::cmp::Ord;\n\nimpl Ord for i64 {\n    fn less(&self, other: &i64) -> bool { return false }\n}\n\nfn main() -> i32 { return 0 }\n",
     )
-    .expect("écriture de main.nova");
-    fs::write(
-        projet.join("other.nova"),
-        "fn unused() -> i32 { return 1 }\n",
-    )
-    .expect("écriture de other.nova");
+    .expect("écriture de main.nx");
+    fs::write(projet.join("other.nx"), "fn unused() -> i32 { return 1 }\n")
+        .expect("écriture de other.nx");
     let check = Command::new(env!("CARGO_BIN_EXE_nova"))
         .arg("check")
         .arg(&racine)

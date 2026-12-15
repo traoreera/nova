@@ -53,7 +53,7 @@ fn compiler_et_executer(source: &str) -> Execution {
         .as_nanos();
     let numero = COMPTEUR.fetch_add(1, Ordering::SeqCst);
     let base = std::env::temp_dir().join(format!("nova_coll_{nonce}_{numero}"));
-    let fichier = base.with_extension("nova");
+    let fichier = base.with_extension("nx");
     let binaire = base.clone();
     let _nettoyage = Nettoyage(vec![
         fichier.clone(),
@@ -92,7 +92,7 @@ fn doit_etre_refuse(source: &str) -> String {
         .expect("horloge postérieure à l'epoch")
         .as_nanos();
     let numero = COMPTEUR.fetch_add(1, Ordering::SeqCst);
-    let fichier = std::env::temp_dir().join(format!("nova_coll_refus_{nonce}_{numero}.nova"));
+    let fichier = std::env::temp_dir().join(format!("nova_coll_refus_{nonce}_{numero}.nx"));
     let _nettoyage = Nettoyage(vec![fichier.clone()]);
     fs::write(&fichier, source).expect("écriture de la source de test");
     let check = Command::new(env!("CARGO_BIN_EXE_nova"))

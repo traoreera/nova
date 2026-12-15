@@ -5,7 +5,7 @@ use nova_frontend::resolve;
 use nova_frontend::source::SourceFile;
 
 fn lower_fn(source: &str, name: &str) -> mir::MirFunction {
-    let file = SourceFile::new("test.nova", source.to_string());
+    let file = SourceFile::new("test.nx", source.to_string());
     let output = parse(&file);
     assert!(
         output.diagnostics.is_empty(),

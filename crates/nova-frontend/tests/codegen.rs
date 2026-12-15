@@ -7,7 +7,7 @@ use nova_frontend::source::SourceFile;
 use nova_frontend::types;
 
 fn generate(source: &str) -> Result<String, String> {
-    let file = SourceFile::new("test.nova", source.to_string());
+    let file = SourceFile::new("test.nx", source.to_string());
     let output = parse(&file);
     assert!(
         output.diagnostics.is_empty(),

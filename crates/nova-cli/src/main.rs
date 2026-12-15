@@ -46,7 +46,7 @@ fn main() -> ExitCode {
 }
 
 fn usage() {
-    eprintln!("usage: nova <check|build|header> <fichier.nova> [-o sortie]");
+    eprintln!("usage: nova <check|build|header> <fichier.nx> [-o sortie]");
     eprintln!("  check  vérifie le programme (lexique → syntaxe → sémantique)");
     eprintln!("  build  vérifie puis émet le LLVM IR (.ll)");
     eprintln!("         --target <triple>  cible LLVM/liaison 64 bits (défaut: hôte)");
@@ -663,7 +663,7 @@ fn build(
     match frontend_ir(path, true, target.as_deref()) {
         Ok(ir) => {
             let out_path: PathBuf = output_arg.map(PathBuf::from).unwrap_or_else(|| {
-                if path.extension() == Some(OsStr::new("nova")) {
+                if path.extension() == Some(OsStr::new(project::SOURCE_EXTENSION)) {
                     path.with_extension("ll")
                 } else {
                     let mut output = path.as_os_str().to_os_string();

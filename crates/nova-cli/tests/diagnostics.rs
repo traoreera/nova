@@ -8,7 +8,7 @@ fn check_reports_each_lexical_diagnostic_once() {
         .duration_since(UNIX_EPOCH)
         .expect("system clock is after UNIX epoch")
         .as_nanos();
-    let path = std::env::temp_dir().join(format!("nova_lexical_diagnostic_{nonce}.nova"));
+    let path = std::env::temp_dir().join(format!("nova_lexical_diagnostic_{nonce}.nx"));
     fs::write(&path, "fn main() -> void {\n    §\n}\n").expect("write source fixture");
 
     let output = Command::new(env!("CARGO_BIN_EXE_nova"))

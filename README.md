@@ -9,11 +9,11 @@ ne sont pas encore conformes à toutes les garanties décrites dans
 
 ```sh
 cargo build -p nova-cli
-cargo run -p nova-cli -- check examples/hello.nova
-cargo run -p nova-cli -- build examples/hello.nova -o /tmp/hello
-cargo run -p nova-cli -- build examples/ffi/with_c.nova -o /tmp/with_c --link examples/ffi/support.c
-cargo run -p nova-cli -- build examples/hello.nova -o /tmp/hello_arm --target aarch64-unknown-linux-gnu --cc aarch64-linux-gnu-gcc
-cargo run -p nova-cli -- header examples/ffi/library.nova -o library.h
+cargo run -p nova-cli -- check examples/hello.nx
+cargo run -p nova-cli -- build examples/hello.nx -o /tmp/hello
+cargo run -p nova-cli -- build examples/ffi/with_c.nx -o /tmp/with_c --link examples/ffi/support.c
+cargo run -p nova-cli -- build examples/hello.nx -o /tmp/hello_arm --target aarch64-unknown-linux-gnu --cc aarch64-linux-gnu-gcc
+cargo run -p nova-cli -- header examples/ffi/library.nx -o library.h
 ```
 
 `check` exécute les phases lexicales, syntaxiques et sémantiques. `build` émet
@@ -77,14 +77,14 @@ std/
   `clear`. Le vecteur possède ses éléments (chaque destructeur s'exécute
   une fois) ; `get`/`get_mut`/`set` font `panic` hors bornes. `Vec::new()`
   infère `T` du type attendu : `let v: Vec<i64> = Vec::new()`.
-  Exemple : `examples/vec.nova` (`make demo-vec`).
+  Exemple : `examples/vec.nx` (`make demo-vec`).
 - Pointeurs de fonction `fn(A) -> R` : une fonction nommée est une valeur
   (`let f: fn(i64) -> i64 = double`), appelée par `f(x)`, `(s.op)(x)` ou
   `table[i](x)`. Sans capture ; pas de fonctions génériques, async, extern ni
   unsafe comme valeurs ; pas de callbacks vers C. `Option`/`Result` :
   `map`, `and_then`, `filter`, `map_err`, `unwrap_or_else`, `ok_or` ;
   `Vec` : `for_each`, `map`, `fold`, `any`, `all`, `position`, `retain`,
-  `sort_by` (tri stable). Exemple : `examples/fnptr.nova` (`make demo-fnptr`).
+  `sort_by` (tri stable). Exemple : `examples/fnptr.nx` (`make demo-fnptr`).
 - Interfaces (V2.7) : `interface Shape { fn area(&self) -> f64 }`,
   `impl Shape for Circle { … }` et bornes `fn f<T: Shape + Autre>(x: &T)`.
   Dispatch **statique** (monomorphisation, pas de vtable ni de `dyn`) ; une
@@ -94,7 +94,7 @@ std/
   Pair<T>`). `std::cmp::Ord` (`less` + `greater`, `less_eq`, `greater_eq`,
   `min`, `max` par défaut) est implémentée pour les entiers, flottants et
   `char` ; `Vec<T: Ord>` gagne `sort`, `min`, `max`. Exemple :
-  `examples/interfaces.nova` (`make demo-interfaces`).
+  `examples/interfaces.nx` (`make demo-interfaces`).
 - Objets-interface (`dyn`) : `&dyn I`, `&mut dyn I`, `Box<dyn I>` (dispatch par
   vtable). `&c` devient `&dyn Shape` là où le type est attendu ; `Box::new(c)`
   devient `Box<dyn Shape>` ; `b.area()` appelle la méthode de l'objet. Seules les
@@ -102,23 +102,23 @@ std/
   sont appelables (objet-sûreté) ; un `dyn I` nu (sans `&` ni `Box`) n'a pas de
   taille. `std::boxed::Box<T>` : `new`, `as_ref`, `as_mut`, destructeur ;
   `Vec<Box<dyn Shape>>` range des types différents. Exemple :
-  `examples/dyn.nova` (`make demo-dyn`).
+  `examples/dyn.nx` (`make demo-dyn`).
 - Clause `where` : `fn f<T>(x: &T) where T: A + B`, `impl<T> I for P<T> where T: A`
   (sucre pour les bornes `T: A + B`).
 - `std::collections::vec_deque::VecDeque<T>` — file à double entrée (tampon
   circulaire) : `push_back`/`push_front`, `pop_back`/`pop_front`, `get`,
   `get_mut`, `set`, `front`/`back` (+ `_mut`), `clear`, `len`, `capacity`.
-  Exemple : `examples/deque.nova` (`make demo-deque`, BFS).
+  Exemple : `examples/deque.nx` (`make demo-deque`, BFS).
 - `std::collections::hash_map::HashMap<K, V>` — `new`, `with_capacity`,
   `insert`, `get`, `get_mut`, `get_or_insert`, `contains_key`, `remove`,
   `clear`, `len`, parcours par cases (`slots`/`occupied`/`key_at`/
   `value_at`). Clés : entiers, bool, char, chaînes (par contenu) et
   structs/enums/tableaux de ces types — hachage et égalité structurels du
   compilateur (`mem.hash<K>`, `mem.equal<K>`), flottants refusés. Exemple :
-  `examples/hashmap.nova` (`make demo-hashmap`).
+  `examples/hashmap.nx` (`make demo-hashmap`).
 - `std::text::StringBuilder` — `new`, `with_capacity`, `from`, `push_str`,
   `push_code_point` (UTF-8), `len`, `is_empty`, `clear`, `as_str` (vue
-  `&str`), `to_string` (copie). Exemple : `examples/text.nova`
+  `&str`), `to_string` (copie). Exemple : `examples/text.nx`
   (`make demo-text`).
 - Mémoire brute : `mem.alloc/realloc/free/cast/read/write/addr/
   drop_in_place/size_of/align_of` (`unsafe`, index en éléments), et les
@@ -129,7 +129,7 @@ Les méthodes d'`Option`/`Result` consomment `self` (en v0.1, `match` ne
 peut pas inspecter une valeur derrière `&`) ; `map`/`and_then` sont
 sans capture (pointeurs de fonction seulement). Une méthode s'appelle sur une liaison, un
 champ (`s.items.push(x)`), un indice ou un résultat d'appel
-(`v.pop().unwrap_or(0)`). Exemple : `examples/std.nova` (`make demo-std`).
+(`v.pop().unwrap_or(0)`). Exemple : `examples/std.nx` (`make demo-std`).
 Une référence rendue par une collection (`v.get(0)`, `m.get(&k)`) l'emprunte :
 la modifier est refusé tant que la référence est utilisée.
 

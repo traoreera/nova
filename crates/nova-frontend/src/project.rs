@@ -10,6 +10,19 @@ use crate::diagnostic::{Diagnostic, DiagnosticPhase};
 use crate::parser;
 use crate::source::{SourceFile, Span};
 
+/// Extension des fichiers source NOVA : `mod foo;` charge `foo.nx` ou
+/// `foo/mod.nx`, et la bibliothèque standard commence à `std/mod.nx`.
+pub const SOURCE_EXTENSION: &str = "nx";
+
+/// Ancienne extension (`.nova`) : plus chargée, seulement signalée pour
+/// guider la migration d'un projet existant.
+const LEGACY_EXTENSION: &str = "nova";
+
+/// `mod.nx` : fichier racine d'un module répertoire.
+fn module_index() -> String {
+    format!("mod.{SOURCE_EXTENSION}")
+}
+
 #[derive(Clone, Debug)]
 pub struct ProjectFile {
     pub source: SourceFile,
@@ -82,7 +95,7 @@ pub fn load(root: &Path) -> Result<LoadedProject, String> {
 fn std_dir() -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("NOVA_STDLIB") {
         let path = PathBuf::from(dir);
-        if path.join("mod.nova").is_file() {
+        if path.join(module_index()).is_file() {
             return Some(path);
         }
     }
@@ -96,10 +109,10 @@ fn std_dir() -> Option<PathBuf> {
     }
     candidates
         .into_iter()
-        .find(|dir| dir.join("mod.nova").is_file())
+        .find(|dir| dir.join(module_index()).is_file())
 }
 
-/// Charge `std/mod.nova` comme module `std` : ses déclarations `mod`
+/// Charge `std/mod.nx` comme module `std` : ses déclarations `mod`
 /// tirent le reste de la bibliothèque. Les `impl` de la std sont
 /// enregistrés globalement — leurs méthodes sont disponibles dans tout
 /// programme sans `use` (effet prélude) ; les fonctions et types libres
@@ -108,7 +121,7 @@ fn load_std(visited: &mut HashSet<PathBuf>, project: &mut LoadedProject) {
     let Some(std) = std_dir() else {
         return;
     };
-    let entry = std.join("mod.nova");
+    let entry = std.join(module_index());
     let Ok(text) = fs::read_to_string(&entry) else {
         return;
     };
@@ -189,8 +202,8 @@ fn load_file(
             continue;
         }
 
-        let flat_path = module_dir.join(format!("{}.nova", declaration.name.name));
-        let directory_path = module_dir.join(&declaration.name.name).join("mod.nova");
+        let flat_path = module_dir.join(format!("{}.{SOURCE_EXTENSION}", declaration.name.name));
+        let directory_path = module_dir.join(&declaration.name.name).join(module_index());
         let flat_exists = flat_path.is_file();
         let directory_exists = directory_path.is_file();
         let child_path = match (flat_exists, directory_exists) {
@@ -213,18 +226,30 @@ fn load_file(
             (true, false) => flat_path,
             (false, true) => directory_path,
             (false, false) => {
+                let mut diagnostic = Diagnostic::new(
+                    DiagnosticPhase::Semantic,
+                    declaration.span,
+                    format!(
+                        "fichier du module '{}' introuvable (attendu {} ou {})",
+                        declaration.name.name,
+                        flat_path.display(),
+                        directory_path.display()
+                    ),
+                );
+                // un fichier à l'ancienne extension : indiquer le renommage
+                let legacy = [
+                    flat_path.with_extension(LEGACY_EXTENSION),
+                    directory_path.with_extension(LEGACY_EXTENSION),
+                ];
+                if let Some(old) = legacy.iter().find(|p| p.is_file()) {
+                    diagnostic = diagnostic.with_help(format!(
+                        "{} existe : les sources NOVA portent désormais l'extension .{SOURCE_EXTENSION}",
+                        old.display()
+                    ));
+                }
                 project.diagnostics.push(LocatedDiagnostic {
                     source: source.clone(),
-                    diagnostic: Diagnostic::new(
-                        DiagnosticPhase::Semantic,
-                        declaration.span,
-                        format!(
-                            "fichier du module '{}' introuvable (attendu {} ou {})",
-                            declaration.name.name,
-                            flat_path.display(),
-                            directory_path.display()
-                        ),
-                    ),
+                    diagnostic,
                 });
                 continue;
             }

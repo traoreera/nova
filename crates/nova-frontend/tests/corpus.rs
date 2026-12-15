@@ -2,7 +2,7 @@ use nova_frontend::parser::parse;
 use nova_frontend::source::SourceFile;
 
 fn check(source: &str) -> Vec<String> {
-    let file = SourceFile::new("corpus.nova", source);
+    let file = SourceFile::new("corpus.nx", source);
     let output = parse(&file);
     output.diagnostics.iter().map(|d| d.render(&file)).collect()
 }
@@ -218,7 +218,7 @@ fn main() -> i32 {
 #[test]
 fn r01_invalid_escape_is_lexical_error() {
     let file = SourceFile::new(
-        "corpus.nova",
+        "corpus.nx",
         "fn invalid_escape() {\n    let text = \"\\q\"\n}\n",
     );
     let output = parse(&file);

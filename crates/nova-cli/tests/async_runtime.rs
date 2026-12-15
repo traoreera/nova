@@ -8,7 +8,7 @@ fn build_runs_async_body_only_when_polled_and_drops_abandoned_future() {
         .duration_since(UNIX_EPOCH)
         .expect("system clock is after UNIX epoch")
         .as_nanos();
-    let source = std::env::temp_dir().join(format!("nova_async_{nonce}.nova"));
+    let source = std::env::temp_dir().join(format!("nova_async_{nonce}.nx"));
     let binary = std::env::temp_dir().join(format!("nova_async_{nonce}"));
     fs::write(
         &source,
@@ -129,7 +129,7 @@ fn spawn_builds_and_joins_multiple_futures() {
         .duration_since(UNIX_EPOCH)
         .expect("system clock is after UNIX epoch")
         .as_nanos();
-    let source = std::env::temp_dir().join(format!("nova_spawn_{nonce}.nova"));
+    let source = std::env::temp_dir().join(format!("nova_spawn_{nonce}.nx"));
     let binary = std::env::temp_dir().join(format!("nova_spawn_{nonce}"));
     fs::write(
         &source,

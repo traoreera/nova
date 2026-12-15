@@ -738,19 +738,19 @@ nova doc
 Compilation directe :
 
 ```
-novac main.nova -o app
+novac main.nx -o app
 ```
 
 Compilation optimisée :
 
 ```
-novac main.nova -O3 -o app
+novac main.nx -O3 -o app
 ```
 
 Compilation croisée :
 
 ```
-novac main.nova --target aarch64-unknown-linux-gnu
+novac main.nx --target aarch64-unknown-linux-gnu
 ```
 
 ## **11. Gestion des modules et packages**
@@ -760,14 +760,14 @@ Le fichier passé à la CLI est la racine du programme, et son dossier est la ra
 ```
 my_project/
 └── src/
-    ├── main.nova
-    ├── geometry.nova
-    ├── services.nova
+    ├── main.nx
+    ├── geometry.nx
+    ├── services.nx
     └── services/
-        └── database.nova
+        └── database.nx
 ```
 
-`src/main.nova` déclare les modules enfants ; `services.nova` peut à son tour déclarer `database` :
+`src/main.nx` déclare les modules enfants ; `services.nx` peut à son tour déclarer `database` :
 
 ```nova
 mod geometry;
@@ -776,7 +776,7 @@ mod services;
 use services::database::query as query_db;
 ```
 
-`mod foo;` charge `foo.nova` ou `foo/mod.nova` depuis le dossier du module parent. Si les deux existent, le compilateur signale une ambiguïté. Les enfants d'un module sont cherchés dans le dossier portant son nom. L'import `use chemin [as alias]` résout exactement un module, type, enum, fonction ou autre élément déclaré ; son nom final, ou l'alias, entre dans la portée.
+`mod foo;` charge `foo.nx` ou `foo/mod.nx` depuis le dossier du module parent. Si les deux existent, le compilateur signale une ambiguïté. Les enfants d'un module sont cherchés dans le dossier portant son nom. L'import `use chemin [as alias]` résout exactement un module, type, enum, fonction ou autre élément déclaré ; son nom final, ou l'alias, entre dans la portée.
 
 Les manifestes, dépendances de packages et leur gestionnaire restent reportés ; le contrat minimal de compilation v0.1 n'exige pas `nova.toml`.
 
@@ -865,7 +865,7 @@ Exemple de diagnostic :
   "severity": "error",
   "category": "ownership",
   "message": "Value used after move",
-  "file": "src/main.nova",
+  "file": "src/main.nx",
   "line": 12,
   "column": 5,
   "suggestion": "Borrow the value instead"
@@ -1638,7 +1638,7 @@ Après une erreur syntaxique, le parseur peut produire un AST partiel pour les o
 
 ### **22.4 Résolution des noms et types**
 
-- Le fichier racine est celui passé au compilateur ; `mod foo;` y déclare un enfant chargé depuis `foo.nova` ou `foo/mod.nova`. Les noms de chemins utilisent `::`. Les déclarations d'un module sont visibles dans ce module ; sans visibilité publique en v0.1, elles peuvent être importées par `use`. Un `use path [as alias];` doit résoudre vers exactement un module, type, enum, fonction, variante ou autre élément ; son nom final, ou l'alias, entre dans la portée. Les déclarations de modules dupliquées ou récursives sont rejetées. Dans une expression, `::` qualifie un chemin de module ou de symbole ; `.` reste réservé aux champs et méthodes d'une valeur. Une résolution ambiguë est une erreur.
+- Le fichier racine est celui passé au compilateur ; `mod foo;` y déclare un enfant chargé depuis `foo.nx` ou `foo/mod.nx`. Les noms de chemins utilisent `::`. Les déclarations d'un module sont visibles dans ce module ; sans visibilité publique en v0.1, elles peuvent être importées par `use`. Un `use path [as alias];` doit résoudre vers exactement un module, type, enum, fonction, variante ou autre élément ; son nom final, ou l'alias, entre dans la portée. Les déclarations de modules dupliquées ou récursives sont rejetées. Dans une expression, `::` qualifie un chemin de module ou de symbole ; `.` reste réservé aux champs et méthodes d'une valeur. Une résolution ambiguë est une erreur.
 - Un nom de fonction est unique dans son espace de noms ; la surcharge de fonctions est interdite. Les noms de champs sont uniques par structure, et les noms de méthodes uniques par type.
 - Les noms locaux sont visibles à partir de leur déclaration jusqu'à la fin de leur bloc. Une déclaration locale ne peut pas masquer un paramètre ou une autre déclaration locale encore visible dans le même bloc.
 - Les noms de champs, fonctions, types et variantes sont résolus dans des espaces de noms distincts. Un nom non résolu ou ambigu est une erreur de compilation.
@@ -1716,5 +1716,5 @@ La conformité v0.1 signifie qu'un programme dans le périmètre et accepté par
 
 ### **22.9 Décisions reportées**
 
-Les choix suivants restent hors de cette spécification et doivent être définis avant leur implémentation : contraintes et interfaces génériques, traits `Send`/`Sync`, durée de vie inférée plus précise que les règles conservatrices ci-dessus, closures et mémoire partagée sûre, callbacks C par pointeur de fonction, fonctions C variadiques, collections dynamiques, allocateurs, mécanisme distinct de panic, format des packages et manifestes, système de build complet et garanties de stabilité ABI. Le modèle minimal de modules source (`mod`, chemins `::`, fichiers `.nova`) est défini en sections 11 et 22.2–22.4. Le transfert structurel des futures, `spawn` et l'ordonnancement concurrent sont définis en 22.4, 22.7 et 22.8 ; ils ne supposent aucun trait `Send`/`Sync` utilisateur ni partage mémoire sûr.
+Les choix suivants restent hors de cette spécification et doivent être définis avant leur implémentation : contraintes et interfaces génériques, traits `Send`/`Sync`, durée de vie inférée plus précise que les règles conservatrices ci-dessus, closures et mémoire partagée sûre, callbacks C par pointeur de fonction, fonctions C variadiques, collections dynamiques, allocateurs, mécanisme distinct de panic, format des packages et manifestes, système de build complet et garanties de stabilité ABI. Le modèle minimal de modules source (`mod`, chemins `::`, fichiers `.nx`) est défini en sections 11 et 22.2–22.4. Le transfert structurel des futures, `spawn` et l'ordonnancement concurrent sont définis en 22.4, 22.7 et 22.8 ; ils ne supposent aucun trait `Send`/`Sync` utilisateur ni partage mémoire sûr.
 

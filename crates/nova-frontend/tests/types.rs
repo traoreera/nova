@@ -4,7 +4,7 @@ use nova_frontend::source::SourceFile;
 use nova_frontend::types;
 
 fn check(source: &str) -> Vec<String> {
-    let file = SourceFile::new("test.nova", source.to_string());
+    let file = SourceFile::new("test.nx", source.to_string());
     let output = parse(&file);
     assert!(
         output.diagnostics.is_empty(),
@@ -477,7 +477,7 @@ fn main() -> i32 { return 0 }
 #[test]
 fn align_doit_etre_une_puissance_de_deux() {
     let file = SourceFile::new(
-        "test.nova",
+        "test.nx",
         "@align(3)\nstruct Packet { code: i32 }\n".to_string(),
     );
     let output = parse(&file);
@@ -494,7 +494,7 @@ fn align_doit_etre_une_puissance_de_deux() {
 #[test]
 fn attributs_invalides_sont_rejetes() {
     let file = SourceFile::new(
-        "test.nova",
+        "test.nx",
         r#"
 @foo("C")
 fn a() -> i32 { return 1 }
@@ -1822,7 +1822,7 @@ fn f(o: Outer) {
 }
 
 fn check_full(source: &str) -> Vec<nova_frontend::diagnostic::Diagnostic> {
-    let file = SourceFile::new("test.nova", source.to_string());
+    let file = SourceFile::new("test.nx", source.to_string());
     let output = parse(&file);
     assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
     let (program, _) = resolve::collect(&output.file);

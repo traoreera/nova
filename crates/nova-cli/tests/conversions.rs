@@ -8,7 +8,7 @@ fn try_as_rend_ok_out_of_range_et_inexact_a_l_execution() {
         .duration_since(UNIX_EPOCH)
         .expect("system clock is after UNIX epoch")
         .as_nanos();
-    let source = std::env::temp_dir().join(format!("nova_try_as_{nonce}.nova"));
+    let source = std::env::temp_dir().join(format!("nova_try_as_{nonce}.nx"));
     let binary = std::env::temp_dir().join(format!("nova_try_as_{nonce}"));
     fs::write(
         &source,

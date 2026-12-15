@@ -1,4 +1,4 @@
-//! Chaque exemple de `examples/*.nova` doit compiler et s'exécuter avec le
+//! Chaque exemple de `examples/*.nx` doit compiler et s'exécuter avec le
 //! code de sortie 0 (c'est ce que lance `make demo`). Les exemples FFI de
 //! `examples/ffi/` sont liés à leur unité C ou passés à `nova header`.
 
@@ -49,7 +49,7 @@ fn tous_les_exemples_compilent_et_s_executent() {
     let mut sources: Vec<PathBuf> = fs::read_dir(racine().join("examples"))
         .expect("dossier examples")
         .map(|e| e.expect("entrée").path())
-        .filter(|p| p.extension().is_some_and(|e| e == "nova"))
+        .filter(|p| p.extension().is_some_and(|e| e == "nx"))
         .collect();
     sources.sort();
     assert!(!sources.is_empty());
@@ -61,7 +61,7 @@ fn tous_les_exemples_compilent_et_s_executent() {
 #[test]
 fn exemple_ffi_lie_une_unite_c() {
     let dossier = racine().join("examples/ffi");
-    construire_et_executer(&dossier.join("with_c.nova"), &[dossier.join("support.c")]);
+    construire_et_executer(&dossier.join("with_c.nx"), &[dossier.join("support.c")]);
 }
 
 #[test]
@@ -69,7 +69,7 @@ fn exemple_ffi_produit_un_en_tete_c() {
     let entete = sortie_temporaire("library.h");
     let sortie = Command::new(env!("CARGO_BIN_EXE_nova"))
         .arg("header")
-        .arg(racine().join("examples/ffi/library.nova"))
+        .arg(racine().join("examples/ffi/library.nx"))
         .arg("-o")
         .arg(&entete)
         .output()

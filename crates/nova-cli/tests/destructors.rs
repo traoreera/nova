@@ -54,7 +54,7 @@ fn compiler_et_executer(source: &str) -> Execution {
         .as_nanos();
     let numero = COMPTEUR.fetch_add(1, Ordering::SeqCst);
     let base = std::env::temp_dir().join(format!("nova_coll_{nonce}_{numero}"));
-    let fichier = base.with_extension("nova");
+    let fichier = base.with_extension("nx");
     let binaire = base.clone();
     let _nettoyage = Nettoyage(vec![
         fichier.clone(),

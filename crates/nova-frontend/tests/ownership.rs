@@ -5,7 +5,7 @@ use nova_frontend::source::SourceFile;
 use nova_frontend::types;
 
 fn check(source: &str) -> Vec<String> {
-    let file = SourceFile::new("test.nova", source.to_string());
+    let file = SourceFile::new("test.nx", source.to_string());
     let output = parse(&file);
     assert!(
         output.diagnostics.is_empty(),
@@ -20,7 +20,7 @@ fn check(source: &str) -> Vec<String> {
 }
 
 fn check_drops(source: &str) -> Vec<Vec<String>> {
-    let file = SourceFile::new("test.nova", source.to_string());
+    let file = SourceFile::new("test.nx", source.to_string());
     let output = parse(&file);
     assert!(output.diagnostics.is_empty());
     analyze(&file, &output.file, None, None)
@@ -31,7 +31,7 @@ fn check_drops(source: &str) -> Vec<Vec<String>> {
 }
 
 fn check_typed(source: &str) -> Vec<String> {
-    let file = SourceFile::new("test.nova", source.to_string());
+    let file = SourceFile::new("test.nx", source.to_string());
     let output = parse(&file);
     assert!(
         output.diagnostics.is_empty(),
