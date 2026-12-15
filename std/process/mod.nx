@@ -1,0 +1,123 @@
+// Processus (POSIX/Linux en v0.2) : lancer une commande, attendre sa fin,
+// capturer ses sorties, quitter le programme.
+//
+//   use std::process::Command;
+//   let mut cc = Command::new("cc")
+//   cc.arg("-c")
+//   cc.arg("main.c")
+//   match cc.output() {
+//       Ok(out) => { if !out.success() { print(out.stderr) } },
+//       Err(e) => { print("lancement impossible :", e.message()) },
+//   }
+//
+// Le programme est cherché dans `PATH` ; l'environnement, le répertoire
+// courant et l'entrée standard sont hérités. Sans capture (`status`), les
+// sorties du processus vont directement sur celles du programme.
+
+use std::collections::vec::Vec;
+use std::io;
+use std::io::IoError;
+use std::sys;
+
+// Résultat d'une commande dont les sorties ont été capturées.
+struct Output {
+    // code de sortie ; 128 + n si le processus a été tué par le signal n
+    code: i32,
+    stdout: string,
+    stderr: string,
+}
+
+impl Output {
+    // Vrai si le code de sortie est 0.
+    fn success(&self) -> bool {
+        return self.code == 0
+    }
+}
+
+// Commande à lancer : programme puis arguments, gardés en chaînes C.
+struct Command {
+    words: Vec<Vec<u8>>,
+}
+
+impl Command {
+    // Commande qui lancera `program` sans argument.
+    fn new(program: &str) -> Command {
+        let mut words: Vec<Vec<u8>> = Vec::new()
+        words.push(io::c_string(program))
+        return Command { words: words }
+    }
+
+    // Ajoute un argument (transmis tel quel, sans interprétation par un shell).
+    fn arg(&mut self, value: &str) {
+        let words = &mut self.words
+        words.push(io::c_string(value))
+    }
+
+    // Lance la commande, sorties héritées, et attend sa fin ; rend son code
+    // de sortie (`IoError::NotFound` si le programme est introuvable).
+    fn status(&self) -> Result<i32, IoError> {
+        let process = self.spawn(0)?
+        let mut code: i32 = 0
+        unsafe {
+            code = sys::nova_rt_process_wait(process)
+            sys::nova_rt_process_free(process)
+        }
+        if code < 0 {
+            return Err(io::last_error())
+        }
+        return Ok(code)
+    }
+
+    // Lance la commande en capturant ses sorties standard et d'erreur, et
+    // attend sa fin.
+    fn output(&self) -> Result<Output, IoError> {
+        let process = self.spawn(1)?
+        let mut code: i32 = 0
+        let mut out: string = String.from("")
+        let mut err: string = String.from("")
+        unsafe {
+            code = sys::nova_rt_process_wait(process)
+            let out_len: i64 = sys::nova_rt_process_stdout_len(process)
+            if out_len > 0 {
+                out = mem.string_from_raw(sys::nova_rt_process_stdout(process), out_len)
+            }
+            let err_len: i64 = sys::nova_rt_process_stderr_len(process)
+            if err_len > 0 {
+                err = mem.string_from_raw(sys::nova_rt_process_stderr(process), err_len)
+            }
+            sys::nova_rt_process_free(process)
+        }
+        if code < 0 {
+            return Err(io::last_error())
+        }
+        return Ok(Output { code: code, stdout: out, stderr: err })
+    }
+
+    // Démarre le processus ; `capture` non nul redirige ses sorties.
+    fn spawn(&self, capture: i32) -> Result<*mut u8, IoError> {
+        let words = &self.words
+        let count: usize = words.len()
+        let mut pointers: Vec<*mut u8> = Vec::with_capacity(count)
+        let mut i: usize = 0
+        while i < count {
+            let word: &Vec<u8> = words.get(i)
+            pointers.push(word.ptr)
+            i += 1
+        }
+        let mut process: *mut u8 = *pointers.get(0)
+        unsafe {
+            let argc: i64 = try_as<i64>(count).unwrap()
+            process = sys::nova_rt_process_spawn(pointers.ptr, argc, capture)
+        }
+        if mem.is_null(process) {
+            return Err(io::last_error())
+        }
+        return Ok(process)
+    }
+}
+
+// Termine immédiatement le programme avec le code `code`. Les sorties de
+// `print` sont vidées, mais aucun destructeur ne s'exécute.
+fn exit(code: i32) {
+    unsafe { sys::exit(code) }
+}

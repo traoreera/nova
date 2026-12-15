@@ -10,8 +10,8 @@ avec les chantiers V2.1 à V2.7 de `V0.2.md`.
 l'essentiel d'un compilateur : enums récursifs via `Box`, `Vec`, `HashMap`,
 `StringBuilder`, génériques, interfaces, exceptions, FFI vers C. La seule
 fonctionnalité bloquante, les motifs empruntés, est désormais en place, ainsi
-que les fichiers et les arguments. Il reste le lancement de processus, dont la
-CLI a besoin pour appeler `llvm-as`, `llc` et `cc`.
+que les fichiers, les arguments et le lancement de processus : plus rien
+n'empêche de commencer.
 
 ## Ce qui fonctionne déjà (vérifié)
 
@@ -33,8 +33,11 @@ CLI a besoin pour appeler `llvm-as`, `llc` et `cc`.
 2. ~~**`std::filesystem` et arguments de la ligne de commande.**~~ **Résolu**
    (nova.md §23.2) : `std::env::args()` et `std::filesystem` (lecture,
    écriture, répertoires) sur Linux.
-3. **Lancement de processus.** La CLI appelle `llvm-as`, `llc` et `cc` ;
-   `system()` via FFI suffit au début, `std::process` ensuite.
+3. ~~**Lancement de processus.**~~ **Résolu** (nova.md §23.3) :
+   `std::process::Command` lance `llvm-as`, `llc` et `cc`, rend leur code de
+   sortie et capture leurs sorties.
+
+Plus rien ne bloque le lexer en NOVA (étape 2 ci-dessous).
 
 ## Ce qui ralentira sans bloquer
 
@@ -57,8 +60,8 @@ CLI a besoin pour appeler `llvm-as`, `llc` et `cc`.
 L'amorçage se fait par étapes, le compilateur Rust restant l'« étape 0 »
 jusqu'au bout :
 
-1. **Prérequis langage** : motifs empruntés et `std::filesystem`/`argv`
-   (faits), puis `std::process`. Sans lui, ne pas commencer.
+1. **Prérequis langage** : motifs empruntés, `std::filesystem`, `argv` et
+   `std::process` — faits.
 2. **Lexer en NOVA** (`selfhost/lexer.nx`), compilé par le compilateur Rust.
    Critère : sur tous les fichiers de `std/` et `examples/`, il produit
    exactement les mêmes tokens que `lexer.rs` (test de comparaison dans

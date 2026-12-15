@@ -53,7 +53,9 @@ std/
 ├── math/         abs, min, max, clamp, sqrt (Newton), powi — f64 pur
 ├── collections/  vec (`Vec<T>`), vec_deque (`VecDeque<T>`), hash_map (`HashMap<K, V>`)
 ├── env/          args() — arguments de la ligne de commande
+├── io/           IoError, Done — erreurs d'entrée/sortie
 ├── filesystem/   exists, read_to_string, write, append, create_dir, read_dir… (POSIX/Linux)
+├── process/      Command (status, output), exit — lancer des programmes
 ├── sys/          interne : déclarations libc et runtime pour env/filesystem
 ├── networking/   vide — sockets hors v0.1
 ├── threading/    spawn/block_on sont des builtins ; Mutex/Channel hors v0.1

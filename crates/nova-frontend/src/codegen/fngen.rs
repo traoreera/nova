@@ -340,9 +340,8 @@ pub(super) fn escape_c(text: &str) -> String {
     let mut out = String::new();
     for b in text.bytes() {
         match b {
-            b'"' => out.push_str("\\\""),
-            b'\\' => out.push_str("\\\\"),
-            0x20..=0x7e => out.push(b as char),
+            // LLVM ne connaît que `\XX` dans `c"…"` : `\"` fermerait la chaîne
+            0x20..=0x7e if b != b'"' && b != b'\\' => out.push(b as char),
             _ => {
                 let _ = write!(out, "\\{:02X}", b);
             }

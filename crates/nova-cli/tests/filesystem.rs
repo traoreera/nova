@@ -230,7 +230,7 @@ fn les_erreurs_sont_rendues_par_result() {
         &bac,
         r#"
 use std::filesystem;
-use std::filesystem::IoError;
+use std::io::IoError;
 
 fn show(label: &str, r: Result<string, IoError>) {
     match r {
@@ -276,8 +276,8 @@ fn creer_lister_renommer_et_supprimer() {
         &bac,
         r#"
 use std::filesystem;
-use std::filesystem::IoError;
-use std::filesystem::Done;
+use std::io::IoError;
+use std::io::Done;
 
 fn show(label: &str, r: Result<Done, IoError>) {
     match r {

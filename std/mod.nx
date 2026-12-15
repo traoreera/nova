@@ -5,11 +5,11 @@
 // s'importent par `use std::<module>` ou un chemin qualifié `std::<module>::nom`.
 //
 // `collections` (`Vec`) et `text` (`StringBuilder`) sont implémentés au-dessus
-// de `mem.*` ; `filesystem` et `env` (arguments) passent par la libc et le
-// runtime C via `sys` (interne, POSIX/Linux). `networking`, `threading` et
-// `crypto` sont des coquilles vides : leur implémentation exige des
-// facilities hors périmètre (sockets, partage mémoire sûr, primitives
-// cryptographiques) — voir chaque `mod.nx`.
+// de `mem.*` ; `io` (erreurs), `filesystem`, `process` et `env` (arguments)
+// passent par la libc et le runtime C via `sys` (interne, POSIX/Linux).
+// `networking`, `threading` et `crypto` sont des coquilles vides : leur
+// implémentation exige des facilities hors périmètre (sockets, partage
+// mémoire sûr, primitives cryptographiques) — voir chaque `mod.nx`.
 
 mod core;
 mod cmp;
@@ -17,8 +17,10 @@ mod boxed;
 mod math;
 mod collections;
 mod sys;
+mod io;
 mod env;
 mod filesystem;
+mod process;
 mod networking;
 mod threading;
 mod crypto;

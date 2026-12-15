@@ -26,7 +26,31 @@ fn nova_rt_path_kind(path: *mut u8) -> i32
 @extern("C")
 fn nova_rt_dirent_name(entry: *mut u8) -> *mut u8
 
+@extern("C")
+fn nova_rt_process_spawn(argv: *mut *mut u8, argc: i64, capture: i32) -> *mut u8
+
+@extern("C")
+fn nova_rt_process_wait(process: *mut u8) -> i32
+
+@extern("C")
+fn nova_rt_process_stdout(process: *mut u8) -> *mut u8
+
+@extern("C")
+fn nova_rt_process_stdout_len(process: *mut u8) -> i64
+
+@extern("C")
+fn nova_rt_process_stderr(process: *mut u8) -> *mut u8
+
+@extern("C")
+fn nova_rt_process_stderr_len(process: *mut u8) -> i64
+
+@extern("C")
+fn nova_rt_process_free(process: *mut u8)
+
 // ----- libc -----
+
+@extern("C")
+fn exit(status: i32)
 
 @extern("C")
 fn strlen(text: *mut u8) -> u64

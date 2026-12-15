@@ -911,3 +911,18 @@ fn main() -> void { }
     // les signés gardent les prédicats signés
     assert!(ir.contains("icmp slt i32"), "{ir}");
 }
+
+#[test]
+fn guillemets_et_antislash_d_un_litteral_sont_echappes_en_hexadecimal() {
+    let ir = generate(
+        r#"
+fn main() -> i32 {
+    print("a \"b\" \\ c")
+    return 0
+}
+"#,
+    )
+    .expect("génération");
+    // LLVM ne connaît que `\XX` : un `\"` fermerait la constante
+    assert!(ir.contains(r#"c"a \22b\22 \5C c\00""#), "{ir}");
+}

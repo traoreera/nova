@@ -1,0 +1,91 @@
+// Entrées/sorties : type d'erreur commun à `std::filesystem` et
+// `std::process`, et passage des chaînes NOVA aux fonctions C.
+
+use std::collections::vec::Vec;
+use std::sys;
+
+// Cause d'un échec d'entrée/sortie, d'après `errno`.
+enum IoError {
+    NotFound,
+    PermissionDenied,
+    AlreadyExists,
+    NotADirectory,
+    IsADirectory,
+    DirectoryNotEmpty,
+    // tout autre `errno`
+    Other(i32),
+}
+
+// Succès d'une opération qui ne rend rien.
+struct Done {
+}
+
+impl IoError {
+    // Description courte, en français.
+    fn message(&self) -> &str {
+        match self {
+            NotFound => { return "fichier ou répertoire introuvable" },
+            PermissionDenied => { return "permission refusée" },
+            AlreadyExists => { return "existe déjà" },
+            NotADirectory => { return "n'est pas un répertoire" },
+            IsADirectory => { return "est un répertoire" },
+            DirectoryNotEmpty => { return "répertoire non vide" },
+            Other(code) => { return "erreur système" },
+        }
+    }
+
+    // `errno` d'origine (Linux).
+    fn code(&self) -> i32 {
+        match self {
+            NotFound => { return 2 },
+            PermissionDenied => { return 13 },
+            AlreadyExists => { return 17 },
+            NotADirectory => { return 20 },
+            IsADirectory => { return 21 },
+            DirectoryNotEmpty => { return 39 },
+            Other(code) => { return *code },
+        }
+    }
+}
+
+// Erreur correspondant à l'`errno` courant (valeurs Linux).
+fn last_error() -> IoError {
+    let mut code: i32 = 0
+    unsafe { code = sys::nova_rt_errno() }
+    if code == 2 {
+        return NotFound
+    }
+    if code == 1 || code == 13 {
+        return PermissionDenied
+    }
+    if code == 17 {
+        return AlreadyExists
+    }
+    if code == 20 {
+        return NotADirectory
+    }
+    if code == 21 {
+        return IsADirectory
+    }
+    if code == 39 {
+        return DirectoryNotEmpty
+    }
+    return Other(code)
+}
+
+// Copie NUL-terminée de `text`, à passer à une fonction C.
+fn c_string(text: &str) -> Vec<u8> {
+    let count: usize = mem.str_len(text)
+    let mut bytes: Vec<u8> = Vec::with_capacity(count + 1)
+    unsafe {
+        let source: *const u8 = mem.str_ptr(text)
+        let mut i: usize = 0
+        while i < count {
+            bytes.push(mem.read<u8>(source, i))
+            i += 1
+        }
+    }
+    bytes.push(0)
+    return bytes
+}
+

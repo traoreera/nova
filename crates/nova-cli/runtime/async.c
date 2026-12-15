@@ -2,13 +2,19 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
+#include <spawn.h>
 #include <stdbool.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <ucontext.h>
 
 typedef struct NovaFiber NovaFiber;
@@ -402,4 +408,181 @@ int32_t nova_rt_path_kind(char *path) {
 /* Nom d'une entrée rendue par `readdir`. */
 char *nova_rt_dirent_name(void *entry) {
     return ((struct dirent *)entry)->d_name;
+}
+
+/* ------------------------------------------------------------------------
+ * Processus (`std::process`) : lancement par `posix_spawnp` (programme
+ * cherché dans PATH, environnement et entrée standard hérités), attente, et
+ * capture facultative des sorties standard et d'erreur.
+ * ------------------------------------------------------------------------ */
+
+typedef struct {
+    pid_t pid;
+    int capture;
+    int out_fd;
+    int err_fd;
+    char *out;
+    int64_t out_len;
+    char *err;
+    int64_t err_len;
+} NovaProcess;
+
+extern char **environ;
+
+static void nova_process_close_pipes(int out_pipe[2], int err_pipe[2]) {
+    for (int i = 0; i < 2; ++i) {
+        if (out_pipe[i] >= 0) {
+            close(out_pipe[i]);
+        }
+        if (err_pipe[i] >= 0) {
+            close(err_pipe[i]);
+        }
+    }
+}
+
+/* Lance `argv[0]` avec les `argc` arguments de `argv` ; capture stdout et
+ * stderr si `capture` est non nul. Rend un handle, ou NULL avec `errno`
+ * positionné (programme introuvable : ENOENT). */
+void *nova_rt_process_spawn(char **argv, int64_t argc, int32_t capture) {
+    if (argc < 1) {
+        errno = EINVAL;
+        return NULL;
+    }
+    char **args = calloc((size_t)argc + 1, sizeof(char *));
+    NovaProcess *process = calloc(1, sizeof(NovaProcess));
+    if (args == NULL || process == NULL) {
+        free(args);
+        free(process);
+        errno = ENOMEM;
+        return NULL;
+    }
+    memcpy(args, argv, (size_t)argc * sizeof(char *));
+    /* ce que `print` a mis en tampon sort avant tout ce qu'écrira le fils */
+    fflush(NULL);
+    int out_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    int status = 0;
+    if (capture) {
+        if (pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
+            status = errno;
+        } else {
+            posix_spawn_file_actions_adddup2(&actions, out_pipe[1], 1);
+            posix_spawn_file_actions_adddup2(&actions, err_pipe[1], 2);
+            posix_spawn_file_actions_addclose(&actions, out_pipe[0]);
+            posix_spawn_file_actions_addclose(&actions, err_pipe[0]);
+            posix_spawn_file_actions_addclose(&actions, out_pipe[1]);
+            posix_spawn_file_actions_addclose(&actions, err_pipe[1]);
+        }
+    }
+    if (status == 0) {
+        status = posix_spawnp(&process->pid, args[0], &actions, NULL, args, environ);
+    }
+    posix_spawn_file_actions_destroy(&actions);
+    free(args);
+    if (status != 0) {
+        nova_process_close_pipes(out_pipe, err_pipe);
+        free(process);
+        errno = status;
+        return NULL;
+    }
+    process->capture = capture != 0;
+    if (process->capture) {
+        close(out_pipe[1]);
+        close(err_pipe[1]);
+        process->out_fd = out_pipe[0];
+        process->err_fd = err_pipe[0];
+    }
+    return process;
+}
+
+/* Ajoute ce qui est lisible sur `fd` au tampon ; 0 à la fin du flux. */
+static int nova_process_drain(int fd, char **buffer, int64_t *len) {
+    char chunk[4096];
+    ssize_t got = read(fd, chunk, sizeof chunk);
+    if (got < 0 && errno == EINTR) {
+        return 1;
+    }
+    if (got <= 0) {
+        return 0;
+    }
+    char *grown = realloc(*buffer, (size_t)(*len + got));
+    if (grown == NULL) {
+        abort();
+    }
+    memcpy(grown + *len, chunk, (size_t)got);
+    *buffer = grown;
+    *len += got;
+    return 1;
+}
+
+/* Attend la fin du processus (après avoir lu toutes ses sorties capturées).
+ * Rend son code de sortie, 128 + n s'il a été tué par le signal n. */
+int32_t nova_rt_process_wait(void *handle) {
+    NovaProcess *process = handle;
+    if (process->capture) {
+        struct pollfd fds[2] = {{process->out_fd, POLLIN, 0}, {process->err_fd, POLLIN, 0}};
+        int open_count = 2;
+        while (open_count > 0) {
+            if (poll(fds, 2, -1) < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            for (int i = 0; i < 2; ++i) {
+                if (fds[i].fd < 0 || fds[i].revents == 0) {
+                    continue;
+                }
+                char **buffer = i == 0 ? &process->out : &process->err;
+                int64_t *len = i == 0 ? &process->out_len : &process->err_len;
+                if (!nova_process_drain(fds[i].fd, buffer, len)) {
+                    close(fds[i].fd);
+                    fds[i].fd = -1;
+                    open_count -= 1;
+                }
+            }
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (fds[i].fd >= 0) {
+                close(fds[i].fd);
+            }
+        }
+    }
+    int status = 0;
+    while (waitpid(process->pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            return -1;
+        }
+    }
+    if (WIFSIGNALED(status)) {
+        return 128 + WTERMSIG(status);
+    }
+    return WEXITSTATUS(status);
+}
+
+/* Sortie standard capturée (pointeur NULL si vide). */
+char *nova_rt_process_stdout(void *handle) {
+    return ((NovaProcess *)handle)->out;
+}
+
+int64_t nova_rt_process_stdout_len(void *handle) {
+    return ((NovaProcess *)handle)->out_len;
+}
+
+/* Sortie d'erreur capturée (pointeur NULL si vide). */
+char *nova_rt_process_stderr(void *handle) {
+    return ((NovaProcess *)handle)->err;
+}
+
+int64_t nova_rt_process_stderr_len(void *handle) {
+    return ((NovaProcess *)handle)->err_len;
+}
+
+void nova_rt_process_free(void *handle) {
+    NovaProcess *process = handle;
+    free(process->out);
+    free(process->err);
+    free(process);
 }

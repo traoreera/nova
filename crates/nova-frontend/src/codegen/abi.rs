@@ -81,6 +81,42 @@ pub const ASYNC_RUNTIME_IMPORTS: &[RuntimeImport] = &[
         ret: "ptr",
         params: &["ptr"],
     },
+    // processus : lus par `std::process`
+    RuntimeImport {
+        name: "nova_rt_process_spawn",
+        ret: "ptr",
+        params: &["ptr", "i64", "i32"],
+    },
+    RuntimeImport {
+        name: "nova_rt_process_wait",
+        ret: "i32",
+        params: &["ptr"],
+    },
+    RuntimeImport {
+        name: "nova_rt_process_stdout",
+        ret: "ptr",
+        params: &["ptr"],
+    },
+    RuntimeImport {
+        name: "nova_rt_process_stdout_len",
+        ret: "i64",
+        params: &["ptr"],
+    },
+    RuntimeImport {
+        name: "nova_rt_process_stderr",
+        ret: "ptr",
+        params: &["ptr"],
+    },
+    RuntimeImport {
+        name: "nova_rt_process_stderr_len",
+        ret: "i64",
+        params: &["ptr"],
+    },
+    RuntimeImport {
+        name: "nova_rt_process_free",
+        ret: "void",
+        params: &["ptr"],
+    },
 ];
 
 /// Indice du callback `poll` dans l'en-tête d'une future.

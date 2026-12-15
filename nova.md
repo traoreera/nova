@@ -1753,7 +1753,17 @@ Ces services de la bibliothèque standard sont définis pour les cibles POSIX (L
 
 - Le point d'entrée C généré reçoit `argc` et `argv` et les confie au runtime avant d'appeler `main`. `std::env::args()` rend un `Vec<string>` possédé : l'indice 0 est le nom du programme, tel que transmis par le système, puis chaque argument dans l'ordre. Les octets ne sont pas validés en UTF-8.
 - `std::filesystem` expose des questions qui rendent un `bool` (`exists`, `is_file`, `is_dir`, liens symboliques suivis) et des opérations qui rendent `Result<T, IoError>` : `read_bytes -> Vec<u8>`, `read_to_string -> string`, `write` et `append -> usize` (octets écrits), `read_dir -> Vec<string>` (noms sans `.` ni `..`, triés par octets), `create_dir`, `remove_file`, `remove_dir`, `rename -> Done`. `Done` est une structure vide : NOVA n'a pas de type unité, et une exception ne transporte qu'un scalaire (§22.7), ce qui exclut de lever une erreur structurée.
-- `IoError` classe l'`errno` de l'appel système : `NotFound`, `PermissionDenied` (`EACCES` ou `EPERM`), `AlreadyExists`, `NotADirectory`, `IsADirectory`, `DirectoryNotEmpty`, sinon `Other(code)`. `code()` rend l'`errno` correspondant, `message()` une description.
+- `IoError` et `Done` sont définis dans `std::io`, communs à `std::filesystem` et `std::process`. `IoError` classe l'`errno` de l'appel système : `NotFound`, `PermissionDenied` (`EACCES` ou `EPERM`), `AlreadyExists`, `NotADirectory`, `IsADirectory`, `DirectoryNotEmpty`, sinon `Other(code)`. `code()` rend l'`errno` correspondant, `message()` une description.
 - Le builtin `mem.is_null(p)` rend vrai si le pointeur brut `p` est nul ; c'est une comparaison sans accès mémoire, permise hors `unsafe`. Un pointeur vers un objet `dyn` n'est pas accepté.
 - Une même fonction C peut être déclarée `@extern("C")` par plusieurs modules, la bibliothèque standard comprise ; le programme n'en contient qu'une déclaration. Les signatures doivent concorder ; le compilateur ne le vérifie pas.
 - `print`, `String.from`, `mem.str_ptr` et `mem.str_len` empruntent leurs arguments. Une valeur possédée temporaire qui leur est passée directement par une instruction (`print(f())`) est détruite à la sortie de la portée de cette instruction.
+
+### **23.3 Processus**
+
+`std::process` lance des programmes sur les cibles POSIX (Linux en v0.2).
+
+- `Command::new(programme)` prépare une commande ; `arg(valeur)` ajoute un argument, transmis tel quel au programme, sans interprétation par un shell. Le programme est cherché dans `PATH` ; l'environnement, le répertoire courant et l'entrée standard sont hérités.
+- `status()` lance la commande avec les sorties standard et d'erreur héritées, attend sa fin et rend `Result<i32, IoError>`. `output()` capture les deux sorties et rend `Result<Output, IoError>`, où `Output` porte `code`, `stdout` et `stderr` (octets non validés en UTF-8) ; `success()` est vrai si `code` vaut 0. Les deux flux sont lus en même temps, si bien qu'un processus qui écrit beaucoup sur l'un et l'autre ne bloque pas.
+- Le code rendu est le code de sortie du processus, ou `128 + n` s'il a été tué par le signal `n`. Un programme introuvable donne `Err(NotFound)`.
+- Ce que le programme a écrit avec `print` est vidé avant le lancement : ses sorties précèdent celles du processus lancé.
+- `exit(code)` termine immédiatement le programme avec ce code. Les sorties de `print` sont vidées ; aucun destructeur ne s'exécute.

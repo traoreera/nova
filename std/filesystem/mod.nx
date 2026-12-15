@@ -6,6 +6,7 @@
 // les exceptions ne portent qu'un scalaire) :
 //
 //   use std::filesystem;
+//   use std::io::IoError;  // pour nommer le type d'erreur
 //   let written = filesystem::write("sortie.txt", "bonjour\n")
 //   match filesystem::read_to_string("sortie.txt") {
 //       Ok(text) => { print(text) },
@@ -15,96 +16,14 @@
 // Les chemins sont des `&str` ; les octets lus ne sont pas validés en UTF-8.
 
 use std::collections::vec::Vec;
+use std::io;
+use std::io::Done;
+use std::io::IoError;
 use std::sys;
-
-// Cause d'un échec d'entrée/sortie, d'après `errno`.
-enum IoError {
-    NotFound,
-    PermissionDenied,
-    AlreadyExists,
-    NotADirectory,
-    IsADirectory,
-    DirectoryNotEmpty,
-    // tout autre `errno`
-    Other(i32),
-}
-
-// Succès d'une opération qui ne rend rien.
-struct Done {
-}
-
-impl IoError {
-    // Description courte, en français.
-    fn message(&self) -> &str {
-        match self {
-            NotFound => { return "fichier ou répertoire introuvable" },
-            PermissionDenied => { return "permission refusée" },
-            AlreadyExists => { return "existe déjà" },
-            NotADirectory => { return "n'est pas un répertoire" },
-            IsADirectory => { return "est un répertoire" },
-            DirectoryNotEmpty => { return "répertoire non vide" },
-            Other(code) => { return "erreur système" },
-        }
-    }
-
-    // `errno` d'origine (Linux).
-    fn code(&self) -> i32 {
-        match self {
-            NotFound => { return 2 },
-            PermissionDenied => { return 13 },
-            AlreadyExists => { return 17 },
-            NotADirectory => { return 20 },
-            IsADirectory => { return 21 },
-            DirectoryNotEmpty => { return 39 },
-            Other(code) => { return *code },
-        }
-    }
-}
-
-// Erreur correspondant à l'`errno` courant (valeurs Linux).
-fn last_error() -> IoError {
-    let mut code: i32 = 0
-    unsafe { code = sys::nova_rt_errno() }
-    if code == 2 {
-        return NotFound
-    }
-    if code == 1 || code == 13 {
-        return PermissionDenied
-    }
-    if code == 17 {
-        return AlreadyExists
-    }
-    if code == 20 {
-        return NotADirectory
-    }
-    if code == 21 {
-        return IsADirectory
-    }
-    if code == 39 {
-        return DirectoryNotEmpty
-    }
-    return Other(code)
-}
-
-// Copie NUL-terminée de `text`, à passer à une fonction C.
-fn c_string(text: &str) -> Vec<u8> {
-    let count: usize = mem.str_len(text)
-    let mut bytes: Vec<u8> = Vec::with_capacity(count + 1)
-    unsafe {
-        let source: *const u8 = mem.str_ptr(text)
-        let mut i: usize = 0
-        while i < count {
-            bytes.push(mem.read<u8>(source, i))
-            i += 1
-        }
-    }
-    bytes.push(0)
-    return bytes
-}
 
 // 0 absent, 1 fichier, 2 répertoire, 3 autre (liens suivis).
 fn path_kind(path: &str) -> i32 {
-    let name = c_string(path)
+    let name = io::c_string(path)
     let mut kind: i32 = 0
     unsafe { kind = sys::nova_rt_path_kind(name.ptr) }
     return kind
@@ -127,12 +46,12 @@ fn is_dir(path: &str) -> bool {
 
 // Ouvre `path` avec le mode `fopen` donné (`"rb"`, `"wb"`, `"ab"`).
 fn open_file(path: &str, mode: &str) -> Result<*mut u8, IoError> {
-    let name = c_string(path)
-    let flags = c_string(mode)
+    let name = io::c_string(path)
+    let flags = io::c_string(mode)
     let mut file: *mut u8 = name.ptr
     unsafe { file = sys::fopen(name.ptr, flags.ptr) }
     if mem.is_null(file) {
-        return Err(last_error())
+        return Err(io::last_error())
     }
     return Ok(file)
 }
@@ -140,7 +59,7 @@ fn open_file(path: &str, mode: &str) -> Result<*mut u8, IoError> {
 // `Ok(Done)` si l'appel C a rendu 0, sinon l'erreur de `errno`.
 fn status_result(status: i32) -> Result<Done, IoError> {
     if status != 0 {
-        return Err(last_error())
+        return Err(io::last_error())
     }
     return Ok(Done { })
 }
@@ -169,7 +88,7 @@ fn read_bytes(path: &str) -> Result<Vec<u8>, IoError> {
         sys::fclose(file)
     }
     if failed != 0 {
-        return Err(last_error())
+        return Err(io::last_error())
     }
     return Ok(bytes)
 }
@@ -195,7 +114,7 @@ fn write_with(path: &str, contents: &str, mode: &str) -> Result<usize, IoError> 
     let mut closed: i32 = 0
     unsafe { closed = sys::fclose(file) }
     if written != count || closed != 0 {
-        return Err(last_error())
+        return Err(io::last_error())
     }
     return Ok(written)
 }
@@ -214,7 +133,7 @@ fn append(path: &str, contents: &str) -> Result<usize, IoError> {
 
 // Crée le répertoire `path` (droits 0755 avant umask).
 fn create_dir(path: &str) -> Result<Done, IoError> {
-    let name = c_string(path)
+    let name = io::c_string(path)
     let mut status: i32 = 0
     unsafe { status = sys::mkdir(name.ptr, 493) }
     return status_result(status)
@@ -223,9 +142,9 @@ fn create_dir(path: &str) -> Result<Done, IoError> {
 // Supprime le fichier `path`.
 fn remove_file(path: &str) -> Result<Done, IoError> {
     if is_dir(path) {
-        return Err(IsADirectory)
+        return Err(IoError::IsADirectory)
     }
-    let name = c_string(path)
+    let name = io::c_string(path)
     let mut status: i32 = 0
     unsafe { status = sys::remove(name.ptr) }
     return status_result(status)
@@ -233,7 +152,7 @@ fn remove_file(path: &str) -> Result<Done, IoError> {
 
 // Supprime le répertoire vide `path`.
 fn remove_dir(path: &str) -> Result<Done, IoError> {
-    let name = c_string(path)
+    let name = io::c_string(path)
     let mut status: i32 = 0
     unsafe { status = sys::rmdir(name.ptr) }
     return status_result(status)
@@ -241,8 +160,8 @@ fn remove_dir(path: &str) -> Result<Done, IoError> {
 
 // Renomme (ou déplace) `from` en `to`, en remplaçant `to` s'il existe.
 fn rename(from: &str, to: &str) -> Result<Done, IoError> {
-    let source = c_string(from)
-    let target = c_string(to)
+    let source = io::c_string(from)
+    let target = io::c_string(to)
     let mut status: i32 = 0
     unsafe { status = sys::rename(source.ptr, target.ptr) }
     return status_result(status)
@@ -250,11 +169,11 @@ fn rename(from: &str, to: &str) -> Result<Done, IoError> {
 
 // Noms des entrées du répertoire `path`, sans `.` ni `..`, triés par octets.
 fn read_dir(path: &str) -> Result<Vec<string>, IoError> {
-    let name = c_string(path)
+    let name = io::c_string(path)
     let mut dir: *mut u8 = name.ptr
     unsafe { dir = sys::opendir(name.ptr) }
     if mem.is_null(dir) {
-        return Err(last_error())
+        return Err(io::last_error())
     }
     let mut names: Vec<string> = Vec::new()
     let mut done = false

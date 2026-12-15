@@ -1,0 +1,313 @@
+//! Tests d'exécution de `std::process` : chaque programme est compilé par le
+//! vrai binaire `nova`, exécuté dans un répertoire temporaire qui lui est
+//! propre (`{DIR}` dans la source), et sa sortie standard est vérifiée. Les
+//! commandes lancées (`sh`, `echo`) sont celles de POSIX.
+//!
+//! `print` écrit chaque argument suivi d'un espace puis `\n` ; `lignes`
+//! retire ces espaces finaux.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static COMPTEUR: AtomicUsize = AtomicUsize::new(0);
+
+struct Execution {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Execution {
+    fn lignes(&self) -> Vec<String> {
+        self.stdout
+            .lines()
+            .map(|l| l.trim_end().to_string())
+            .collect()
+    }
+}
+
+/// Répertoire de travail d'un test, supprimé même si le test échoue.
+struct Bac(PathBuf);
+
+impl Bac {
+    fn nouveau() -> Bac {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("horloge postérieure à l'epoch")
+            .as_nanos();
+        let numero = COMPTEUR.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("nova_proc_{nonce}_{numero}"));
+        fs::create_dir_all(&dir).expect("création du répertoire de test");
+        Bac(dir)
+    }
+
+    fn chemin(&self, nom: &str) -> PathBuf {
+        self.0.join(nom)
+    }
+}
+
+impl Drop for Bac {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Compile `source` (où `{DIR}` désigne le répertoire du test) dans `bac`,
+/// puis exécute le binaire avec `args`.
+fn executer(bac: &Bac, source: &str, args: &[&str]) -> Execution {
+    let dir = bac.0.to_str().expect("chemin temporaire UTF-8");
+    let source = source.replace("{DIR}", dir);
+    let fichier = bac.chemin("prog.nx");
+    let binaire = bac.chemin("prog");
+    fs::write(&fichier, &source).expect("écriture de la source de test");
+    let build = Command::new(env!("CARGO_BIN_EXE_nova"))
+        .arg("build")
+        .arg(&fichier)
+        .arg("-o")
+        .arg(&binaire)
+        .output()
+        .expect("lancement de nova build");
+    assert!(
+        build.status.success(),
+        "la compilation devrait réussir\nstdout: {}\nstderr: {}\nsource:\n{source}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr),
+    );
+    // le programme ne doit voir que ses propres fichiers
+    fs::remove_file(&fichier).expect("suppression de la source");
+    let run = Command::new(&binaire)
+        .args(args)
+        .output()
+        .expect("exécution du binaire de test");
+    fs::remove_file(&binaire).expect("suppression du binaire");
+    Execution {
+        code: run.status.code(),
+        stdout: String::from_utf8_lossy(&run.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&run.stderr).into_owned(),
+    }
+}
+
+fn reussit(run: &Execution) {
+    assert_eq!(
+        run.code,
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        run.stdout,
+        run.stderr
+    );
+}
+
+#[test]
+fn status_rend_le_code_de_sortie_et_herite_des_sorties() {
+    let bac = Bac::nouveau();
+    let run = executer(
+        &bac,
+        r#"
+use std::process::Command;
+
+fn main() -> i32 {
+    print("avant")
+    let mut echo = Command::new("echo")
+    echo.arg("bonjour")
+    echo.arg("deux mots")
+    print("echo", echo.status().unwrap())
+    let mut fail = Command::new("sh")
+    fail.arg("-c")
+    fail.arg("exit 7")
+    print("sh", fail.status().unwrap())
+    return 0
+}
+"#,
+        &[],
+    );
+    reussit(&run);
+    // le tampon de `print` est vidé avant le lancement : l'ordre est gardé
+    assert_eq!(
+        run.lignes(),
+        vec!["avant", "bonjour deux mots", "echo 0", "sh 7"]
+    );
+}
+
+#[test]
+fn output_capture_les_deux_sorties() {
+    let bac = Bac::nouveau();
+    let run = executer(
+        &bac,
+        r#"
+use std::process::Command;
+
+fn main() -> i32 {
+    let mut sh = Command::new("sh")
+    sh.arg("-c")
+    sh.arg("printf 'sortie'; printf 'erreur' >&2; exit 3")
+    let out = sh.output().unwrap()
+    print("code", out.code, out.success())
+    print("stdout", out.stdout)
+    print("stderr", out.stderr)
+    let mut quiet = Command::new("true")
+    let none = quiet.output().unwrap()
+    print("vide", none.success(), mem.str_len(none.stdout), mem.str_len(none.stderr))
+    return 0
+}
+"#,
+        &[],
+    );
+    reussit(&run);
+    assert_eq!(
+        run.lignes(),
+        vec![
+            "code 3 false",
+            "stdout sortie",
+            "stderr erreur",
+            "vide true 0 0"
+        ]
+    );
+}
+
+#[test]
+fn grosses_sorties_capturees_sans_interblocage() {
+    // bien plus qu'un tampon de tube (64 Kio) sur chacun des deux flux
+    let bac = Bac::nouveau();
+    let run = executer(
+        &bac,
+        r#"
+use std::process::Command;
+
+fn main() -> i32 {
+    let mut sh = Command::new("sh")
+    sh.arg("-c")
+    sh.arg("i=0; while [ $i -lt 20000 ]; do echo ligne-de-sortie-$i; echo ligne-d-erreur-$i >&2; i=$((i+1)); done")
+    let out = sh.output().unwrap()
+    print(out.code, mem.str_len(out.stdout), mem.str_len(out.stderr))
+    return 0
+}
+"#,
+        &[],
+    );
+    reussit(&run);
+    let attendu =
+        |prefixe: &str| -> usize { (0..20000).map(|i| format!("{prefixe}{i}\n").len()).sum() };
+    assert_eq!(
+        run.lignes(),
+        vec![format!(
+            "0 {} {}",
+            attendu("ligne-de-sortie-"),
+            attendu("ligne-d-erreur-")
+        )]
+    );
+}
+
+#[test]
+fn programme_introuvable_et_signal() {
+    let bac = Bac::nouveau();
+    let run = executer(
+        &bac,
+        r#"
+use std::process::Command;
+
+fn main() -> i32 {
+    let absent = Command::new("nova-programme-qui-n-existe-pas")
+    match absent.status() {
+        Ok(code) => { print("lancé", code) },
+        Err(e) => { print("introuvable", e.code()) },
+    }
+    let mut killed = Command::new("sh")
+    killed.arg("-c")
+    killed.arg("kill -9 $$")
+    print("signal", killed.status().unwrap())
+    return 0
+}
+"#,
+        &[],
+    );
+    reussit(&run);
+    assert_eq!(run.lignes(), vec!["introuvable 2", "signal 137"]);
+}
+
+#[test]
+fn les_arguments_ne_passent_pas_par_un_shell() {
+    let bac = Bac::nouveau();
+    let run = executer(
+        &bac,
+        r#"
+use std::process::Command;
+
+fn main() -> i32 {
+    let mut sh = Command::new("sh")
+    sh.arg("-c")
+    sh.arg("printf '%s|' \"$@\"")
+    sh.arg("zéro")
+    sh.arg("un deux")
+    sh.arg("$HOME; *")
+    sh.arg("")
+    let out = sh.output().unwrap()
+    print(out.stdout)
+    return 0
+}
+"#,
+        &[],
+    );
+    reussit(&run);
+    // `$0` vaut « zéro », les suivants arrivent intacts, vide compris
+    assert_eq!(run.lignes(), vec!["un deux|$HOME; *||"]);
+}
+
+#[test]
+fn exit_termine_avec_le_code_donne() {
+    let bac = Bac::nouveau();
+    let run = executer(
+        &bac,
+        r#"
+use std::process;
+
+fn main() -> i32 {
+    print("avant exit")
+    process::exit(42)
+    print("jamais")
+    return 0
+}
+"#,
+        &[],
+    );
+    assert_eq!(run.code, Some(42), "{}", run.stderr);
+    assert_eq!(run.lignes(), vec!["avant exit"]);
+}
+
+#[test]
+fn compiler_un_fichier_c_avec_cc() {
+    // l'usage visé : la CLI d'un compilateur écrit en NOVA appelle `cc`
+    let bac = Bac::nouveau();
+    fs::write(bac.chemin("lib.c"), "int f(void) { return 1; }\n").unwrap();
+    fs::write(bac.chemin("faux.c"), "int f(void) { return }\n").unwrap();
+    let run = executer(
+        &bac,
+        r#"
+use std::process::Command;
+
+fn main() -> i32 {
+    let mut ok = Command::new("cc")
+    ok.arg("-c")
+    ok.arg("{DIR}/lib.c")
+    ok.arg("-o")
+    ok.arg("{DIR}/lib.o")
+    let good = ok.output().unwrap()
+    print("lib", good.success())
+    let mut bad = Command::new("cc")
+    bad.arg("-c")
+    bad.arg("{DIR}/faux.c")
+    bad.arg("-o")
+    bad.arg("{DIR}/faux.o")
+    let broken = bad.output().unwrap()
+    print("faux", broken.success(), mem.str_len(broken.stderr) > 0)
+    return 0
+}
+"#,
+        &[],
+    );
+    reussit(&run);
+    assert_eq!(run.lignes(), vec!["lib true", "faux false true"]);
+    assert!(bac.chemin("lib.o").exists());
+}
