@@ -1,22 +1,21 @@
 // Méthodes utilitaires sur `Result<T, E>`.
 //
-// Toutes consomment `self` : en v0.1, `match` ne peut pas inspecter une
-// valeur derrière `&` (pas de motifs empruntés), donc interroger un résultat
-// non copiable le déplace. Préférez `unwrap_or` ou l'opérateur `?` quand c'est
-// possible. Il n'existe pas de `unwrap`/`expect` : le mécanisme de panic est
-// reporté (§22.9).
+// Les questions (`is_ok`, `is_err`) empruntent le résultat grâce aux motifs
+// empruntés (§23.1) ; les autres méthodes consomment `self`. Préférez
+// `unwrap_or` ou l'opérateur `?` quand c'est possible. Il n'existe pas de
+// `unwrap`/`expect` : le mécanisme de panic est reporté (§22.9).
 
 impl<T, E> Result<T, E> {
-    // Vrai si la valeur est `Ok`. Consomme le résultat.
-    fn is_ok(self) -> bool {
+    // Vrai si la valeur est `Ok`.
+    fn is_ok(&self) -> bool {
         match self {
             Ok(v) => { return true },
             Err(e) => { return false },
         }
     }
 
-    // Vrai si la valeur est `Err`. Consomme le résultat.
-    fn is_err(self) -> bool {
+    // Vrai si la valeur est `Err`.
+    fn is_err(&self) -> bool {
         match self {
             Ok(v) => { return false },
             Err(e) => { return true },

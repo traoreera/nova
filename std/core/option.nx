@@ -1,24 +1,39 @@
 // Méthodes utilitaires sur `Option<T>`.
 //
-// Toutes consomment `self` : en v0.1, `match` ne peut pas inspecter une
-// valeur derrière `&` (pas de motifs empruntés), donc interroger une option
-// non copiable la déplace. Préférez `unwrap_or` quand une valeur par défaut
-// est acceptable.
+// Les questions (`is_some`, `is_none`) et les vues (`as_ref`, `as_mut`)
+// empruntent l'option grâce aux motifs empruntés (§23.1) ; les autres
+// méthodes consomment `self`.
 
 impl<T> Option<T> {
-    // Vrai si la valeur est `Some`. Consomme l'option.
-    fn is_some(self) -> bool {
+    // Vrai si la valeur est `Some`.
+    fn is_some(&self) -> bool {
         match self {
             Some(v) => { return true },
             None => { return false },
         }
     }
 
-    // Vrai si la valeur est `None`. Consomme l'option.
-    fn is_none(self) -> bool {
+    // Vrai si la valeur est `None`.
+    fn is_none(&self) -> bool {
         match self {
             Some(v) => { return false },
             None => { return true },
+        }
+    }
+
+    // Référence vers le contenu, sans consommer l'option.
+    fn as_ref(&self) -> Option<&T> {
+        match self {
+            Some(v) => { return Some(v) },
+            None => { return None },
+        }
+    }
+
+    // Référence mutable vers le contenu, sans consommer l'option.
+    fn as_mut(&mut self) -> Option<&mut T> {
+        match self {
+            Some(v) => { return Some(v) },
+            None => { return None },
         }
     }
 

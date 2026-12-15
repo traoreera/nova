@@ -449,16 +449,17 @@ fn main() -> i32 {{
 "#
     ));
     assert_eq!(run.code, Some(0), "{}", run.sortie());
-    // 3 est rejeté (détruit dans `filter`) ; 30 est conservé puis détruit par
-    // `is_some` (qui consomme `kept`), une seule fois
+    // 3 est rejeté (détruit dans `filter`) ; 30 est conservé, `is_some`
+    // l'emprunte sans le consommer, et il est détruit une seule fois, à la
+    // fin de `main`
     assert_eq!(
         run.lignes(),
         vec![
             "filtering small",
             "drop 3",
             "filtered",
-            "drop 30",
-            "kept true"
+            "kept true",
+            "drop 30"
         ]
     );
 }

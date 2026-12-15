@@ -8,10 +8,10 @@ avec les chantiers V2.1 à V2.7 de `V0.2.md`.
 
 **Pas encore, mais c'est atteignable.** Le langage sait déjà exprimer
 l'essentiel d'un compilateur : enums récursifs via `Box`, `Vec`, `HashMap`,
-`StringBuilder`, génériques, interfaces, exceptions, FFI vers C. Il manque une
-fonctionnalité bloquante (les motifs empruntés) et quelques briques de std ;
-sans elles, une réécriture serait soit impossible, soit bien plus longue et
-fragile que le code Rust qu'elle remplace.
+`StringBuilder`, génériques, interfaces, exceptions, FFI vers C. La seule
+fonctionnalité bloquante, les motifs empruntés, est désormais en place ; il
+manque quelques briques de std, sans lesquelles une réécriture serait soit
+impossible, soit bien plus longue et fragile que le code Rust qu'elle remplace.
 
 ## Ce qui fonctionne déjà (vérifié)
 
@@ -27,16 +27,9 @@ fragile que le code Rust qu'elle remplace.
 
 ## Ce qui bloque
 
-1. **Motifs empruntés dans `match` (bloquant).** `match` ne peut pas inspecter
-   une valeur derrière `&` : `match *e { … }` est refusé (« déplacement à travers
-   une référence »), et `match e { Expr::Num(n) => … }` sur `e: &Expr` ne lie
-   rien. `std/core/option.nx` le documente : toutes ses méthodes consomment
-   `self`. Un compilateur parcourt ses arbres par référence en permanence ; sans
-   motifs empruntés, chaque inspection détruit l'arbre. Il faut :
-   `match e { Num(n) => … }` avec `e: &Expr` liant `n: &i64` (modes de liaison
-   par défaut, comme Rust), et l'équivalent `&mut`. Cela touche le typage des
-   motifs, l'ownership (les liaisons deviennent des emprunts du sujet) et le
-   codegen (adresse du champ au lieu d'une copie).
+1. ~~**Motifs empruntés dans `match`.**~~ **Résolu** (nova.md §23.1) :
+   `match e { Num(n) => … }` sur `e: &Expr` lie `n: &i64` sans déplacer
+   l'arbre, et `&mut Expr` lie `&mut i64` pour modifier en place.
 2. **`std::filesystem` et arguments de la ligne de commande.** V2.4 est prévu
    mais vide ; `main` ne reçoit pas `argv`. Contournable par FFI, mais à faire
    proprement avant d'écrire la CLI.
@@ -64,7 +57,7 @@ fragile que le code Rust qu'elle remplace.
 L'amorçage se fait par étapes, le compilateur Rust restant l'« étape 0 »
 jusqu'au bout :
 
-1. **Prérequis langage** : motifs empruntés (point 1), puis `std::filesystem`,
+1. **Prérequis langage** : motifs empruntés (fait), puis `std::filesystem`,
    `argv` et `std::process`. Sans eux, ne pas commencer.
 2. **Lexer en NOVA** (`selfhost/lexer.nx`), compilé par le compilateur Rust.
    Critère : sur tous les fichiers de `std/` et `examples/`, il produit

@@ -2133,3 +2133,55 @@ fn main() -> i32 {
         "{lignes:?}"
     );
 }
+
+// Grâce aux motifs empruntés, interroger une option ou un résultat ne le
+// consomme plus : la valeur reste utilisable et n'est détruite qu'une fois.
+#[test]
+fn option_et_resultat_s_interrogent_par_emprunt() {
+    let run = compiler_et_executer(
+        r#"
+struct Marker {
+    id: i64,
+}
+
+impl Marker {
+    fn drop(&mut self) {
+        print("drop", self.id)
+    }
+}
+
+fn main() -> i32 {
+    let mut o: Option<Marker> = Some(Marker { id: 1 })
+    if o.is_some() {
+        print("some", o.is_none())
+    }
+    match o.as_mut() {
+        Some(m) => { m.id = 7 },
+        None => {},
+    }
+    match o.as_ref() {
+        Some(m) => { print("id", m.id) },
+        None => {},
+    }
+    let r: Result<Marker, i64> = Ok(Marker { id: 2 })
+    print("ok", r.is_ok(), r.is_err())
+    let v: Marker = r.unwrap_or(Marker { id: 3 })
+    print("v", v.id)
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(
+        run.lignes(),
+        vec![
+            "some false",
+            "id 7",
+            "ok true false",
+            "drop 3",
+            "v 2",
+            "drop 2",
+            "drop 7"
+        ]
+    );
+}

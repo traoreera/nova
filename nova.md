@@ -1718,3 +1718,31 @@ La conformité v0.1 signifie qu'un programme dans le périmètre et accepté par
 
 Les choix suivants restent hors de cette spécification et doivent être définis avant leur implémentation : contraintes et interfaces génériques, traits `Send`/`Sync`, durée de vie inférée plus précise que les règles conservatrices ci-dessus, closures et mémoire partagée sûre, callbacks C par pointeur de fonction, fonctions C variadiques, collections dynamiques, allocateurs, mécanisme distinct de panic, format des packages et manifestes, système de build complet et garanties de stabilité ABI. Le modèle minimal de modules source (`mod`, chemins `::`, fichiers `.nx`) est défini en sections 11 et 22.2–22.4. Le transfert structurel des futures, `spawn` et l'ordonnancement concurrent sont définis en 22.4, 22.7 et 22.8 ; ils ne supposent aucun trait `Send`/`Sync` utilisateur ni partage mémoire sûr.
 
+
+## **23. Sémantiques adoptées en v0.2**
+
+Cette section fige, une à une, les sémantiques ajoutées après v0.1. Elle complète §22 sans en modifier les règles, sauf mention explicite.
+
+### **23.1 Motifs empruntés**
+
+Un `match` dont le sujet est de type `&E` ou `&mut E`, où `E` est un enum, filtre la valeur référencée sans la déplacer :
+
+- les motifs s'écrivent comme sur un sujet `E` (`Some(v)`, `Leaf(x)`, `_`) et l'exhaustivité est vérifiée sur `E` ;
+- un champ de payload lié par un motif a le type `&T` si le sujet est `&E`, `&mut T` si le sujet est `&mut E`, où `T` est le type déclaré du champ ; la liaison désigne le champ en place, sans copie ;
+- le sujet n'est ni déplacé ni détruit par le `match` : aucun payload ne change de propriétaire, et le destructeur de chaque champ s'exécute une seule fois, quand le propriétaire de l'enum est détruit ;
+- les liaisons sont des emprunts du sujet (§22.6) : tant qu'une liaison est utilisée, l'emprunt du sujet reste actif ; une liaison `&T` interdit l'écriture à travers elle, une liaison `&mut T` exige un sujet `&mut E` ; une référence issue d'une liaison peut être rendue par la fonction si le sujet provient d'un paramètre référence.
+
+Exemple :
+
+```nova
+fn sum(t: &Tree) -> i64 {
+    let mut total: i64 = 0
+    match t {
+        Leaf(n) => { total = *n }
+        Node(a, b) => { total = sum(a.as_ref()) + sum(b.as_ref()) }
+    }
+    return total
+}
+```
+
+Les sujets de type `&str`, comparés à des littéraux de chaîne, gardent la règle de §22. Un sujet `*e`, où `e` est une référence vers un enum non copiable, reste un déplacement à travers une référence et est rejeté. Les motifs empruntés sur une structure ou un tuple ne font pas partie de cette version.
