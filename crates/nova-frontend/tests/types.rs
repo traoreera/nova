@@ -1874,3 +1874,60 @@ fn main() {
     assert_eq!(diags.len(), 1, "{diags:?}");
     assert!(diags[0].help.is_none(), "{diags:?}");
 }
+
+#[test]
+fn motif_emprunte_lie_des_references_vers_les_champs() {
+    // sujet `&E` : `n` est `&i64`, `s` est `&string` ; sujet `&mut E` : `&mut`
+    let errors = check(
+        r#"
+enum E {
+    Num(i64),
+    Name(string),
+}
+fn val(e: &E) -> i64 {
+    let mut r: i64 = 0
+    match e {
+        Num(n) => {
+            let x: &i64 = n
+            r = *x
+        }
+        Name(s) => {
+            let t: &string = s
+            r = 1
+        }
+    }
+    return r
+}
+fn bump(e: &mut E) {
+    match e {
+        Num(n) => {
+            let m: &mut i64 = n
+            *m = *m + 1
+        }
+        _ => {}
+    }
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn motif_emprunte_exhaustivite_verifiee_a_travers_la_reference() {
+    let errors = check(
+        r#"
+fn f(o: &Option<i64>) -> i64 {
+    match o {
+        Some(v) => { return *v }
+    }
+    return 0
+}
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("match non exhaustif sur 'Option'")),
+        "{errors:?}"
+    );
+}

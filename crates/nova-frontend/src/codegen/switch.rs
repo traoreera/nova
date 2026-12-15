@@ -28,6 +28,15 @@ pub(super) fn emit_switch(
         if let Some((ename, eargs)) = as_enum(&sty, gen.program) {
             return emit_switch_enum(&t, &ty, &ename, &eargs, arms, otherwise, gen);
         }
+        // motif emprunté : sujet `&Enum`, l'enum est lu à travers la référence
+        if let Ty::Ref { inner, .. } = &sty {
+            if let Some((ename, eargs)) = as_enum(inner, gen.program) {
+                let enum_lt = ty_llvm(inner, gen.program)?;
+                let whole = gen.fresh_var("swref");
+                let _ = writeln!(gen.out, "  {} = load {}, ptr {}", whole, enum_lt.llvm(), t);
+                return emit_switch_enum(&whole, &enum_lt, &ename, &eargs, arms, otherwise, gen);
+            }
+        }
     }
 
     // sujets entiers/bool/char → instruction `switch`

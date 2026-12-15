@@ -461,18 +461,24 @@ pub(super) fn scan_function_calls(
                     field,
                 } => {
                     let sty = gen.sem_ty(subject).unwrap_or(Ty::Error);
-                    let slot_ty = as_enum(&sty, program)
-                        .and_then(|(e, a)| enum_layout(&e, &a, program).ok())
-                        .and_then(|layout| {
-                            layout
-                                .variants
-                                .iter()
-                                .find(|(_, vn, _)| vn == variant)
-                                .and_then(|(_, _, slots)| slots.get(*field))
-                                .map(|s| s.2.clone())
-                        })
-                        .unwrap_or(Ty::Error);
+                    let slot_ty = variant_slot_ty(&sty, variant, *field, program);
                     gen.sem_vars.insert(name.clone(), slot_ty);
+                }
+                MirStatement::LetVariantRef {
+                    name,
+                    subject,
+                    variant,
+                    field,
+                } => {
+                    // sujet `&Enum` / `&mut Enum` : la liaison est `&Champ`
+                    let ty = match gen.sem_ty(subject) {
+                        Some(Ty::Ref { mutable, inner }) => Ty::Ref {
+                            mutable,
+                            inner: Box::new(variant_slot_ty(&inner, variant, *field, program)),
+                        },
+                        _ => Ty::Error,
+                    };
+                    gen.sem_vars.insert(name.clone(), ty);
                 }
                 _ => {}
             }
@@ -681,4 +687,19 @@ pub(super) fn self_sem_ty(sig: &FnSig, type_name: &str, inst_args: &[Ty]) -> Ty 
             args: Vec::new(),
         },
     }
+}
+
+/// Type sémantique du champ `field` de la variante `variant` d'un enum.
+pub(super) fn variant_slot_ty(sty: &Ty, variant: &str, field: usize, program: &Program) -> Ty {
+    as_enum(sty, program)
+        .and_then(|(e, a)| enum_layout(&e, &a, program).ok())
+        .and_then(|layout| {
+            layout
+                .variants
+                .iter()
+                .find(|(_, vn, _)| vn == variant)
+                .and_then(|(_, _, slots)| slots.get(field))
+                .map(|s| s.2.clone())
+        })
+        .unwrap_or(Ty::Error)
 }

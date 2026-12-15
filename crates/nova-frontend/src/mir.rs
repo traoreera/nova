@@ -76,6 +76,14 @@ pub enum MirStatement {
         variant: String,
         field: usize,
     },
+    /// liaison d'un champ payload par référence, sur un sujet emprunté
+    /// (`subject: &Enum`) : `name = &(*sujet).variante[field]`
+    LetVariantRef {
+        name: String,
+        subject: String,
+        variant: String,
+        field: usize,
+    },
     /// le sujet d'un `match` a remis TOUS ses champs non copiables à des
     /// liaisons de bras : son étiquette est invalidée pour que sa
     /// destruction de fin de `match` ne retombe pas sur des champs à zéro
@@ -428,6 +436,10 @@ impl<'a> FnCtx<'a> {
                 _ => None,
             },
             ExprKind::Paren(inner) => self.expr_ty(inner),
+            ExprKind::Borrow { mutable, expr, .. } => Some(Ty::Ref {
+                mutable: *mutable,
+                inner: Box::new(self.expr_ty(expr)?),
+            }),
             ExprKind::Unary {
                 op: crate::ast::UnaryOp::Deref,
                 expr: inner,
@@ -1199,6 +1211,15 @@ impl<'a> FnCtx<'a> {
         // type du sujet pour distinguer variante et liaison dans les
         // motifs identifiants (le typage fait la même distinction)
         let sty = self.expr_ty(scrutinee);
+        // motifs empruntés : un sujet `&Enum` est filtré à travers la
+        // référence et ses champs sont liés par adresse
+        let (sty, by_ref) = match sty {
+            Some(ty) => {
+                let (filtered, by_ref) = crate::types::borrowed_subject(&ty, self.program);
+                (Some(filtered), by_ref.is_some())
+            }
+            None => (None, false),
+        };
         let patterns: Vec<Pattern> = arms
             .iter()
             .map(|arm| self.variant_pattern(&arm.pattern, sty.as_ref()))
@@ -1221,7 +1242,7 @@ impl<'a> FnCtx<'a> {
             // chaque bras part de l'état d'entrée : ce qu'un autre bras a
             // déplacé ne le concerne pas
             self.scopes = entry.clone();
-            let (pre, owned) = self.arm_bindings(pattern, &subject, sty.as_ref());
+            let (pre, owned) = self.arm_bindings(pattern, &subject, sty.as_ref(), by_ref);
             let diverged = match &arm.body {
                 HirArmBody::Block(block) => self.lower_block_with_pre(block, join, pre, owned),
                 HirArmBody::Expr(expr) => {
@@ -1285,7 +1306,13 @@ impl<'a> FnCtx<'a> {
         pattern: &Pattern,
         subject: &str,
         sty: Option<&crate::types::Ty>,
+        by_ref: bool,
     ) -> (Vec<MirStatement>, Vec<String>) {
+        // sujet emprunté : les liaisons sont des références vers les champs,
+        // rien n'est déplacé hors du sujet ni détruit en sortie de bras
+        if by_ref {
+            return (borrowed_pattern_lets(pattern, subject), Vec::new());
+        }
         let mut pre = pattern_lets(pattern, subject);
         let mut owned = Vec::new();
         let (Pattern::TupleVariant { path, args, .. }, Some(sty)) = (pattern, sty) else {
@@ -1411,6 +1438,29 @@ impl<'a> FnCtx<'a> {
         self.scopes = self.merge_branch_scopes(&entry, &reaching);
         self.current = join;
     }
+}
+
+/// Liaisons d'un motif sur un sujet emprunté (`subject` est une référence) :
+/// un identifiant seul reçoit la référence elle-même, un champ de variante
+/// reçoit l'adresse du champ (`LetVariantRef`).
+fn borrowed_pattern_lets(pattern: &Pattern, subject: &str) -> Vec<MirStatement> {
+    pattern_lets(pattern, subject)
+        .into_iter()
+        .map(|stmt| match stmt {
+            MirStatement::LetVariant {
+                name,
+                subject,
+                variant,
+                field,
+            } => MirStatement::LetVariantRef {
+                name,
+                subject,
+                variant,
+                field,
+            },
+            other => other,
+        })
+        .collect()
 }
 
 fn pattern_lets(pattern: &Pattern, subject: &str) -> Vec<MirStatement> {

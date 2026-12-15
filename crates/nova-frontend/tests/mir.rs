@@ -390,3 +390,37 @@ fn f() {
         .iter()
         .any(|s| matches!(s, MirStatement::Drop { name } if name == "s")));
 }
+
+#[test]
+fn motif_emprunte_lie_par_adresse_sans_deplacer_le_sujet() {
+    let f = lower_fn(
+        r#"
+fn make() -> string { return "" }
+enum E {
+    Name(string),
+    Empty,
+}
+fn f(e: &E) {
+    match e {
+        Name(s) => { }
+        Empty => { }
+    }
+}
+"#,
+        "f",
+    );
+    let all: Vec<&MirStatement> = f.blocks.iter().flat_map(|b| &b.statements).collect();
+    // le champ est lié par référence : ni extraction par valeur, ni sujet vidé,
+    // ni destruction de la liaison (elle ne possède rien)
+    assert!(all.iter().any(|s| matches!(
+        s,
+        MirStatement::LetVariantRef { name, field: 0, .. } if name == "s"
+    )));
+    assert!(!all.iter().any(|s| matches!(
+        s,
+        MirStatement::LetVariant { .. } | MirStatement::ForgetVariant { .. }
+    )));
+    assert!(!all
+        .iter()
+        .any(|s| matches!(s, MirStatement::Drop { name } if name == "s")));
+}

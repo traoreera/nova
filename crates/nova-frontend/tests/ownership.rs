@@ -1710,3 +1710,119 @@ fn main() {
     );
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+// ---------------------------------------------------------------------------
+// Motifs empruntés : `match` sur `&E` / `&mut E` lie des références vers les
+// champs ; le sujet reste emprunté tant qu'une liaison est vivante.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn motif_emprunte_accepte_lecture_puis_modification_apres_le_match() {
+    let errors = check_typed(
+        r#"
+fn main() -> i32 {
+    let mut o: Option<i64> = Some(1)
+    match &o {
+        Some(v) => { print(*v) }
+        None => {}
+    }
+    o = None
+    match &mut o {
+        Some(v) => { *v = 5 }
+        None => { o = Some(9) }
+    }
+    return 0
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn motif_emprunte_mutable_interdit_d_affecter_le_sujet() {
+    let errors = check_typed(
+        r#"
+fn main() -> i32 {
+    let mut o: Option<i64> = Some(1)
+    match &mut o {
+        Some(v) => {
+            o = None
+            *v = 2
+        }
+        None => {}
+    }
+    return 0
+}
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("affectation de 'o' pendant qu'il est emprunté")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn motif_emprunte_partage_interdit_d_affecter_le_sujet() {
+    let errors = check_typed(
+        r#"
+fn main() -> i32 {
+    let mut o: Option<i64> = Some(1)
+    match &o {
+        Some(v) => {
+            o = None
+            print(*v)
+        }
+        None => {}
+    }
+    return 0
+}
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("affectation de 'o' pendant qu'il est emprunté")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn motif_emprunte_partage_interdit_d_ecrire_a_travers_la_liaison() {
+    let errors = check_typed(
+        r#"
+fn main() -> i32 {
+    let o: Option<i64> = Some(1)
+    match &o {
+        Some(v) => { *v = 3 }
+        None => {}
+    }
+    return 0
+}
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("affectation à travers une référence non mutable")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn motif_emprunte_ne_laisse_pas_fuir_une_reference_vers_une_locale() {
+    let errors = check_typed(
+        r#"
+fn f() -> &i64 {
+    let o: Option<i64> = Some(1)
+    match &o {
+        Some(v) => { return v }
+        None => {}
+    }
+    panic("x")
+}
+"#,
+    );
+    assert!(!errors.is_empty(), "{errors:?}");
+}

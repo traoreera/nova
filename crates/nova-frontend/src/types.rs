@@ -4259,6 +4259,10 @@ impl<'a> FnChecker<'a> {
     // ----- match -----
 
     fn check_match(&mut self, sty: &Ty, arms: &[crate::ast::MatchArm], span: Span) {
+        // motifs empruntés : un sujet `&T` / `&mut T` est filtré à travers la
+        // référence, et ses champs sont liés par référence (`&Champ`)
+        let (pattern_ty, by_ref) = borrowed_subject(sty, self.program);
+        let sty = &pattern_ty;
         let mut covered: HashSet<String> = HashSet::new();
         let mut has_catch_all = false;
         for arm in arms {
@@ -4275,7 +4279,7 @@ impl<'a> FnChecker<'a> {
                 }
             }
             self.with_scope(|this| {
-                this.pattern_scope(&arm.pattern, sty);
+                this.pattern_scope(&arm.pattern, sty, by_ref);
                 match &arm.body {
                     MatchArmBody::Block(b) => this.block(b),
                     MatchArmBody::Expr(e) => {
@@ -4327,8 +4331,10 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// Lie les identifiants de motif dans la portée du bras.
-    fn pattern_scope(&mut self, pattern: &Pattern, sty: &Ty) {
+    /// Lie les identifiants de motif dans la portée du bras. `by_ref` :
+    /// sujet emprunté (`Some(mutable)`), les liaisons sont alors des
+    /// références vers le sujet (un identifiant seul) ou vers ses champs.
+    fn pattern_scope(&mut self, pattern: &Pattern, sty: &Ty, by_ref: Option<bool>) {
         match pattern {
             Pattern::Binding { name } => {
                 // un identifiant peut nommer une variante sans payload
@@ -4345,14 +4351,15 @@ impl<'a> FnChecker<'a> {
                         return; // variante, pas une liaison
                     }
                 }
+                let ty = borrowed_binding_ty(sty, by_ref);
                 self.scopes.last_mut().expect("scope").insert(
                     name.name.clone(),
                     Binding {
-                        ty: sty.clone(),
+                        ty: ty.clone(),
                         is_param: false,
                     },
                 );
-                self.recorded.insert(name.name.clone(), sty.clone());
+                self.recorded.insert(name.name.clone(), ty);
             }
             Pattern::TupleVariant { path, args, .. } => {
                 // l'enum vient du type du sujet ; la variante est le
@@ -4371,7 +4378,7 @@ impl<'a> FnChecker<'a> {
                                     .get(i)
                                     .map(|p| instantiate(p, &info.type_params, eargs))
                                     .unwrap_or(Ty::Error);
-                                self.pattern_scope_typed(arg, &cty);
+                                self.pattern_scope_typed(arg, &borrowed_binding_ty(&cty, by_ref));
                             }
                         }
                     }
@@ -4702,6 +4709,32 @@ fn impl_pre_bound(sig: &crate::resolve::FnSig, recv_ty: &Ty) -> HashMap<String, 
         collect_type_params(&param_form, cur, &mut pre_bound);
     }
     pre_bound
+}
+
+/// Sujet de `match` : un enum emprunté (`&E` / `&mut E`) est filtré à
+/// travers la référence. Rend le type filtré et, pour un sujet emprunté, la
+/// mutabilité de l'emprunt (les liaisons du motif seront `&Champ` ou
+/// `&mut Champ`). Les autres sujets (`&str` et ses motifs de chaînes
+/// compris) sont filtrés tels quels.
+pub(crate) fn borrowed_subject(sty: &Ty, program: &Program) -> (Ty, Option<bool>) {
+    match sty {
+        Ty::Ref { mutable, inner } if matches!(&**inner, Ty::Adt { name, .. } if program.enums.contains_key(name)) => {
+            ((**inner).clone(), Some(*mutable))
+        }
+        _ => (sty.clone(), None),
+    }
+}
+
+/// Type d'une liaison de motif : le champ lui-même, ou une référence vers
+/// lui si le sujet est emprunté.
+fn borrowed_binding_ty(field: &Ty, by_ref: Option<bool>) -> Ty {
+    match by_ref {
+        Some(mutable) => Ty::Ref {
+            mutable,
+            inner: Box::new(field.clone()),
+        },
+        None => field.clone(),
+    }
 }
 
 /// Littéral numérique sans suffixe (éventuellement négatif ou parenthésé) :

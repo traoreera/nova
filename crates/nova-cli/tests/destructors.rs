@@ -582,3 +582,109 @@ fn main() -> i32 {{
         vec!["consume 1", "drop 1", "fin"]
     );
 }
+
+// ---------------------------------------------------------------------------
+// Motifs empruntés : inspecter un enum par référence ne le déplace pas, et
+// ses valeurs à destructeur ne sont détruites qu'une fois, par leur
+// propriétaire.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn motif_emprunte_parcourt_un_arbre_sans_le_detruire() {
+    let run = executer(
+        r#"
+use std::boxed::Box;
+
+enum Node {
+    Leaf(Res),
+    Pair(Box<Node>, Box<Node>),
+}
+
+impl Node {
+    fn sum(&self) -> i64 {
+        let mut total: i64 = 0
+        match self {
+            Leaf(r) => { total = r.id }
+            Pair(a, b) => { total = a.as_ref().sum() + b.as_ref().sum() }
+        }
+        return total
+    }
+}
+
+fn main() -> i32 {
+    let tree = Pair(Box::new(Leaf(Res { id: 1 })), Box::new(Leaf(Res { id: 2 })))
+    print("somme", tree.sum())
+    print("encore", tree.sum())
+    print("fin")
+    return 0
+}
+"#,
+    );
+    let lignes = run.lignes();
+    assert_eq!(&lignes[..3], &["somme 3", "encore 3", "fin"], "{lignes:?}");
+    // chaque feuille est détruite une fois, après la fin du programme
+    let mut drops: Vec<&String> = lignes[3..].iter().collect();
+    drops.sort();
+    assert_eq!(drops, vec!["drop 1", "drop 2"], "{lignes:?}");
+}
+
+#[test]
+fn motif_emprunte_mutable_modifie_en_place() {
+    let run = executer(
+        r#"
+enum Slot {
+    Full(Res),
+    Empty,
+}
+
+fn renumber(s: &mut Slot) {
+    match s {
+        Full(r) => { r.id = r.id + 10 }
+        Empty => {}
+    }
+}
+
+fn main() -> i32 {
+    let mut s = Full(Res { id: 1 })
+    renumber(&mut s)
+    match &s {
+        Full(r) => { print("id", r.id) }
+        Empty => {}
+    }
+    print("fin")
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.lignes(), vec!["id 11", "fin", "drop 11"]);
+}
+
+#[test]
+fn motif_emprunte_rend_une_reference_vers_un_champ() {
+    let run = executer(
+        r#"
+enum Tok {
+    Ident(string),
+    Num(i64),
+}
+
+impl Tok {
+    fn text(&self) -> &string {
+        match self {
+            Ident(s) => { return s }
+            _ => {}
+        }
+        panic("pas un identifiant")
+    }
+}
+
+fn main() -> i32 {
+    let t = Ident(String.from("abc"))
+    print(*t.text())
+    print(*t.text())
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.lignes(), vec!["abc", "abc"]);
+}

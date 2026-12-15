@@ -40,6 +40,14 @@ pub(super) fn emit_block(block: &BasicBlock, gen: &mut FnGen) -> Result<(), Code
             MirStatement::Drop { name } => {
                 emit_drop_local(name, gen)?;
             }
+            MirStatement::LetVariantRef {
+                name,
+                subject,
+                variant,
+                field,
+            } => {
+                emit_let_variant_ref(name, subject, variant, *field, gen)?;
+            }
             MirStatement::ForgetVariant { subject } => {
                 emit_forget_variant(subject, gen)?;
             }
@@ -547,6 +555,76 @@ pub(super) fn emit_let_variant(
         slot_lt.llvm(),
         ptr_ty(&slot_lt),
         slot_ptr
+    );
+    Ok(())
+}
+
+/// Liaison par référence d'un champ de variante, sur un sujet emprunté
+/// (motif emprunté, `subject: &Enum`) : la liaison reçoit l'adresse de
+/// l'emplacement du champ dans l'enum référencé. Rien n'est déplacé : le
+/// sujet garde son contenu et sa destruction reste à son propriétaire.
+pub(super) fn emit_let_variant_ref(
+    name: &str,
+    subject: &str,
+    variant: &str,
+    field: usize,
+    gen: &mut FnGen,
+) -> Result<(), CodegenError> {
+    let Some(Ty::Ref { mutable, inner }) = gen.sem_ty(subject) else {
+        return Err(CodegenError {
+            message: format!(
+                "motif emprunté sur '{}' qui n'est pas une référence",
+                subject
+            ),
+        });
+    };
+    let Some((ename, args)) = as_enum(&inner, gen.program) else {
+        return Err(CodegenError {
+            message: format!("motif de variante sur '{}' qui n'est pas un enum", subject),
+        });
+    };
+    let layout = enum_layout(&ename, &args, gen.program)?;
+    let Some((slot_idx, _, slot_ty)) = layout
+        .variants
+        .iter()
+        .find(|(_, vn, _)| vn == variant)
+        .and_then(|(_, _, slots)| slots.get(field))
+        .cloned()
+    else {
+        return Err(CodegenError {
+            message: format!(
+                "variante '{}.{}' : champ {} inexistant",
+                ename, variant, field
+            ),
+        });
+    };
+    let enum_lt = ty_llvm(&inner, gen.program)?;
+    let Some((salloca, _)) = gen.lookup(subject) else {
+        return Err(CodegenError {
+            message: format!("sujet de match '{}' inconnu", subject),
+        });
+    };
+    let target = gen.fresh_var("mref");
+    let _ = writeln!(gen.out, "  {} = load ptr, ptr {}", target, salloca);
+    let field_ptr = gen.fresh_var("mfldp");
+    let _ = writeln!(
+        gen.out,
+        "  {} = getelementptr {}, ptr {}, i32 0, i32 {}",
+        field_ptr,
+        enum_lt.llvm(),
+        target,
+        slot_idx
+    );
+    let alloca = gen.fresh_var(name);
+    let _ = writeln!(gen.out, "  {} = alloca ptr", alloca);
+    let _ = writeln!(gen.out, "  store ptr {}, ptr {}", field_ptr, alloca);
+    gen.vars.insert(name.to_string(), (alloca, LTy::Ptr));
+    gen.sem_vars.insert(
+        name.to_string(),
+        Ty::Ref {
+            mutable,
+            inner: Box::new(slot_ty),
+        },
     );
     Ok(())
 }
