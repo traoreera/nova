@@ -1806,3 +1806,18 @@ Cette section lève la restriction de v0.1 qui limitait les champs d'un motif de
 - **Motif de structure.** `Nom { a, b: motif, .. }` filtre une structure `Nom` par ses champs : `a` seul lie le champ `a` à une variable du même nom, `b: motif` applique un motif au champ. Sans `..` final, chaque champ doit être cité ; un champ ne peut être cité qu'une fois. Le motif peut paraître au niveau du sujet ou dans un champ de variante (`Cercle(Point { x, .. }, r)`). Une structure n'a qu'une forme : seul le contenu de ses champs peut faire échouer le motif. Décomposée par valeur, la structure cède tous ses champs non copiables (cités ou non) aux liaisons du bras ou à des valeurs cachées, et n'est plus détruite elle-même ; c'est une erreur si elle a un destructeur `drop` et des champs non copiables, puisque ce destructeur ne pourrait plus s'exécuter (filtrer alors une référence, `match &valeur`).
 - **Filtrage à travers une référence.** Un motif qui inspecte une valeur (variante, structure, littéral non texte) appliqué à une valeur de type `&T` ou `&mut T` filtre `T` : `Some(Some(n))` sur `Option<&Option<i64>>`, `Some(Point { x, .. })` sur `Option<&Point>`. Les variables liées au-delà de la référence sont des références vers les champs, `&mut` seulement si toutes les références traversées le sont. Un littéral texte appliqué à `&str` compare le texte, comme avant.
 - **Garde.** `motif if condition => corps` : le bras n'est choisi que si le motif correspond et que la condition, de type `bool`, est vraie ; sinon le bras suivant est essayé. La garde voit les variables du motif. Elle ne peut rien déplacer (une variable possédée y est seulement lue) : les déplacements n'ont lieu qu'une fois le bras choisi. Un bras gardé ne compte pas pour l'exhaustivité.
+
+### **23.9 Réemprunt implicite d'une référence mutable passée en argument**
+
+Une liaison de type `&mut T` n'est pas copiable : en v0.1, la passer en argument la déplaçait, et elle devenait inutilisable après l'appel. Cette section adopte le réemprunt implicite pour le cas courant.
+
+- Un argument qui est une simple liaison de type `&mut T` (`ajouter(acc, 1)` avec `acc: &mut Acc`) est *réemprunté* au lieu d'être déplacé : l'appel reçoit un emprunt exclusif de `*acc` qui prend fin avec l'appel, et `acc` reste utilisable ensuite.
+- Le réemprunt n'a lieu que si les trois conditions suivantes sont réunies ; sinon l'argument est déplacé comme avant :
+  - le type du résultat de l'appel, une fois instancié, ne peut contenir aucune référence, si bien que rien ne prolonge l'emprunt après l'appel ;
+  - l'appelé ne conserve pas l'argument dans son receveur (comme le fait `Vec::push`) ;
+  - la liaison n'apparaît qu'une fois parmi les arguments et n'est pas le receveur de l'appel. `les_deux(a, a)` reste refusé, puisque deux emprunts exclusifs de la même valeur coexisteraient.
+- Une référence ne possède rien : la déplacer ou la réemprunter ne change jamais les destructions.
+
+### **23.10 Ordre d'évaluation de `return`**
+
+- L'expression de `return valeur` est entièrement évaluée avant la destruction des liaisons locales. Elle peut donc lire des liaisons qui seront détruites à la sortie de la fonction : `return mem.string_from_raw(copie.ptr, copie.len)` copie le contenu de `copie` avant de détruire `copie`.

@@ -153,7 +153,9 @@ pub(super) fn null_moved_string(expr: &Expr, gen: &mut FnGen) {
     let Some(ty) = gen.binding_ty(name) else {
         return;
     };
-    if ty.is_copyable() {
+    // une référence ne possède rien ; la garder intacte permet le
+    // réemprunt implicite d'un `&mut` passé en argument (§23.9)
+    if ty.is_copyable() || matches!(ty, Ty::Ref { .. }) {
         return;
     }
     if let Some((alloca, lty)) = gen.lookup(name) {

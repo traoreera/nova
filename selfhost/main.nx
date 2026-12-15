@@ -1,0 +1,35 @@
+// Outil d'amorçage : `lexer <entrée.nx> <sortie>` écrit dans `sortie` les
+// tokens et diagnostics lexicaux de `entrée.nx`, au format de
+// `nova tokens` (voir `lexer.nx`).
+
+mod lexer;
+
+use std::env;
+use std::filesystem;
+
+fn main() -> i32 {
+    let args = env::args()
+    if args.len() != 3 {
+        print("usage : lexer <entrée.nx> <sortie>")
+        return 2
+    }
+    match filesystem::read_to_string(args.get(1)) {
+        Ok(source) => {
+            let lexed = lexer::lex(&source)
+            let dumped = lexer::dump(&lexed)
+            match filesystem::write(args.get(2), &dumped) {
+                Ok(_) => {
+                    return 0
+                }
+                Err(e) => {
+                    print("écriture impossible :", e.message())
+                    return 1
+                }
+            }
+        }
+        Err(e) => {
+            print("lecture impossible :", e.message())
+            return 1
+        }
+    }
+}

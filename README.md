@@ -14,6 +14,7 @@ cargo run -p nova-cli -- build examples/hello.nx -o /tmp/hello
 cargo run -p nova-cli -- build examples/ffi/with_c.nx -o /tmp/with_c --link examples/ffi/support.c
 cargo run -p nova-cli -- build examples/hello.nx -o /tmp/hello_arm --target aarch64-unknown-linux-gnu --cc aarch64-linux-gnu-gcc
 cargo run -p nova-cli -- header examples/ffi/library.nx -o library.h
+cargo run -p nova-cli -- tokens examples/hello.nx
 ```
 
 `check` exécute les phases lexicales, syntaxiques et sémantiques. `build` émet
@@ -24,7 +25,10 @@ C (`.c`), objets (`.o`) ou archives (`.a`). `header` vérifie la source et
 génère les déclarations C des fonctions `@export("C")` ainsi que les
 structures `@repr(C)` compatibles ; les structures `@align(N)` conservent leur
 alignement dans l'en-tête. Les types et champs non représentables en C sont
-rejetés avec un diagnostic.
+rejetés avec un diagnostic. `tokens` imprime les tokens du lexer (un par
+ligne : genre, début et fin en octets) puis ses diagnostics ; c'est la
+référence du lexer écrit en NOVA (`selfhost/lexer.nx`, voir
+`docs/auto-hebergement.md`).
 
 ### Cibles
 
@@ -122,8 +126,9 @@ std/
   `examples/hashmap.nx` (`make demo-hashmap`).
 - `std::text::StringBuilder` — `new`, `with_capacity`, `from`, `push_str`,
   `push_code_point` (UTF-8), `len`, `is_empty`, `clear`, `as_str` (vue
-  `&str`), `to_string` (copie). Exemple : `examples/text.nx`
-  (`make demo-text`).
+  `&str`), `to_string` (copie), `push_byte` ; fonctions `byte_at` (octet
+  d'un texte, panique hors limites) et `substring` (copie d'une plage
+  d'octets). Exemple : `examples/text.nx` (`make demo-text`).
 - Mémoire brute : `mem.alloc/realloc/free/cast/read/write/addr/
   drop_in_place/size_of/align_of` (`unsafe`, index en éléments), et les
   ponts de chaînes `mem.str_ptr/str_len/str_from_raw/string_from_raw`, plus
@@ -147,7 +152,9 @@ la modifier est refusé tant que la référence est utilisée.
   boucle et les références à provenance opaque prolongent les emprunts
   jusqu'à la fin du scope. Les résumés d'appels sont approximatifs et
   ce n'est pas une preuve de sûreté mémoire complète — ne pas utiliser
-  le compilateur comme telle.
+  le compilateur comme telle. Une liaison `&mut T` passée en argument est
+  réempruntée et reste utilisable après l'appel quand le résultat ne peut
+  pas contenir de référence (nova.md §23.9).
 - `match` est une instruction (pas une expression). Les motifs s'imbriquent
   dans les champs de variante (`Ok(Some(x))`, `Some(0)`), filtrent les
   structures (`Point { x, .. }`) et traversent les références ; un sujet

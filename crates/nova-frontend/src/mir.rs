@@ -456,7 +456,9 @@ impl<'a> FnCtx<'a> {
                 let moved = self
                     .bindings
                     .and_then(|b| b.get(name))
-                    .map(|t| !t.is_copyable())
+                    // une référence (`&mut T`) ne possède rien : la « déplacer »
+                    // (ou la réemprunter, §23.9) ne retire aucune destruction
+                    .map(|t| !t.is_copyable() && !matches!(t, crate::types::Ty::Ref { .. }))
                     .unwrap_or(false);
                 if moved {
                     let mut removed = false;

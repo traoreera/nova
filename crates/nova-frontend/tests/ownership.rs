@@ -1908,3 +1908,90 @@ fn f(o: Option<string>) {
     );
     assert!(errs.is_empty(), "{errs:?}");
 }
+
+// §23.9 — réemprunt implicite d'un `&mut` passé en argument
+
+const ACC: &str = r#"
+struct Acc {
+    n: i64
+}
+
+fn add(a: &mut Acc, k: i64) {
+    a.n = a.n + k
+}
+
+fn both(a: &mut Acc, b: &mut Acc) {
+    a.n = b.n
+}
+
+fn pass<'a>(a: &'a mut Acc) -> &'a mut Acc {
+    return a
+}
+"#;
+
+#[test]
+fn reference_mutable_passee_en_argument_est_reempruntee() {
+    let errs = check_typed(&format!(
+        "{ACC}
+fn f(a: &mut Acc) {{
+    add(a, 1)
+    add(a, 2)
+    a.n = a.n + 1
+}}
+"
+    ));
+    assert!(errs.is_empty(), "{errs:?}");
+}
+
+#[test]
+fn reemprunt_dans_les_bras_d_un_match() {
+    let errs = check_typed(&format!(
+        "{ACC}
+fn f(a: &mut Acc, o: &Option<i64>) {{
+    match o {{
+        Some(v) => {{
+            add(a, *v)
+            add(a, 1)
+        }}
+        None => add(a, 0)
+    }}
+    add(a, 5)
+}}
+"
+    ));
+    assert!(errs.is_empty(), "{errs:?}");
+}
+
+#[test]
+fn meme_reference_mutable_passee_deux_fois_reste_refusee() {
+    let errs = check_typed(&format!(
+        "{ACC}
+fn f(a: &mut Acc) {{
+    both(a, a)
+}}
+"
+    ));
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("utilisation de 'a' après son déplacement")),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn reference_mutable_rendue_par_l_appel_reste_un_deplacement() {
+    let errs = check_typed(&format!(
+        "{ACC}
+fn f(a: &mut Acc) {{
+    let r = pass(a)
+    add(a, 1)
+    r.n = 2
+}}
+"
+    ));
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("utilisation de 'a' après son déplacement")),
+        "{errs:?}"
+    );
+}

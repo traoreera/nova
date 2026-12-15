@@ -37,7 +37,7 @@ n'empêche de commencer.
    `std::process::Command` lance `llvm-as`, `llc` et `cc`, rend leur code de
    sortie et capture leurs sorties.
 
-Plus rien ne bloque le lexer en NOVA (étape 2 ci-dessous).
+Le lexer en NOVA (étape 2 ci-dessous) est fait.
 
 ## Ce qui ralentira sans bloquer
 
@@ -65,7 +65,16 @@ jusqu'au bout :
 2. **Lexer en NOVA** (`selfhost/lexer.nx`), compilé par le compilateur Rust.
    Critère : sur tous les fichiers de `std/` et `examples/`, il produit
    exactement les mêmes tokens que `lexer.rs` (test de comparaison dans
-   `nova-cli/tests`).
+   `nova-cli/tests`) — **fait**. `selfhost/main.nx <entrée.nx> <sortie>`
+   écrit les tokens et diagnostics dans le format de `nova tokens`, et
+   `nova-cli/tests/selfhost.rs` compare les deux sorties octet pour octet sur
+   `std/`, `examples/`, `selfhost/` et des sources d'erreur. Le port (environ
+   1 100 lignes, contre environ 800 de Rust) a fait apparaître deux manques,
+   corrigés : le réemprunt implicite d'un `&mut` passé en argument (nova.md
+   §23.9) et l'ordre d'évaluation de `return` (§23.10) ; et trois fonctions de
+   `std::text` (`byte_at`, `substring`, `StringBuilder::push_byte`).
+   Contraintes rencontrées : pas de continuation de ligne hors parenthèses, et
+   `return` interdit comme bras-expression d'un `match` (il faut un bloc).
 3. **Parseur**, même critère sur l'AST (sérialisé en texte des deux côtés).
 4. **Phases sémantiques** une à une (`resolve`, `types`, `ownership`, HIR, MIR),
    chacune comparée à la version Rust ; c'est le gros du travail.

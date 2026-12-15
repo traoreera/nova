@@ -1,0 +1,1138 @@
+// Lexer de NOVA écrit en NOVA : port fidèle de
+// `crates/nova-frontend/src/lexer.rs` (étape 2 de docs/auto-hebergement.md).
+//
+// Le source est lu octet par octet : un caractère non ASCII n'apparaît que
+// dans les chaînes, les commentaires et les littéraux de caractère, où il est
+// franchi d'un bloc (`char_len`). Les positions sont des indices d'octets,
+// comme les `Span` du lexer Rust. `dump` produit le même texte que
+// `nova tokens` ; le test `nova-cli/tests/selfhost.rs` compare les deux.
+
+use std::collections::vec::Vec;
+use std::text;
+use std::text::StringBuilder;
+
+enum Keyword {
+    As,
+    Async,
+    Await,
+    Bool,
+    Break,
+    Char,
+    Const,
+    Continue,
+    Dyn,
+    Else,
+    Enum,
+    Except,
+    False,
+    Fn,
+    For,
+    If,
+    Impl,
+    In,
+    Interface,
+    Let,
+    Match,
+    Mod,
+    Mut,
+    Raise,
+    Return,
+    SelfValue,
+    SelfType,
+    Static,
+    Struct,
+    True,
+    Try,
+    Type,
+    Unsafe,
+    Use,
+    Void,
+    While,
+    Where,
+}
+
+enum Punctuation {
+    At,
+    LeftParen,
+    RightParen,
+    LeftBrace,
+    RightBrace,
+    LeftBracket,
+    RightBracket,
+    Comma,
+    Colon,
+    DoubleColon,
+    Semicolon,
+    Dot,
+    DotDot,
+    Arrow,
+    FatArrow,
+    Question,
+    Assign,
+    PlusAssign,
+    MinusAssign,
+    StarAssign,
+    SlashAssign,
+    PercentAssign,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Bang,
+    Tilde,
+    Ampersand,
+    AmpersandAmpersand,
+    Pipe,
+    PipePipe,
+    Caret,
+    EqualEqual,
+    BangEqual,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+    ShiftLeft,
+    ShiftRight,
+}
+
+// `Kw` et `Punct` portent le mot-clé ou la ponctuation ; `dump` les écrit
+// `Keyword(…)` et `Punctuation(…)`, comme le `Debug` du lexer Rust.
+enum TokenKind {
+    Identifier,
+    Underscore,
+    IntegerLiteral,
+    FloatLiteral,
+    StringLiteral,
+    CStringLiteral,
+    CharLiteral,
+    Lifetime,
+    Kw(Keyword),
+    Punct(Punctuation),
+    Newline,
+    Eof,
+    Error,
+}
+
+// Le texte d'un token est `source[start..end]` : il n'est pas copié.
+struct Token {
+    kind: TokenKind,
+    start: usize,
+    end: usize,
+}
+
+struct Diagnostic {
+    start: usize,
+    end: usize,
+    cause: string,
+    expected: Option<string>,
+    found: Option<string>,
+    help: Option<string>,
+}
+
+struct Lexed {
+    tokens: Vec<Token>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+struct Lexer {
+    text: string,
+    len: usize,
+    pos: usize,
+    paren_depth: usize,
+    bracket_depth: usize,
+    last_emitted_was_nl: bool,
+}
+
+// Découpe `source` en tokens. La liste se termine toujours par `Eof`,
+// précédé d'un `Newline` si le source ne finit pas par une fin de ligne.
+fn lex(source: &str) -> Lexed {
+    let mut lexer = Lexer {
+        text: String.from(source),
+        len: mem.str_len(source),
+        pos: 0,
+        paren_depth: 0,
+        bracket_depth: 0,
+        last_emitted_was_nl: false,
+    }
+    let mut tokens: Vec<Token> = Vec::new()
+    let mut diagnostics: Vec<Diagnostic> = Vec::new()
+    let mut done = false
+    while !done {
+        let token = lexer.next_token(&mut diagnostics)
+        done = is_eof(&token.kind)
+        lexer.last_emitted_was_nl = is_newline(&token.kind)
+        tokens.push(token)
+    }
+    return Lexed { tokens: tokens, diagnostics: diagnostics }
+}
+
+fn is_eof(kind: &TokenKind) -> bool {
+    match kind {
+        Eof => {
+            return true
+        }
+        _ => {
+            return false
+        }
+    }
+}
+
+fn is_newline(kind: &TokenKind) -> bool {
+    match kind {
+        Newline => {
+            return true
+        }
+        _ => {
+            return false
+        }
+    }
+}
+
+// Octets ASCII utiles (le langage n'a pas de conversion `char` → entier).
+//   9 \t   10 \n   13 \r   32 ' '   34 "   39 '   43 +   45 -   46 .
+//   47 /   48..57 0-9   65..90 A-Z   92 \   95 _   97..122 a-z
+//   69 E   101 e   99 c
+
+fn is_digit(b: i64) -> bool {
+    return b >= 48 && b <= 57
+}
+
+fn is_ident_start(b: i64) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn is_ident_continue(b: i64) -> bool {
+    return is_ident_start(b) || is_digit(b) || b == 95
+}
+
+fn keyword_of(word: &str) -> Option<Keyword> {
+    if word == "as" {
+        return Some(Keyword::As)
+    }
+    if word == "async" {
+        return Some(Keyword::Async)
+    }
+    if word == "await" {
+        return Some(Keyword::Await)
+    }
+    if word == "bool" {
+        return Some(Keyword::Bool)
+    }
+    if word == "break" {
+        return Some(Keyword::Break)
+    }
+    if word == "char" {
+        return Some(Keyword::Char)
+    }
+    if word == "const" {
+        return Some(Keyword::Const)
+    }
+    if word == "continue" {
+        return Some(Keyword::Continue)
+    }
+    if word == "dyn" {
+        return Some(Keyword::Dyn)
+    }
+    if word == "else" {
+        return Some(Keyword::Else)
+    }
+    if word == "enum" {
+        return Some(Keyword::Enum)
+    }
+    if word == "except" {
+        return Some(Keyword::Except)
+    }
+    if word == "false" {
+        return Some(Keyword::False)
+    }
+    if word == "fn" {
+        return Some(Keyword::Fn)
+    }
+    if word == "for" {
+        return Some(Keyword::For)
+    }
+    if word == "if" {
+        return Some(Keyword::If)
+    }
+    if word == "impl" {
+        return Some(Keyword::Impl)
+    }
+    if word == "interface" {
+        return Some(Keyword::Interface)
+    }
+    if word == "where" {
+        return Some(Keyword::Where)
+    }
+    if word == "in" {
+        return Some(Keyword::In)
+    }
+    if word == "let" {
+        return Some(Keyword::Let)
+    }
+    if word == "match" {
+        return Some(Keyword::Match)
+    }
+    if word == "mod" {
+        return Some(Keyword::Mod)
+    }
+    if word == "mut" {
+        return Some(Keyword::Mut)
+    }
+    if word == "raise" {
+        return Some(Keyword::Raise)
+    }
+    if word == "return" {
+        return Some(Keyword::Return)
+    }
+    if word == "self" {
+        return Some(Keyword::SelfValue)
+    }
+    if word == "Self" {
+        return Some(Keyword::SelfType)
+    }
+    if word == "static" {
+        return Some(Keyword::Static)
+    }
+    if word == "struct" {
+        return Some(Keyword::Struct)
+    }
+    if word == "true" {
+        return Some(Keyword::True)
+    }
+    if word == "try" {
+        return Some(Keyword::Try)
+    }
+    if word == "type" {
+        return Some(Keyword::Type)
+    }
+    if word == "unsafe" {
+        return Some(Keyword::Unsafe)
+    }
+    if word == "use" {
+        return Some(Keyword::Use)
+    }
+    if word == "void" {
+        return Some(Keyword::Void)
+    }
+    if word == "while" {
+        return Some(Keyword::While)
+    }
+    return None
+}
+
+fn integer_suffix_ok(suffix: &str) -> bool {
+    return (suffix == "i8" || suffix == "i16" || suffix == "i32" || suffix == "i64"
+        || suffix == "i128" || suffix == "u8" || suffix == "u16" || suffix == "u32"
+        || suffix == "u64" || suffix == "u128" || suffix == "isize" || suffix == "usize"
+        || suffix == "f32" || suffix == "f64")
+}
+
+fn some_text(value: &str) -> Option<string> {
+    return Some(String.from(value))
+}
+
+impl Lexer {
+    // Octet d'indice `index`, ou -1 au-delà de la fin.
+    fn at(&self, index: usize) -> i64 {
+        if index >= self.len {
+            return -1
+        }
+        let b: u8 = text::byte_at(&self.text, index)
+        return b as i64
+    }
+
+    // Octet à `pos + offset`, ou -1 au-delà de la fin.
+    fn peek(&self, offset: usize) -> i64 {
+        return self.at(self.pos + offset)
+    }
+
+    // Longueur en octets du caractère UTF-8 qui commence à `index`.
+    fn char_len(&self, index: usize) -> usize {
+        let lead = self.at(index)
+        if lead < 128 {
+            return 1
+        }
+        if lead < 224 {
+            return 2
+        }
+        if lead < 240 {
+            return 3
+        }
+        return 4
+    }
+
+    fn bump_char(&mut self) {
+        if self.pos < self.len {
+            self.pos += self.char_len(self.pos)
+        }
+    }
+
+    fn slice(&self, start: usize, end: usize) -> string {
+        return text::substring(&self.text, start, end)
+    }
+
+    fn make_token(&self, start: usize, kind: TokenKind) -> Token {
+        return Token { kind: kind, start: start, end: self.pos }
+    }
+
+    fn error_token(
+        &self,
+        start: usize,
+        cause: string,
+        diagnostics: &mut Vec<Diagnostic>,
+        expected: Option<string>,
+        found: Option<string>,
+        help: Option<string>,
+    ) -> Token {
+        diagnostics.push(Diagnostic {
+            start: start,
+            end: self.pos,
+            cause: cause,
+            expected: expected,
+            found: found,
+            help: help,
+        })
+        return Token { kind: TokenKind::Error, start: start, end: self.pos }
+    }
+
+    fn next_token(&mut self, diagnostics: &mut Vec<Diagnostic>) -> Token {
+        while true {
+            if self.pos >= self.len {
+                let start = self.pos
+                if !self.last_emitted_was_nl {
+                    self.last_emitted_was_nl = true
+                    return Token { kind: TokenKind::Newline, start: start, end: start }
+                }
+                return Token { kind: TokenKind::Eof, start: start, end: start }
+            }
+            let ch = self.peek(0)
+            if ch == 10 {
+                let start = self.pos
+                self.bump_char()
+                if self.paren_depth == 0 && self.bracket_depth == 0 {
+                    return self.make_token(start, TokenKind::Newline)
+                }
+                continue
+            }
+            if ch == 13 {
+                let start = self.pos
+                self.bump_char()
+                if self.peek(0) == 10 {
+                    self.bump_char()
+                }
+                if self.paren_depth == 0 && self.bracket_depth == 0 {
+                    return self.make_token(start, TokenKind::Newline)
+                }
+                continue
+            }
+            if ch == 32 || ch == 9 {
+                self.bump_char()
+                continue
+            }
+            if ch == 47 && self.peek(1) == 47 {
+                while self.pos < self.len && self.peek(0) != 10 && self.peek(0) != 13 {
+                    self.bump_char()
+                }
+                continue
+            }
+            let start = self.pos
+            if ch == 99 && self.peek(1) == 34 {
+                self.bump_char()
+                return self.lex_string(start, true, diagnostics)
+            }
+            if is_ident_start(ch) {
+                return self.lex_ident_or_keyword(start)
+            }
+            if ch == 95 {
+                if is_ident_continue(self.peek(1)) {
+                    return self.lex_ident_or_keyword(start)
+                }
+                self.bump_char()
+                return self.make_token(start, TokenKind::Underscore)
+            }
+            if is_digit(ch) {
+                return self.lex_number(start, diagnostics)
+            }
+            if ch == 34 {
+                return self.lex_string(start, false, diagnostics)
+            }
+            if ch == 39 {
+                return self.lex_char_or_lifetime(start, diagnostics)
+            }
+            return self.lex_punct(start, diagnostics)
+        }
+        return Token { kind: TokenKind::Eof, start: self.pos, end: self.pos }
+    }
+
+    fn consume_ident_continue(&mut self) {
+        while is_ident_continue(self.peek(0)) {
+            self.bump_char()
+        }
+    }
+
+    fn lex_ident_or_keyword(&mut self, start: usize) -> Token {
+        self.consume_ident_continue()
+        let word = self.slice(start, self.pos)
+        match keyword_of(&word) {
+            Some(keyword) => {
+                return self.make_token(start, TokenKind::Kw(keyword))
+            }
+            None => {
+                return self.make_token(start, TokenKind::Identifier)
+            }
+        }
+    }
+
+    fn consume_decimal_digits(&mut self) {
+        let mut going = true
+        while going {
+            let ch = self.peek(0)
+            if is_digit(ch) {
+                self.bump_char()
+            } else if ch == 95 && is_digit(self.peek(1)) {
+                self.bump_char()
+            } else {
+                going = false
+            }
+        }
+    }
+
+    fn lex_number(&mut self, start: usize, diagnostics: &mut Vec<Diagnostic>) -> Token {
+        self.consume_decimal_digits()
+        let mut is_float = false
+        if self.peek(0) == 46 && is_digit(self.peek(1)) {
+            is_float = true
+            self.bump_char()
+            self.consume_decimal_digits()
+        }
+        if self.peek(0) == 101 || self.peek(0) == 69 {
+            is_float = true
+            self.bump_char()
+            if self.peek(0) == 43 || self.peek(0) == 45 {
+                self.bump_char()
+            }
+            if !is_digit(self.peek(0)) {
+                let found = self.slice(start, self.pos)
+                return self.error_token(
+                    start,
+                    String.from("exposant décimal incomplet"),
+                    diagnostics,
+                    some_text("chiffre attendu après l'exposant"),
+                    Some(found),
+                    some_text("ajouter au moins un chiffre après l'exposant"),
+                )
+            }
+            self.consume_decimal_digits()
+        }
+        let suffix_start = self.pos
+        let first = self.peek(0)
+        if is_ident_start(first) || first == 95 {
+            self.consume_ident_continue()
+        }
+        if self.pos > suffix_start {
+            let suffix = self.slice(suffix_start, self.pos)
+            let mut valid = false
+            if is_float {
+                valid = suffix == "f32" || suffix == "f64"
+            } else {
+                valid = integer_suffix_ok(&suffix)
+            }
+            if !valid {
+                let mut cause = StringBuilder::from("suffixe de littéral numérique invalide '")
+                cause.push_str(&suffix)
+                cause.push_str("'")
+                let mut expected = some_text("suffixe entier valide (i32, u64, usize, ...)")
+                if is_float {
+                    expected = some_text("suffixe 'f32' ou 'f64'")
+                }
+                return self.error_token(
+                    start,
+                    cause.to_string(),
+                    diagnostics,
+                    expected,
+                    Some(suffix),
+                    some_text("utiliser un suffixe de type numérique valide"),
+                )
+            }
+        }
+        if is_float {
+            return self.make_token(start, TokenKind::FloatLiteral)
+        }
+        return self.make_token(start, TokenKind::IntegerLiteral)
+    }
+
+    // Séquence d'échappement : `pos` est sur `\`. Rend l'octet produit
+    // (0 pour `\0`), -2 si la séquence est inconnue (diagnostic émis) et -3
+    // si le source s'arrête juste après `\` (sans diagnostic, comme le lexer
+    // Rust : la chaîne non terminée le signalera).
+    fn lex_escape(&mut self, diagnostics: &mut Vec<Diagnostic>, string_start: usize) -> i64 {
+        self.bump_char()
+        if self.pos >= self.len {
+            return -3
+        }
+        let esc = self.peek(0)
+        let mut escaped: i64 = -2
+        if esc == 92 || esc == 34 || esc == 39 {
+            escaped = esc
+        } else if esc == 110 {
+            escaped = 10
+        } else if esc == 114 {
+            escaped = 13
+        } else if esc == 116 {
+            escaped = 9
+        } else if esc == 48 {
+            escaped = 0
+        }
+        let esc_start = self.pos
+        self.bump_char()
+        if escaped == -2 {
+            let esc_text = self.slice(esc_start, self.pos)
+            let mut cause = StringBuilder::from("séquence d'échappement inconnue '\\")
+            cause.push_str(&esc_text)
+            cause.push_str("'")
+            let mut found = StringBuilder::from("\\")
+            found.push_str(&esc_text)
+            diagnostics.push(Diagnostic {
+                start: string_start,
+                end: self.pos,
+                cause: cause.to_string(),
+                expected: some_text("\\\\, \\\", \\', \\n, \\r, \\t ou \\0"),
+                found: Some(found.to_string()),
+                help: some_text("utiliser une séquence d'échappement reconnue"),
+            })
+        }
+        return escaped
+    }
+
+    fn lex_string(&mut self, start: usize, c_string: bool, diagnostics: &mut Vec<Diagnostic>) -> Token {
+        if self.peek(0) != 34 {
+            return self.error_token(
+                start,
+                String.from("guillemet ouvrant attendu"),
+                diagnostics,
+                some_text("chaîne délimitée par '\"'"),
+                None,
+                None,
+            )
+        }
+        self.bump_char()
+        let mut failed = false
+        let mut has_nul = false
+        while true {
+            if self.pos >= self.len {
+                return self.error_token(
+                    start,
+                    String.from("chaîne non terminée"),
+                    diagnostics,
+                    some_text("guillemet fermant '\"'"),
+                    None,
+                    some_text("ajouter un guillemet fermant"),
+                )
+            }
+            let ch = self.peek(0)
+            if ch == 34 {
+                self.bump_char()
+                if failed {
+                    return self.make_token(start, TokenKind::Error)
+                }
+                if c_string && has_nul {
+                    diagnostics.push(Diagnostic {
+                        start: start,
+                        end: self.pos,
+                        cause: String.from("la chaîne C ne peut pas contenir de zéro intérieur"),
+                        expected: None,
+                        found: None,
+                        help: some_text("retirer le caractère nul intérieur"),
+                    })
+                    return self.make_token(start, TokenKind::Error)
+                }
+                if c_string {
+                    return self.make_token(start, TokenKind::CStringLiteral)
+                }
+                return self.make_token(start, TokenKind::StringLiteral)
+            }
+            if ch == 10 || ch == 13 {
+                return self.error_token(
+                    start,
+                    String.from("chaîne non terminée avant la fin de ligne"),
+                    diagnostics,
+                    some_text("guillemet fermant '\"' sur la même ligne"),
+                    None,
+                    some_text("ajouter un guillemet fermant"),
+                )
+            }
+            if ch == 92 {
+                let escaped = self.lex_escape(diagnostics, start)
+                if escaped < 0 {
+                    failed = true
+                } else if escaped == 0 {
+                    has_nul = true
+                }
+                continue
+            }
+            if ch == 0 {
+                has_nul = true
+            }
+            self.bump_char()
+        }
+        return self.make_token(start, TokenKind::Error)
+    }
+
+    fn lex_char_or_lifetime(&mut self, start: usize, diagnostics: &mut Vec<Diagnostic>) -> Token {
+        let after_quote: usize = self.pos + 1
+        let mut is_char = false
+        if self.at(after_quote) == 92 {
+            let escaped_at: usize = after_quote + 1
+            if escaped_at < self.len {
+                let closing: usize = escaped_at + self.char_len(escaped_at)
+                is_char = self.at(closing) == 39
+            }
+        } else {
+            if after_quote >= self.len {
+                self.bump_char()
+                return self.error_token(
+                    start,
+                    String.from("littéral de caractère non terminé"),
+                    diagnostics,
+                    some_text("'x' ou 'a"),
+                    None,
+                    some_text("fermer le caractère ou écrire une durée de vie"),
+                )
+            }
+            let closing: usize = after_quote + self.char_len(after_quote)
+            is_char = self.at(closing) == 39
+        }
+
+        if is_char {
+            self.bump_char()
+            let ch = self.peek(0)
+            let mut escape_failed = false
+            if ch == 92 {
+                if self.lex_escape(diagnostics, start) < 0 {
+                    escape_failed = true
+                }
+            } else {
+                if ch == 10 || ch == 13 || ch == 9 {
+                    self.bump_char()
+                    return self.error_token(
+                        start,
+                        String.from("caractère littéral invalide"),
+                        diagnostics,
+                        some_text("un scalaire Unicode entre apostrophes"),
+                        None,
+                        None,
+                    )
+                }
+                self.bump_char()
+            }
+            if self.peek(0) != 39 {
+                return self.error_token(
+                    start,
+                    String.from("littéral de caractère non terminé"),
+                    diagnostics,
+                    some_text("apostrophe fermante"),
+                    None,
+                    some_text("ajouter l'apostrophe fermante"),
+                )
+            }
+            self.bump_char()
+            if escape_failed {
+                return self.make_token(start, TokenKind::Error)
+            }
+            return self.make_token(start, TokenKind::CharLiteral)
+        }
+
+        self.bump_char()
+        let name_start = self.pos
+        if self.pos >= self.len {
+            return self.error_token(
+                start,
+                String.from("durée de vie invalide"),
+                diagnostics,
+                some_text("'a ou 'static"),
+                None,
+                some_text("écrire un nom après l'apostrophe"),
+            )
+        }
+        let ch = self.peek(0)
+        if is_ident_start(ch) || ch == 95 {
+            self.consume_ident_continue()
+            let name = self.slice(name_start, self.pos)
+            if name == "" || name == "_" {
+                return self.error_token(
+                    start,
+                    String.from("durée de vie invalide"),
+                    diagnostics,
+                    some_text("'a ou 'static"),
+                    Some(name),
+                    None,
+                )
+            }
+            return self.make_token(start, TokenKind::Lifetime)
+        }
+        let found = self.slice(self.pos, self.pos + self.char_len(self.pos))
+        return self.error_token(
+            start,
+            String.from("littéral de caractère ou durée de vie invalide"),
+            diagnostics,
+            some_text("'x' pour un caractère ou 'a pour une durée de vie"),
+            Some(found),
+            None,
+        )
+    }
+
+    // Ponctuation de deux octets, ou `None`.
+    fn double_punct(&self) -> Option<Punctuation> {
+        let b0 = self.peek(0)
+        let b1 = self.peek(1)
+        if b0 == 58 && b1 == 58 {
+            return Some(Punctuation::DoubleColon)
+        }
+        if b0 == 46 && b1 == 46 {
+            return Some(Punctuation::DotDot)
+        }
+        if b0 == 45 && b1 == 62 {
+            return Some(Punctuation::Arrow)
+        }
+        if b0 == 61 && b1 == 62 {
+            return Some(Punctuation::FatArrow)
+        }
+        if b0 == 61 && b1 == 61 {
+            return Some(Punctuation::EqualEqual)
+        }
+        if b0 == 33 && b1 == 61 {
+            return Some(Punctuation::BangEqual)
+        }
+        if b0 == 60 && b1 == 61 {
+            return Some(Punctuation::LessEqual)
+        }
+        if b0 == 60 && b1 == 60 {
+            return Some(Punctuation::ShiftLeft)
+        }
+        if b0 == 62 && b1 == 61 {
+            return Some(Punctuation::GreaterEqual)
+        }
+        if b0 == 62 && b1 == 62 {
+            return Some(Punctuation::ShiftRight)
+        }
+        if b0 == 38 && b1 == 38 {
+            return Some(Punctuation::AmpersandAmpersand)
+        }
+        if b0 == 124 && b1 == 124 {
+            return Some(Punctuation::PipePipe)
+        }
+        if b1 == 61 {
+            if b0 == 43 {
+                return Some(Punctuation::PlusAssign)
+            }
+            if b0 == 45 {
+                return Some(Punctuation::MinusAssign)
+            }
+            if b0 == 42 {
+                return Some(Punctuation::StarAssign)
+            }
+            if b0 == 47 {
+                return Some(Punctuation::SlashAssign)
+            }
+            if b0 == 37 {
+                return Some(Punctuation::PercentAssign)
+            }
+        }
+        return None
+    }
+
+    // Ponctuation d'un octet (les parenthèses et crochets tiennent le compte
+    // de profondeur qui fait ignorer les fins de ligne), ou `None`.
+    fn single_punct(&mut self) -> Option<Punctuation> {
+        let b0 = self.peek(0)
+        if b0 == 40 {
+            self.paren_depth += 1
+            return Some(Punctuation::LeftParen)
+        }
+        if b0 == 41 {
+            if self.paren_depth > 0 {
+                self.paren_depth -= 1
+            }
+            return Some(Punctuation::RightParen)
+        }
+        if b0 == 123 {
+            return Some(Punctuation::LeftBrace)
+        }
+        if b0 == 125 {
+            return Some(Punctuation::RightBrace)
+        }
+        if b0 == 91 {
+            self.bracket_depth += 1
+            return Some(Punctuation::LeftBracket)
+        }
+        if b0 == 93 {
+            if self.bracket_depth > 0 {
+                self.bracket_depth -= 1
+            }
+            return Some(Punctuation::RightBracket)
+        }
+        if b0 == 44 {
+            return Some(Punctuation::Comma)
+        }
+        if b0 == 46 {
+            return Some(Punctuation::Dot)
+        }
+        if b0 == 58 {
+            return Some(Punctuation::Colon)
+        }
+        if b0 == 59 {
+            return Some(Punctuation::Semicolon)
+        }
+        if b0 == 61 {
+            return Some(Punctuation::Assign)
+        }
+        if b0 == 33 {
+            return Some(Punctuation::Bang)
+        }
+        if b0 == 60 {
+            return Some(Punctuation::Less)
+        }
+        if b0 == 62 {
+            return Some(Punctuation::Greater)
+        }
+        if b0 == 43 {
+            return Some(Punctuation::Plus)
+        }
+        if b0 == 45 {
+            return Some(Punctuation::Minus)
+        }
+        if b0 == 42 {
+            return Some(Punctuation::Star)
+        }
+        if b0 == 47 {
+            return Some(Punctuation::Slash)
+        }
+        if b0 == 37 {
+            return Some(Punctuation::Percent)
+        }
+        if b0 == 38 {
+            return Some(Punctuation::Ampersand)
+        }
+        if b0 == 124 {
+            return Some(Punctuation::Pipe)
+        }
+        if b0 == 94 {
+            return Some(Punctuation::Caret)
+        }
+        if b0 == 126 {
+            return Some(Punctuation::Tilde)
+        }
+        if b0 == 63 {
+            return Some(Punctuation::Question)
+        }
+        if b0 == 64 {
+            return Some(Punctuation::At)
+        }
+        return None
+    }
+
+    fn lex_punct(&mut self, start: usize, diagnostics: &mut Vec<Diagnostic>) -> Token {
+        match self.double_punct() {
+            Some(kind) => {
+                self.bump_char()
+                self.bump_char()
+                return self.make_token(start, TokenKind::Punct(kind))
+            }
+            None => {}
+        }
+        match self.single_punct() {
+            Some(kind) => {
+                self.bump_char()
+                return self.make_token(start, TokenKind::Punct(kind))
+            }
+            None => {}
+        }
+        self.bump_char()
+        let ch = self.slice(start, self.pos)
+        let mut cause = StringBuilder::from("caractère lexical inattendu '")
+        cause.push_str(&ch)
+        cause.push_str("'")
+        return self.error_token(
+            start,
+            cause.to_string(),
+            diagnostics,
+            some_text("un token NOVA valide"),
+            Some(ch),
+            some_text("retirer ou remplacer ce caractère"),
+        )
+    }
+}
+
+// ------------------------------------------------------------------
+// Sortie texte, identique à `nova tokens`
+// ------------------------------------------------------------------
+
+// Écrit l'entier `value` en décimal.
+fn push_usize(out: &mut StringBuilder, value: usize) {
+    if value >= 10 {
+        push_usize(out, value / 10)
+    }
+    let digit: usize = value % 10 + 48
+    out.push_byte(try_as<u8>(digit).unwrap())
+}
+
+fn push_keyword(out: &mut StringBuilder, keyword: &Keyword) {
+    match keyword {
+        As => out.push_str("As")
+        Async => out.push_str("Async")
+        Await => out.push_str("Await")
+        Bool => out.push_str("Bool")
+        Break => out.push_str("Break")
+        Char => out.push_str("Char")
+        Const => out.push_str("Const")
+        Continue => out.push_str("Continue")
+        Dyn => out.push_str("Dyn")
+        Else => out.push_str("Else")
+        Enum => out.push_str("Enum")
+        Except => out.push_str("Except")
+        False => out.push_str("False")
+        Fn => out.push_str("Fn")
+        For => out.push_str("For")
+        If => out.push_str("If")
+        Impl => out.push_str("Impl")
+        In => out.push_str("In")
+        Interface => out.push_str("Interface")
+        Let => out.push_str("Let")
+        Match => out.push_str("Match")
+        Mod => out.push_str("Mod")
+        Mut => out.push_str("Mut")
+        Raise => out.push_str("Raise")
+        Return => out.push_str("Return")
+        SelfValue => out.push_str("SelfValue")
+        SelfType => out.push_str("SelfType")
+        Static => out.push_str("Static")
+        Struct => out.push_str("Struct")
+        True => out.push_str("True")
+        Try => out.push_str("Try")
+        Type => out.push_str("Type")
+        Unsafe => out.push_str("Unsafe")
+        Use => out.push_str("Use")
+        Void => out.push_str("Void")
+        While => out.push_str("While")
+        Where => out.push_str("Where")
+    }
+}
+
+fn push_punctuation(out: &mut StringBuilder, punct: &Punctuation) {
+    match punct {
+        At => out.push_str("At")
+        LeftParen => out.push_str("LeftParen")
+        RightParen => out.push_str("RightParen")
+        LeftBrace => out.push_str("LeftBrace")
+        RightBrace => out.push_str("RightBrace")
+        LeftBracket => out.push_str("LeftBracket")
+        RightBracket => out.push_str("RightBracket")
+        Comma => out.push_str("Comma")
+        Colon => out.push_str("Colon")
+        DoubleColon => out.push_str("DoubleColon")
+        Semicolon => out.push_str("Semicolon")
+        Dot => out.push_str("Dot")
+        DotDot => out.push_str("DotDot")
+        Arrow => out.push_str("Arrow")
+        FatArrow => out.push_str("FatArrow")
+        Question => out.push_str("Question")
+        Assign => out.push_str("Assign")
+        PlusAssign => out.push_str("PlusAssign")
+        MinusAssign => out.push_str("MinusAssign")
+        StarAssign => out.push_str("StarAssign")
+        SlashAssign => out.push_str("SlashAssign")
+        PercentAssign => out.push_str("PercentAssign")
+        Plus => out.push_str("Plus")
+        Minus => out.push_str("Minus")
+        Star => out.push_str("Star")
+        Slash => out.push_str("Slash")
+        Percent => out.push_str("Percent")
+        Bang => out.push_str("Bang")
+        Tilde => out.push_str("Tilde")
+        Ampersand => out.push_str("Ampersand")
+        AmpersandAmpersand => out.push_str("AmpersandAmpersand")
+        Pipe => out.push_str("Pipe")
+        PipePipe => out.push_str("PipePipe")
+        Caret => out.push_str("Caret")
+        EqualEqual => out.push_str("EqualEqual")
+        BangEqual => out.push_str("BangEqual")
+        Less => out.push_str("Less")
+        LessEqual => out.push_str("LessEqual")
+        Greater => out.push_str("Greater")
+        GreaterEqual => out.push_str("GreaterEqual")
+        ShiftLeft => out.push_str("ShiftLeft")
+        ShiftRight => out.push_str("ShiftRight")
+    }
+}
+
+fn push_kind(out: &mut StringBuilder, kind: &TokenKind) {
+    match kind {
+        Identifier => out.push_str("Identifier")
+        Underscore => out.push_str("Underscore")
+        IntegerLiteral => out.push_str("IntegerLiteral")
+        FloatLiteral => out.push_str("FloatLiteral")
+        StringLiteral => out.push_str("StringLiteral")
+        CStringLiteral => out.push_str("CStringLiteral")
+        CharLiteral => out.push_str("CharLiteral")
+        Lifetime => out.push_str("Lifetime")
+        Kw(keyword) => {
+            out.push_str("Keyword(")
+            push_keyword(out, keyword)
+            out.push_str(")")
+        }
+        Punct(punct) => {
+            out.push_str("Punctuation(")
+            push_punctuation(out, punct)
+            out.push_str(")")
+        }
+        Newline => out.push_str("Newline")
+        Eof => out.push_str("Eof")
+        Error => out.push_str("Error")
+    }
+}
+
+fn push_optional(out: &mut StringBuilder, value: &Option<string>) {
+    match value {
+        Some(text) => out.push_str(text)
+        None => {}
+    }
+}
+
+// Une ligne `Genre début fin` par token, puis une ligne
+// `! début fin cause|attendu|trouvé|aide` par diagnostic.
+fn dump(lexed: &Lexed) -> string {
+    let mut out = StringBuilder::new()
+    let tokens = &lexed.tokens
+    let mut i: usize = 0
+    while i < tokens.len() {
+        let token = tokens.get(i)
+        push_kind(&mut out, &token.kind)
+        out.push_str(" ")
+        push_usize(&mut out, token.start)
+        out.push_str(" ")
+        push_usize(&mut out, token.end)
+        out.push_str("\n")
+        i += 1
+    }
+    let diagnostics = &lexed.diagnostics
+    let mut j: usize = 0
+    while j < diagnostics.len() {
+        let d = diagnostics.get(j)
+        out.push_str("! ")
+        push_usize(&mut out, d.start)
+        out.push_str(" ")
+        push_usize(&mut out, d.end)
+        out.push_str(" ")
+        out.push_str(&d.cause)
+        out.push_str("|")
+        push_optional(&mut out, &d.expected)
+        out.push_str("|")
+        push_optional(&mut out, &d.found)
+        out.push_str("|")
+        push_optional(&mut out, &d.help)
+        out.push_str("\n")
+        j += 1
+    }
+    return out.to_string()
+}

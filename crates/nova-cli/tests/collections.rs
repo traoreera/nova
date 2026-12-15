@@ -600,6 +600,45 @@ fn main() -> i32 {
 }
 
 #[test]
+fn texte_octet_sous_chaine_et_push_byte() {
+    let run = compiler_et_executer(
+        r#"
+use std::text;
+use std::text::StringBuilder;
+
+fn main() -> i32 {
+    let s: string = String.from("héllo")
+    print(text::byte_at(&s, 0), text::byte_at(&s, 1), text::byte_at("abc", 2))
+    let sub = text::substring(&s, 1, 3)
+    print(sub, mem.str_len(&sub), text::substring("abcdef", 2, 5))
+    let mut b = StringBuilder::new()
+    b.push_byte(195)
+    b.push_byte(169)
+    print(b.as_str())
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(run.lignes(), vec!["104 195 99", "é 2 cde", "é"]);
+}
+
+#[test]
+fn texte_octet_hors_limites_panique() {
+    let run = compiler_et_executer(
+        r#"
+use std::text;
+
+fn main() -> i32 {
+    print(text::byte_at("abc", 3))
+    return 0
+}
+"#,
+    );
+    assert_ne!(run.code, Some(0), "{}", run.sortie());
+}
+
+#[test]
 fn string_builder_from_et_with_capacity() {
     let run = compiler_et_executer(
         r#"
@@ -2410,4 +2449,54 @@ fn main() -> i32 {
             "vide"
         ]
     );
+}
+
+// ----------------------------------------------------------------------
+// Réemprunt implicite d'un `&mut` (§23.9)
+// ----------------------------------------------------------------------
+
+#[test]
+fn reference_mutable_reempruntee_reste_utilisable_apres_l_appel() {
+    let run = compiler_et_executer(
+        r#"
+struct Acc {
+    n: i64
+}
+
+enum K {
+    A(i64)
+    B
+}
+
+fn add(a: &mut Acc, k: &i64) {
+    a.n = a.n + *k
+}
+
+fn go(a: &mut Acc, k: &K) {
+    match k {
+        A(v) => {
+            a.n = a.n + 1
+            add(a, v)
+            a.n = a.n + 100
+        }
+        B => {
+            a.n = a.n + 1000
+        }
+    }
+    add(a, &10)
+}
+
+fn main() -> i32 {
+    let mut acc = Acc { n: 0 }
+    let k = K::A(5)
+    go(&mut acc, &k)
+    let b = K::B
+    go(&mut acc, &b)
+    print(acc.n)
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(run.lignes(), vec!["1126"]);
 }

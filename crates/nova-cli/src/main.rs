@@ -38,6 +38,7 @@ fn main() -> ExitCode {
             cc_arg(&args),
         ),
         "header" => header(path, output_arg(&args)),
+        "tokens" => tokens(path),
         _ => {
             usage();
             ExitCode::from(2)
@@ -53,6 +54,7 @@ fn usage() {
     eprintln!("         --cc <commande>    compilateur C/linker (défaut: cc)");
     eprintln!("         pour un exécutable, --link accepte des sources C, objets ou archives");
     eprintln!("  header génère les déclarations C des fonctions exportées");
+    eprintln!("  tokens imprime les tokens et diagnostics lexicaux (référence du lexer NOVA)");
 }
 
 fn analyze_project(
@@ -184,6 +186,41 @@ fn check(path: &Path) -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// Sortie de référence du lexer, comparée à celle de `selfhost/` : une ligne
+/// `Genre début fin` par token (octets), puis une ligne
+/// `! début fin cause|attendu|trouvé|aide` par diagnostic.
+fn tokens(path: &Path) -> ExitCode {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("{} : {error}", path.display());
+            return ExitCode::from(1);
+        }
+    };
+    let source = SourceFile::new(path.display().to_string(), text);
+    let (tokens, diagnostics) = nova_frontend::lexer::lex(&source);
+    let mut out = String::new();
+    for token in &tokens {
+        out.push_str(&format!(
+            "{:?} {} {}\n",
+            token.kind, token.span.start, token.span.end
+        ));
+    }
+    for d in &diagnostics {
+        out.push_str(&format!(
+            "! {} {} {}|{}|{}|{}\n",
+            d.span.start,
+            d.span.end,
+            d.cause,
+            d.expected.as_deref().unwrap_or(""),
+            d.found.as_deref().unwrap_or(""),
+            d.help.as_deref().unwrap_or("")
+        ));
+    }
+    print!("{out}");
+    ExitCode::SUCCESS
 }
 
 fn header(path: &Path, output_arg: Option<&OsStr>) -> ExitCode {

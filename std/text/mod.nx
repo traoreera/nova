@@ -30,6 +30,40 @@ fn low_byte(value: u32) -> u8 {
     return converted.unwrap()
 }
 
+// Octet d'indice `index` de `text` (0 = premier octet). `panic` si `index`
+// n'est pas dans le texte. Les textes NOVA sont des octets UTF-8 : un
+// caractère non ASCII occupe plusieurs indices.
+fn byte_at(text: &str, index: usize) -> u8 {
+    let count: usize = mem.str_len(text)
+    if index >= count {
+        panic("std::text::byte_at : indice hors du texte")
+    }
+    unsafe {
+        let source: *const u8 = mem.str_ptr(text)
+        return mem.read<u8>(source, index)
+    }
+}
+
+// Copie possédée des octets `start..end` de `text`. `panic` si l'intervalle
+// sort du texte ou si `start > end`. Couper au milieu d'un caractère UTF-8
+// donne une chaîne qui n'est pas de l'UTF-8 valide (rien ne le vérifie).
+fn substring(text: &str, start: usize, end: usize) -> string {
+    let count: usize = mem.str_len(text)
+    if start > end || end > count {
+        panic("std::text::substring : intervalle hors du texte")
+    }
+    unsafe {
+        let source: *const u8 = mem.str_ptr(text)
+        let mut copy: Vec<u8> = Vec::with_capacity(end - start)
+        let mut i: usize = start
+        while i < end {
+            copy.push(mem.read<u8>(source, i))
+            i += 1
+        }
+        return mem.string_from_raw(copy.ptr, copy.len)
+    }
+}
+
 impl StringBuilder {
     fn new() -> StringBuilder {
         return StringBuilder { bytes: Vec::new() }
@@ -112,6 +146,12 @@ impl StringBuilder {
             bytes.push(low_byte(lower))
             bytes.push(low_byte(tail))
         }
+    }
+
+    // Ajoute un octet brut (texte binaire, ou UTF-8 déjà encodé).
+    fn push_byte(&mut self, byte: u8) {
+        let bytes = &mut self.bytes
+        bytes.push(byte)
     }
 
     // Vide le contenu ; la capacité est conservée.

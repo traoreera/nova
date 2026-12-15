@@ -636,11 +636,31 @@ impl<'a> Analyzer<'a> {
             }
             ExprKind::Paren(inner) => self.expr_ty(inner),
             ExprKind::Call { callee, .. } => match &callee.kind {
-                ExprKind::Path(path) => self
-                    .program?
-                    .functions
-                    .get(&path.segments.last()?.name)
-                    .map(|sig| sig.ret.clone()),
+                ExprKind::Path(path) => {
+                    let program = self.program?;
+                    // `recv.m(..)` : méthode appelée sur une liaison
+                    if let [recv, method] = path.segments.as_slice() {
+                        if let Some(ty) = self.fn_env.get(&recv.name) {
+                            let (owner, resolved) =
+                                self.resolved_method(callee.span, ty, &method.name)?;
+                            return program
+                                .methods
+                                .get(&(owner, resolved))
+                                .map(|sig| sig.ret.clone());
+                        }
+                    }
+                    let full = path
+                        .segments
+                        .iter()
+                        .map(|segment| segment.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    program
+                        .functions
+                        .get(&full)
+                        .or_else(|| program.functions.get(&path.segments.last()?.name))
+                        .map(|sig| sig.ret.clone())
+                }
                 ExprKind::FieldAccess { base, field } => {
                     let type_name = self
                         .expr_ty(base)
@@ -1266,11 +1286,12 @@ impl<'a> Analyzer<'a> {
                 // `print` est un builtin qui emprunte ses arguments :
                 // il n'y a pas de déplacement
                 let borrows = is_builtin_borrow_call(callee);
+                let reborrowed = self.reborrowed_args(expr, callee, args);
                 // emprunt en deux phases : les arguments sont évalués AVANT
                 // que le receveur ne soit emprunté — `v.push(v.len())` lit
                 // `v` pendant que l'emprunt mutable n'est pas encore pris
-                for arg in args {
-                    if borrows {
+                for (arg, reborrow) in args.iter().zip(reborrowed) {
+                    if borrows || reborrow {
                         self.eval_expr(env, arg, false);
                     } else {
                         self.eval_value(env, arg);
@@ -1463,6 +1484,54 @@ impl<'a> Analyzer<'a> {
     /// receveur (`&mut self`) vivent désormais autant que `v`. Leurs origines
     /// s'ajoutent à celles du conteneur, `x` ne peut pas mourir avant lui
     /// (échappement), et les emprunts de l'argument sont retenus par `v`.
+    /// Arguments `&mut` réempruntés plutôt que déplacés (nova.md §23.9) :
+    /// une liaison de type `&mut T` passée telle quelle reste utilisable
+    /// après l'appel si le résultat ne peut contenir aucune référence, si
+    /// l'appel ne la range pas dans son receveur et si elle n'apparaît
+    /// qu'une fois dans l'appel (receveur compris).
+    fn reborrowed_args(&self, call: &Expr, callee: &Expr, args: &[Expr]) -> Vec<bool> {
+        let none = vec![false; args.len()];
+        let Some(ret) = self.expr_ty(call) else {
+            return none;
+        };
+        if ret.is_error() || semantic_ty_contains_reference(&ret, self.program, &mut HashSet::new())
+        {
+            return none;
+        }
+        let stored = self
+            .call_origin_summary(callee)
+            .map(|summary| summary.stored_indices.clone())
+            .unwrap_or_default();
+        let single_name = |e: &Expr| match &e.kind {
+            ExprKind::Path(path) if path.segments.len() == 1 => Some(path.segments[0].name.clone()),
+            _ => None,
+        };
+        let callee_root = match &callee.kind {
+            ExprKind::Path(path) => path.segments.first().map(|s| s.name.clone()),
+            _ => None,
+        };
+        args.iter()
+            .enumerate()
+            .map(|(index, arg)| {
+                let Some(name) = single_name(arg) else {
+                    return false;
+                };
+                let mutable_ref = matches!(
+                    self.fn_env.get(&name),
+                    Some(crate::types::Ty::Ref { mutable: true, .. })
+                );
+                mutable_ref
+                    && !stored.contains(&(index + 1))
+                    && callee_root.as_deref() != Some(name.as_str())
+                    && args
+                        .iter()
+                        .filter(|other| single_name(other).as_deref() == Some(name.as_str()))
+                        .count()
+                        == 1
+            })
+            .collect()
+    }
+
     fn store_into_receiver(&mut self, env: &mut Env, callee: &Expr, args: &[Expr]) {
         let Some(summary) = self.call_origin_summary(callee).cloned() else {
             return;
