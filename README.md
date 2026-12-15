@@ -11,9 +11,9 @@ ne sont pas encore conformes à toutes les garanties décrites dans
 cargo build -p nova-cli
 cargo run -p nova-cli -- check examples/hello.nova
 cargo run -p nova-cli -- build examples/hello.nova -o /tmp/hello
-cargo run -p nova-cli -- build examples/with_c.nova -o /tmp/with_c --link support.c
+cargo run -p nova-cli -- build examples/ffi/with_c.nova -o /tmp/with_c --link examples/ffi/support.c
 cargo run -p nova-cli -- build examples/hello.nova -o /tmp/hello_arm --target aarch64-unknown-linux-gnu --cc aarch64-linux-gnu-gcc
-cargo run -p nova-cli -- header examples/library.nova -o library.h
+cargo run -p nova-cli -- header examples/ffi/library.nova -o library.h
 ```
 
 `check` exécute les phases lexicales, syntaxiques et sémantiques. `build` émet

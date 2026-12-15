@@ -58,14 +58,16 @@ pub(super) fn emit_async_future(
     let _ = writeln!(out, "  store {} zeroinitializer, ptr %future", state_ty);
     let _ = writeln!(
         out,
-        "  %future_poll_slot = getelementptr {}, ptr %future, i32 0, i32 0",
-        state_ty
+        "  %future_poll_slot = getelementptr {}, ptr %future, i32 0, i32 {}",
+        state_ty,
+        abi::FUTURE_POLL_SLOT
     );
     let _ = writeln!(out, "  store ptr @{}, ptr %future_poll_slot", poll_name);
     let _ = writeln!(
         out,
-        "  %future_drop_slot = getelementptr {}, ptr %future, i32 0, i32 1",
-        state_ty
+        "  %future_drop_slot = getelementptr {}, ptr %future, i32 0, i32 {}",
+        state_ty,
+        abi::FUTURE_DROP_SLOT
     );
     let _ = writeln!(out, "  store ptr @{}, ptr %future_drop_slot", drop_name);
     let _ = writeln!(

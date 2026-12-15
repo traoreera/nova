@@ -206,12 +206,7 @@ pub fn generate_with_options(
     out.push_str("declare ptr @realloc(ptr, i64)\n");
     out.push_str("declare ptr @aligned_alloc(i64, i64)\n");
     out.push_str("declare void @free(ptr)\n");
-    out.push_str("declare ptr @nova_rt_fiber_create(ptr, ptr)\n");
-    out.push_str("declare void @nova_rt_fiber_resume(ptr)\n");
-    out.push_str("declare void @nova_rt_fiber_yield()\n");
-    out.push_str("declare void @nova_rt_fiber_destroy(ptr)\n");
-    out.push_str("declare ptr @nova_rt_spawn(ptr)\n");
-    out.push_str("declare void @nova_rt_shutdown()\n");
+    abi::emit_runtime_declarations(&mut out);
     out.push_str("declare i64 @strlen(ptr)\n");
     out.push_str("declare i32 @memcmp(ptr, ptr, i64)\n");
     out.push_str("declare ptr @memcpy(ptr, ptr, i64)\n\n");
@@ -378,6 +373,7 @@ fn as_enum(ty: &Ty, program: &Program) -> Option<(String, Vec<Ty>)> {
 // fonctions
 // ------------------------------------------------------------------
 
+pub mod abi;
 // sous-modules : un par famille de constructions, tous voient les
 // éléments privés de ce module (`use super::*`).
 mod arith;

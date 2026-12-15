@@ -627,8 +627,10 @@ pub(super) fn eval_future_wait(
     let ready = gen.fresh_var("future_is_ready");
     let _ = writeln!(
         gen.out,
-        "  {} = getelementptr {{ ptr, ptr }}, ptr {}, i32 0, i32 0",
-        poll_slot, future_val
+        "  {} = getelementptr {{ ptr, ptr }}, ptr {}, i32 0, i32 {}",
+        poll_slot,
+        future_val,
+        abi::FUTURE_POLL_SLOT
     );
     let _ = writeln!(gen.out, "  {} = load ptr, ptr {}", poll_fn, poll_slot);
     let _ = writeln!(

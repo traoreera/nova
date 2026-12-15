@@ -225,21 +225,27 @@ no:
   ret i1 false
 }
 
-define internal void @nova_future_drop(ptr %future) {
+"#,
+    );
+    // destruction d'une future quelconque : appel de son callback `drop`
+    // (en-tête partagé avec `async.c`, voir `abi`)
+    out.push_str(&format!(
+        r#"define internal void @nova_future_drop(ptr %future) {{
 entry:
   %isnull = icmp eq ptr %future, null
   br i1 %isnull, label %done, label %drop
 drop:
-  %drop_slot = getelementptr { ptr, ptr }, ptr %future, i32 0, i32 1
+  %drop_slot = getelementptr {{ ptr, ptr }}, ptr %future, i32 0, i32 {}
   %drop_fn = load ptr, ptr %drop_slot
   call void %drop_fn(ptr %future)
   br label %done
 done:
   ret void
-}
+}}
 
 "#,
-    );
+        abi::FUTURE_DROP_SLOT
+    ));
 }
 
 /// Wrapper d'entrée C : `i32 @main` appelle `@nova_main` et

@@ -1,0 +1,15 @@
+// Appel d'une fonction C depuis NOVA (`@extern("C")`).
+//
+// La fonction est écrite dans `support.c`, compilé et lié avec :
+//   nova build examples/ffi/with_c.nova -o /tmp/with_c --link examples/ffi/support.c
+// Un appel à une fonction importée exige un bloc `unsafe` (§22.9).
+
+@extern("C")
+fn c_double(value: i32) -> i32
+
+fn main() -> i32 {
+    let mut result: i32 = 0
+    unsafe { result = c_double(21) }
+    print("c_double(21) =", result)
+    return 0
+}
