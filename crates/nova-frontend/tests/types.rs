@@ -1819,15 +1819,37 @@ fn f() {
 }
 
 #[test]
-fn motif_imbrique_dans_une_variante_est_refuse_avant_codegen() {
+fn motif_imbrique_dans_une_variante_est_accepte() {
     let errors = check(
         r#"
 enum Inner { A, B(i64) }
 enum Outer { Wrap(Inner) }
-fn f(o: Outer) {
+fn f(o: Outer) -> i64 {
     match o {
-        Wrap(B(x)) => {}
-        _ => {}
+        Wrap(B(0)) => {
+            return 0
+        }
+        Wrap(B(x)) => {
+            return x
+        }
+        Wrap(A) => {
+            return 1
+        }
+    }
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn motif_imbrique_non_exhaustif_nomme_le_cas_manquant() {
+    let errors = check(
+        r#"
+fn f(r: Result<Option<i64>, i64>) {
+    match r {
+        Ok(Some(x)) => print(x)
+        Err(e) => print(e)
     }
 }
 "#,
@@ -1835,7 +1857,38 @@ fn f(o: Outer) {
     assert!(
         errors
             .iter()
-            .any(|e| e.contains("motif imbriqué dans une variante")),
+            .any(|e| e.contains("match non exhaustif sur 'Result'")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn motif_imbrique_sur_un_champ_qui_n_est_pas_un_enum_est_refuse() {
+    let errors = check(
+        r#"
+fn f(o: Option<i64>) {
+    match o {
+        Some(Ok(x)) => print(x)
+        Some("a") => print(1)
+        _ => print(0)
+    }
+}
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("'Ok' n'est pas une variante du champ de type 'i64'")),
+        "{errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("motif littéral incompatible avec le champ de type 'i64'")),
+        "{errors:?}"
+    );
+    assert!(
+        !errors.iter().any(|e| e.contains("nom inconnu")),
         "{errors:?}"
     );
 }

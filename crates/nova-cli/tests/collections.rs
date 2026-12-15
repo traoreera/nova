@@ -2227,3 +2227,82 @@ fn main() -> i32 {
         ]
     );
 }
+
+// Motifs imbriqués : tests en cascade, littéraux dans les champs, champs
+// non copiables déplacés puis détruits une seule fois, sujet emprunté.
+#[test]
+fn motifs_imbriques_filtrent_et_detruisent_une_fois() {
+    let run = compiler_et_executer(
+        r#"
+struct Res { id: i64 }
+impl Res {
+    fn drop(&mut self) {
+        print("drop", self.id)
+    }
+}
+enum Paire { Deux(Option<Res>, Option<string>) }
+
+fn lire(r: Result<Option<string>, i64>) {
+    match r {
+        Ok(Some(s)) => print("ligne", s)
+        Ok(None) => print("fin")
+        Err(5) => print("cinq")
+        Err(e) => print("erreur", e)
+    }
+}
+
+fn paire(p: Paire) {
+    match p {
+        Deux(Some(r), Some("x")) => print("r et x", r.id)
+        Deux(Some(r), _) => print("r seul", r.id)
+        Deux(None, Some(t)) => print("texte", t)
+        Deux(None, None) => print("rien")
+    }
+}
+
+fn incr(o: &mut Option<Option<i64>>) {
+    match o {
+        Some(Some(n)) => {
+            *n = *n + 10
+        }
+        _ => {}
+    }
+}
+
+fn main() -> i32 {
+    lire(Ok(Some(String.from("abc"))))
+    lire(Ok(None))
+    lire(Err(5))
+    lire(Err(7))
+    paire(Deux(Some(Res { id: 1 }), Some(String.from("x"))))
+    paire(Deux(Some(Res { id: 2 }), Some(String.from("y"))))
+    paire(Deux(None, Some(String.from("z"))))
+    paire(Deux(None, None))
+    let mut o: Option<Option<i64>> = Some(Some(5))
+    incr(&mut o)
+    match o {
+        Some(Some(n)) => print(n)
+        _ => print(0)
+    }
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(
+        run.lignes(),
+        vec![
+            "ligne abc",
+            "fin",
+            "cinq",
+            "erreur 7",
+            "r et x 1",
+            "drop 1",
+            "r seul 2",
+            "drop 2",
+            "texte z",
+            "rien",
+            "15"
+        ]
+    );
+}

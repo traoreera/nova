@@ -4284,23 +4284,9 @@ impl<'a> FnChecker<'a> {
         // référence, et ses champs sont liés par référence (`&Champ`)
         let (pattern_ty, by_ref) = borrowed_subject(sty, self.program);
         let sty = &pattern_ty;
-        let mut covered: HashSet<String> = HashSet::new();
-        let mut has_catch_all = false;
         for arm in arms {
-            if let Pattern::TupleVariant { args, .. } = &arm.pattern {
-                if args
-                    .iter()
-                    .any(|p| !matches!(p, Pattern::Binding { .. } | Pattern::Wildcard { .. }))
-                {
-                    self.diagnostic(
-                        arm.pattern.span(),
-                        "motif imbriqué dans une variante non supporté en v0.1",
-                        Some("utiliser des match imbriqués"),
-                    );
-                }
-            }
             self.with_scope(|this| {
-                this.pattern_scope(&arm.pattern, sty, by_ref);
+                this.pattern_scope(&arm.pattern, sty, by_ref, false);
                 match &arm.body {
                     MatchArmBody::Block(b) => this.block(b),
                     MatchArmBody::Expr(e) => {
@@ -4308,38 +4294,33 @@ impl<'a> FnChecker<'a> {
                     }
                 }
             });
-            collect_pattern_coverage(
-                &arm.pattern,
-                sty,
-                &mut covered,
-                &mut has_catch_all,
-                self.program,
-            );
         }
-        // exhaustivité
-        if has_catch_all {
+        // exhaustivité (motifs imbriqués compris) : la valeur quelconque
+        // `_` est-elle encore utile après tous les bras ?
+        let rows: Vec<Vec<SimplePattern>> = arms
+            .iter()
+            .map(|arm| vec![simplify_pattern(&arm.pattern, sty, self.program)])
+            .collect();
+        let Some(witness) = missing_pattern(&rows, std::slice::from_ref(sty), self.program) else {
             return;
-        }
+        };
+        let witness = witness.join(", ");
         match sty {
             Ty::Adt { name, .. } if self.program.enums.contains_key(name) => {
-                let info = &self.program.enums[name];
-                let all: HashSet<String> = info.variants.iter().map(|(v, _)| v.clone()).collect();
-                if covered != all {
-                    self.diagnostic(
-                        span,
-                        format!("match non exhaustif sur '{}'", name),
-                        Some("couvrir toutes les variantes ou utiliser '_'"),
-                    );
-                }
+                self.diagnostic(
+                    span,
+                    format!("match non exhaustif sur '{}'", name),
+                    Some(&format!(
+                        "motif non couvert : {witness} ; couvrir toutes les variantes ou utiliser '_'"
+                    )),
+                );
             }
             Ty::Bool => {
-                if !(covered.contains("true") && covered.contains("false")) {
-                    self.diagnostic(
-                        span,
-                        "match sur booléen non exhaustif",
-                        Some("couvrir true et false ou utiliser '_'"),
-                    );
-                }
+                self.diagnostic(
+                    span,
+                    "match sur booléen non exhaustif",
+                    Some("couvrir true et false ou utiliser '_'"),
+                );
             }
             Ty::Error => {}
             _ => {
@@ -4355,22 +4336,14 @@ impl<'a> FnChecker<'a> {
     /// Lie les identifiants de motif dans la portée du bras. `by_ref` :
     /// sujet emprunté (`Some(mutable)`), les liaisons sont alors des
     /// références vers le sujet (un identifiant seul) ou vers ses champs.
-    fn pattern_scope(&mut self, pattern: &Pattern, sty: &Ty, by_ref: Option<bool>) {
+    /// `nested` : motif placé dans un champ de variante (`Ok(Some(x))`,
+    /// nova.md §23.8), dont la forme est vérifiée ici.
+    fn pattern_scope(&mut self, pattern: &Pattern, sty: &Ty, by_ref: Option<bool>, nested: bool) {
         match pattern {
             Pattern::Binding { name } => {
                 // un identifiant peut nommer une variante sans payload
-                if let Ty::Adt {
-                    name: enum_name, ..
-                } = sty
-                {
-                    if self
-                        .program
-                        .enums
-                        .get(enum_name)
-                        .is_some_and(|e| e.variants.iter().any(|(v, _)| v == &name.name))
-                    {
-                        return; // variante, pas une liaison
-                    }
+                if enum_variant_fields(sty, &name.name, self.program).is_some() {
+                    return; // variante, pas une liaison
                 }
                 let ty = borrowed_binding_ty(sty, by_ref);
                 self.scopes.last_mut().expect("scope").insert(
@@ -4382,68 +4355,81 @@ impl<'a> FnChecker<'a> {
                 );
                 self.recorded.insert(name.name.clone(), ty);
             }
-            Pattern::TupleVariant { path, args, .. } => {
+            Pattern::TupleVariant { path, args, span } => {
                 // l'enum vient du type du sujet ; la variante est le
                 // dernier segment du chemin (`Some` ou `Option::Some`)
-                if let Ty::Adt {
-                    name: enum_name,
-                    args: eargs,
-                } = sty
-                {
-                    if let Some(info) = self.program.enums.get(enum_name).cloned() {
-                        let vname = path.segments.last().map(|s| s.name.as_str()).unwrap_or("");
-                        if let Some((_, payloads)) = info.variants.iter().find(|(v, _)| v == vname)
-                        {
-                            for (i, arg) in args.iter().enumerate() {
-                                let cty = payloads
-                                    .get(i)
-                                    .map(|p| instantiate(p, &info.type_params, eargs))
-                                    .unwrap_or(Ty::Error);
-                                self.pattern_scope_typed(arg, &borrowed_binding_ty(&cty, by_ref));
-                            }
-                        }
+                let vname = path.segments.last().map(|s| s.name.as_str()).unwrap_or("");
+                let Some(fields) = enum_variant_fields(sty, vname, self.program) else {
+                    if nested && !sty.is_error() {
+                        self.nested_pattern_error(*span, vname, sty);
                     }
+                    // les liaisons restent déclarées (type erreur) : pas
+                    // d'erreurs « nom inconnu » en cascade dans le bras
+                    for arg in args {
+                        self.pattern_scope(arg, &Ty::Error, by_ref, true);
+                    }
+                    return;
+                };
+                if nested && fields.len() != args.len() {
+                    self.diagnostic(
+                        *span,
+                        format!(
+                            "la variante '{}' attend {} champ(s), le motif en donne {}",
+                            vname,
+                            fields.len(),
+                            args.len()
+                        ),
+                        None,
+                    );
+                }
+                for (i, arg) in args.iter().enumerate() {
+                    let cty = fields.get(i).cloned().unwrap_or(Ty::Error);
+                    self.pattern_scope(arg, &cty, by_ref, true);
+                }
+            }
+            Pattern::Path(path) if nested => {
+                let vname = path.segments.last().map(|s| s.name.as_str()).unwrap_or("");
+                if !sty.is_error() && enum_variant_fields(sty, vname, self.program).is_none() {
+                    self.nested_pattern_error(path.span, vname, sty);
+                }
+            }
+            Pattern::Literal { literal, span } if nested => {
+                let fits = match literal {
+                    Literal::Integer { .. } => sty.is_int(),
+                    Literal::Float { .. } => matches!(sty, Ty::Float { .. }),
+                    Literal::Bool { .. } => matches!(sty, Ty::Bool),
+                    Literal::Char { .. } => matches!(sty, Ty::Char),
+                    Literal::String { .. } => {
+                        matches!(sty, Ty::Str | Ty::String)
+                            || matches!(sty, Ty::Ref { inner, .. } if matches!(&**inner, Ty::Str))
+                    }
+                    _ => false,
+                };
+                if !fits && !sty.is_error() {
+                    self.diagnostic(
+                        *span,
+                        format!(
+                            "motif littéral incompatible avec le champ de type '{}'",
+                            sty.display()
+                        ),
+                        None,
+                    );
                 }
             }
             _ => {}
         }
     }
 
-    fn pattern_scope_typed(&mut self, pattern: &Pattern, ty: &Ty) {
-        match pattern {
-            Pattern::Binding { name } => {
-                self.scopes.last_mut().expect("scope").insert(
-                    name.name.clone(),
-                    Binding {
-                        ty: ty.clone(),
-                        is_param: false,
-                    },
-                );
-                self.recorded.insert(name.name.clone(), ty.clone());
-            }
-            Pattern::TupleVariant { path, args, .. } => {
-                if let Ty::Adt {
-                    name: enum_name,
-                    args: eargs,
-                } = ty
-                {
-                    if let Some(info) = self.program.enums.get(enum_name).cloned() {
-                        let vname = path.segments.last().map(|s| s.name.as_str()).unwrap_or("");
-                        if let Some((_, payloads)) = info.variants.iter().find(|(v, _)| v == vname)
-                        {
-                            for (i, arg) in args.iter().enumerate() {
-                                let cty = payloads
-                                    .get(i)
-                                    .map(|p| instantiate(p, &info.type_params, eargs))
-                                    .unwrap_or(Ty::Error);
-                                self.pattern_scope_typed(arg, &cty);
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
+    fn nested_pattern_error(&mut self, span: Span, vname: &str, sty: &Ty) {
+        self.diagnostic(
+            span,
+            format!(
+                "'{}' n'est pas une variante du champ de type '{}'",
+                vname,
+                sty.display()
+            ),
+            Some("un motif imbriqué filtre un champ de type enum, directement (pas à travers une référence)"),
+        );
     }
 
     /// Un type de valeur (paramètre, retour, `let`, champ) ne peut pas être un
@@ -5089,49 +5075,158 @@ fn stmt_guarantees_return(stmt: &crate::ast::Statement, program: &Program) -> bo
     }
 }
 
-fn collect_pattern_coverage(
-    pattern: &Pattern,
-    sty: &Ty,
-    covered: &mut HashSet<String>,
-    catch_all: &mut bool,
-    program: &Program,
-) {
+/// Champs (instanciés) de la variante `variant` si `ty` est un enum qui la
+/// déclare.
+pub(crate) fn enum_variant_fields(ty: &Ty, variant: &str, program: &Program) -> Option<Vec<Ty>> {
+    let Ty::Adt { name, args } = ty else {
+        return None;
+    };
+    let info = program.enums.get(name)?;
+    let (_, payloads) = info.variants.iter().find(|(v, _)| v == variant)?;
+    Some(
+        payloads
+            .iter()
+            .map(|p| instantiate(p, &info.type_params, args))
+            .collect(),
+    )
+}
+
+/// Motif réduit à ce qui compte pour l'exhaustivité : quelconque, ou un
+/// constructeur (variante, `true`/`false`, littéral) et ses sous-motifs.
+#[derive(Clone, Debug)]
+enum SimplePattern {
+    Any,
+    Ctor(String, Vec<SimplePattern>),
+}
+
+fn simplify_pattern(pattern: &Pattern, ty: &Ty, program: &Program) -> SimplePattern {
     match pattern {
-        Pattern::Wildcard { .. } => *catch_all = true,
+        Pattern::Wildcard { .. } => SimplePattern::Any,
         Pattern::Binding { name } => {
-            // variante sans payload ?
-            if let Ty::Adt {
-                name: enum_name, ..
-            } = sty
-            {
-                if program
-                    .enums
-                    .get(enum_name)
-                    .is_some_and(|e| e.variants.iter().any(|(v, _)| v == &name.name))
-                {
-                    covered.insert(name.name.clone());
-                    return;
-                }
+            if enum_variant_fields(ty, &name.name, program).is_some() {
+                SimplePattern::Ctor(name.name.clone(), Vec::new())
+            } else {
+                SimplePattern::Any
             }
-            *catch_all = true; // liaison = attrape tout
+        }
+        Pattern::Path(path) => SimplePattern::Ctor(
+            path.segments
+                .last()
+                .map(|s| s.name.clone())
+                .unwrap_or_default(),
+            Vec::new(),
+        ),
+        Pattern::TupleVariant { path, args, .. } => {
+            let vname = path
+                .segments
+                .last()
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            let fields = enum_variant_fields(ty, &vname, program).unwrap_or_default();
+            let args = args
+                .iter()
+                .enumerate()
+                .map(|(i, a)| simplify_pattern(a, fields.get(i).unwrap_or(&Ty::Error), program))
+                .collect();
+            SimplePattern::Ctor(vname, args)
         }
         Pattern::Literal { literal, .. } => match literal {
-            Literal::Bool { value, .. } => {
-                covered.insert(value.to_string());
-            }
-            _ => *catch_all = true,
+            Literal::Bool { value, .. } => SimplePattern::Ctor(value.to_string(), Vec::new()),
+            // domaine infini : un littéral ne couvre jamais tout le type
+            other => SimplePattern::Ctor(format!("#{other:?}"), Vec::new()),
         },
-        Pattern::Path(path) => {
-            if let Some(last) = path.segments.last() {
-                covered.insert(last.name.clone());
-            }
-        }
-        Pattern::TupleVariant { path, .. } => {
-            if let Some(last) = path.segments.last() {
-                covered.insert(last.name.clone());
-            }
+    }
+}
+
+/// Constructeurs d'un type à domaine fini (enum, `bool`) avec les types de
+/// leurs champs ; `None` pour les autres types.
+fn finite_constructors(ty: &Ty, program: &Program) -> Option<Vec<(String, Vec<Ty>)>> {
+    match ty {
+        Ty::Bool => Some(vec![
+            ("true".to_string(), Vec::new()),
+            ("false".to_string(), Vec::new()),
+        ]),
+        Ty::Adt { name, .. } if program.enums.contains_key(name) => Some(
+            program.enums[name]
+                .variants
+                .iter()
+                .map(|(v, _)| {
+                    let fields = enum_variant_fields(ty, v, program).unwrap_or_default();
+                    (v.clone(), fields)
+                })
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// Valeurs non couvertes par la matrice `rows` (une ligne par bras, une
+/// colonne par type de `tys`) : rend un exemple (un motif par colonne) ou
+/// `None` si tout est couvert. Algorithme d'« utilité » classique,
+/// spécialisé par constructeur pour les types finis.
+fn missing_pattern(
+    rows: &[Vec<SimplePattern>],
+    tys: &[Ty],
+    program: &Program,
+) -> Option<Vec<String>> {
+    let Some((head_ty, rest_tys)) = tys.split_first() else {
+        return rows.is_empty().then(Vec::new);
+    };
+    // une ligne entièrement quelconque couvre tout (et évite de déplier
+    // inutilement les types des champs)
+    if rows
+        .iter()
+        .any(|row| row.iter().all(|p| matches!(p, SimplePattern::Any)))
+    {
+        return None;
+    }
+    let Some(constructors) = finite_constructors(head_ty, program) else {
+        // domaine infini : seuls les bras quelconques en tête couvrent
+        let default: Vec<Vec<SimplePattern>> = rows
+            .iter()
+            .filter(|row| matches!(row.first(), Some(SimplePattern::Any)))
+            .map(|row| row[1..].to_vec())
+            .collect();
+        return missing_pattern(&default, rest_tys, program).map(|w| {
+            let mut out = vec!["_".to_string()];
+            out.extend(w);
+            out
+        });
+    };
+    for (ctor, fields) in constructors {
+        let arity = fields.len();
+        let specialized: Vec<Vec<SimplePattern>> = rows
+            .iter()
+            .filter_map(|row| {
+                let (head, tail) = row.split_first()?;
+                let mut out = match head {
+                    SimplePattern::Any => vec![SimplePattern::Any; arity],
+                    SimplePattern::Ctor(name, args) if *name == ctor => {
+                        let mut args = args.clone();
+                        args.resize(arity, SimplePattern::Any);
+                        args
+                    }
+                    SimplePattern::Ctor(..) => return None,
+                };
+                out.extend(tail.iter().cloned());
+                Some(out)
+            })
+            .collect();
+        let mut sub_tys = fields.clone();
+        sub_tys.extend(rest_tys.iter().cloned());
+        if let Some(witness) = missing_pattern(&specialized, &sub_tys, program) {
+            let (field_w, rest_w) = witness.split_at(arity);
+            let head = if arity == 0 {
+                ctor
+            } else {
+                format!("{ctor}({})", field_w.join(", "))
+            };
+            let mut out = vec![head];
+            out.extend(rest_w.iter().cloned());
+            return Some(out);
         }
     }
+    None
 }
 
 /// Remplace les `Adt` dont le nom est un paramètre de type par `Ty::TypeParam`.

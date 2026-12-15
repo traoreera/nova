@@ -1794,3 +1794,12 @@ Cette section assouplit la règle qui refusait d'appeler une méthode `&self` ou
 
 - Les services des §23.2, §23.3 et §23.6 utilisent les interfaces POSIX et les constantes `errno` de la plateforme. Ils sont vérifiés avec la glibc et avec la musl (édition de liens statique).
 - Le runtime asynchrone (§22.8) repose sur `ucontext` (`makecontext`/`swapcontext`), absent de la musl : un programme lié à la musl doit fournir ces fonctions (par exemple `libucontext`). Les cibles autres que Linux (macOS…) ne sont pas encore testées.
+
+### **23.8 Motifs imbriqués**
+
+Cette section lève la restriction de v0.1 qui limitait les champs d'un motif de variante à une liaison ou à `_`.
+
+- Un champ de motif de variante peut être lui-même un motif : une variante, avec ou sans champs (`Ok(Some(x))`, `Ok(None)`), ou un littéral (`Err(5)`, `Some("oui")`). Le champ doit être du type enum de cette variante, ou du type du littéral ; un champ de type référence n'est pas filtré à travers la référence.
+- Les bras sont essayés dans l'ordre ; le premier dont tout le motif correspond est choisi. Les tests ne déplacent rien : si un champ ne correspond pas, le bras suivant voit le sujet intact.
+- Une fois le bras choisi, chaque champ non copiable est déplacé hors du sujet, à toute profondeur, vers la variable du motif ou, pour `_`, un littéral ou une variante, vers une valeur cachée. Tout ce qui a été déplacé est détruit à la sortie du bras, une seule fois. Sur un sujet emprunté (§23.1), les variables liées à toute profondeur sont des références vers les champs, et rien n'est déplacé.
+- L'exhaustivité tient compte de l'imbrication : `Ok(Some(x))`, `Ok(None)` et `Err(e)` couvrent `Result<Option<T>, E>`. Le diagnostic d'un `match` incomplet donne un exemple de valeur non couverte (`Ok(None)`). Un littéral entier, flottant, caractère ou texte ne couvre jamais tout son type.

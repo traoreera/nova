@@ -5,12 +5,8 @@
 //   let mut done = false
 //   while !done {
 //       match io::read_line() {
-//           Ok(next) => {
-//               match next {
-//                   Some(line) => { print("lu :", line) },
-//                   None => { done = true },
-//               }
-//           },
+//           Ok(Some(line)) => { print("lu :", line) },
+//           Ok(None) => { done = true },
 //           Err(e) => {
 //               print("erreur :", e.message())
 //               done = true

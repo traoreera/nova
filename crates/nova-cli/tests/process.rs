@@ -432,15 +432,11 @@ fn main() -> i32 {
     let mut done = false
     while !done && count < 2 {
         match io::read_line() {
-            Ok(next) => {
-                match next {
-                    Some(line) => {
-                        count += 1
-                        print("lu", line, line == "fin")
-                    },
-                    None => { done = true },
-                }
+            Ok(Some(line)) => {
+                count += 1
+                print("lu", line, line == "fin")
             },
+            Ok(None) => { done = true },
             Err(e) => {
                 print("erreur", e.code())
                 done = true
