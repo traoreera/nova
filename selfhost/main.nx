@@ -3,10 +3,13 @@
 //   tokens  les tokens et diagnostics lexicaux, au format de `nova tokens`
 //           (voir `lexer.nx`) ;
 //   ast     l'AST brut et les diagnostics, au format de `nova ast`
-//           (voir `parser.nx`).
+//           (voir `parser.nx`) ;
+//   resolve la table des symboles du fichier, au format de `nova resolve`
+//           (voir `resolve.nx`).
 
 mod lexer;
 mod parser;
+mod resolve;
 
 use std::env;
 use std::filesystem;
@@ -20,13 +23,17 @@ fn render(mode: &str, source: &string) -> Option<string> {
         let parsed = parser::parse(source, &lexed)
         return Some(parser::dump(&parsed))
     }
+    if mode == "resolve" {
+        let parsed = parser::parse(source, &lexed)
+        return Some(resolve::render(&parsed.parser.nodes, parsed.root, &parsed.diagnostics))
+    }
     return None
 }
 
 fn main() -> i32 {
     let args = env::args()
     if args.len() != 4 {
-        print("usage : selfhost <tokens|ast> <entrée.nx> <sortie>")
+        print("usage : selfhost <tokens|ast|resolve> <entrée.nx> <sortie>")
         return 2
     }
     match filesystem::read_to_string(args.get(2)) {
@@ -44,7 +51,7 @@ fn main() -> i32 {
                     }
                 }
                 None => {
-                    print("mode inconnu : tokens ou ast")
+                    print("mode inconnu : tokens, ast ou resolve")
                     return 2
                 }
             }

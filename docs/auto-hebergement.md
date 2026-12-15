@@ -94,6 +94,21 @@ jusqu'au bout :
    pas ses champs.
 4. **Phases sémantiques** une à une (`resolve`, `types`, `ownership`, HIR, MIR),
    chacune comparée à la version Rust ; c'est le gros du travail.
+   - **`resolve`** (`selfhost/resolve.nx`, environ 1 900 lignes) — **fait**.
+     `nova resolve <fichier>` (module `resolve_dump`) écrit la table des
+     symboles que `resolve::collect` construit sur l'AST brut d'un fichier :
+     structures, enums, interfaces, `impl`, fonctions, méthodes et leur index,
+     chaque table triée, puis les diagnostics (sans les résumés d'origine,
+     qui relèvent de l'ownership). `selfhost/main.nx resolve` écrit le même
+     texte ; le test le compare sur les mêmes sources que le parseur, plus un
+     cas riche en diagnostics. Les types sémantiques vivent dans une seconde
+     arène (`Ty`), réutilisable par `types`. Le port a révélé un défaut :
+     `x.a < y.a` libérait les champs comparés, car `x.a` arrive comme un
+     chemin à deux segments et n'était pas reconnu comme un emplacement
+     (`types::is_place_expr_with` sait maintenant quelles têtes de chemin
+     sont des liaisons). Restent avant `types` : le renommage des liaisons
+     (`unique`), l'expansion des méthodes par défaut (`interfaces`) et le
+     chargement des modules (`project`).
 5. **Codegen** : critère « IR LLVM identique à l'octet près », la méthode déjà
    utilisée pour valider les refactorisations.
 6. **Amorçage** : le compilateur NOVA, compilé par le compilateur Rust, se

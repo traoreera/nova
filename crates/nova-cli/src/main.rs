@@ -40,6 +40,7 @@ fn main() -> ExitCode {
         "header" => header(path, output_arg(&args)),
         "tokens" => tokens(path),
         "ast" => ast(path),
+        "resolve" => resolve_symbols(path),
         _ => {
             usage();
             ExitCode::from(2)
@@ -57,6 +58,7 @@ fn usage() {
     eprintln!("  header génère les déclarations C des fonctions exportées");
     eprintln!("  tokens imprime les tokens et diagnostics lexicaux (référence du lexer NOVA)");
     eprintln!("  ast    imprime l'AST brut et les diagnostics (référence du parseur NOVA)");
+    eprintln!("  resolve imprime la table des symboles du fichier (référence de resolve NOVA)");
 }
 
 fn analyze_project(
@@ -204,6 +206,33 @@ fn ast(path: &Path) -> ExitCode {
     print!(
         "{}",
         nova_frontend::ast_dump::dump(&output.file, &output.diagnostics)
+    );
+    ExitCode::SUCCESS
+}
+
+/// Table des symboles d'un fichier seul (`resolve::collect` sur l'AST brut),
+/// comparée à celle de `selfhost/` ; sans elle, si l'analyse syntaxique a
+/// échoué, seuls ses diagnostics sont écrits.
+fn resolve_symbols(path: &Path) -> ExitCode {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("{} : {error}", path.display());
+            return ExitCode::from(1);
+        }
+    };
+    let source = SourceFile::new(path.display().to_string(), text);
+    let output = nova_frontend::parser::parse_raw(&source);
+    if !output.diagnostics.is_empty() {
+        for diagnostic in &output.diagnostics {
+            print!("{}", nova_frontend::ast_dump::dump_diagnostic(diagnostic));
+        }
+        return ExitCode::SUCCESS;
+    }
+    let (program, diagnostics) = resolve::collect(&output.file);
+    print!(
+        "{}",
+        nova_frontend::resolve_dump::dump(&program, &diagnostics)
     );
     ExitCode::SUCCESS
 }

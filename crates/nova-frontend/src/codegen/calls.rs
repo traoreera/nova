@@ -534,7 +534,7 @@ pub(super) fn emit_method_call(
     // `&self` sur une valeur temporaire (`make().len()`) : rangée dans un
     // emplacement le temps de l'appel, puis détruite (le typage garantit que
     // le résultat ne la référence pas)
-    let temporary_self = self_by_ref && !recv_is_ref && !types::is_place_expr(recv_expr);
+    let temporary_self = self_by_ref && !recv_is_ref && !is_place_in(recv_expr, gen);
     let mut temporary: Option<(Ty, LTy, String)> = None;
     let mut arg_strs = Vec::new();
     let all: Vec<&Expr> = std::iter::once(recv_expr).chain(args.iter()).collect();

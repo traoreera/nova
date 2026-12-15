@@ -194,10 +194,16 @@ fn eval_path_value(
     Ok((cur_lty, cur_val))
 }
 
+/// Emplacement de la fonction courante (`x`, `x.a` même écrit comme un
+/// chemin, `t[i]`, `*p`) plutôt que valeur temporaire.
+pub(super) fn is_place_in(expr: &Expr, gen: &FnGen) -> bool {
+    types::is_place_expr_with(expr, &|name| gen.sem_ty(name).is_some())
+}
+
 /// `&expr` / `&mut expr` : adresse d'un emplacement, ou d'un temporaire
 /// copiable rangé sur la pile.
 fn eval_borrow(inner: &Expr, gen: &mut FnGen) -> Result<(LTy, String), CodegenError> {
-    if !types::is_place_expr(inner) {
+    if !is_place_in(inner, gen) {
         // `&5`, `&(a + b)` : valeur temporaire copiable — elle est
         // rangée dans un emplacement de pile et l'on en prend
         // l'adresse (le vérificateur refuse les temporaires non
@@ -437,7 +443,7 @@ fn emit_text_comparison(
         parts[0].0, parts[0].1, parts[1].0, parts[1].1
     );
     for operand in [&left, &right] {
-        if matches!(operand.sem, Ty::String) && !types::is_place_expr(operand.expr) {
+        if matches!(operand.sem, Ty::String) && !is_place_in(operand.expr, gen) {
             emit_deep_free(&operand.sem, &operand.lty, &operand.val, gen)?;
         }
     }

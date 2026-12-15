@@ -1,15 +1,16 @@
-//! Auto-hébergement (`docs/auto-hebergement.md`) : le lexer et le parseur
-//! écrits en NOVA (`selfhost/lexer.nx`, `selfhost/parser.nx`) doivent
-//! produire exactement les mêmes tokens, le même AST et les mêmes diagnostics
-//! que `lexer.rs` et `parser.rs`.
+//! Auto-hébergement (`docs/auto-hebergement.md`) : le lexer, le parseur et la
+//! table des symboles écrits en NOVA (`selfhost/lexer.nx`, `parser.nx`,
+//! `resolve.nx`) doivent produire exactement les mêmes tokens, le même AST,
+//! la même table et les mêmes diagnostics que `lexer.rs`, `parser.rs` et
+//! `resolve::collect`.
 //!
 //! Le programme `selfhost/main.nx` est compilé par le vrai binaire `nova`,
-//! puis exécuté (`tokens` ou `ast`) sur chaque fichier `.nx` de `std/`,
+//! puis exécuté (`tokens`, `ast` ou `resolve`) sur chaque fichier `.nx` de `std/`,
 //! `examples/` et `selfhost/`, sur chaque source `r#"…"#` des tests Rust du
 //! dépôt (programmes acceptés et rejetés : le corpus du parseur, les cas de
 //! typage et d'ownership…) et sur des sources d'erreur écrites ici. Sa sortie
-//! est comparée octet pour octet à celle de `nova tokens` / `nova ast`, qui
-//! impriment le résultat du lexer et du parseur Rust dans le même format.
+//! est comparée octet pour octet à celle de `nova tokens` / `nova ast` / `nova
+//! resolve`, qui impriment le résultat Rust dans le même format.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -178,6 +179,109 @@ fn construire(racine: &Path, bac: &Bac) -> PathBuf {
     executable
 }
 
+/// Table des symboles riche en cas particuliers : attributs, alignements,
+/// doublons, types primitifs et C, `Self`, `dyn`, `async`, bornes.
+const RESOLVE_CAS: &str = r#"
+@repr(C)
+@align(16)
+struct A {
+    x: i64,
+    y: [u8; 16],
+    z: [c_int; 99999999999999999999999],
+}
+@repr(C)
+struct G<T> {
+    v: T,
+}
+@align(3)
+@align(1_024u32)
+struct B {
+    p: *const c_char,
+    q: *mut c_void,
+    r: fn(i64, &str) -> bool,
+    s: fn(),
+    t: Future<i64>,
+    u: Option<Result<string, c_double>>,
+}
+@align(4)
+@repr(D)
+@inconnu
+@repr(C)
+struct C {
+    d: &dyn Show<i64>,
+}
+@align(9223372036854775808)
+struct D {
+}
+@align(18446744073709551616)
+struct E {
+}
+struct A {
+}
+enum Option<T> {
+    Rien,
+    Un(T, T),
+}
+enum Forme {
+    Cercle(f64),
+    Carre(f32, f32),
+    Vide,
+}
+interface Show<P> {
+    fn show(&self, p: P) -> string
+    fn twice(&self, p: P) -> Self { return self }
+    fn show(&self) -> i64
+    fn make() -> Self
+}
+interface Show {
+}
+impl<T: Show<i64> + Ord, U> Show<T> for G<T> where U: Ord {
+    fn show(&self, p: T) -> string { return "" }
+    fn mk<V: Ord>(self, x: &Self, y: [Self; 2]) -> Option<Self> { return None }
+}
+impl Show<i64> for i64 {
+    fn show(&self, p: i64) -> string { return "" }
+    fn show(&self, p: i64) -> string { return "" }
+}
+impl Show<i64> for usize {
+    fn show(&mut self, p: i64) -> string { return "" }
+}
+impl str {
+    fn longueur(&self) -> usize { return 0 }
+}
+impl bool {
+    fn non(self) -> bool { return true }
+}
+impl &A {
+    fn f(&self) { }
+}
+impl [i64; 3] {
+}
+impl A {
+    fn f(&self) { }
+    fn f(&mut self) { }
+    async fn attendre(&self) -> i64 { return 1 }
+    fn r<'a>(&'a self, x: &'a Option<'a, Self>) -> &'a Self { return self }
+}
+@extern("C")
+fn puts(s: *mut u8) -> c_int
+@extern("C")
+fn avec_corps() { }
+@export("C")
+fn sans_corps()
+@export("C")
+async fn exporte() { }
+@export(C)
+@extern("D")
+@extern("C")
+fn attributs() { }
+@align(8)
+fn mauvais() { }
+fn doublon() -> i32 { return 1 }
+fn doublon() -> i64 { return 2 }
+async unsafe fn plus<T: Show<i64>>(a: T, b: dyn Show) -> Future<T> { return a }
+"#;
+
 /// Compare, pour chaque source, `selfhost <mode>` à `nova <mode>`.
 fn comparer(mode: &str, sources_ecrites: &[(&str, &str)], avec_tests: bool) {
     let nova = env!("CARGO_BIN_EXE_nova");
@@ -252,4 +356,12 @@ fn parseur_nova_identique_au_parseur_rust() {
     let mut cas: Vec<(&str, &str)> = CAS_D_ERREUR.to_vec();
     cas.push(("parseur_erreurs", PARSEUR_ERREURS));
     comparer("ast", &cas, true);
+}
+
+#[test]
+fn resolve_nova_identique_au_resolve_rust() {
+    let mut cas: Vec<(&str, &str)> = CAS_D_ERREUR.to_vec();
+    cas.push(("parseur_erreurs", PARSEUR_ERREURS));
+    cas.push(("resolve_cas", RESOLVE_CAS));
+    comparer("resolve", &cas, true);
 }

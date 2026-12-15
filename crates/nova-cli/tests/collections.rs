@@ -2665,3 +2665,30 @@ fn main() -> i32 {
     assert_eq!(run.code, Some(0), "{}", run.sortie());
     assert_eq!(run.lignes(), vec!["dedans", "avant 3"]);
 }
+
+#[test]
+fn comparaison_de_champs_texte_ne_les_libere_pas() {
+    // `x.a` arrive comme un chemin à deux segments : c'est un champ, pas un
+    // temporaire à détruire après la comparaison
+    let run = compiler_et_executer(
+        r#"
+struct Cle {
+    a: string,
+}
+
+fn avant(x: &Cle, y: &Cle) -> bool {
+    return x.a < y.a
+}
+
+fn main() -> i32 {
+    let p = Cle { a: String.from("b") }
+    let q = Cle { a: String.from("c") }
+    print(avant(&p, &q), avant(&q, &p), p.a == "b", p.a < q.a)
+    print(p.a, q.a)
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(run.lignes(), vec!["true false true true", "b c"]);
+}

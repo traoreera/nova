@@ -402,6 +402,14 @@ impl Parser {
         return index
     }
 
+    // garde le texte brut d'un nœud (nom de type entier, taille de tableau,
+    // littéral d'attribut) pour les phases suivantes
+    fn set_text(&mut self, index: usize, raw: &str) -> usize {
+        let node = self.nodes.get_mut(index)
+        node.text = String.from(raw)
+        return index
+    }
+
     fn add_kid(&mut self, node: usize, kid: usize) {
         let n = self.nodes.get_mut(node)
         n.kids.push(kid)
@@ -866,12 +874,14 @@ impl Parser {
         let raw = self.cur_text()
         if cls == 2 {
             self.bump()
-            return Some(self.leaf("LInt", start, end, quote(&raw)))
+            let lit = self.leaf("LInt", start, end, quote(&raw))
+            return Some(self.set_text(lit, &raw))
         }
         if cls == 4 || cls == 5 {
             self.bump()
             let decoded = decode_string(&raw)
-            return Some(self.leaf("LStr", start, end, quote(&decoded)))
+            let lit = self.leaf("LStr", start, end, quote(&decoded))
+            return Some(self.set_text(lit, &decoded))
         }
         self.expected_error("identifiant ou littéral dans l'attribut")
         return None
@@ -1486,7 +1496,8 @@ impl Parser {
         let quoted = quote(&len)
         let len_span = span_text(len_start, len_end)
         let atoms = cat(&quoted, &len_span)
-        return Some(self.wrap("Array", start, self.node_end(start), atoms, elem))
+        let array = self.wrap("Array", start, self.node_end(start), atoms, elem)
+        return Some(self.set_text(array, &len))
     }
 
     fn parse_named_type(&mut self) -> Option<usize> {
@@ -1497,11 +1508,13 @@ impl Parser {
             || name == "u8" || name == "u16" || name == "u32" || name == "u64" || name == "u128"
             || name == "isize" || name == "usize") {
             self.bump()
-            return Some(self.leaf("Int", start, end, quote(&name)))
+            let int = self.leaf("Int", start, end, quote(&name))
+            return Some(self.set_text(int, &name))
         }
         if name == "f32" || name == "f64" {
             self.bump()
-            return Some(self.leaf("Float", start, end, quote(&name)))
+            let float = self.leaf("Float", start, end, quote(&name))
+            return Some(self.set_text(float, &name))
         }
         if name == "string" {
             self.bump()

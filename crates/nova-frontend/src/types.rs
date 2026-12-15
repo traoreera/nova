@@ -1441,6 +1441,12 @@ impl<'a> FnChecker<'a> {
         self.scopes.iter().rev().find_map(|s| s.get(name))
     }
 
+    /// Emplacement (liaison, champ, indice, déréférencement) plutôt que
+    /// valeur temporaire.
+    fn is_place(&self, expr: &Expr) -> bool {
+        is_place_expr_with(expr, &|name| self.lookup(name).is_some())
+    }
+
     fn declare(&mut self, name: &str, span: Span, ty: Ty) {
         // un paramètre ou une déclaration du même bloc ne peut être masqué
         if self
@@ -1918,7 +1924,7 @@ impl<'a> FnChecker<'a> {
         // temporaire copiable peut vivre dans un emplacement de pile
         // anonyme ; un non copiable devrait être détruit à la fin du
         // statement, ce que l'emprunt ne sait pas garantir
-        if !is_place_expr(inner) && !ity.is_error() && !ity.is_copyable() {
+        if !self.is_place(inner) && !ity.is_error() && !ity.is_copyable() {
             self.diagnostic(
                 span,
                 "emprunt d'une valeur temporaire non copiable",
@@ -3095,7 +3101,7 @@ impl<'a> FnChecker<'a> {
             }
             return Ty::Error;
         }
-        if !is_place_expr(base) && !matches!(recv_ty, Ty::Ref { .. } | Ty::RawPtr { .. }) {
+        if !self.is_place(base) && !matches!(recv_ty, Ty::Ref { .. } | Ty::RawPtr { .. }) {
             let type_name = match &recv_ty {
                 Ty::Adt { name, .. } => name.clone(),
                 _ => String::new(),
@@ -5111,12 +5117,24 @@ fn ty_has_error(ty: &Ty) -> bool {
 }
 
 /// `true` si l'expression désigne un emplacement mémoire (liaison, champ,
-/// indice, déréférencement) plutôt qu'une valeur temporaire.
-pub(crate) fn is_place_expr(expr: &Expr) -> bool {
+/// indice, déréférencement) plutôt qu'une valeur temporaire. `is_binding`
+/// dit quelles têtes de chemin sont des liaisons locales : `x.a` arrive
+/// parfois comme un chemin à deux segments (le parseur fusionne
+/// `ident.ident`), c'est alors un champ de `x`, donc un emplacement, et non
+/// une valeur temporaire à détruire.
+pub(crate) fn is_place_expr_with(expr: &Expr, is_binding: &dyn Fn(&str) -> bool) -> bool {
     match &expr.kind {
-        ExprKind::Path(path) => path.segments.len() == 1,
-        ExprKind::FieldAccess { base, .. } | ExprKind::Index { base, .. } => is_place_expr(base),
-        ExprKind::Paren(inner) => is_place_expr(inner),
+        ExprKind::Path(path) => {
+            path.segments.len() == 1
+                || path
+                    .segments
+                    .first()
+                    .is_some_and(|head| is_binding(&head.name))
+        }
+        ExprKind::FieldAccess { base, .. } | ExprKind::Index { base, .. } => {
+            is_place_expr_with(base, is_binding)
+        }
+        ExprKind::Paren(inner) => is_place_expr_with(inner, is_binding),
         ExprKind::Unary {
             op: crate::ast::UnaryOp::Deref,
             ..

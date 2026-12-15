@@ -10,6 +10,7 @@ pub mod ownership;
 pub mod parser;
 pub mod project;
 pub mod resolve;
+pub mod resolve_dump;
 pub mod source;
 pub mod types;
 pub mod unique;
