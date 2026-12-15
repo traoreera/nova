@@ -210,57 +210,7 @@ pub fn ty_of(ty: &Type) -> Ty {
         Type::Void { .. } => Ty::Void,
         Type::Bool { .. } => Ty::Bool,
         Type::Char { .. } => Ty::Char,
-        Type::Int { name, .. } => match name.as_str() {
-            "i8" => Ty::Int {
-                signed: true,
-                bits: 8,
-            },
-            "i16" => Ty::Int {
-                signed: true,
-                bits: 16,
-            },
-            "i32" => Ty::Int {
-                signed: true,
-                bits: 32,
-            },
-            "i64" => Ty::Int {
-                signed: true,
-                bits: 64,
-            },
-            "i128" => Ty::Int {
-                signed: true,
-                bits: 128,
-            },
-            "isize" => Ty::Int {
-                signed: true,
-                bits: 64,
-            },
-            "u8" => Ty::Int {
-                signed: false,
-                bits: 8,
-            },
-            "u16" => Ty::Int {
-                signed: false,
-                bits: 16,
-            },
-            "u32" => Ty::Int {
-                signed: false,
-                bits: 32,
-            },
-            "u64" => Ty::Int {
-                signed: false,
-                bits: 64,
-            },
-            "u128" => Ty::Int {
-                signed: false,
-                bits: 128,
-            },
-            "usize" => Ty::Int {
-                signed: false,
-                bits: 64,
-            },
-            _ => Ty::Error,
-        },
+        Type::Int { name, .. } => int_ty_named(name).unwrap_or(Ty::Error),
         Type::Float { name, .. } => match name.as_str() {
             "f32" => Ty::Float { bits: 32 },
             "f64" => Ty::Float { bits: 64 },
@@ -292,67 +242,71 @@ pub fn ty_of(ty: &Type) -> Ty {
             },
             _ => Ty::Error,
         },
-        Type::Path { path, type_args } => {
-            let name = path
-                .segments
-                .last()
-                .map(|s| s.name.clone())
-                .unwrap_or_default();
-            let args: Vec<Ty> = type_args
-                .iter()
-                .map(|a| match a {
-                    TypeArg::Type(t) => ty_of(t),
-                    _ => Ty::Error,
-                })
-                .collect();
-            match name.as_str() {
-                "c_void" => Ty::Void,
-                "c_schar" | "c_char" => Ty::Int {
-                    bits: 8,
-                    signed: true,
-                },
-                "c_uchar" | "c_u8" => Ty::Int {
-                    bits: 8,
-                    signed: false,
-                },
-                "c_short" => Ty::Int {
-                    bits: 16,
-                    signed: true,
-                },
-                "c_ushort" => Ty::Int {
-                    bits: 16,
-                    signed: false,
-                },
-                "c_int" => Ty::Int {
-                    bits: 32,
-                    signed: true,
-                },
-                "c_uint" => Ty::Int {
-                    bits: 32,
-                    signed: false,
-                },
-                "c_long" | "c_longlong" => Ty::Int {
-                    bits: 64,
-                    signed: true,
-                },
-                "c_ulong" | "c_ulonglong" | "c_size" => Ty::Int {
-                    bits: 64,
-                    signed: false,
-                },
-                "c_float" => Ty::Float { bits: 32 },
-                "c_double" => Ty::Float { bits: 64 },
-                "Option" | "Result" | "Future" | "String" | "List" => {
-                    // noms intégrés : on garde Adt pour Option/Result,
-                    // Future a sa propre variante
-                    if name == "Future" {
-                        Ty::Future(Box::new(args.into_iter().next().unwrap_or(Ty::Error)))
-                    } else {
-                        Ty::Adt { name, args }
-                    }
-                }
-                _ => Ty::Adt { name, args },
+        Type::Path { path, type_args } => path_ty_of(path, type_args),
+    }
+}
+
+/// Type désigné par un chemin : alias C (`c_int`…), noms intégrés
+/// (`Future`, `Option`…) ou type utilisateur générique.
+fn path_ty_of(path: &crate::ast::Path, type_args: &[TypeArg]) -> Ty {
+    let name = path
+        .segments
+        .last()
+        .map(|s| s.name.clone())
+        .unwrap_or_default();
+    let args: Vec<Ty> = type_args
+        .iter()
+        .map(|a| match a {
+            TypeArg::Type(t) => ty_of(t),
+            _ => Ty::Error,
+        })
+        .collect();
+    match name.as_str() {
+        "c_void" => Ty::Void,
+        "c_schar" | "c_char" => Ty::Int {
+            bits: 8,
+            signed: true,
+        },
+        "c_uchar" | "c_u8" => Ty::Int {
+            bits: 8,
+            signed: false,
+        },
+        "c_short" => Ty::Int {
+            bits: 16,
+            signed: true,
+        },
+        "c_ushort" => Ty::Int {
+            bits: 16,
+            signed: false,
+        },
+        "c_int" => Ty::Int {
+            bits: 32,
+            signed: true,
+        },
+        "c_uint" => Ty::Int {
+            bits: 32,
+            signed: false,
+        },
+        "c_long" | "c_longlong" => Ty::Int {
+            bits: 64,
+            signed: true,
+        },
+        "c_ulong" | "c_ulonglong" | "c_size" => Ty::Int {
+            bits: 64,
+            signed: false,
+        },
+        "c_float" => Ty::Float { bits: 32 },
+        "c_double" => Ty::Float { bits: 64 },
+        "Option" | "Result" | "Future" | "String" | "List" => {
+            // noms intégrés : on garde Adt pour Option/Result,
+            // Future a sa propre variante
+            if name == "Future" {
+                Ty::Future(Box::new(args.into_iter().next().unwrap_or(Ty::Error)))
+            } else {
+                Ty::Adt { name, args }
             }
         }
+        _ => Ty::Adt { name, args },
     }
 }
 
@@ -1603,35 +1557,7 @@ impl<'a> FnChecker<'a> {
                 ty,
                 value,
             } => {
-                let expected = ty
-                    .as_ref()
-                    .map(|t| substitute_params(ty_of(t), &self.type_params));
-                if let (Some(e), Some(t)) = (&expected, ty) {
-                    self.check_sized(e, t.span());
-                }
-                let value_ty = self.infer(value, expected.as_ref());
-                let final_ty = match (&expected, value_ty) {
-                    (Some(e), _) if numeric_literal_adopts(value, e) => e.clone(),
-                    (Some(e), v) if *e == v || v.is_error() || e.is_error() => e.clone(),
-                    (Some(e), v) => {
-                        this_type_mismatch(self, value.span, &v, e);
-                        // coercion `&T → &dyn I` acceptée : la liaison a le type attendu
-                        if self.recorded.contains_key(&coerce_key(value.span)) {
-                            e.clone()
-                        } else {
-                            v
-                        }
-                    }
-                    (None, v) => {
-                        if is_unsuffixed_numeric_literal(value) {
-                            self.literal_defaulted.insert(name.name.clone(), v.clone());
-                        } else {
-                            self.literal_defaulted.remove(&name.name);
-                        }
-                        v
-                    }
-                };
-                self.declare(&name.name, name.span, final_ty);
+                self.let_stmt(name, ty.as_ref(), value);
             }
             StatementKind::Assignment { target, value, .. } => {
                 let target_ty = self.infer_place(target);
@@ -1643,30 +1569,7 @@ impl<'a> FnChecker<'a> {
                 self.infer(expr, None);
             }
             StatementKind::Return { value } => {
-                let inner_ret = self.ret_ty.clone();
-                match value {
-                    Some(v) => {
-                        if inner_ret.is_void() {
-                            self.diagnostic(
-                                v.span,
-                                "valeur retournée dans une fonction void",
-                                None,
-                            );
-                        } else {
-                            let vty = self.infer(v, Some(&inner_ret));
-                            self.unify(v.span, &vty, &inner_ret, "retour");
-                        }
-                    }
-                    None => {
-                        if !inner_ret.is_void() {
-                            self.diagnostic(
-                                stmt.span,
-                                "return sans valeur dans une fonction non void",
-                                None,
-                            );
-                        }
-                    }
-                }
+                self.return_stmt(value.as_ref(), stmt.span);
             }
             StatementKind::If {
                 condition,
@@ -1712,43 +1615,10 @@ impl<'a> FnChecker<'a> {
                 self.check_match(&sty, arms, stmt.span);
             }
             StatementKind::Try { body, handlers } => {
-                self.block(body);
-                for handler in handlers {
-                    self.with_scope(|this| {
-                        if let Some(ty) = &handler.ty {
-                            let hty = substitute_params(
-                                substitute_self(ty_of(ty), None),
-                                &this.type_params,
-                            );
-                            if hty.is_void() || hty.is_error() {
-                                this.diagnostic(handler.span, "type d'exception invalide", None);
-                            }
-                            if let Some(binding) = &handler.binding {
-                                this.declare(&binding.name, binding.span, hty);
-                            }
-                        }
-                        this.block(&handler.body);
-                    });
-                }
+                self.try_stmt(body, handlers);
             }
             StatementKind::Raise { value } => {
-                let vty = self.infer(value, None);
-                if vty.is_void() || vty.is_error() {
-                    self.diagnostic(value.span, "raise exige une valeur non void", None);
-                } else if !vty.is_scalar() {
-                    self.diagnostic(
-                        value.span,
-                        format!("raise exige un type scalaire, reçu '{}'", vty.display()),
-                        Some("les exceptions sont transportées par une charge utile i64"),
-                    );
-                }
-                if self.is_async && contains_async_borrow(&vty, self.program, &mut HashSet::new()) {
-                    self.diagnostic(
-                        value.span,
-                        "une exception levée par une fonction async doit être transférable",
-                        Some("lever une valeur possédée sans référence ni pointeur brut"),
-                    );
-                }
+                self.raise_stmt(value);
             }
             StatementKind::Break | StatementKind::Continue => {}
             StatementKind::UnsafeBlock(block) => {
@@ -1756,6 +1626,101 @@ impl<'a> FnChecker<'a> {
                 self.block(block);
                 self.in_unsafe -= 1;
             }
+        }
+    }
+
+    /// Instruction `let` : type annoncé (ou inféré), adoption des littéraux,
+    /// coercion `dyn` enregistrée, puis déclaration de la liaison.
+    fn let_stmt(&mut self, name: &crate::ast::Identifier, ty: Option<&Type>, value: &Expr) {
+        let expected = ty.map(|t| substitute_params(ty_of(t), &self.type_params));
+        if let (Some(e), Some(t)) = (&expected, ty) {
+            self.check_sized(e, t.span());
+        }
+        let value_ty = self.infer(value, expected.as_ref());
+        let final_ty = match (&expected, value_ty) {
+            (Some(e), _) if numeric_literal_adopts(value, e) => e.clone(),
+            (Some(e), v) if *e == v || v.is_error() || e.is_error() => e.clone(),
+            (Some(e), v) => {
+                this_type_mismatch(self, value.span, &v, e);
+                // coercion `&T → &dyn I` acceptée : la liaison a le type attendu
+                if self.recorded.contains_key(&coerce_key(value.span)) {
+                    e.clone()
+                } else {
+                    v
+                }
+            }
+            (None, v) => {
+                if is_unsuffixed_numeric_literal(value) {
+                    self.literal_defaulted.insert(name.name.clone(), v.clone());
+                } else {
+                    self.literal_defaulted.remove(&name.name);
+                }
+                v
+            }
+        };
+        self.declare(&name.name, name.span, final_ty);
+    }
+
+    /// Instruction `return` : valeur confrontée au type de retour, ou absence
+    /// de valeur dans une fonction void.
+    fn return_stmt(&mut self, value: Option<&Expr>, span: Span) {
+        let inner_ret = self.ret_ty.clone();
+        match value {
+            Some(v) => {
+                if inner_ret.is_void() {
+                    self.diagnostic(v.span, "valeur retournée dans une fonction void", None);
+                } else {
+                    let vty = self.infer(v, Some(&inner_ret));
+                    self.unify(v.span, &vty, &inner_ret, "retour");
+                }
+            }
+            None => {
+                if !inner_ret.is_void() {
+                    self.diagnostic(span, "return sans valeur dans une fonction non void", None);
+                }
+            }
+        }
+    }
+
+    /// Instruction `try` : corps puis chaque gestionnaire `except` dans sa portée,
+    /// avec la liaison de l'exception déclarée au type du gestionnaire.
+    fn try_stmt(&mut self, body: &crate::ast::Block, handlers: &[crate::ast::ExceptClause]) {
+        self.block(body);
+        for handler in handlers {
+            self.with_scope(|this| {
+                if let Some(ty) = &handler.ty {
+                    let hty =
+                        substitute_params(substitute_self(ty_of(ty), None), &this.type_params);
+                    if hty.is_void() || hty.is_error() {
+                        this.diagnostic(handler.span, "type d'exception invalide", None);
+                    }
+                    if let Some(binding) = &handler.binding {
+                        this.declare(&binding.name, binding.span, hty);
+                    }
+                }
+                this.block(&handler.body);
+            });
+        }
+    }
+
+    /// Instruction `raise` : charge utile scalaire non void, transférable en async.
+    fn raise_stmt(&mut self, value: &Expr) {
+        let vty = self.infer(value, None);
+        if vty.is_void() || vty.is_error() {
+            self.diagnostic(value.span, "raise exige une valeur non void", None);
+        } else if !vty.is_scalar() {
+            self.diagnostic(
+                value.span,
+                format!("raise exige un type scalaire, reçu '{}'", vty.display()),
+                Some("les exceptions sont transportées par une charge utile i64"),
+            );
+        }
+        if self.is_async && contains_async_borrow(&vty, self.program, &mut HashSet::new()) {
+            self.diagnostic(
+                value.span,
+                "une exception levée par une fonction async doit être transférable",
+                Some("lever une valeur possédée sans référence ni pointeur brut"),
+            );
         }
     }
 
@@ -1789,66 +1754,8 @@ impl<'a> FnChecker<'a> {
                 let bty = self.infer(base, None);
                 self.field_ty(&bty, &field.name, field.span)
             }
-            ExprKind::Index { base, index } => {
-                let bty = self.infer(base, None);
-                let ity = self.infer(
-                    index,
-                    Some(&Ty::Int {
-                        signed: true,
-                        bits: 32,
-                    }),
-                );
-                if !ity.is_int() {
-                    self.diagnostic(index.span, "indice de tableau doit être entier", None);
-                }
-                match bty {
-                    Ty::Array { elem, .. } => *elem,
-                    Ty::Adt { .. } | Ty::String | Ty::Str => Ty::Error,
-                    other => {
-                        self.diagnostic(
-                            base.span,
-                            format!("indexation impossible sur '{}'", other.display()),
-                            None,
-                        );
-                        Ty::Error
-                    }
-                }
-            }
-            ExprKind::Try { expr: inner, .. } => {
-                let ity = self.infer(inner, None);
-                let inner_ret = self.ret_ty.clone();
-                if let Some((ok, err)) = ity.as_result() {
-                    if let Some((_ret_ok, ret_err)) = inner_ret.as_result() {
-                        if ret_err != err {
-                            self.diagnostic(
-                                expr.span,
-                                "le type d'erreur de '?' ne correspond pas au retour",
-                                None,
-                            );
-                        }
-                        return ok.clone();
-                    }
-                    self.diagnostic(
-                        expr.span,
-                        "'?' sur Result exige un retour Result<T, E>",
-                        None,
-                    );
-                    return Ty::Error;
-                }
-                if let Some(inner_t) = ity.as_option() {
-                    if inner_ret.as_option().is_some() {
-                        return inner_t.clone();
-                    }
-                    self.diagnostic(expr.span, "'?' sur Option exige un retour Option<T>", None);
-                    return Ty::Error;
-                }
-                self.diagnostic(
-                    expr.span,
-                    "'?' n'est défini que pour Result et Option",
-                    None,
-                );
-                Ty::Error
-            }
+            ExprKind::Index { base, index } => self.index_ty(base, index),
+            ExprKind::Try { expr: inner, .. } => self.try_operator_ty(inner, expr.span),
             ExprKind::Await { expr: inner, .. } => {
                 if !self.is_async {
                     self.diagnostic(expr.span, "await hors fonction async", None);
@@ -1865,167 +1772,243 @@ impl<'a> FnChecker<'a> {
             }
             ExprKind::Unary {
                 op, expr: inner, ..
-            } => {
-                let ity = self.infer(inner, expected);
-                match op {
-                    UnaryOp::Not => {
-                        if ity != Ty::Bool && !ity.is_error() {
-                            self.diagnostic(inner.span, "'!' exige un booléen", None);
-                        }
-                        Ty::Bool
-                    }
-                    UnaryOp::Neg => match ity {
-                        Ty::Int { signed: true, .. } => ity,
-                        Ty::Int { signed: false, .. } => {
-                            self.diagnostic(inner.span, "'-' exige un type numérique signé", None);
-                            Ty::Error
-                        }
-                        Ty::Float { .. } => ity,
-                        _ if ity.is_error() => ity,
-                        _ => {
-                            self.diagnostic(inner.span, "'-' exige un nombre", None);
-                            Ty::Error
-                        }
-                    },
-                    UnaryOp::BitNot => {
-                        if ity.is_int() {
-                            ity
-                        } else {
-                            self.diagnostic(inner.span, "'~' exige un entier", None);
-                            Ty::Error
-                        }
-                    }
-                    UnaryOp::Deref => match ity {
-                        Ty::Ref { inner, .. } => *inner,
-                        Ty::RawPtr { inner: pointee, .. } => {
-                            // pointeur brut : déréférencement = unsafe
-                            if self.in_unsafe == 0 {
-                                self.diagnostic(
-                                    inner.span,
-                                    "déréférencement de pointeur brut hors bloc unsafe",
-                                    Some("encadrer dans unsafe { }"),
-                                );
-                            }
-                            *pointee
-                        }
-                        _ => {
-                            self.diagnostic(inner.span, "déréférencement non pointeur", None);
-                            Ty::Error
-                        }
-                    },
-                }
-            }
+            } => self.unary_ty(*op, inner, expected),
             ExprKind::Borrow {
                 mutable,
                 expr: inner,
                 ..
-            } => {
-                // `&5` attendu `&i64` : le référent reçoit le type attendu
-                let inner_expected = match expected {
-                    Some(Ty::Ref { inner, .. }) => Some(&**inner),
-                    _ => None,
-                };
-                let ity = self.infer(inner, inner_expected);
-                // emprunter une valeur temporaire (`&5`, `&make()`) : seul un
-                // temporaire copiable peut vivre dans un emplacement de pile
-                // anonyme ; un non copiable devrait être détruit à la fin du
-                // statement, ce que l'emprunt ne sait pas garantir
-                if !is_place_expr(inner) && !ity.is_error() && !ity.is_copyable() {
-                    self.diagnostic(
-                        expr.span,
-                        "emprunt d'une valeur temporaire non copiable",
-                        Some("lier d'abord la valeur avec `let`, puis emprunter la liaison"),
-                    );
-                }
-                Ty::Ref {
-                    mutable: *mutable,
-                    inner: Box::new(ity),
-                }
-            }
+            } => self.borrow_ty(*mutable, inner, expr.span, expected),
             ExprKind::Binary {
                 op, left, right, ..
             } => self.binary_ty(*op, left, right, expr.span, expected),
             ExprKind::Cast {
                 expr: inner, ty, ..
-            } => {
-                let ity = self.infer(inner, None);
-                let tty = substitute_params(ty_of(ty), &self.type_params);
-                // §1659 : les conversions de pointeurs avec `as` ne sont
-                // pas définies en v0.1 — ni référence ↔ pointeur brut,
-                // ni pointeur ↔ entier.
-                let ptr_cast = matches!(
-                    (&ity, &tty),
-                    (Ty::Ref { .. } | Ty::RawPtr { .. }, Ty::RawPtr { .. })
-                        | (Ty::Ref { .. } | Ty::RawPtr { .. }, Ty::Int { .. })
-                        | (Ty::Int { .. }, Ty::Ref { .. } | Ty::RawPtr { .. })
-                );
-                if ptr_cast {
-                    self.diagnostic(
-                        expr.span,
-                        "conversion de pointeur avec 'as' non définie en v0.1",
-                        None,
-                    );
-                    return Ty::Error;
-                }
-                if cast_ok(&ity, &tty) {
-                    tty
-                } else {
-                    self.diagnostic(
-                        expr.span,
-                        format!(
-                            "conversion '{}' → '{}' interdite : utiliser try_as<T>()",
-                            ity.display(),
-                            tty.display()
-                        ),
-                        None,
-                    );
-                    Ty::Error
-                }
-            }
+            } => self.cast_ty(inner, ty, expr.span),
             ExprKind::StructLiteral { path, fields } => {
                 self.struct_literal_ty(path, fields, expr.span, expected)
             }
             ExprKind::ArrayLiteral { elements } => {
-                let mut elem_ty = expected
-                    .and_then(|t| match t {
-                        Ty::Array { elem, .. } => Some((**elem).clone()),
-                        _ => None,
-                    })
-                    .unwrap_or(Ty::Error);
-                let mut first = true;
-                for el in elements {
-                    let ety = if first {
-                        self.infer(
-                            el,
-                            if elem_ty.is_error() {
-                                None
-                            } else {
-                                Some(&elem_ty)
-                            },
-                        )
-                    } else {
-                        self.infer(el, Some(&elem_ty))
-                    };
-                    if first {
-                        elem_ty = ety;
-                        first = false;
-                    } else {
-                        self.unify(el.span, &ety, &elem_ty, "tableau");
-                    }
-                }
-                if elements.is_empty() && elem_ty.is_error() {
-                    self.diagnostic(
-                        expr.span,
-                        "tableau vide : type et taille indéterminés",
-                        Some("annoter le type de la variable"),
-                    );
-                }
-                Ty::Array {
-                    elem: Box::new(elem_ty),
-                    len: elements.len() as u64,
-                }
+                self.array_literal_ty(elements, expr.span, expected)
             }
             ExprKind::Paren(inner) => self.infer(inner, expected),
+        }
+    }
+
+    /// Indexation `a[i]` : indice entier et base tableau ; une base ADT ou
+    /// chaîne donne `Ty::Error` sans diagnostic.
+    fn index_ty(&mut self, base: &Expr, index: &Expr) -> Ty {
+        let bty = self.infer(base, None);
+        let ity = self.infer(
+            index,
+            Some(&Ty::Int {
+                signed: true,
+                bits: 32,
+            }),
+        );
+        if !ity.is_int() {
+            self.diagnostic(index.span, "indice de tableau doit être entier", None);
+        }
+        match bty {
+            Ty::Array { elem, .. } => *elem,
+            Ty::Adt { .. } | Ty::String | Ty::Str => Ty::Error,
+            other => {
+                self.diagnostic(
+                    base.span,
+                    format!("indexation impossible sur '{}'", other.display()),
+                    None,
+                );
+                Ty::Error
+            }
+        }
+    }
+
+    /// Opérateur `?` : sur `Result` (même type d'erreur que le retour) ou sur
+    /// `Option` (retour `Option`).
+    fn try_operator_ty(&mut self, inner: &Expr, span: Span) -> Ty {
+        let ity = self.infer(inner, None);
+        let inner_ret = self.ret_ty.clone();
+        if let Some((ok, err)) = ity.as_result() {
+            if let Some((_ret_ok, ret_err)) = inner_ret.as_result() {
+                if ret_err != err {
+                    self.diagnostic(
+                        span,
+                        "le type d'erreur de '?' ne correspond pas au retour",
+                        None,
+                    );
+                }
+                return ok.clone();
+            }
+            self.diagnostic(span, "'?' sur Result exige un retour Result<T, E>", None);
+            return Ty::Error;
+        }
+        if let Some(inner_t) = ity.as_option() {
+            if inner_ret.as_option().is_some() {
+                return inner_t.clone();
+            }
+            self.diagnostic(span, "'?' sur Option exige un retour Option<T>", None);
+            return Ty::Error;
+        }
+        self.diagnostic(span, "'?' n'est défini que pour Result et Option", None);
+        Ty::Error
+    }
+
+    /// Opérateurs unaires `!`, `-`, `~` et déréférencement `*` (pointeur brut :
+    /// seulement dans un bloc unsafe).
+    fn unary_ty(&mut self, op: UnaryOp, inner: &Expr, expected: Option<&Ty>) -> Ty {
+        let ity = self.infer(inner, expected);
+        match op {
+            UnaryOp::Not => {
+                if ity != Ty::Bool && !ity.is_error() {
+                    self.diagnostic(inner.span, "'!' exige un booléen", None);
+                }
+                Ty::Bool
+            }
+            UnaryOp::Neg => match ity {
+                Ty::Int { signed: true, .. } => ity,
+                Ty::Int { signed: false, .. } => {
+                    self.diagnostic(inner.span, "'-' exige un type numérique signé", None);
+                    Ty::Error
+                }
+                Ty::Float { .. } => ity,
+                _ if ity.is_error() => ity,
+                _ => {
+                    self.diagnostic(inner.span, "'-' exige un nombre", None);
+                    Ty::Error
+                }
+            },
+            UnaryOp::BitNot => {
+                if ity.is_int() {
+                    ity
+                } else {
+                    self.diagnostic(inner.span, "'~' exige un entier", None);
+                    Ty::Error
+                }
+            }
+            UnaryOp::Deref => match ity {
+                Ty::Ref { inner, .. } => *inner,
+                Ty::RawPtr { inner: pointee, .. } => {
+                    // pointeur brut : déréférencement = unsafe
+                    if self.in_unsafe == 0 {
+                        self.diagnostic(
+                            inner.span,
+                            "déréférencement de pointeur brut hors bloc unsafe",
+                            Some("encadrer dans unsafe { }"),
+                        );
+                    }
+                    *pointee
+                }
+                _ => {
+                    self.diagnostic(inner.span, "déréférencement non pointeur", None);
+                    Ty::Error
+                }
+            },
+        }
+    }
+
+    /// Emprunt `&e` / `&mut e` : le référent reçoit le type attendu, et un
+    /// temporaire non copiable ne peut pas être emprunté.
+    fn borrow_ty(&mut self, mutable: bool, inner: &Expr, span: Span, expected: Option<&Ty>) -> Ty {
+        // `&5` attendu `&i64` : le référent reçoit le type attendu
+        let inner_expected = match expected {
+            Some(Ty::Ref { inner, .. }) => Some(&**inner),
+            _ => None,
+        };
+        let ity = self.infer(inner, inner_expected);
+        // emprunter une valeur temporaire (`&5`, `&make()`) : seul un
+        // temporaire copiable peut vivre dans un emplacement de pile
+        // anonyme ; un non copiable devrait être détruit à la fin du
+        // statement, ce que l'emprunt ne sait pas garantir
+        if !is_place_expr(inner) && !ity.is_error() && !ity.is_copyable() {
+            self.diagnostic(
+                span,
+                "emprunt d'une valeur temporaire non copiable",
+                Some("lier d'abord la valeur avec `let`, puis emprunter la liaison"),
+            );
+        }
+        Ty::Ref {
+            mutable,
+            inner: Box::new(ity),
+        }
+    }
+
+    /// Conversion `as` : pointeurs refusés (§1659), conversions avec perte
+    /// renvoyées vers `try_as<T>()`.
+    fn cast_ty(&mut self, inner: &Expr, ty: &Type, span: Span) -> Ty {
+        let ity = self.infer(inner, None);
+        let tty = substitute_params(ty_of(ty), &self.type_params);
+        // §1659 : les conversions de pointeurs avec `as` ne sont
+        // pas définies en v0.1 — ni référence ↔ pointeur brut,
+        // ni pointeur ↔ entier.
+        let ptr_cast = matches!(
+            (&ity, &tty),
+            (Ty::Ref { .. } | Ty::RawPtr { .. }, Ty::RawPtr { .. })
+                | (Ty::Ref { .. } | Ty::RawPtr { .. }, Ty::Int { .. })
+                | (Ty::Int { .. }, Ty::Ref { .. } | Ty::RawPtr { .. })
+        );
+        if ptr_cast {
+            self.diagnostic(
+                span,
+                "conversion de pointeur avec 'as' non définie en v0.1",
+                None,
+            );
+            return Ty::Error;
+        }
+        if cast_ok(&ity, &tty) {
+            tty
+        } else {
+            self.diagnostic(
+                span,
+                format!(
+                    "conversion '{}' → '{}' interdite : utiliser try_as<T>()",
+                    ity.display(),
+                    tty.display()
+                ),
+                None,
+            );
+            Ty::Error
+        }
+    }
+
+    /// Littéral tableau : le premier élément (ou le type attendu) fixe le type
+    /// des suivants ; un tableau vide exige une annotation.
+    fn array_literal_ty(&mut self, elements: &[Expr], span: Span, expected: Option<&Ty>) -> Ty {
+        let mut elem_ty = expected
+            .and_then(|t| match t {
+                Ty::Array { elem, .. } => Some((**elem).clone()),
+                _ => None,
+            })
+            .unwrap_or(Ty::Error);
+        let mut first = true;
+        for el in elements {
+            let ety = if first {
+                self.infer(
+                    el,
+                    if elem_ty.is_error() {
+                        None
+                    } else {
+                        Some(&elem_ty)
+                    },
+                )
+            } else {
+                self.infer(el, Some(&elem_ty))
+            };
+            if first {
+                elem_ty = ety;
+                first = false;
+            } else {
+                self.unify(el.span, &ety, &elem_ty, "tableau");
+            }
+        }
+        if elements.is_empty() && elem_ty.is_error() {
+            self.diagnostic(
+                span,
+                "tableau vide : type et taille indéterminés",
+                Some("annoter le type de la variable"),
+            );
+        }
+        Ty::Array {
+            elem: Box::new(elem_ty),
+            len: elements.len() as u64,
         }
     }
 
@@ -2429,230 +2412,15 @@ impl<'a> FnChecker<'a> {
         span: Span,
         expected: Option<&Ty>,
     ) -> Ty {
-        // builtin `String.from(&str) -> string` (prélude)
         if let ExprKind::Path(path) = &callee.kind {
-            if path.segments.len() == 2
-                && path.segments[0].name == "String"
-                && path.segments[1].name == "from"
-            {
-                if args.len() != 1 {
-                    self.diagnostic(span, "String.from attend exactement 1 argument", None);
-                    return Ty::Error;
-                }
-                let aty = self.infer(&args[0], None);
-                let ok = match &aty {
-                    Ty::Str | Ty::String => true,
-                    Ty::Ref { inner, .. } => {
-                        matches!(&**inner, Ty::Str | Ty::String)
-                    }
-                    _ => false,
-                };
-                if !ok {
-                    self.diagnostic(
-                        args[0].span,
-                        format!("String.from attend &str, reçu '{}'", aty.display()),
-                        None,
-                    );
-                    return Ty::Error;
-                }
-                return Ty::String;
-            }
-        }
-
-        // builtins `mem.*` : allocateur brut sur pointeurs (§4.4) —
-        // accès mémoire réservé à `unsafe` (sauf size_of/align_of)
-        if let ExprKind::Path(path) = &callee.kind {
-            if path.segments.len() == 2
-                && path.segments[0].name == "mem"
-                && !self.program.functions.contains_key("mem::alloc")
-            {
-                return self.mem_call_ty(&path.segments[1].name, args, type_args, span);
-            }
-        }
-
-        // builtin `spawn(Future<T>) -> Future<T>` (ordonnanceur)
-        if let ExprKind::Path(path) = &callee.kind {
-            if path.segments.len() == 1
-                && path.segments[0].name == "spawn"
-                && !self.program.functions.contains_key("spawn")
-            {
-                if args.len() != 1 {
-                    self.diagnostic(span, "spawn attend exactement 1 argument", None);
-                    return Ty::Error;
-                }
-                let future_ty = self.infer(&args[0], None);
-                return future_ty
-                    .as_future()
-                    .cloned()
-                    .map(|ty| Ty::Future(Box::new(ty)))
-                    .unwrap_or_else(|| {
-                        self.diagnostic(
-                            args[0].span,
-                            format!("spawn exige Future<T>, reçu '{}'", future_ty.display()),
-                            None,
-                        );
-                        Ty::Error
-                    });
-            }
-        }
-        // builtin `block_on(Future<T>) -> T` (prélude)
-        if let ExprKind::Path(path) = &callee.kind {
-            if path.segments.len() == 1
-                && path.segments[0].name == "block_on"
-                && !self.program.functions.contains_key("block_on")
-            {
-                if args.len() != 1 {
-                    self.diagnostic(span, "block_on attend exactement 1 argument", None);
-                    return Ty::Error;
-                }
-                let future_ty = self.infer(&args[0], None);
-                return future_ty.as_future().cloned().unwrap_or_else(|| {
-                    self.diagnostic(
-                        args[0].span,
-                        format!("block_on exige Future<T>, reçu '{}'", future_ty.display()),
-                        None,
-                    );
-                    Ty::Error
-                });
-            }
-        }
-        // méthode : callee = Path [récepteur, méthode]
-        if let ExprKind::Path(path) = &callee.kind {
-            if path.segments.len() >= 2 {
-                let recv_name = &path.segments[0].name;
-                let method = &path.segments[1].name;
-                if let Some(binding) = self.lookup(recv_name) {
-                    let recv_ty = binding.ty.clone();
-                    return self.method_call_ty(&recv_ty, method, args, type_args, span, expected);
-                }
-                // fonction associée : `T::f(..)` (paramètre borné) ou `Type::f(..)`
-                if path.segments.len() == 2 {
-                    let key = (path.segments[0].name.clone(), path.segments[1].name.clone());
-                    if self.type_params.contains(&key.0) {
-                        return self
-                            .bound_static_call_ty(&key.0, &key.1, args, type_args, span, expected);
-                    }
-                    let owner = Ty::Adt {
-                        name: key.0.clone(),
-                        args: Vec::new(),
-                    };
-                    match self.pick_method_slot(&key.0, &key.1, &owner, span) {
-                        PickedSlot::Picked(slot) => {
-                            if key.1 == "drop" {
-                                self.diagnostic(
-                                    span,
-                                    "appel explicite à 'drop' interdit",
-                                    Some("le destructeur est invoqué automatiquement"),
-                                );
-                                return Ty::Error;
-                            }
-                            if slot.contains('@') {
-                                self.record_method_choice(Ty::Adt {
-                                    name: "@slot".to_string(),
-                                    args: vec![Ty::Adt {
-                                        name: slot.clone(),
-                                        args: Vec::new(),
-                                    }],
-                                });
-                            }
-                            if let Some(msig) =
-                                self.program.methods.get(&(key.0.clone(), slot)).cloned()
-                            {
-                                self.check_unsafe_call(&msig, span);
-                                return self
-                                    .sig_call_ty(&msig, args, type_args, span, &key.1, expected);
-                            }
-                        }
-                        PickedSlot::Reported => {
-                            for arg in args {
-                                self.infer(arg, None);
-                            }
-                            return Ty::Error;
-                        }
-                        PickedSlot::NotFound => {}
-                    }
-                }
-                // sinon chemin qualifié module::f
-                let joined = path
-                    .segments
-                    .iter()
-                    .map(|s| s.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join("::");
-                if let Some(sig) = self.program.functions.get(&joined) {
-                    return self.sig_call_ty(sig, args, type_args, span, &joined, expected);
-                }
-                // variante d'enum qualifiée : `Shape.Circle(r)`
-                if path.segments.len() == 2
-                    && self.program.enums.contains_key(&path.segments[0].name)
-                {
-                    if let Some(ty) = self.variant_call_ty(path, args, span, expected) {
-                        return ty;
-                    }
-                }
-                self.diagnostic(
-                    span,
-                    format!("fonction ou méthode '{}' introuvable", joined),
-                    None,
-                );
-                return Ty::Error;
-            }
-            // fonction libre ou variante d'enum avec payload
-            let name = &path.segments[0].name;
-            // une liaison locale de type `fn(..)` masque une fonction de même
-            // nom : l'appel passe par le pointeur
-            if let Some(binding) = self.lookup(name) {
-                if matches!(binding.ty, Ty::FnPtr { .. }) {
-                    let callee_ty = binding.ty.clone();
-                    return self.indirect_call_ty(&callee_ty, args, span);
-                }
-            }
-            if let Some(sig) = self.program.functions.get(name) {
-                self.check_unsafe_call(sig, span);
-                return self.sig_call_ty(sig, args, type_args, span, name, expected);
-            }
-            // builtin `print` : variadique, affiche args + espace + '\n', void
-            if path.segments.len() == 1 && name == "print" {
-                for a in args {
-                    let aty = self.infer(a, None);
-                    if aty == Ty::Void {
-                        self.diagnostic(a.span, "print ne peut pas afficher void", None);
-                    }
-                }
-                return Ty::Void;
-            }
-            // builtin `panic` : abandon du programme, jamais intercepté
-            // par `except` ; `panic()` ou `panic(msg)` avec msg `&str`/`string`
-            if path.segments.len() == 1
-                && name == "panic"
-                && !self.program.functions.contains_key("panic")
-            {
-                if args.len() > 1 {
-                    self.diagnostic(span, "panic attend au plus 1 argument", None);
-                }
-                if let Some(arg) = args.first() {
-                    let aty = self.infer(arg, None);
-                    let ok = matches!(aty, Ty::Str | Ty::String)
-                        || matches!(&aty, Ty::Ref { inner, .. } if matches!(&**inner, Ty::Str | Ty::String));
-                    if !ok {
-                        self.diagnostic(
-                            arg.span,
-                            format!(
-                                "panic attend un message &str ou string, reçu '{}'",
-                                aty.display()
-                            ),
-                            None,
-                        );
-                    }
-                }
-                return Ty::Void;
-            }
-            // variante : Path simple nom de variante ou enum::Variante
-            if let Some(ty) = self.variant_call_ty(path, args, span, expected) {
+            if let Some(ty) = self.builtin_call_ty(path, args, type_args, span) {
                 return ty;
             }
-            self.diagnostic(span, format!("'{name}' n'est pas appelable"), None);
-            return Ty::Error;
+            // méthode : callee = Path [récepteur, méthode]
+            if path.segments.len() >= 2 {
+                return self.qualified_call_ty(path, args, type_args, span, expected);
+            }
+            return self.simple_call_ty(path, args, type_args, span, expected);
         }
         // `base.méthode(...)` où `base` n'est pas une simple liaison : un
         // champ (`bag.items.push(x)`), un indice (`rows[i].len()`) ou un
@@ -2678,6 +2446,284 @@ impl<'a> FnChecker<'a> {
         Ty::Error
     }
 
+    /// Builtins du prélude reconnus au nom de l'appelé : `String.from`,
+    /// `mem.*`, `spawn` et `block_on` ; `None` si l'appel n'en est pas un.
+    fn builtin_call_ty(
+        &mut self,
+        path: &crate::ast::Path,
+        args: &[Expr],
+        type_args: &[crate::ast::TypeArg],
+        span: Span,
+    ) -> Option<Ty> {
+        // builtin `String.from(&str) -> string` (prélude)
+        if path.segments.len() == 2
+            && path.segments[0].name == "String"
+            && path.segments[1].name == "from"
+        {
+            return Some(self.string_from_ty(args, span));
+        }
+        // builtins `mem.*` : allocateur brut sur pointeurs (§4.4) —
+        // accès mémoire réservé à `unsafe` (sauf size_of/align_of)
+        if path.segments.len() == 2
+            && path.segments[0].name == "mem"
+            && !self.program.functions.contains_key("mem::alloc")
+        {
+            return Some(self.mem_call_ty(&path.segments[1].name, args, type_args, span));
+        }
+        // builtin `spawn(Future<T>) -> Future<T>` (ordonnanceur)
+        if path.segments.len() == 1
+            && path.segments[0].name == "spawn"
+            && !self.program.functions.contains_key("spawn")
+        {
+            return Some(self.spawn_ty(args, span));
+        }
+        // builtin `block_on(Future<T>) -> T` (prélude)
+        if path.segments.len() == 1
+            && path.segments[0].name == "block_on"
+            && !self.program.functions.contains_key("block_on")
+        {
+            return Some(self.block_on_ty(args, span));
+        }
+        None
+    }
+
+    /// `String.from(&str) -> string` : un seul argument `&str`/`string`.
+    fn string_from_ty(&mut self, args: &[Expr], span: Span) -> Ty {
+        if args.len() != 1 {
+            self.diagnostic(span, "String.from attend exactement 1 argument", None);
+            return Ty::Error;
+        }
+        let aty = self.infer(&args[0], None);
+        let ok = match &aty {
+            Ty::Str | Ty::String => true,
+            Ty::Ref { inner, .. } => {
+                matches!(&**inner, Ty::Str | Ty::String)
+            }
+            _ => false,
+        };
+        if !ok {
+            self.diagnostic(
+                args[0].span,
+                format!("String.from attend &str, reçu '{}'", aty.display()),
+                None,
+            );
+            return Ty::Error;
+        }
+        Ty::String
+    }
+
+    /// `spawn(Future<T>) -> Future<T>` : un seul argument future.
+    fn spawn_ty(&mut self, args: &[Expr], span: Span) -> Ty {
+        if args.len() != 1 {
+            self.diagnostic(span, "spawn attend exactement 1 argument", None);
+            return Ty::Error;
+        }
+        let future_ty = self.infer(&args[0], None);
+        future_ty
+            .as_future()
+            .cloned()
+            .map(|ty| Ty::Future(Box::new(ty)))
+            .unwrap_or_else(|| {
+                self.diagnostic(
+                    args[0].span,
+                    format!("spawn exige Future<T>, reçu '{}'", future_ty.display()),
+                    None,
+                );
+                Ty::Error
+            })
+    }
+
+    /// `block_on(Future<T>) -> T` : un seul argument future.
+    fn block_on_ty(&mut self, args: &[Expr], span: Span) -> Ty {
+        if args.len() != 1 {
+            self.diagnostic(span, "block_on attend exactement 1 argument", None);
+            return Ty::Error;
+        }
+        let future_ty = self.infer(&args[0], None);
+        future_ty.as_future().cloned().unwrap_or_else(|| {
+            self.diagnostic(
+                args[0].span,
+                format!("block_on exige Future<T>, reçu '{}'", future_ty.display()),
+                None,
+            );
+            Ty::Error
+        })
+    }
+
+    /// Appel d'un chemin à plusieurs segments : méthode sur une liaison,
+    /// fonction associée, fonction qualifiée `module::f` ou variante `Enum.V(..)`.
+    fn qualified_call_ty(
+        &mut self,
+        path: &crate::ast::Path,
+        args: &[Expr],
+        type_args: &[crate::ast::TypeArg],
+        span: Span,
+        expected: Option<&Ty>,
+    ) -> Ty {
+        let recv_name = &path.segments[0].name;
+        let method = &path.segments[1].name;
+        if let Some(binding) = self.lookup(recv_name) {
+            let recv_ty = binding.ty.clone();
+            return self.method_call_ty(&recv_ty, method, args, type_args, span, expected);
+        }
+        // fonction associée : `T::f(..)` (paramètre borné) ou `Type::f(..)`
+        if path.segments.len() == 2 {
+            if let Some(ty) = self.associated_call_ty(path, args, type_args, span, expected) {
+                return ty;
+            }
+        }
+        // sinon chemin qualifié module::f
+        let joined = path
+            .segments
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>()
+            .join("::");
+        if let Some(sig) = self.program.functions.get(&joined) {
+            return self.sig_call_ty(sig, args, type_args, span, &joined, expected);
+        }
+        // variante d'enum qualifiée : `Shape.Circle(r)`
+        if path.segments.len() == 2 && self.program.enums.contains_key(&path.segments[0].name) {
+            if let Some(ty) = self.variant_call_ty(path, args, span, expected) {
+                return ty;
+            }
+        }
+        self.diagnostic(
+            span,
+            format!("fonction ou méthode '{}' introuvable", joined),
+            None,
+        );
+        Ty::Error
+    }
+
+    /// Fonction associée `T::f(..)` (paramètre borné) ou `Type::f(..)` :
+    /// choix de l'emplacement enregistré ; `None` si aucune méthode ne convient.
+    fn associated_call_ty(
+        &mut self,
+        path: &crate::ast::Path,
+        args: &[Expr],
+        type_args: &[crate::ast::TypeArg],
+        span: Span,
+        expected: Option<&Ty>,
+    ) -> Option<Ty> {
+        let key = (path.segments[0].name.clone(), path.segments[1].name.clone());
+        if self.type_params.contains(&key.0) {
+            return Some(
+                self.bound_static_call_ty(&key.0, &key.1, args, type_args, span, expected),
+            );
+        }
+        let owner = Ty::Adt {
+            name: key.0.clone(),
+            args: Vec::new(),
+        };
+        match self.pick_method_slot(&key.0, &key.1, &owner, span) {
+            PickedSlot::Picked(slot) => {
+                if key.1 == "drop" {
+                    self.diagnostic(
+                        span,
+                        "appel explicite à 'drop' interdit",
+                        Some("le destructeur est invoqué automatiquement"),
+                    );
+                    return Some(Ty::Error);
+                }
+                if slot.contains('@') {
+                    self.record_method_choice(Ty::Adt {
+                        name: "@slot".to_string(),
+                        args: vec![Ty::Adt {
+                            name: slot.clone(),
+                            args: Vec::new(),
+                        }],
+                    });
+                }
+                if let Some(msig) = self.program.methods.get(&(key.0.clone(), slot)).cloned() {
+                    self.check_unsafe_call(&msig, span);
+                    return Some(self.sig_call_ty(&msig, args, type_args, span, &key.1, expected));
+                }
+            }
+            PickedSlot::Reported => {
+                for arg in args {
+                    self.infer(arg, None);
+                }
+                return Some(Ty::Error);
+            }
+            PickedSlot::NotFound => {}
+        }
+        None
+    }
+
+    /// Appel d'un nom simple : pointeur de fonction local, fonction libre,
+    /// builtins `print`/`panic`, ou variante d'enum avec payload.
+    fn simple_call_ty(
+        &mut self,
+        path: &crate::ast::Path,
+        args: &[Expr],
+        type_args: &[crate::ast::TypeArg],
+        span: Span,
+        expected: Option<&Ty>,
+    ) -> Ty {
+        // fonction libre ou variante d'enum avec payload
+        let name = &path.segments[0].name;
+        // une liaison locale de type `fn(..)` masque une fonction de même
+        // nom : l'appel passe par le pointeur
+        if let Some(binding) = self.lookup(name) {
+            if matches!(binding.ty, Ty::FnPtr { .. }) {
+                let callee_ty = binding.ty.clone();
+                return self.indirect_call_ty(&callee_ty, args, span);
+            }
+        }
+        if let Some(sig) = self.program.functions.get(name) {
+            self.check_unsafe_call(sig, span);
+            return self.sig_call_ty(sig, args, type_args, span, name, expected);
+        }
+        // builtin `print` : variadique, affiche args + espace + '\n', void
+        if path.segments.len() == 1 && name == "print" {
+            for a in args {
+                let aty = self.infer(a, None);
+                if aty == Ty::Void {
+                    self.diagnostic(a.span, "print ne peut pas afficher void", None);
+                }
+            }
+            return Ty::Void;
+        }
+        // builtin `panic` : abandon du programme, jamais intercepté
+        // par `except` ; `panic()` ou `panic(msg)` avec msg `&str`/`string`
+        if path.segments.len() == 1
+            && name == "panic"
+            && !self.program.functions.contains_key("panic")
+        {
+            return self.panic_call_ty(args, span);
+        }
+        // variante : Path simple nom de variante ou enum::Variante
+        if let Some(ty) = self.variant_call_ty(path, args, span, expected) {
+            return ty;
+        }
+        self.diagnostic(span, format!("'{name}' n'est pas appelable"), None);
+        Ty::Error
+    }
+
+    /// Builtin `panic()` / `panic(msg)` : au plus un message `&str`/`string`.
+    fn panic_call_ty(&mut self, args: &[Expr], span: Span) -> Ty {
+        if args.len() > 1 {
+            self.diagnostic(span, "panic attend au plus 1 argument", None);
+        }
+        if let Some(arg) = args.first() {
+            let aty = self.infer(arg, None);
+            let ok = matches!(aty, Ty::Str | Ty::String)
+                || matches!(&aty, Ty::Ref { inner, .. } if matches!(&**inner, Ty::Str | Ty::String));
+            if !ok {
+                self.diagnostic(
+                    arg.span,
+                    format!(
+                        "panic attend un message &str ou string, reçu '{}'",
+                        aty.display()
+                    ),
+                    None,
+                );
+            }
+        }
+        Ty::Void
+    }
+
     /// Builtins `mem.*` (§4.4) : allocation et accès mémoire par
     /// pointeurs bruts. `size_of`/`align_of` sont purs ; les autres
     /// exigent un bloc `unsafe`.
@@ -2688,6 +2734,9 @@ impl<'a> FnChecker<'a> {
         type_args: &[crate::ast::TypeArg],
         span: Span,
     ) -> Ty {
+        if !self.mem_call_shape_ok(name, args, span) {
+            return Ty::Error;
+        }
         let u8_ptr = || Ty::RawPtr {
             mutable: true,
             inner: Box::new(Ty::Int {
@@ -2699,6 +2748,84 @@ impl<'a> FnChecker<'a> {
             signed: false,
             bits: 64,
         };
+        let is_int = |ty: &Ty| matches!(ty, Ty::Int { .. });
+        match name {
+            "alloc" | "alloc_aligned" => {
+                for (i, a) in args.iter().enumerate() {
+                    let aty = self.infer(a, None);
+                    if !is_int(&aty) {
+                        self.diagnostic(
+                            a.span,
+                            format!("mem.{name} attend un entier à l'argument {i}"),
+                            None,
+                        );
+                    }
+                }
+                u8_ptr()
+            }
+            "realloc" => {
+                self.mem_raw_ptr_arg(name, &args[0]);
+                let aty = self.infer(&args[1], None);
+                if !is_int(&aty) {
+                    self.diagnostic(args[1].span, "mem.realloc attend un entier (taille)", None);
+                }
+                u8_ptr()
+            }
+            "free" | "cast" => {
+                self.mem_raw_ptr_arg(name, &args[0]);
+                if name == "cast" {
+                    // `mem.cast<T>(ptr)` : réinterprétation du pointeur
+                    match type_args.first() {
+                        Some(crate::ast::TypeArg::Type(t)) => Ty::RawPtr {
+                            mutable: true,
+                            inner: Box::new(substitute_params(ty_of(t), &self.type_params)),
+                        },
+                        _ => {
+                            self.diagnostic(
+                                span,
+                                "mem.cast exige un argument de type : mem.cast<T>(ptr)",
+                                None,
+                            );
+                            Ty::Error
+                        }
+                    }
+                } else {
+                    Ty::Void
+                }
+            }
+            "read" | "write" | "drop_in_place" | "addr" => {
+                self.mem_access_ty(name, args, type_args, span)
+            }
+            // hachage / égalité structurels d'une clé, pris par référence :
+            // `mem.hash<K>(&k) -> u64`, `mem.equal<K>(&a, &b) -> bool`
+            "hash" | "equal" => self.mem_key_ty(name, args, type_args, span),
+            // lecture d'une chaîne : pointeur de données et longueur en octets
+            "str_ptr" | "str_len" => self.mem_str_view_ty(name, args),
+            // chaîne reconstruite depuis `(pointeur, longueur)` : `&str` =
+            // vue sans copie, `string` = copie possédée NUL-terminée
+            "str_from_raw" | "string_from_raw" => self.mem_str_from_raw_ty(name, args),
+            "size_of" | "align_of" => {
+                match type_args.first() {
+                    Some(crate::ast::TypeArg::Type(t)) => {
+                        let _ = substitute_params(ty_of(t), &self.type_params);
+                    }
+                    _ => {
+                        self.diagnostic(
+                            span,
+                            format!("mem.{name} exige un argument de type : mem.{name}<T>()"),
+                            None,
+                        );
+                    }
+                }
+                usize_ty()
+            }
+            _ => Ty::Error,
+        }
+    }
+
+    /// Contrôles communs aux builtins `mem.*` : nom connu, bloc `unsafe`
+    /// pour les accès mémoire, nombre d'arguments ; `false` si l'appel est rejeté.
+    fn mem_call_shape_ok(&mut self, name: &str, args: &[Expr], span: Span) -> bool {
         let mem_ty = matches!(
             name,
             "alloc"
@@ -2725,7 +2852,7 @@ impl<'a> FnChecker<'a> {
                 format!("'mem.{name}' n'est pas un builtin connu"),
                 Some("alloc, alloc_aligned, realloc, free, cast, read, write, addr, drop_in_place, size_of, align_of, str_ptr, str_len, str_from_raw, string_from_raw, hash, equal"),
             );
-            return Ty::Error;
+            return false;
         }
         // les accès mémoire exigent unsafe ; size_of/align_of et la simple
         // lecture d'une chaîne (str_ptr/str_len) non
@@ -2764,242 +2891,177 @@ impl<'a> FnChecker<'a> {
                 ),
                 None,
             );
-            return Ty::Error;
+            return false;
         }
-        let is_int = |ty: &Ty| matches!(ty, Ty::Int { .. });
-        let is_raw_ptr = |ty: &Ty| matches!(ty, Ty::RawPtr { .. });
+        true
+    }
+
+    /// Infère l'argument pointeur d'un builtin `mem.*` et signale s'il n'est
+    /// pas un pointeur brut.
+    fn mem_raw_ptr_arg(&mut self, name: &str, arg: &Expr) {
+        let pty = self.infer(arg, None);
+        if !matches!(pty, Ty::RawPtr { .. }) {
+            self.diagnostic(
+                arg.span,
+                format!(
+                    "mem.{name} attend un pointeur brut, reçu '{}'",
+                    pty.display()
+                ),
+                None,
+            );
+        }
+    }
+
+    /// `mem.read/write/drop_in_place/addr` : pointeur brut, indices entiers,
+    /// type d'élément explicite (`<T>`) ou inféré de la valeur écrite.
+    fn mem_access_ty(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        type_args: &[crate::ast::TypeArg],
+        span: Span,
+    ) -> Ty {
+        self.mem_raw_ptr_arg(name, &args[0]);
+        for (i, a) in args.iter().enumerate().skip(1) {
+            let aty = self.infer(a, None);
+            if name == "write" && i == 2 {
+                continue; // la valeur peut être de tout type
+            }
+            if !matches!(aty, Ty::Int { .. }) {
+                self.diagnostic(
+                    a.span,
+                    format!("mem.{name} attend un entier à l'argument {i}"),
+                    None,
+                );
+            }
+        }
+        // le type d'élément : explicite `mem.read<T>` ou
+        // inféré de la valeur pour `mem.write`
+        let elem_ty = match type_args.first() {
+            Some(crate::ast::TypeArg::Type(t)) => substitute_params(ty_of(t), &self.type_params),
+            _ if name == "write" => self.infer(&args[2], None),
+            _ => {
+                self.diagnostic(
+                    span,
+                    format!("mem.{name} exige un argument de type : mem.{name}<T>(...)"),
+                    None,
+                );
+                Ty::Error
+            }
+        };
         match name {
-            "alloc" | "alloc_aligned" => {
-                for (i, a) in args.iter().enumerate() {
-                    let aty = self.infer(a, None);
-                    if !is_int(&aty) {
-                        self.diagnostic(
-                            a.span,
-                            format!("mem.{name} attend un entier à l'argument {i}"),
-                            None,
-                        );
-                    }
-                }
-                u8_ptr()
+            "read" => elem_ty,
+            "addr" => Ty::RawPtr {
+                mutable: true,
+                inner: Box::new(elem_ty),
+            },
+            _ => Ty::Void,
+        }
+    }
+
+    /// `mem.hash<K>(&k)` / `mem.equal<K>(&a, &b)` : arguments `&K`, et `K`
+    /// concret doit être hachable.
+    fn mem_key_ty(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        type_args: &[crate::ast::TypeArg],
+        span: Span,
+    ) -> Ty {
+        let key_ty = match type_args.first() {
+            Some(crate::ast::TypeArg::Type(t)) => substitute_params(ty_of(t), &self.type_params),
+            _ => {
+                self.diagnostic(
+                    span,
+                    format!("mem.{name} exige un argument de type : mem.{name}<K>(...)"),
+                    None,
+                );
+                Ty::Error
             }
-            "realloc" => {
-                let pty = self.infer(&args[0], None);
-                if !is_raw_ptr(&pty) {
-                    self.diagnostic(
-                        args[0].span,
-                        format!(
-                            "mem.realloc attend un pointeur brut, reçu '{}'",
-                            pty.display()
-                        ),
-                        None,
-                    );
-                }
-                let aty = self.infer(&args[1], None);
-                if !is_int(&aty) {
-                    self.diagnostic(args[1].span, "mem.realloc attend un entier (taille)", None);
-                }
-                u8_ptr()
+        };
+        let expected = Ty::Ref {
+            mutable: false,
+            inner: Box::new(key_ty.clone()),
+        };
+        for a in args {
+            let aty = self.infer(a, Some(&expected));
+            if !key_ty.is_error() {
+                self.unify(a.span, &aty, &expected, "argument");
             }
-            "free" | "cast" => {
-                let pty = self.infer(&args[0], None);
-                if !is_raw_ptr(&pty) {
-                    self.diagnostic(
-                        args[0].span,
-                        format!(
-                            "mem.{name} attend un pointeur brut, reçu '{}'",
-                            pty.display()
-                        ),
-                        None,
-                    );
-                }
-                if name == "cast" {
-                    // `mem.cast<T>(ptr)` : réinterprétation du pointeur
-                    match type_args.first() {
-                        Some(crate::ast::TypeArg::Type(t)) => Ty::RawPtr {
-                            mutable: true,
-                            inner: Box::new(substitute_params(ty_of(t), &self.type_params)),
-                        },
-                        _ => {
-                            self.diagnostic(
-                                span,
-                                "mem.cast exige un argument de type : mem.cast<T>(ptr)",
-                                None,
-                            );
-                            Ty::Error
-                        }
-                    }
-                } else {
-                    Ty::Void
-                }
+        }
+        // type concret : refusé tout de suite s'il n'est pas hachable ;
+        // un paramètre de type (corps générique) est vérifié par le
+        // codegen à l'instanciation
+        if !key_ty.is_error() && !contains_type_param(&key_ty) {
+            if let Some(bad) = unhashable_part(&key_ty, self.program, &mut HashSet::new()) {
+                self.diagnostic(
+                    span,
+                    format!("le type '{}' n'est pas hachable", bad.display()),
+                    Some("clés admises : entiers, bool, char, chaînes et agrégats de ces types (pas de flottants, références ni pointeurs)"),
+                );
             }
-            "read" | "write" | "drop_in_place" | "addr" => {
-                let pty = self.infer(&args[0], None);
-                if !is_raw_ptr(&pty) {
-                    self.diagnostic(
-                        args[0].span,
-                        format!(
-                            "mem.{name} attend un pointeur brut, reçu '{}'",
-                            pty.display()
-                        ),
-                        None,
-                    );
-                }
-                for (i, a) in args.iter().enumerate().skip(1) {
-                    let aty = self.infer(a, None);
-                    if name == "write" && i == 2 {
-                        continue; // la valeur peut être de tout type
-                    }
-                    if !is_int(&aty) {
-                        self.diagnostic(
-                            a.span,
-                            format!("mem.{name} attend un entier à l'argument {i}"),
-                            None,
-                        );
-                    }
-                }
-                // le type d'élément : explicite `mem.read<T>` ou
-                // inféré de la valeur pour `mem.write`
-                let elem_ty = match type_args.first() {
-                    Some(crate::ast::TypeArg::Type(t)) => {
-                        substitute_params(ty_of(t), &self.type_params)
-                    }
-                    _ if name == "write" => self.infer(&args[2], None),
-                    _ => {
-                        self.diagnostic(
-                            span,
-                            format!("mem.{name} exige un argument de type : mem.{name}<T>(...)"),
-                            None,
-                        );
-                        Ty::Error
-                    }
-                };
-                match name {
-                    "read" => elem_ty,
-                    "addr" => Ty::RawPtr {
-                        mutable: true,
-                        inner: Box::new(elem_ty),
-                    },
-                    _ => Ty::Void,
-                }
+        }
+        if name == "hash" {
+            Ty::Int {
+                signed: false,
+                bits: 64,
             }
-            // hachage / égalité structurels d'une clé, pris par référence :
-            // `mem.hash<K>(&k) -> u64`, `mem.equal<K>(&a, &b) -> bool`
-            "hash" | "equal" => {
-                let key_ty = match type_args.first() {
-                    Some(crate::ast::TypeArg::Type(t)) => {
-                        substitute_params(ty_of(t), &self.type_params)
-                    }
-                    _ => {
-                        self.diagnostic(
-                            span,
-                            format!("mem.{name} exige un argument de type : mem.{name}<K>(...)"),
-                            None,
-                        );
-                        Ty::Error
-                    }
-                };
-                let expected = Ty::Ref {
-                    mutable: false,
-                    inner: Box::new(key_ty.clone()),
-                };
-                for a in args {
-                    let aty = self.infer(a, Some(&expected));
-                    if !key_ty.is_error() {
-                        self.unify(a.span, &aty, &expected, "argument");
-                    }
-                }
-                // type concret : refusé tout de suite s'il n'est pas hachable ;
-                // un paramètre de type (corps générique) est vérifié par le
-                // codegen à l'instanciation
-                if !key_ty.is_error() && !contains_type_param(&key_ty) {
-                    if let Some(bad) = unhashable_part(&key_ty, self.program, &mut HashSet::new()) {
-                        self.diagnostic(
-                            span,
-                            format!("le type '{}' n'est pas hachable", bad.display()),
-                            Some("clés admises : entiers, bool, char, chaînes et agrégats de ces types (pas de flottants, références ni pointeurs)"),
-                        );
-                    }
-                }
-                if name == "hash" {
-                    usize_ty()
-                } else {
-                    Ty::Bool
-                }
+        } else {
+            Ty::Bool
+        }
+    }
+
+    /// `mem.str_ptr` / `mem.str_len` : pointeur de données ou longueur en
+    /// octets d'une chaîne (`&str` ou `string`).
+    fn mem_str_view_ty(&mut self, name: &str, args: &[Expr]) -> Ty {
+        let aty = self.infer(&args[0], None);
+        let is_text = matches!(&aty, Ty::Str | Ty::String)
+            || matches!(&aty, Ty::Ref { inner, .. } if matches!(&**inner, Ty::Str));
+        if !is_text {
+            self.diagnostic(
+                args[0].span,
+                format!(
+                    "mem.{name} attend une chaîne (&str ou string), reçu '{}'",
+                    aty.display()
+                ),
+                None,
+            );
+        }
+        if name == "str_ptr" {
+            Ty::RawPtr {
+                mutable: false,
+                inner: Box::new(Ty::Int {
+                    signed: false,
+                    bits: 8,
+                }),
             }
-            // lecture d'une chaîne : pointeur de données et longueur en octets
-            "str_ptr" | "str_len" => {
-                let aty = self.infer(&args[0], None);
-                let is_text = matches!(&aty, Ty::Str | Ty::String)
-                    || matches!(&aty, Ty::Ref { inner, .. } if matches!(&**inner, Ty::Str));
-                if !is_text {
-                    self.diagnostic(
-                        args[0].span,
-                        format!(
-                            "mem.{name} attend une chaîne (&str ou string), reçu '{}'",
-                            aty.display()
-                        ),
-                        None,
-                    );
-                }
-                if name == "str_ptr" {
-                    Ty::RawPtr {
-                        mutable: false,
-                        inner: Box::new(Ty::Int {
-                            signed: false,
-                            bits: 8,
-                        }),
-                    }
-                } else {
-                    usize_ty()
-                }
+        } else {
+            Ty::Int {
+                signed: false,
+                bits: 64,
             }
-            // chaîne reconstruite depuis `(pointeur, longueur)` : `&str` =
-            // vue sans copie, `string` = copie possédée NUL-terminée
-            "str_from_raw" | "string_from_raw" => {
-                let pty = self.infer(&args[0], None);
-                if !is_raw_ptr(&pty) {
-                    self.diagnostic(
-                        args[0].span,
-                        format!(
-                            "mem.{name} attend un pointeur brut, reçu '{}'",
-                            pty.display()
-                        ),
-                        None,
-                    );
-                }
-                let lty = self.infer(&args[1], None);
-                if !is_int(&lty) {
-                    self.diagnostic(
-                        args[1].span,
-                        format!("mem.{name} attend un entier (longueur en octets)"),
-                        None,
-                    );
-                }
-                if name == "str_from_raw" {
-                    Ty::Ref {
-                        mutable: false,
-                        inner: Box::new(Ty::Str),
-                    }
-                } else {
-                    Ty::String
-                }
+        }
+    }
+
+    /// `mem.str_from_raw` / `mem.string_from_raw` : chaîne reconstruite depuis
+    /// un pointeur brut et une longueur en octets.
+    fn mem_str_from_raw_ty(&mut self, name: &str, args: &[Expr]) -> Ty {
+        self.mem_raw_ptr_arg(name, &args[0]);
+        let lty = self.infer(&args[1], None);
+        if !matches!(lty, Ty::Int { .. }) {
+            self.diagnostic(
+                args[1].span,
+                format!("mem.{name} attend un entier (longueur en octets)"),
+                None,
+            );
+        }
+        if name == "str_from_raw" {
+            Ty::Ref {
+                mutable: false,
+                inner: Box::new(Ty::Str),
             }
-            "size_of" | "align_of" => {
-                match type_args.first() {
-                    Some(crate::ast::TypeArg::Type(t)) => {
-                        let _ = substitute_params(ty_of(t), &self.type_params);
-                    }
-                    _ => {
-                        self.diagnostic(
-                            span,
-                            format!("mem.{name} exige un argument de type : mem.{name}<T>()"),
-                            None,
-                        );
-                    }
-                }
-                usize_ty()
-            }
-            _ => Ty::Error,
+        } else {
+            Ty::String
         }
     }
 
@@ -3436,29 +3498,10 @@ impl<'a> FnChecker<'a> {
         let type_name = method_owner_key(recv_ty);
         // `b.m(..)` avec `b: Box<X>` : si `Box` n'a pas de méthode `m`, on appelle
         // celle de `X` sur le contenu (déréférencement automatique de la boîte)
-        if type_name == BOX_NAME
-            && self
-                .program
-                .method_slots(BOX_NAME, split_forced(method).0)
-                .is_empty()
+        if let Some(ty) =
+            self.box_autoderef_call_ty(recv_ty, method, args, type_args, span, expected)
         {
-            if let Some(inner) = box_inner(recv_ty) {
-                let shared = matches!(recv_ty, Ty::Ref { mutable: false, .. });
-                let inner_recv = Ty::Ref {
-                    mutable: !shared,
-                    inner: Box::new(inner.clone()),
-                };
-                if let Some(site) = self.callee_span {
-                    self.recorded.insert(
-                        autoderef_key(site),
-                        Ty::Adt {
-                            name: "@box".to_string(),
-                            args: Vec::new(),
-                        },
-                    );
-                }
-                return self.method_call_ty(&inner_recv, method, args, type_args, span, expected);
-            }
+            return ty;
         }
         let method = match self.pick_method_slot(&type_name, method, recv_ty, span) {
             PickedSlot::Picked(slot) => {
@@ -3507,6 +3550,71 @@ impl<'a> FnChecker<'a> {
             );
             return Ty::Error;
         }
+        if !self.method_receiver_ok(&sig, method, recv_ty, span) {
+            return Ty::Error;
+        }
+        self.check_unsafe_call(&sig, span);
+        if sig.type_params.is_empty() {
+            return self.sig_call_ty_inner(&sig, args, span, method);
+        }
+        let pre_bound = impl_pre_bound(&sig, recv_ty);
+        self.generic_sig_call(&sig, args, type_args, span, method, pre_bound, expected)
+    }
+
+    /// `b.m(..)` avec `b: Box<X>` : si `Box` n'a pas de méthode `m`, l'appel
+    /// vise `X` sur le contenu (enregistré sous `@autoderef:`) ; `None` sinon.
+    fn box_autoderef_call_ty(
+        &mut self,
+        recv_ty: &Ty,
+        method: &str,
+        args: &[Expr],
+        type_args: &[crate::ast::TypeArg],
+        span: Span,
+        expected: Option<&Ty>,
+    ) -> Option<Ty> {
+        if method_owner_key(recv_ty) == BOX_NAME
+            && self
+                .program
+                .method_slots(BOX_NAME, split_forced(method).0)
+                .is_empty()
+        {
+            if let Some(inner) = box_inner(recv_ty) {
+                let shared = matches!(recv_ty, Ty::Ref { mutable: false, .. });
+                let inner_recv = Ty::Ref {
+                    mutable: !shared,
+                    inner: Box::new(inner.clone()),
+                };
+                if let Some(site) = self.callee_span {
+                    self.recorded.insert(
+                        autoderef_key(site),
+                        Ty::Adt {
+                            name: "@box".to_string(),
+                            args: Vec::new(),
+                        },
+                    );
+                }
+                return Some(self.method_call_ty(
+                    &inner_recv,
+                    method,
+                    args,
+                    type_args,
+                    span,
+                    expected,
+                ));
+            }
+        }
+        None
+    }
+
+    /// Receveur compatible avec la forme de `self` de la méthode ; signale
+    /// et renvoie `false` sinon.
+    fn method_receiver_ok(
+        &mut self,
+        sig: &crate::resolve::FnSig,
+        method: &str,
+        recv_ty: &Ty,
+        span: Span,
+    ) -> bool {
         // `&mut self` exige un receveur mutable ; `self` par valeur
         // sur une référence déplacerait le contenu (interdit pour les
         // types non copiables — tous les ADT en v0.1)
@@ -3517,7 +3625,7 @@ impl<'a> FnChecker<'a> {
                     format!("méthode '{method}' (&mut self) sur une référence partagée"),
                     Some("emprunter le receveur avec '&mut'"),
                 );
-                return Ty::Error;
+                return false;
             }
             (None, Ty::Ref { .. } | Ty::RawPtr { .. }) => {
                 self.diagnostic(
@@ -3525,31 +3633,11 @@ impl<'a> FnChecker<'a> {
                     format!("méthode '{method}' (self par valeur) sur une référence"),
                     Some("déclarer le receveur avec 'self', '&self' ou '&mut self'"),
                 );
-                return Ty::Error;
+                return false;
             }
             _ => {}
         }
-        self.check_unsafe_call(&sig, span);
-        if sig.type_params.is_empty() {
-            return self.sig_call_ty_inner(&sig, args, span, method);
-        }
-        // lie les paramètres d'`impl` via le type `self` de l'impl
-        // (`self_form`) confronté au type concret du receveur :
-        // `b.get()` sur `Box<i64>` fixe `T = i64`, et un impl niché
-        // comme `Option<Result<T, E>>` lie `T`/`E` dans les arguments
-        // internes (même règle que `impl_pre_bound` du codegen).
-        let mut pre_bound: HashMap<String, Ty> = HashMap::new();
-        let mut cur = recv_ty;
-        while let Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } = cur {
-            cur = inner;
-        }
-        if let Some(form) = &sig.self_form {
-            let n_impl = sig.impl_param_count.min(sig.type_params.len());
-            let impl_params = &sig.type_params[..n_impl];
-            let param_form = substitute_params(form.clone(), impl_params);
-            collect_type_params(&param_form, cur, &mut pre_bound);
-        }
-        self.generic_sig_call(&sig, args, type_args, span, method, pre_bound, expected)
+        true
     }
 
     /// Corps de `sig_call_ty` sans gestion des génériques (chemin
@@ -3758,37 +3846,8 @@ impl<'a> FnChecker<'a> {
         }
         // arguments de type explicites : lient les paramètres non
         // déjà fixés par le receveur (queue de `type_params`)
-        let explicit: Vec<Ty> = type_args
-            .iter()
-            .filter_map(|a| match a {
-                // `f<T>(x)` dans un contexte générique : `T` désigne le
-                // paramètre de la fonction appelante (forme TypeParam)
-                crate::ast::TypeArg::Type(t) => {
-                    Some(substitute_params(ty_of(t), &self.type_params))
-                }
-                _ => None,
-            })
-            .collect();
-        let tail = &sig.type_params[sig.impl_param_count.min(sig.type_params.len())..];
         let mut bound: HashMap<String, Ty> = pre_bound;
-        if !explicit.is_empty() {
-            if explicit.len() != tail.len() {
-                self.diagnostic(
-                    span,
-                    format!(
-                        "'{}' attend {} argument(s) de type, {} fourni(s)",
-                        name,
-                        tail.len(),
-                        explicit.len()
-                    ),
-                    None,
-                );
-            } else {
-                for (p, t) in tail.iter().zip(explicit.iter()) {
-                    bound.insert(p.clone(), t.clone());
-                }
-            }
-        }
+        let has_explicit = self.bind_explicit_type_args(sig, type_args, span, name, &mut bound);
         // les arguments de type explicites peuvent eux-mêmes contenir
         // des paramètres du contexte appelant (ex. `id<T>(x)` dans
         // `wrap<U>`) : on les laisse tels quels.
@@ -3798,71 +3857,9 @@ impl<'a> FnChecker<'a> {
             .map(|p| bound.get(p).cloned().unwrap_or(Ty::Error))
             .collect();
         let complete = args_final.iter().all(|a| !a.is_error());
-        if !complete && explicit.is_empty() {
+        if !complete && !has_explicit {
             // inférence depuis les arguments
-            let mut inferred_arg_tys: Vec<Ty> = vec![Ty::Error; args.len()];
-            let mut subst: HashMap<String, Ty> = HashMap::new();
-            // un littéral numérique sans suffixe (`0`) est la pire source de
-            // type pour un paramètre générique : il ne lie `A` qu'en dernier
-            // recours (`v.fold(0, add)` avec `add: fn(i64, &i64) -> i64`)
-            let mut deferred: Vec<usize> = Vec::new();
-            for (i, (arg, param)) in args.iter().zip(sig.params.iter()).enumerate() {
-                let param_form = substitute_params(param.clone(), &sig.type_params);
-                if contains_type_param(&param_form) && is_untyped_numeric_literal(arg) {
-                    deferred.push(i);
-                    continue;
-                }
-                // un paramètre concret (`capacity: usize`) donne son type
-                // attendu au littéral ; un paramètre générique laisse
-                // l'argument libre pour que `T` s'en déduise
-                let hint = (!contains_type_param(&param_form)).then_some(&param_form);
-                let aty = self.infer(arg, hint);
-                inferred_arg_tys[i] = aty.clone();
-                collect_type_params(&param_form, &aty, &mut subst);
-            }
-            // ce que le type attendu du résultat fixe (`let b: Box<i64> =
-            // Box::new(5)`) : il départage un littéral, mais jamais un
-            // argument typé
-            let mut hints: HashMap<String, Ty> = HashMap::new();
-            if let Some(exp) = expected.filter(|e| !e.is_error()) {
-                let ret_form = substitute_params(sig.ret.clone(), &sig.type_params);
-                collect_type_params(&ret_form, exp, &mut hints);
-            }
-            for i in deferred {
-                let param_form = substitute_params(sig.params[i].clone(), &sig.type_params);
-                // ce que les autres arguments et le receveur ont déjà lié
-                // fixe le type du littéral, puis le type attendu du résultat
-                let known: Vec<Ty> = sig
-                    .type_params
-                    .iter()
-                    .map(|p| {
-                        bound
-                            .get(p)
-                            .or_else(|| subst.get(p))
-                            .or_else(|| hints.get(p))
-                            .cloned()
-                            .unwrap_or(Ty::Error)
-                    })
-                    .collect();
-                let fixed = instantiate(&param_form, &sig.type_params, &known);
-                let hint = (!ty_has_error(&fixed)).then_some(&fixed);
-                let aty = self.infer(&args[i], hint);
-                inferred_arg_tys[i] = aty.clone();
-                collect_type_params(&param_form, &aty, &mut subst);
-            }
-            // dernier recours : le type de retour confronté au type
-            // attendu lie ce que les arguments laissent libre
-            // (`let v: Vec<i64> = Vec::new()`). Les arguments priment.
-            if let Some(exp) = expected.filter(|e| !e.is_error()) {
-                let ret_form = substitute_params(sig.ret.clone(), &sig.type_params);
-                let mut from_expected: HashMap<String, Ty> = HashMap::new();
-                collect_type_params(&ret_form, exp, &mut from_expected);
-                for (p, t) in from_expected {
-                    if !bound.contains_key(&p) {
-                        subst.entry(p).or_insert(t);
-                    }
-                }
-            }
+            let (inferred_arg_tys, subst) = self.infer_generic_args(sig, args, &bound, expected);
             let final_args: Vec<Ty> = sig
                 .type_params
                 .iter()
@@ -3907,6 +3904,125 @@ impl<'a> FnChecker<'a> {
         self.record_call_inst(site, &args_final);
         self.check_bounds(sig, &args_final, span);
         instantiate(&sig.ret, &sig.type_params, &args_final)
+    }
+
+    /// Arguments de type explicites (`f<i32>(x)`) : lient la queue de
+    /// `type_params` dans `bound` ; renvoie `true` s'il y en avait.
+    fn bind_explicit_type_args(
+        &mut self,
+        sig: &crate::resolve::FnSig,
+        type_args: &[crate::ast::TypeArg],
+        span: Span,
+        name: &str,
+        bound: &mut HashMap<String, Ty>,
+    ) -> bool {
+        let explicit: Vec<Ty> = type_args
+            .iter()
+            .filter_map(|a| match a {
+                // `f<T>(x)` dans un contexte générique : `T` désigne le
+                // paramètre de la fonction appelante (forme TypeParam)
+                crate::ast::TypeArg::Type(t) => {
+                    Some(substitute_params(ty_of(t), &self.type_params))
+                }
+                _ => None,
+            })
+            .collect();
+        let tail = &sig.type_params[sig.impl_param_count.min(sig.type_params.len())..];
+        if !explicit.is_empty() {
+            if explicit.len() != tail.len() {
+                self.diagnostic(
+                    span,
+                    format!(
+                        "'{}' attend {} argument(s) de type, {} fourni(s)",
+                        name,
+                        tail.len(),
+                        explicit.len()
+                    ),
+                    None,
+                );
+            } else {
+                for (p, t) in tail.iter().zip(explicit.iter()) {
+                    bound.insert(p.clone(), t.clone());
+                }
+            }
+        }
+        !explicit.is_empty()
+    }
+
+    /// Infère les types des arguments d'un appel générique et la
+    /// substitution qu'ils induisent : littéraux sans suffixe différés, puis
+    /// type attendu du résultat en dernier recours. Renvoie `(types, subst)`.
+    fn infer_generic_args(
+        &mut self,
+        sig: &crate::resolve::FnSig,
+        args: &[Expr],
+        bound: &HashMap<String, Ty>,
+        expected: Option<&Ty>,
+    ) -> (Vec<Ty>, HashMap<String, Ty>) {
+        let mut inferred_arg_tys: Vec<Ty> = vec![Ty::Error; args.len()];
+        let mut subst: HashMap<String, Ty> = HashMap::new();
+        // un littéral numérique sans suffixe (`0`) est la pire source de
+        // type pour un paramètre générique : il ne lie `A` qu'en dernier
+        // recours (`v.fold(0, add)` avec `add: fn(i64, &i64) -> i64`)
+        let mut deferred: Vec<usize> = Vec::new();
+        for (i, (arg, param)) in args.iter().zip(sig.params.iter()).enumerate() {
+            let param_form = substitute_params(param.clone(), &sig.type_params);
+            if contains_type_param(&param_form) && is_untyped_numeric_literal(arg) {
+                deferred.push(i);
+                continue;
+            }
+            // un paramètre concret (`capacity: usize`) donne son type
+            // attendu au littéral ; un paramètre générique laisse
+            // l'argument libre pour que `T` s'en déduise
+            let hint = (!contains_type_param(&param_form)).then_some(&param_form);
+            let aty = self.infer(arg, hint);
+            inferred_arg_tys[i] = aty.clone();
+            collect_type_params(&param_form, &aty, &mut subst);
+        }
+        // ce que le type attendu du résultat fixe (`let b: Box<i64> =
+        // Box::new(5)`) : il départage un littéral, mais jamais un
+        // argument typé
+        let mut hints: HashMap<String, Ty> = HashMap::new();
+        if let Some(exp) = expected.filter(|e| !e.is_error()) {
+            let ret_form = substitute_params(sig.ret.clone(), &sig.type_params);
+            collect_type_params(&ret_form, exp, &mut hints);
+        }
+        for i in deferred {
+            let param_form = substitute_params(sig.params[i].clone(), &sig.type_params);
+            // ce que les autres arguments et le receveur ont déjà lié
+            // fixe le type du littéral, puis le type attendu du résultat
+            let known: Vec<Ty> = sig
+                .type_params
+                .iter()
+                .map(|p| {
+                    bound
+                        .get(p)
+                        .or_else(|| subst.get(p))
+                        .or_else(|| hints.get(p))
+                        .cloned()
+                        .unwrap_or(Ty::Error)
+                })
+                .collect();
+            let fixed = instantiate(&param_form, &sig.type_params, &known);
+            let hint = (!ty_has_error(&fixed)).then_some(&fixed);
+            let aty = self.infer(&args[i], hint);
+            inferred_arg_tys[i] = aty.clone();
+            collect_type_params(&param_form, &aty, &mut subst);
+        }
+        // dernier recours : le type de retour confronté au type
+        // attendu lie ce que les arguments laissent libre
+        // (`let v: Vec<i64> = Vec::new()`). Les arguments priment.
+        if let Some(exp) = expected.filter(|e| !e.is_error()) {
+            let ret_form = substitute_params(sig.ret.clone(), &sig.type_params);
+            let mut from_expected: HashMap<String, Ty> = HashMap::new();
+            collect_type_params(&ret_form, exp, &mut from_expected);
+            for (p, t) in from_expected {
+                if !bound.contains_key(&p) {
+                    subst.entry(p).or_insert(t);
+                }
+            }
+        }
+        (inferred_arg_tys, subst)
     }
 
     /// Mémorise l'instanciation résolue d'un appel générique pour le
@@ -4567,6 +4683,25 @@ impl<'a> FnChecker<'a> {
             wanted.display()
         ))
     }
+}
+
+/// Lie les paramètres d'`impl` via le type `self` de l'impl (`self_form`)
+/// confronté au type concret du receveur : `b.get()` sur `Box<i64>` fixe
+/// `T = i64`, et un impl niché comme `Option<Result<T, E>>` lie `T`/`E` dans
+/// les arguments internes (même règle que `impl_pre_bound` du codegen).
+fn impl_pre_bound(sig: &crate::resolve::FnSig, recv_ty: &Ty) -> HashMap<String, Ty> {
+    let mut pre_bound: HashMap<String, Ty> = HashMap::new();
+    let mut cur = recv_ty;
+    while let Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } = cur {
+        cur = inner;
+    }
+    if let Some(form) = &sig.self_form {
+        let n_impl = sig.impl_param_count.min(sig.type_params.len());
+        let impl_params = &sig.type_params[..n_impl];
+        let param_form = substitute_params(form.clone(), impl_params);
+        collect_type_params(&param_form, cur, &mut pre_bound);
+    }
+    pre_bound
 }
 
 /// Littéral numérique sans suffixe (éventuellement négatif ou parenthésé) :
