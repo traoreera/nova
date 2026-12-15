@@ -1,0 +1,525 @@
+//! Types sémantiques des expressions vus du codegen (retours d'appels, champs, instanciations).
+
+use super::*;
+
+/// Type statique approximatif d'une expression (pour coercions et tags).
+pub(super) fn expr_ty(expr: &Expr, gen: &FnGen) -> Ty {
+    match &expr.kind {
+        ExprKind::Literal(lit) => literal_ty(lit),
+        ExprKind::Path(path) => {
+            if path.segments.len() == 1 {
+                if let Some(ty) = gen.binding_ty(&path.segments[0].name) {
+                    return ty;
+                }
+                // variante sans payload : `None`, `Option::None`…
+                if let Some((e, _)) = variant_ref(path, gen) {
+                    let nparams = gen
+                        .program
+                        .enums
+                        .get(&e)
+                        .map(|i| i.type_params.len())
+                        .unwrap_or(0);
+                    return Ty::Adt {
+                        name: e,
+                        args: vec![Ty::Error; nparams],
+                    };
+                }
+                if let Some((_, fn_ty)) = function_value(path, gen) {
+                    return fn_ty;
+                }
+                return Ty::Error;
+            }
+            if let Some((_, fn_ty)) = function_value(path, gen) {
+                return fn_ty;
+            }
+            // chaîne d'accès aux champs : p.a.b
+            let mut ty = gen.binding_ty(&path.segments[0].name).unwrap_or(Ty::Error);
+            for seg in path.segments.iter().skip(1) {
+                ty = field_ty_of(&ty, &seg.name, gen);
+            }
+            ty
+        }
+        ExprKind::Paren(inner) => expr_ty(inner, gen),
+        ExprKind::Unary {
+            op, expr: inner, ..
+        } => match op {
+            UnaryOp::Not => Ty::Bool,
+            UnaryOp::Deref => match expr_ty(inner, gen) {
+                Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => *inner,
+                _ => Ty::Error,
+            },
+            _ => expr_ty(inner, gen),
+        },
+        ExprKind::Binary { op, left, .. } => match op {
+            BinaryOp::Eq
+            | BinaryOp::NotEq
+            | BinaryOp::Less
+            | BinaryOp::LessEq
+            | BinaryOp::Greater
+            | BinaryOp::GreaterEq
+            | BinaryOp::Or
+            | BinaryOp::And => Ty::Bool,
+            _ => expr_ty(left, gen),
+        },
+        ExprKind::Cast { ty, .. } => gen.ty_of(ty),
+        ExprKind::Borrow {
+            mutable,
+            expr: inner,
+            ..
+        } => Ty::Ref {
+            mutable: *mutable,
+            inner: Box::new(expr_ty(inner, gen)),
+        },
+        ExprKind::Call {
+            callee,
+            args,
+            type_args,
+        } => call_ret_ty(callee, args, type_args, gen),
+        ExprKind::Await { expr, .. } => match expr_ty(expr, gen) {
+            Ty::Future(inner) => *inner,
+            _ => Ty::Error,
+        },
+        ExprKind::FieldAccess { base, field } => field_ty(base, &field.name, gen),
+        ExprKind::Index { base, .. } => match expr_ty(base, gen) {
+            Ty::Array { elem, .. } => *elem,
+            _ => Ty::Error,
+        },
+        ExprKind::Try { expr: inner, .. } => match expr_ty(inner, gen) {
+            Ty::Adt { name, args }
+                if (name == "Option" || name == "Result")
+                    && gen.program.enums.contains_key(&name) =>
+            {
+                args.first().cloned().unwrap_or(Ty::Error)
+            }
+            _ => Ty::Error,
+        },
+        ExprKind::ArrayLiteral { elements } => {
+            let elem = elements
+                .first()
+                .map(|e| expr_ty(e, gen))
+                .unwrap_or(Ty::Error);
+            Ty::Array {
+                elem: Box::new(elem),
+                len: elements.len() as u64,
+            }
+        }
+        ExprKind::StructLiteral { path, fields } => {
+            let name = path.segments.last().map(|s| s.name.as_str()).unwrap_or("");
+            Ty::Adt {
+                name: name.to_string(),
+                args: struct_literal_args(name, fields, gen),
+            }
+        }
+    }
+}
+
+/// Fonction NOVA nommée (`double`, `std::math::abs`) utilisée comme valeur
+/// quand son premier segment n'est pas une liaison locale : `(nom de la
+/// fonction, type `fn(..) -> R`)`. Le vérificateur n'admet que les fonctions
+/// ordinaires (ni génériques, ni extern/export/async/unsafe).
+pub(super) fn function_value(path: &crate::ast::Path, gen: &FnGen) -> Option<(String, Ty)> {
+    let first = &path.segments.first()?.name;
+    if gen.lookup(first).is_some() || gen.binding_ty(first).is_some() {
+        return None;
+    }
+    let joined = path
+        .segments
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect::<Vec<_>>()
+        .join("::");
+    let sig = gen.program.functions.get(&joined)?;
+    Some((
+        joined,
+        Ty::FnPtr {
+            params: sig.params.clone(),
+            ret: Box::new(sig.ret.clone()),
+        },
+    ))
+}
+
+pub(super) fn literal_ty(lit: &Literal) -> Ty {
+    match lit {
+        Literal::Bool { .. } => Ty::Bool,
+        Literal::Char { .. } => Ty::Char,
+        Literal::Integer { text, .. } => {
+            let (_d, suffix) = types::split_int_suffix(text);
+            suffix.and_then(types::int_ty_named).unwrap_or(Ty::Int {
+                signed: true,
+                bits: 32,
+            })
+        }
+        Literal::Float { text, .. } => {
+            let (_d, suffix) = types::split_float_suffix(text);
+            match suffix {
+                Some("f32") => Ty::Float { bits: 32 },
+                _ => Ty::Float { bits: 64 },
+            }
+        }
+        Literal::String { .. } => Ty::Ref {
+            mutable: false,
+            inner: Box::new(Ty::Str),
+        },
+        Literal::CString { .. } => Ty::RawPtr {
+            mutable: false,
+            inner: Box::new(Ty::Int {
+                signed: false,
+                bits: 8,
+            }),
+        },
+    }
+}
+
+pub(super) fn call_ret_ty(
+    callee: &Expr,
+    args: &[Expr],
+    type_args: &[crate::ast::TypeArg],
+    gen: &FnGen,
+) -> Ty {
+    // appel à travers un pointeur de fonction : `f(x)` ou `(s.op)(x)`
+    let indirect = match &callee.kind {
+        ExprKind::Path(path) if path.segments.len() == 1 => gen
+            .lookup(&path.segments[0].name)
+            .is_some_and(|_| matches!(expr_ty(callee, gen), Ty::FnPtr { .. })),
+        // un chemin à plusieurs segments (`m.f(..)`) ou une méthode
+        // (`FieldAccess`) n'est jamais un appel indirect
+        ExprKind::Path(_) | ExprKind::FieldAccess { .. } => false,
+        // `(s.op)(x)`, `table[i](x)`, `pick(c)(x)` : valeur de type `fn(..)`
+        _ => true,
+    };
+    if indirect {
+        if let Ty::FnPtr { ret, .. } = expr_ty(callee, gen) {
+            return *ret;
+        }
+        return Ty::Error;
+    }
+    // `base.méthode(...)` : type de retour de la méthode du receveur
+    if let ExprKind::FieldAccess { base, field } = &callee.kind {
+        let mut recv_ty = expr_ty(base, gen);
+        if box_autoderef(gen, callee.span) {
+            recv_ty = box_receiver_ty(&recv_ty);
+        }
+        if let Some((interface, iface_args, _)) = dyn_target(&recv_ty) {
+            return dyn_method_sig(
+                gen.program,
+                &interface,
+                &iface_args,
+                types::split_forced(&field.name).0,
+            )
+            .map(|(_, sig)| sig.ret)
+            .unwrap_or(Ty::Error);
+        }
+        return match resolve_method(gen, callee.span, &recv_ty, &field.name) {
+            Some((_, _, sig)) => generic_ret_ty(
+                sig,
+                type_args,
+                args,
+                &impl_pre_bound(sig, &recv_ty),
+                gen,
+                callee.span,
+            ),
+            None => Ty::Error,
+        };
+    }
+    let ExprKind::Path(path) = &callee.kind else {
+        return Ty::Error;
+    };
+    if path.segments.len() == 1
+        && path.segments[0].name == "try_as"
+        && !gen.program.functions.contains_key("try_as")
+    {
+        let target = match type_args.first() {
+            Some(crate::ast::TypeArg::Type(t)) => gen.ty_of(t),
+            _ => Ty::Error,
+        };
+        return Ty::Adt {
+            name: "Result".to_string(),
+            args: vec![
+                target,
+                Ty::Adt {
+                    name: "ConversionError".to_string(),
+                    args: vec![],
+                },
+            ],
+        };
+    }
+    if path.segments.len() == 1
+        && path.segments[0].name == "spawn"
+        && !gen.program.functions.contains_key("spawn")
+    {
+        return args
+            .first()
+            .map(|arg| expr_ty(arg, gen))
+            .and_then(|ty| ty.as_future().cloned())
+            .map(|ty| Ty::Future(Box::new(ty)))
+            .unwrap_or(Ty::Error);
+    }
+    if path.segments.len() == 1
+        && path.segments[0].name == "block_on"
+        && !gen.program.functions.contains_key("block_on")
+    {
+        return args
+            .first()
+            .map(|arg| expr_ty(arg, gen))
+            .and_then(|ty| ty.as_future().cloned())
+            .unwrap_or(Ty::Error);
+    }
+    if path.segments.len() == 2
+        && path.segments[0].name == "String"
+        && path.segments[1].name == "from"
+    {
+        return Ty::String;
+    }
+    // builtins `mem.*` (§4.4)
+    if path.segments.len() == 2
+        && path.segments[0].name == "mem"
+        && !gen.program.functions.contains_key("mem::alloc")
+    {
+        let u8_ptr = || Ty::RawPtr {
+            mutable: true,
+            inner: Box::new(Ty::Int {
+                signed: false,
+                bits: 8,
+            }),
+        };
+        let usize_ty = || Ty::Int {
+            signed: false,
+            bits: 64,
+        };
+        return match path.segments[1].name.as_str() {
+            "alloc" | "alloc_aligned" | "realloc" => u8_ptr(),
+            "cast" => type_args
+                .first()
+                .and_then(|a| match a {
+                    crate::ast::TypeArg::Type(t) => Some(Ty::RawPtr {
+                        mutable: true,
+                        inner: Box::new(gen.ty_of(t)),
+                    }),
+                    _ => None,
+                })
+                .unwrap_or(Ty::Error),
+            "read" | "addr" => type_args
+                .first()
+                .and_then(|a| match a {
+                    crate::ast::TypeArg::Type(t) => {
+                        let ty = gen.ty_of(t);
+                        if path.segments[1].name == "addr" {
+                            Some(Ty::RawPtr {
+                                mutable: true,
+                                inner: Box::new(ty),
+                            })
+                        } else {
+                            Some(ty)
+                        }
+                    }
+                    _ => None,
+                })
+                .unwrap_or(Ty::Error),
+            "size_of" | "align_of" | "str_len" | "hash" => usize_ty(),
+            "equal" => Ty::Bool,
+            "str_ptr" => Ty::RawPtr {
+                mutable: false,
+                inner: Box::new(Ty::Int {
+                    signed: false,
+                    bits: 8,
+                }),
+            },
+            "str_from_raw" => Ty::Ref {
+                mutable: false,
+                inner: Box::new(Ty::Str),
+            },
+            "string_from_raw" => Ty::String,
+            _ => Ty::Void,
+        };
+    }
+    if path.segments.len() == 1 {
+        let name = &path.segments[0].name;
+        if name == "print" && !gen.program.functions.contains_key(name) {
+            return Ty::Void;
+        }
+        if let Some(sig) = gen.program.functions.get(name) {
+            return generic_ret_ty(sig, type_args, args, &HashMap::new(), gen, callee.span);
+        }
+        // variante d'enum : Some(x) → Option<T de x>…
+        if let Some((e, v)) = variant_ref(path, gen) {
+            let arg_tys: Vec<Ty> = args.iter().map(|a| expr_ty(a, gen)).collect();
+            if let Ok(eargs) = infer_variant_args(&e, &v, &arg_tys, gen) {
+                return Ty::Adt {
+                    name: e,
+                    args: eargs,
+                };
+            }
+            return Ty::Error;
+        }
+        return Ty::Error;
+    }
+    if path.segments.len() == 2 {
+        // méthode : x.m(...) — type du receveur via env
+        let recv = &path.segments[0].name;
+        let method = &path.segments[1].name;
+        if let Some(mut recv_ty) = gen.binding_ty(recv) {
+            if box_autoderef(gen, callee.span) {
+                recv_ty = box_receiver_ty(&recv_ty);
+            }
+            if let Some((interface, iface_args, _)) = dyn_target(&recv_ty) {
+                return dyn_method_sig(
+                    gen.program,
+                    &interface,
+                    &iface_args,
+                    types::split_forced(method).0,
+                )
+                .map(|(_, sig)| sig.ret)
+                .unwrap_or(Ty::Error);
+            }
+            if let Some((_, _, sig)) = resolve_method(gen, callee.span, &recv_ty, method) {
+                return generic_ret_ty(
+                    sig,
+                    type_args,
+                    args,
+                    &impl_pre_bound(sig, &recv_ty),
+                    gen,
+                    callee.span,
+                );
+            }
+        }
+        // fonction associée d'une interface : `Type::f()` ou `T::f()`
+        if let Some((name, concrete)) = static_call_target(gen, callee.span, recv, method) {
+            if let Ok((sig, _, _)) = sig_of(&name, gen.program) {
+                let pre = concrete
+                    .as_ref()
+                    .map(|c| impl_pre_bound(sig, c))
+                    .unwrap_or_default();
+                return generic_ret_ty(sig, type_args, args, &pre, gen, callee.span);
+            }
+        }
+        // fonction qualifiée A::f ou méthode statique Type::m
+        let joined = path
+            .segments
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>()
+            .join("::");
+        if let Ok((sig, _, _)) = sig_of(&joined, gen.program) {
+            return generic_ret_ty(sig, type_args, args, &HashMap::new(), gen, callee.span);
+        }
+    }
+    let _ = args;
+    Ty::Error
+}
+
+/// Arguments de type d'un littéral `Box { v: 5 }` → `[i64]` :
+/// inférés en associant les paramètres de la struct aux types des
+/// champs fournis (miroir du typage).
+pub(super) fn struct_literal_args(
+    name: &str,
+    fields: &[crate::ast::StructLiteralField],
+    gen: &FnGen,
+) -> Vec<Ty> {
+    let Some(info) = gen.program.structs.get(name) else {
+        return Vec::new();
+    };
+    if info.type_params.is_empty() {
+        return Vec::new();
+    }
+    let mut bound: HashMap<String, Ty> = HashMap::new();
+    for f in fields {
+        let Some((_, decl)) = info.fields.iter().find(|(n, _)| n == &f.name.name) else {
+            continue;
+        };
+        let param_form = types::substitute_params(decl.clone(), &info.type_params);
+        let val_ty = expr_ty(&f.value, gen);
+        types::collect_type_params(&param_form, &val_ty, &mut bound);
+    }
+    info.type_params
+        .iter()
+        .map(|p| bound.get(p).cloned().unwrap_or(Ty::Error))
+        .collect()
+}
+
+/// Type de retour d'un appel : instancié pour les signatures
+/// génériques, identique sinon.
+pub(super) fn generic_ret_ty(
+    sig: &FnSig,
+    type_args: &[crate::ast::TypeArg],
+    args: &[Expr],
+    pre_bound: &HashMap<String, Ty>,
+    gen: &FnGen,
+    site: crate::source::Span,
+) -> Ty {
+    if sig.type_params.is_empty() {
+        return sig.ret.clone();
+    }
+    let arg_tys = call_arg_tys(args, gen);
+    match instance_args(sig, type_args, &arg_tys, pre_bound, gen, site) {
+        Some(iargs) => types::instantiate(&sig.ret, &sig.type_params, &iargs),
+        None => sig.ret.clone(),
+    }
+}
+
+/// Type d'un champ dans un Ty ADT (structs).
+pub(super) fn field_ty_of(bty: &Ty, field: &str, gen: &FnGen) -> Ty {
+    // les accès `p.f` traversent les références (`p: &S`)
+    let bty = match bty {
+        Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => &**inner,
+        other => other,
+    };
+    if let Ty::Adt { name, args } = bty {
+        if let Some(info) = gen.program.structs.get(name) {
+            if let Some((_, ty)) = info.fields.iter().find(|(n, _)| n == field) {
+                return types::instantiate(ty, &info.type_params, args);
+            }
+        }
+    }
+    Ty::Error
+}
+
+/// Extrait un champ d'une valeur struct LLVM.
+/// `sty` = type sémantique de la struct (pour le nom et l'index).
+pub(super) fn extract_field(
+    val: &str,
+    lty: &LTy,
+    sty: &Ty,
+    field: &str,
+    gen: &mut FnGen,
+) -> Result<(LTy, String), CodegenError> {
+    let adt_name = match sty {
+        Ty::Adt { name, .. } => name.clone(),
+        _ => String::new(),
+    };
+    let info = gen
+        .program
+        .structs
+        .get(&adt_name)
+        .ok_or_else(|| CodegenError {
+            message: format!("champ '{}' sur un non-struct", field),
+        })?;
+    let idx = info
+        .fields
+        .iter()
+        .position(|(n, _)| n == field)
+        .ok_or_else(|| CodegenError {
+            message: format!("champ '{}' inconnu sur '{}'", field, adt_name),
+        })?;
+    let field_ty = info.fields[idx].1.clone();
+    let field_lt = ty_llvm(&field_ty, gen.program)?;
+    let LTy::Struct(fields) = lty else {
+        return Err(CodegenError {
+            message: "extractvalue sur un non-struct".into(),
+        });
+    };
+    let _ = fields;
+    let t = gen.fresh_var("fld");
+    let _ = writeln!(
+        gen.out,
+        "  {} = extractvalue {} {}, {}",
+        t,
+        lty.llvm(),
+        val,
+        idx
+    );
+    Ok((field_lt, t))
+}
+
+pub(super) fn field_ty(base: &Expr, field: &str, gen: &FnGen) -> Ty {
+    field_ty_of(&expr_ty(base, gen), field, gen)
+}
