@@ -116,8 +116,21 @@ jusqu'au bout :
      (`x.m@Interface`). `selfhost/main.nx parsed` écrit le même texte. Le port
      a révélé deux défauts du générateur : `&&` et `||` évaluaient toujours
      leur opérande droit (`nova.md` §23.12), et le résultat possédé d'un
-     appel ignoré en instruction n'était jamais détruit. Reste avant `types` :
-     le chargement des modules et la normalisation des chemins (`project`).
+     appel ignoré en instruction n'était jamais détruit.
+   - **`project`** (`selfhost/project.nx`, environ 1 400 lignes) — **fait**.
+     `nova project <racine>` charge le projet comme `analyze_project` (fichier
+     racine, modules `foo.nx`/`foo/mod.nx`, std), résout les `use` et écrit,
+     pour chaque fichier, son chemin et son module, l'AST aux chemins
+     qualifiés et ses interfaces visibles, puis les diagnostics de chargement
+     et d'import. `selfhost/main.nx project` écrit le même texte ; le test le
+     compare sur chaque fichier du dépôt pris comme racine et sur un projet
+     de plusieurs fichiers riche en erreurs (module en double, ambigu,
+     introuvable, ancienne extension, fichier déjà chargé, import
+     introuvable, alias déjà pris). La std est cherchée par `NOVA_STDLIB`
+     puis `./std` (pas encore à côté de l'exécutable). Le catalogue des
+     symboles s'appuie sur `std::collections::HashMap`, et la std a gagné
+     `env::var` et `filesystem::canonicalize` pour l'occasion. Prochaine
+     phase : `types`, sur le programme fusionné de tous les fichiers.
 5. **Codegen** : critère « IR LLVM identique à l'octet près », la méthode déjà
    utilisée pour valider les refactorisations.
 6. **Amorçage** : le compilateur NOVA, compilé par le compilateur Rust, se

@@ -42,6 +42,7 @@ fn main() -> ExitCode {
         "ast" => ast(path),
         "parsed" => parsed(path),
         "resolve" => resolve_symbols(path),
+        "project" => project_dump(path),
         _ => {
             usage();
             ExitCode::from(2)
@@ -61,6 +62,9 @@ fn usage() {
     eprintln!("  ast    imprime l'AST brut et les diagnostics (référence du parseur NOVA)");
     eprintln!("  parsed imprime l'AST après renommage des liaisons et méthodes par défaut");
     eprintln!("  resolve imprime la table des symboles du fichier (référence de resolve NOVA)");
+    eprintln!(
+        "  project imprime les fichiers chargés, chemins qualifiés (référence de project NOVA)"
+    );
 }
 
 fn analyze_project(
@@ -229,6 +233,48 @@ fn parsed(path: &Path) -> ExitCode {
         "{}",
         nova_frontend::ast_dump::dump(&output.file, &output.diagnostics)
     );
+    ExitCode::SUCCESS
+}
+
+/// Projet chargé (`project::load`) puis normalisé (`resolve_imports`) :
+/// pour chaque fichier, son chemin et son module, l'AST aux chemins
+/// qualifiés et les interfaces visibles (triées) ; puis les diagnostics du
+/// chargement et des imports, précédés du fichier qui les porte.
+fn project_dump(path: &Path) -> ExitCode {
+    let mut loaded = match project::load(path) {
+        Ok(loaded) => loaded,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut diagnostics = loaded.diagnostics.clone();
+    diagnostics.extend(project::resolve_imports(&mut loaded));
+    let mut out = String::new();
+    for file in &loaded.files {
+        out.push_str(&format!(
+            "= {} [{}]\n",
+            file.source.path().display(),
+            file.module_path.join("::")
+        ));
+        out.push_str(&nova_frontend::ast_dump::dump(&file.ast, &[]));
+        let mut visible: Vec<&String> = file.ast.visible_interfaces.iter().flatten().collect();
+        visible.sort();
+        out.push_str("visible");
+        for name in visible {
+            out.push(' ');
+            out.push_str(name);
+        }
+        out.push('\n');
+    }
+    for located in &diagnostics {
+        out.push_str(&format!(
+            "! {} {}",
+            located.source.path().display(),
+            &nova_frontend::ast_dump::dump_diagnostic(&located.diagnostic)[2..]
+        ));
+    }
+    print!("{out}");
     ExitCode::SUCCESS
 }
 

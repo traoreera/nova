@@ -1,16 +1,16 @@
-//! Auto-hébergement (`docs/auto-hebergement.md`) : le lexer, le parseur et la
-//! table des symboles écrits en NOVA (`selfhost/lexer.nx`, `parser.nx`,
-//! `resolve.nx`) doivent produire exactement les mêmes tokens, le même AST,
-//! la même table et les mêmes diagnostics que `lexer.rs`, `parser.rs` et
-//! `resolve::collect`.
+//! Auto-hébergement (`docs/auto-hebergement.md`) : le lexer, le parseur, le
+//! renommage des liaisons, les méthodes par défaut, le chargement du projet et
+//! la table des symboles écrits en NOVA (`selfhost/lexer.nx`, `parser.nx`,
+//! `unique.nx`, `interfaces.nx`, `project.nx`, `resolve.nx`) doivent produire
+//! exactement les mêmes sorties et diagnostics que leurs modèles Rust.
 //!
 //! Le programme `selfhost/main.nx` est compilé par le vrai binaire `nova`,
-//! puis exécuté (`tokens`, `ast` ou `resolve`) sur chaque fichier `.nx` de `std/`,
+//! puis exécuté (`tokens`, `ast`, `parsed`, `resolve` ou `project`) sur chaque fichier `.nx` de `std/`,
 //! `examples/` et `selfhost/`, sur chaque source `r#"…"#` des tests Rust du
 //! dépôt (programmes acceptés et rejetés : le corpus du parseur, les cas de
 //! typage et d'ownership…) et sur des sources d'erreur écrites ici. Sa sortie
-//! est comparée octet pour octet à celle de `nova tokens` / `nova ast` / `nova
-//! resolve`, qui impriment le résultat Rust dans le même format.
+//! est comparée octet pour octet à celle de la commande `nova` du même nom,
+//! qui imprime le résultat Rust dans le même format.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -284,7 +284,6 @@ async unsafe fn plus<T: Show<i64>>(a: T, b: dyn Show) -> Future<T> { return a }
 
 /// Compare, pour chaque source, `selfhost <mode>` à `nova <mode>`.
 fn comparer(mode: &str, sources_ecrites: &[(&str, &str)], avec_tests: bool) {
-    let nova = env!("CARGO_BIN_EXE_nova");
     let racine = racine();
     let bac = Bac::nouveau();
     let executable = construire(&racine, &bac);
@@ -313,17 +312,28 @@ fn comparer(mode: &str, sources_ecrites: &[(&str, &str)], avec_tests: bool) {
         }
     }
 
+    verifier(mode, &executable, &sources, &racine, &bac);
+}
+
+/// Compare, pour chaque source, la sortie de `selfhost <mode>` à celle de
+/// `nova <mode>`. La bibliothèque standard est désignée par `NOVA_STDLIB`
+/// aux deux outils (`selfhost` ne la cherche pas à côté de l'exécutable).
+fn verifier(mode: &str, executable: &Path, sources: &[PathBuf], racine: &Path, bac: &Bac) {
+    let nova = env!("CARGO_BIN_EXE_nova");
+    let std_dir = racine.join("std");
     let sortie = bac.0.join("sortie.txt");
     let mut differences = Vec::new();
-    for source in &sources {
+    for source in sources {
         let reference = Command::new(nova)
+            .env("NOVA_STDLIB", &std_dir)
             .arg(mode)
             .arg(source)
             .output()
             .expect("lancement de la référence Rust");
         assert!(reference.status.success(), "nova {mode} {source:?}");
         let _ = fs::remove_file(&sortie);
-        let execution = Command::new(&executable)
+        let execution = Command::new(executable)
+            .env("NOVA_STDLIB", &std_dir)
             .arg(mode)
             .arg(source)
             .arg(&sortie)
@@ -456,4 +466,142 @@ fn unique_et_interfaces_nova_identiques_au_rust() {
     cas.push(("resolve_cas", RESOLVE_CAS));
     cas.push(("parsed_cas", PARSED_CAS));
     comparer("parsed", &cas, true);
+}
+
+/// Projet de plusieurs fichiers : modules plats et répertoires, `use`
+/// (alias, `self`, `super`, `crate`, méthodes, variantes, types C),
+/// méthode par défaut d'une interface d'un autre fichier, et les erreurs de
+/// chargement (module en double, ambigu, introuvable, ancienne extension,
+/// fichier déjà chargé par un lien, import introuvable, alias déjà pris).
+const PROJET_CAS: &[(&str, &str)] = &[
+    (
+        "main.nx",
+        r#"mod geo;
+mod util;
+mod util;
+mod amb;
+mod vieux;
+mod absent;
+mod alias_a;
+use geo::Point;
+use geo::Point as P;
+use geo::forme::Forme;
+use geo::forme::Forme::aire;
+use util::double;
+use util::rien;
+use self::util::triple;
+use crate::geo::Point::norme;
+use std::cmp::Ord;
+use core::ffi::c_int;
+use util::triple as Point;
+
+fn main() -> i32 {
+    let p = Point { x: 1, y: 2 }
+    let f = double
+    let double = 3
+    let g = double
+    let q: P = P { x: double, y: triple(2) }
+    match geo::Couleur::Rouge {
+        geo::Couleur::Rouge => {}
+        Couleur::Vert(n) => {}
+        _ => {}
+    }
+    let c: c_int = 0
+    let a = Forme::aire(&p)
+    let n = Point::norme(&p)
+    return util::double(p.x)
+}
+"#,
+    ),
+    (
+        "util.nx",
+        r#"use super::geo::Point;
+fn double(x: i64) -> i64 {
+    return x * 2
+}
+fn triple(x: i64) -> i64 {
+    return double(x) + x
+}
+"#,
+    ),
+    (
+        "geo/mod.nx",
+        r#"mod forme;
+use forme::Forme;
+struct Point {
+    x: i64,
+    y: i64,
+}
+enum Couleur {
+    Rouge,
+    Vert(i64),
+}
+impl Point {
+    fn norme(&self) -> i64 {
+        return self.x * self.x
+    }
+}
+impl Forme for Point {
+    fn aire(&self) -> i64 {
+        return 0
+    }
+}
+"#,
+    ),
+    (
+        "geo/forme.nx",
+        r#"interface Forme {
+    fn aire(&self) -> i64
+    fn double_aire(&self) -> i64 {
+        return Forme::aire(self) * 2
+    }
+}
+"#,
+    ),
+    (
+        "amb.nx",
+        r#"fn x() {}
+"#,
+    ),
+    (
+        "amb/mod.nx",
+        r#"fn y() {}
+"#,
+    ),
+    (
+        "vieux.nova",
+        r#"fn z() {}
+"#,
+    ),
+    (
+        "alias_a.nx",
+        r#"fn w() {
+"#,
+    ),
+];
+
+#[test]
+fn project_nova_identique_au_rust() {
+    let racine = racine();
+    let bac = Bac::nouveau();
+    let executable = construire(&racine, &bac);
+    let projet = bac.0.join("projet");
+    for (nom, texte) in PROJET_CAS {
+        let chemin = projet.join(nom);
+        fs::create_dir_all(chemin.parent().expect("répertoire")).expect("création du projet");
+        fs::write(&chemin, texte).expect("écriture du projet");
+    }
+    // `mod alias_b;` désigne, par un lien, un fichier déjà chargé
+    let principal = projet.join("main.nx");
+    let mut texte = fs::read_to_string(&principal).expect("lecture de main.nx");
+    texte.push_str("mod alias_b;\n");
+    fs::write(&principal, texte).expect("écriture de main.nx");
+    std::os::unix::fs::symlink("alias_a.nx", projet.join("alias_b.nx")).expect("lien");
+
+    let mut sources = Vec::new();
+    for dir in ["std", "examples", "selfhost"] {
+        fichiers_nx(&racine.join(dir), &mut sources);
+    }
+    sources.push(principal);
+    verifier("project", &executable, &sources, &racine, &bac);
 }

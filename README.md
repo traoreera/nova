@@ -17,6 +17,8 @@ cargo run -p nova-cli -- header examples/ffi/library.nx -o library.h
 cargo run -p nova-cli -- tokens examples/hello.nx
 cargo run -p nova-cli -- ast examples/hello.nx
 cargo run -p nova-cli -- resolve examples/hello.nx
+cargo run -p nova-cli -- parsed examples/interfaces.nx
+cargo run -p nova-cli -- project examples/hello.nx
 ```
 
 `check` exécute les phases lexicales, syntaxiques et sémantiques. `build` émet
@@ -34,7 +36,11 @@ référence du lexer écrit en NOVA (`selfhost/lexer.nx`, voir
 indenté, avec ses positions) puis les diagnostics, référence de
 `selfhost/parser.nx` ; `resolve` imprime la table des symboles du fichier
 (structures, enums, interfaces, `impl`, signatures), référence de
-`selfhost/resolve.nx`.
+`selfhost/resolve.nx` ; `parsed` imprime l'arbre après renommage des liaisons
+et recopie des méthodes par défaut (`selfhost/unique.nx`,
+`selfhost/interfaces.nx`) ; `project` charge le projet entier (modules, std)
+et imprime chaque fichier aux chemins qualifiés, ses interfaces visibles et
+les diagnostics de chargement et d'import (`selfhost/project.nx`).
 
 ### Cibles
 

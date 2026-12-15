@@ -1,0 +1,1414 @@
+// Chargement d'un projet et normalisation des chemins : port fidèle de
+// `crates/nova-frontend/src/project.rs` sur l'arène du parseur NOVA.
+//
+// `load` lit le fichier racine, suit ses déclarations `mod` (`foo.nx` ou
+// `foo/mod.nx`), puis charge la bibliothèque standard comme module `std`.
+// `resolve_imports` construit le catalogue des symboles, résout les `use`,
+// réécrit chaque chemin sous sa forme qualifiée, calcule les interfaces
+// visibles de chaque fichier et recopie les méthodes par défaut.
+//
+// Écart assumé : la std est cherchée par `NOVA_STDLIB` puis `./std`,
+// pas encore à côté de l'exécutable (NOVA n'a pas `current_exe`).
+
+use std::collections::vec::Vec;
+use std::collections::hash_map::HashMap;
+use std::text;
+use std::text::StringBuilder;
+use std::env;
+use std::filesystem;
+use lexer::Diagnostic;
+use parser::Node;
+use parser::Parsed;
+use tree::kid;
+use tree::kid_count;
+use tree::kids_of;
+use tree::is;
+use tree::text_of;
+use tree::start_of;
+use tree::end_of;
+
+// genres de symboles du catalogue (0 : introuvable)
+//   1 module, 2 fonction, 3 type, 4 variante, 5 méthode
+
+struct ProjectFile {
+    path: string,
+    module: Vec<string>,
+    parsed: Parsed,
+    // interfaces visibles, triées (calculées par `resolve_imports`)
+    visible: Vec<string>,
+}
+
+struct Located {
+    path: string,
+    diagnostic: Diagnostic,
+}
+
+struct Project {
+    files: Vec<ProjectFile>,
+    diagnostics: Vec<Located>,
+}
+
+// déclaration `mod nom;` : span de la déclaration et du nom
+struct ModDecl {
+    name: string,
+    name_start: usize,
+    name_end: usize,
+    start: usize,
+    end: usize,
+}
+
+// `mod` qui a demandé le chargement d'un fichier
+struct DeclaredAt {
+    path: string,
+    start: usize,
+    end: usize,
+    name: string,
+}
+
+struct Catalog {
+    modules: Vec<string>,
+    module_set: HashMap<string, bool>,
+    symbols: HashMap<string, i64>,
+    interfaces: HashMap<string, bool>,
+}
+
+struct Resolved {
+    full: string,
+    kind: i64,
+}
+
+// `use` encore introuvable : fichier et nœud `Use`
+struct Pending {
+    file: usize,
+    decl: usize,
+}
+
+// module courant et liaisons locales de la fonction en cours : un nom de
+// variable masque une fonction de même nom en position de valeur
+struct Names {
+    current: Vec<string>,
+    locals: Vec<string>,
+}
+
+// ----- textes et chemins -----
+
+fn cat(a: &str, b: &str) -> string {
+    let mut out = StringBuilder::new()
+    out.push_str(a)
+    out.push_str(b)
+    return out.to_string()
+}
+
+fn diag(start: usize, end: usize, cause: string) -> Diagnostic {
+    return Diagnostic { start: start, end: end, cause: cause, expected: None, found: None, help: None }
+}
+
+fn copy_strings(values: &Vec<string>) -> Vec<string> {
+    let mut out: Vec<string> = Vec::new()
+    let mut i: usize = 0
+    while i < values.len() {
+        out.push(String.from(values.get(i)))
+        i += 1
+    }
+    return out
+}
+
+fn join_segments(segments: &Vec<string>, count: usize) -> string {
+    let mut out = StringBuilder::new()
+    let mut i: usize = 0
+    while i < count {
+        if i > 0 {
+            out.push_str("::")
+        }
+        out.push_str(segments.get(i))
+        i += 1
+    }
+    return out.to_string()
+}
+
+fn join_path(segments: &Vec<string>) -> string {
+    return join_segments(segments, segments.len())
+}
+
+fn qualify(module: &Vec<string>, name: &str) -> string {
+    if module.len() == 0 {
+        return String.from(name)
+    }
+    let mut out = StringBuilder::new()
+    let joined = join_path(module)
+    out.push_str(&joined)
+    out.push_str("::")
+    out.push_str(name)
+    return out.to_string()
+}
+
+// position du dernier `::`
+fn last_separator(path: &str) -> Option<usize> {
+    let n = mem.str_len(path)
+    let mut found: Option<usize> = None
+    let mut i: usize = 0
+    while i + 1 < n {
+        if text::byte_at(path, i) == 58 && text::byte_at(path, i + 1) == 58 {
+            found = Some(i)
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    return found
+}
+
+fn parent_path(path: &str) -> Option<string> {
+    if mem.str_len(path) == 0 {
+        return None
+    }
+    match last_separator(path) {
+        Some(i) => {
+            return Some(text::substring(path, 0, i))
+        }
+        None => {
+            return Some(String.from(""))
+        }
+    }
+}
+
+fn last_segment(path: &str) -> string {
+    match last_separator(path) {
+        Some(i) => {
+            return text::substring(path, i + 2, mem.str_len(path))
+        }
+        None => {
+            return String.from(path)
+        }
+    }
+}
+
+// `a::b::C` → [`a::b`, `C`] (un seul segment : rien)
+fn split_last(path: &str) -> Vec<string> {
+    let mut out: Vec<string> = Vec::new()
+    match last_separator(path) {
+        Some(i) => {
+            out.push(text::substring(path, 0, i))
+            out.push(text::substring(path, i + 2, mem.str_len(path)))
+        }
+        None => {}
+    }
+    return out
+}
+
+// `Path::join` : un chemin absolu remplace la base
+fn path_join(base: &str, name: &str) -> string {
+    let n = mem.str_len(base)
+    if n == 0 || (mem.str_len(name) > 0 && text::byte_at(name, 0) == 47) {
+        return String.from(name)
+    }
+    let mut out = StringBuilder::new()
+    out.push_str(base)
+    if text::byte_at(base, n - 1) != 47 {
+        out.push_str("/")
+    }
+    out.push_str(name)
+    return out.to_string()
+}
+
+// `Path::parent` d'un fichier : `""` pour un nom seul, `/` pour la racine
+fn path_parent(path: &str) -> string {
+    let n = mem.str_len(path)
+    let mut slash: Option<usize> = None
+    let mut i: usize = 0
+    while i < n {
+        if text::byte_at(path, i) == 47 {
+            slash = Some(i)
+        }
+        i += 1
+    }
+    match slash {
+        Some(0) => {
+            return String.from("/")
+        }
+        Some(k) => {
+            return text::substring(path, 0, k)
+        }
+        None => {
+            return String.from("")
+        }
+    }
+}
+
+// `foo.nx` → `foo.nova` (ancienne extension)
+fn legacy_path(path: &str) -> string {
+    let n = mem.str_len(path)
+    let stem = text::substring(path, 0, n - 3)
+    return cat(&stem, ".nova")
+}
+
+fn text_less(a: &string, b: &string) -> bool {
+    return *a < *b
+}
+
+// ----- catalogue -----
+
+fn new_catalog() -> Catalog {
+    return Catalog { modules: Vec::new(), module_set: HashMap::new(), symbols: HashMap::new(), interfaces: HashMap::new() }
+}
+
+impl Catalog {
+    fn add_module(&mut self, name: &str) {
+        let key = String.from(name)
+        if !self.module_set.contains_key(&key) {
+            self.modules.push(String.from(name))
+            self.module_set.insert(key, true)
+        }
+    }
+
+    fn has_module(&self, name: &str) -> bool {
+        let key = String.from(name)
+        return self.module_set.contains_key(&key)
+    }
+
+    fn set_symbol(&mut self, name: string, kind: i64) {
+        self.symbols.insert(name, kind)
+    }
+
+    fn kind(&self, path: &str) -> i64 {
+        let key = String.from(path)
+        match self.symbols.get(&key) {
+            Some(k) => {
+                return *k
+            }
+            None => {}
+        }
+        if self.has_module(path) {
+            return 1
+        }
+        return 0
+    }
+
+    fn is_interface(&self, name: &str) -> bool {
+        let key = String.from(name)
+        return self.interfaces.contains_key(&key)
+    }
+}
+
+// ----- chargement -----
+
+fn load(root: &str) -> Result<Project, string> {
+    let mut project = Project { files: Vec::new(), diagnostics: Vec::new() }
+    match filesystem::read_to_string(root) {
+        Ok(source) => {
+            let mut root_dir = path_parent(root)
+            if mem.str_len(&root_dir) == 0 {
+                root_dir = String.from(".")
+            }
+            let mut visited: HashMap<string, bool> = HashMap::new()
+            load_file(String.from(root), &source, Vec::new(), root_dir, None, &mut visited, &mut project)
+            load_std(&mut visited, &mut project)
+            return Ok(project)
+        }
+        Err(e) => {
+            let mut out = StringBuilder::new()
+            out.push_str("lecture de ")
+            out.push_str(root)
+            out.push_str(" : ")
+            out.push_str(e.message())
+            return Err(out.to_string())
+        }
+    }
+}
+
+// `NOVA_STDLIB`, puis `std/` sous le répertoire courant
+fn std_dir() -> Option<string> {
+    match env::var("NOVA_STDLIB") {
+        Some(dir) => {
+            let entry = path_join(&dir, "mod.nx")
+            if filesystem::is_file(&entry) {
+                return Some(dir)
+            }
+        }
+        None => {}
+    }
+    if filesystem::is_file("std/mod.nx") {
+        return Some(String.from("std"))
+    }
+    return None
+}
+
+fn load_std(visited: &mut HashMap<string, bool>, project: &mut Project) {
+    match std_dir() {
+        Some(dir) => {
+            let entry = path_join(&dir, "mod.nx")
+            match filesystem::read_to_string(&entry) {
+                Ok(source) => {
+                    let mut module: Vec<string> = Vec::new()
+                    module.push(String.from("std"))
+                    load_file(entry, &source, module, dir, None, visited, project)
+                }
+                Err(_) => {}
+            }
+        }
+        None => {}
+    }
+}
+
+fn mod_declarations(nodes: &Vec<Node>, root: usize) -> Vec<ModDecl> {
+    let mut out: Vec<ModDecl> = Vec::new()
+    let mut i: usize = 0
+    while i < kid_count(nodes, root) {
+        let item = kid(nodes, root, i)
+        if is(nodes, item, "Mod") {
+            let ident = kid(nodes, item, 0)
+            out.push(ModDecl {
+                name: text_of(nodes, ident),
+                name_start: start_of(nodes, ident),
+                name_end: end_of(nodes, ident),
+                start: start_of(nodes, item),
+                end: end_of(nodes, item),
+            })
+        }
+        i += 1
+    }
+    return out
+}
+
+fn load_file(path: string, source: &string, module: Vec<string>, module_dir: string, declared_at: Option<DeclaredAt>, visited: &mut HashMap<string, bool>, project: &mut Project) {
+    let mut identity = String.from(&path)
+    match filesystem::canonicalize(&path) {
+        Ok(full) => {
+            identity = full
+        }
+        Err(_) => {}
+    }
+    if visited.contains_key(&identity) {
+        match declared_at {
+            Some(at) => {
+                let mut cause = StringBuilder::new()
+                cause.push_str("le module '")
+                cause.push_str(&at.name)
+                cause.push_str("' référence un fichier déjà chargé")
+                project.diagnostics.push(Located { path: String.from(&at.path), diagnostic: diag(at.start, at.end, cause.to_string()) })
+            }
+            None => {}
+        }
+        return
+    }
+    visited.insert(identity, true)
+
+    let lexed = lexer::lex(source)
+    let mut parsed = parser::parse(source, &lexed)
+    let root = parsed.root
+    unique::uniquify_file(&mut parsed.parser.nodes, root)
+    let mut j: usize = 0
+    while j < parsed.diagnostics.len() {
+        let copy = parser::copy_diagnostic(parsed.diagnostics.get(j))
+        project.diagnostics.push(Located { path: String.from(&path), diagnostic: copy })
+        j += 1
+    }
+    let children = mod_declarations(&parsed.parser.nodes, root)
+    project.files.push(ProjectFile { path: String.from(&path), module: copy_strings(&module), parsed: parsed, visible: Vec::new() })
+
+    let mut declared: Vec<string> = Vec::new()
+    let mut i: usize = 0
+    while i < children.len() {
+        let child = children.get(i)
+        if tree::contains_string(&declared, &child.name) {
+            let mut cause = StringBuilder::new()
+            cause.push_str("module '")
+            cause.push_str(&child.name)
+            cause.push_str("' déclaré plusieurs fois")
+            project.diagnostics.push(Located { path: String.from(&path), diagnostic: diag(child.name_start, child.name_end, cause.to_string()) })
+        } else {
+            declared.push(String.from(&child.name))
+            match module_file(&module_dir, child) {
+                Ok(child_path) => {
+                    match filesystem::read_to_string(&child_path) {
+                        Ok(child_source) => {
+                            let mut child_module = copy_strings(&module)
+                            child_module.push(String.from(&child.name))
+                            let child_dir = path_join(&module_dir, &child.name)
+                            let at = DeclaredAt { path: String.from(&path), start: child.start, end: child.end, name: String.from(&child.name) }
+                            load_file(child_path, &child_source, child_module, child_dir, Some(at), visited, project)
+                        }
+                        Err(e) => {
+                            let mut cause = StringBuilder::new()
+                            cause.push_str("lecture de ")
+                            cause.push_str(&child_path)
+                            cause.push_str(" : ")
+                            cause.push_str(e.message())
+                            project.diagnostics.push(Located { path: String.from(&path), diagnostic: diag(child.start, child.end, cause.to_string()) })
+                        }
+                    }
+                }
+                Err(d) => {
+                    project.diagnostics.push(Located { path: String.from(&path), diagnostic: d })
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+// `foo.nx` ou `foo/mod.nx`, l'un des deux exactement
+fn module_file(module_dir: &str, decl: &ModDecl) -> Result<string, Diagnostic> {
+    let file_name = cat(&decl.name, ".nx")
+    let flat = path_join(module_dir, &file_name)
+    let sub = path_join(module_dir, &decl.name)
+    let directory = path_join(&sub, "mod.nx")
+    let flat_exists = filesystem::is_file(&flat)
+    let directory_exists = filesystem::is_file(&directory)
+    if flat_exists && directory_exists {
+        let mut cause = StringBuilder::new()
+        cause.push_str("module '")
+        cause.push_str(&decl.name)
+        cause.push_str("' est ambigu : ")
+        cause.push_str(&flat)
+        cause.push_str(" et ")
+        cause.push_str(&directory)
+        cause.push_str(" existent")
+        return Err(diag(decl.start, decl.end, cause.to_string()))
+    }
+    if flat_exists {
+        return Ok(flat)
+    }
+    if directory_exists {
+        return Ok(directory)
+    }
+    let mut cause = StringBuilder::new()
+    cause.push_str("fichier du module '")
+    cause.push_str(&decl.name)
+    cause.push_str("' introuvable (attendu ")
+    cause.push_str(&flat)
+    cause.push_str(" ou ")
+    cause.push_str(&directory)
+    cause.push_str(")")
+    let mut d = diag(decl.start, decl.end, cause.to_string())
+    // un fichier à l'ancienne extension : indiquer le renommage
+    let old_flat = legacy_path(&flat)
+    let old_directory = legacy_path(&directory)
+    let mut old: Option<string> = None
+    if filesystem::is_file(&old_flat) {
+        old = Some(old_flat)
+    } else if filesystem::is_file(&old_directory) {
+        old = Some(old_directory)
+    }
+    match old {
+        Some(p) => {
+            let help = cat(&p, " existe : les sources NOVA portent désormais l'extension .nx")
+            d.help = Some(help)
+        }
+        None => {}
+    }
+    return Err(d)
+}
+
+// ----- résolution des imports -----
+
+fn segments_of(nodes: &Vec<Node>, path: usize) -> Vec<string> {
+    let mut out: Vec<string> = Vec::new()
+    let mut i: usize = 0
+    while i < kid_count(nodes, path) {
+        out.push(text_of(nodes, kid(nodes, path, i)))
+        i += 1
+    }
+    return out
+}
+
+fn unresolved() -> Resolved {
+    return Resolved { full: String.from(""), kind: 0 }
+}
+
+fn resolve_segments(segments: &Vec<string>, current: &Vec<string>, aliases: &HashMap<string, string>, catalog: &Catalog) -> Resolved {
+    if segments.len() == 0 {
+        return unresolved()
+    }
+    let first = segments.get(0)
+    let mut full = String.from("")
+    if first == "crate" {
+        full = String.from("")
+    } else if first == "self" {
+        full = join_path(current)
+    } else if first == "super" {
+        let mut count = current.len()
+        if count > 0 {
+            count -= 1
+        }
+        full = join_segments(current, count)
+    } else if aliases.contains_key(first) {
+        match aliases.get(first) {
+            Some(target) => {
+                full = String.from(target)
+            }
+            None => {}
+        }
+    } else {
+        let local = qualify(current, first)
+        if catalog.kind(&local) != 0 {
+            full = local
+        } else if catalog.kind(first) != 0 {
+            full = String.from(first)
+        } else {
+            return unresolved()
+        }
+    }
+    let mut out = StringBuilder::from(&full)
+    let mut i: usize = 1
+    while i < segments.len() {
+        if out.len() > 0 {
+            out.push_str("::")
+        }
+        out.push_str(segments.get(i))
+        i += 1
+    }
+    let resolved = out.to_string()
+    let kind = catalog.kind(&resolved)
+    return Resolved { full: resolved, kind: kind }
+}
+
+fn resolve_reference(nodes: &Vec<Node>, path: usize, current: &Vec<string>, aliases: &HashMap<string, string>, catalog: &Catalog) -> Resolved {
+    let segments = segments_of(nodes, path)
+    return resolve_segments(&segments, current, aliases, catalog)
+}
+
+fn name_of(nodes: &Vec<Node>, item: usize, index: usize) -> string {
+    return text_of(nodes, kid(nodes, item, index))
+}
+
+fn build_catalog(files: &Vec<ProjectFile>) -> Catalog {
+    let mut catalog = new_catalog()
+    catalog.add_module("")
+    catalog.add_module("core")
+    catalog.add_module("core::ffi")
+    catalog.set_symbol(String.from("Option"), 3)
+    catalog.set_symbol(String.from("Result"), 3)
+    catalog.set_symbol(String.from("ConversionError"), 3)
+    catalog.set_symbol(String.from("String"), 3)
+    catalog.set_symbol(String.from("Future"), 3)
+    let ffi = "c_void c_schar c_char c_uchar c_u8 c_short c_ushort c_int c_uint c_long c_longlong c_ulong c_ulonglong c_size c_float c_double "
+    let mut word = StringBuilder::new()
+    let mut b: usize = 0
+    while b < mem.str_len(ffi) {
+        let byte = text::byte_at(ffi, b)
+        if byte == 32 {
+            let name = word.to_string()
+            catalog.set_symbol(cat("core::ffi::", &name), 3)
+            word.clear()
+        } else {
+            word.push_byte(byte)
+        }
+        b += 1
+    }
+
+    let mut f: usize = 0
+    while f < files.len() {
+        let file = files.get(f)
+        let nodes = &file.parsed.parser.nodes
+        let root = file.parsed.root
+        let module_name = join_path(&file.module)
+        catalog.add_module(&module_name)
+        let mut i: usize = 0
+        while i < kid_count(nodes, root) {
+            let item = kid(nodes, root, i)
+            if is(nodes, item, "Struct") {
+                let name = name_of(nodes, item, 1)
+                catalog.set_symbol(qualify(&file.module, &name), 3)
+            } else if is(nodes, item, "Enum") {
+                let name = name_of(nodes, item, 0)
+                let enum_path = qualify(&file.module, &name)
+                let variants = kid(nodes, item, 2)
+                let mut v: usize = 0
+                while v < kid_count(nodes, variants) {
+                    let variant = name_of(nodes, kid(nodes, variants, v), 0)
+                    let mut full = StringBuilder::from(&enum_path)
+                    full.push_str("::")
+                    full.push_str(&variant)
+                    catalog.set_symbol(full.to_string(), 4)
+                    v += 1
+                }
+                catalog.set_symbol(enum_path, 3)
+            } else if is(nodes, item, "Interface") {
+                // une interface se nomme comme un type ; ses méthodes aussi
+                // (`Interface::méthode(x, …)`)
+                let name = name_of(nodes, item, 0)
+                let qualified = qualify(&file.module, &name)
+                let methods = kid(nodes, item, 2)
+                let mut m: usize = 0
+                while m < kid_count(nodes, methods) {
+                    let method = name_of(nodes, kid(nodes, methods, m), 1)
+                    let mut full = StringBuilder::from(&qualified)
+                    full.push_str("::")
+                    full.push_str(&method)
+                    catalog.set_symbol(full.to_string(), 5)
+                    m += 1
+                }
+                catalog.interfaces.insert(String.from(&qualified), true)
+                catalog.set_symbol(qualified, 3)
+            } else if is(nodes, item, "Fn") {
+                let name = name_of(nodes, item, 1)
+                catalog.set_symbol(qualify(&file.module, &name), 2)
+            }
+            i += 1
+        }
+        f += 1
+    }
+    return catalog
+}
+
+fn register_methods(files: &Vec<ProjectFile>, aliases: &Vec<HashMap<string, string>>, catalog: &mut Catalog) {
+    let mut f: usize = 0
+    while f < files.len() {
+        let file = files.get(f)
+        let nodes = &file.parsed.parser.nodes
+        let root = file.parsed.root
+        let mut i: usize = 0
+        while i < kid_count(nodes, root) {
+            let item = kid(nodes, root, i)
+            if is(nodes, item, "Impl") {
+                let ty = kid(nodes, item, 2)
+                if is(nodes, ty, "TPath") {
+                    let resolved = resolve_reference(nodes, kid(nodes, ty, 0), &file.module, aliases.get(f), &*catalog)
+                    if resolved.kind != 0 {
+                        let methods = kid(nodes, item, 3)
+                        let mut m: usize = 0
+                        while m < kid_count(nodes, methods) {
+                            let method = name_of(nodes, kid(nodes, methods, m), 1)
+                            let mut full = StringBuilder::from(&resolved.full)
+                            full.push_str("::")
+                            full.push_str(&method)
+                            catalog.set_symbol(full.to_string(), 5)
+                            m += 1
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+        f += 1
+    }
+}
+
+// lie l'alias d'un `use` résolu ; un diagnostic si le nom est déjà pris
+fn bind_import(file: &ProjectFile, decl: usize, target: string, aliases: &mut HashMap<string, string>, catalog: &Catalog) -> Option<Located> {
+    let nodes = &file.parsed.parser.nodes
+    let path = kid(nodes, decl, 0)
+    let alias_node = kid(nodes, decl, 1)
+    let mut alias = String.from("")
+    if alias_node != 0 {
+        alias = text_of(nodes, alias_node)
+    } else if kid_count(nodes, path) > 0 {
+        alias = text_of(nodes, kid(nodes, path, kid_count(nodes, path) - 1))
+    }
+    let local = qualify(&file.module, &alias)
+    if aliases.contains_key(&alias) || catalog.kind(&local) != 0 {
+        let mut start = start_of(nodes, decl)
+        let mut end = end_of(nodes, decl)
+        if alias_node != 0 {
+            start = start_of(nodes, alias_node)
+            end = end_of(nodes, alias_node)
+        }
+        let mut cause = StringBuilder::new()
+        cause.push_str("le nom importé '")
+        cause.push_str(&alias)
+        cause.push_str("' est déjà défini dans ce module")
+        return Some(Located { path: String.from(&file.path), diagnostic: diag(start, end, cause.to_string()) })
+    }
+    aliases.insert(alias, target)
+    return None
+}
+
+fn resolve_imports(project: &mut Project) -> Vec<Located> {
+    let mut catalog = build_catalog(&project.files)
+    let mut diagnostics: Vec<Located> = Vec::new()
+    let mut aliases_by_file: Vec<HashMap<string, string>> = Vec::new()
+    let mut pending: Vec<Pending> = Vec::new()
+
+    let mut f: usize = 0
+    while f < project.files.len() {
+        let file = project.files.get(f)
+        let nodes = &file.parsed.parser.nodes
+        let root = file.parsed.root
+        let current_name = join_path(&file.module)
+        let mut aliases: HashMap<string, string> = HashMap::new()
+        let mut m: usize = 0
+        while m < catalog.modules.len() {
+            let module = catalog.modules.get(m)
+            match parent_path(module) {
+                Some(parent) => {
+                    if parent == current_name {
+                        aliases.insert(last_segment(module), String.from(module))
+                    }
+                }
+                None => {}
+            }
+            m += 1
+        }
+        let mut i: usize = 0
+        while i < kid_count(nodes, root) {
+            let item = kid(nodes, root, i)
+            if is(nodes, item, "Use") {
+                let resolved = resolve_reference(nodes, kid(nodes, item, 0), &file.module, &aliases, &catalog)
+                if resolved.kind == 0 {
+                    pending.push(Pending { file: f, decl: item })
+                } else {
+                    match bind_import(file, item, String.from(&resolved.full), &mut aliases, &catalog) {
+                        Some(d) => diagnostics.push(d)
+                        None => {}
+                    }
+                }
+            }
+            i += 1
+        }
+        aliases_by_file.push(aliases)
+        f += 1
+    }
+
+    register_methods(&project.files, &aliases_by_file, &mut catalog)
+    while pending.len() > 0 {
+        let previous = pending.len()
+        let mut next: Vec<Pending> = Vec::new()
+        let mut p: usize = 0
+        while p < pending.len() {
+            let entry = pending.get(p)
+            let fi = entry.file
+            let decl = entry.decl
+            let file = project.files.get(fi)
+            let nodes = &file.parsed.parser.nodes
+            let resolved = resolve_reference(nodes, kid(nodes, decl, 0), &file.module, aliases_by_file.get(fi), &catalog)
+            if resolved.kind == 0 {
+                next.push(Pending { file: fi, decl: decl })
+            } else {
+                match bind_import(file, decl, String.from(&resolved.full), aliases_by_file.get_mut(fi), &catalog) {
+                    Some(d) => diagnostics.push(d)
+                    None => {}
+                }
+            }
+            p += 1
+        }
+        if next.len() == previous {
+            let mut k: usize = 0
+            while k < next.len() {
+                let entry = next.get(k)
+                let file = project.files.get(entry.file)
+                let nodes = &file.parsed.parser.nodes
+                let path = kid(nodes, entry.decl, 0)
+                let segments = segments_of(nodes, path)
+                let shown = join_path(&segments)
+                let mut cause = StringBuilder::new()
+                cause.push_str("élément importé '")
+                cause.push_str(&shown)
+                cause.push_str("' introuvable")
+                diagnostics.push(Located { path: String.from(&file.path), diagnostic: diag(start_of(nodes, path), end_of(nodes, path), cause.to_string()) })
+                k += 1
+            }
+            return finish(project, &aliases_by_file, &catalog, diagnostics)
+        }
+        pending = next
+        register_methods(&project.files, &aliases_by_file, &mut catalog)
+    }
+    return finish(project, &aliases_by_file, &catalog, diagnostics)
+}
+
+// normalisation de chaque fichier, interfaces visibles, puis méthodes par
+// défaut une fois les noms d'interfaces qualifiés
+fn finish(project: &mut Project, aliases_by_file: &Vec<HashMap<string, string>>, catalog: &Catalog, diagnostics: Vec<Located>) -> Vec<Located> {
+    let mut f: usize = 0
+    while f < project.files.len() {
+        let aliases = aliases_by_file.get(f)
+        let mut file = project.files.get_mut(f)
+        let root = file.parsed.root
+        let mut names = Names { current: copy_strings(&file.module), locals: Vec::new() }
+        normalize_file(&mut file.parsed.parser.nodes, root, &mut names, aliases, catalog)
+        file.visible = visible_interfaces(&file.parsed.parser.nodes, root, aliases, catalog)
+        f += 1
+    }
+    let mut set = interfaces::new_interfaces()
+    let mut c: usize = 0
+    while c < project.files.len() {
+        let file = project.files.get(c)
+        set.collect(&file.parsed.parser.nodes, file.parsed.root)
+        c += 1
+    }
+    let mut e: usize = 0
+    while e < project.files.len() {
+        let mut file = project.files.get_mut(e)
+        let root = file.parsed.root
+        set.expand(&mut file.parsed.parser.nodes, root)
+        e += 1
+    }
+    return diagnostics
+}
+
+// interfaces déclarées dans le fichier (noms déjà qualifiés) et importées
+fn visible_interfaces(nodes: &Vec<Node>, root: usize, aliases: &HashMap<string, string>, catalog: &Catalog) -> Vec<string> {
+    let mut out: Vec<string> = Vec::new()
+    let mut s: usize = 0
+    while s < aliases.slots() {
+        if aliases.occupied(s) {
+            let full = aliases.value_at(s)
+            if catalog.is_interface(full) && !tree::contains_string(&out, full) {
+                out.push(String.from(full))
+            }
+        }
+        s += 1
+    }
+    let mut i: usize = 0
+    while i < kid_count(nodes, root) {
+        let item = kid(nodes, root, i)
+        if is(nodes, item, "Interface") {
+            let name = name_of(nodes, item, 0)
+            if !tree::contains_string(&out, &name) {
+                out.push(name)
+            }
+        }
+        i += 1
+    }
+    out.sort_by(text_less)
+    return out
+}
+
+// ----- normalisation des chemins -----
+
+// remplace les segments d'un chemin ; chaque nouveau segment garde le span
+// de l'ancien de même rang (ou du dernier)
+fn replace_path(nodes: &mut Vec<Node>, path: usize, names: &Vec<string>) {
+    let old = kids_of(&*nodes, path)
+    let mut kids: Vec<usize> = Vec::new()
+    let mut i: usize = 0
+    while i < names.len() {
+        let mut start = start_of(&*nodes, path)
+        let mut end = end_of(&*nodes, path)
+        if i < old.len() {
+            start = start_of(&*nodes, *old.get(i))
+            end = end_of(&*nodes, *old.get(i))
+        } else if old.len() > 0 {
+            start = start_of(&*nodes, *old.get(old.len() - 1))
+            end = end_of(&*nodes, *old.get(old.len() - 1))
+        }
+        let name = names.get(i)
+        let quoted = parser::quote(name)
+        kids.push(tree::push_node(nodes, "Seg", true, start, end, name, quoted, Vec::new()))
+        i += 1
+    }
+    tree::set_kids(nodes, path, kids)
+}
+
+fn replace_one(nodes: &mut Vec<Node>, path: usize, name: string) {
+    let mut names: Vec<string> = Vec::new()
+    names.push(name)
+    replace_path(nodes, path, &names)
+}
+
+fn rename_item(nodes: &mut Vec<Node>, item: usize, index: usize, module: &Vec<string>) {
+    let ident = kid(&*nodes, item, index)
+    let name = text_of(&*nodes, ident)
+    let qualified = qualify(module, &name)
+    tree::rename(nodes, ident, &qualified)
+}
+
+fn normalize_file(nodes: &mut Vec<Node>, root: usize, names: &mut Names, aliases: &HashMap<string, string>, catalog: &Catalog) {
+    let module = copy_strings(&names.current)
+    let items = kids_of(&*nodes, root)
+    let mut i: usize = 0
+    while i < items.len() {
+        let item = *items.get(i)
+        if is(&*nodes, item, "Struct") {
+            rename_item(nodes, item, 1, &module)
+            let fields = kids_of(&*nodes, kid(&*nodes, item, 3))
+            let mut k: usize = 0
+            while k < fields.len() {
+                normalize_type(nodes, kid(&*nodes, *fields.get(k), 1), &*names, aliases, catalog)
+                k += 1
+            }
+        } else if is(&*nodes, item, "Enum") {
+            rename_item(nodes, item, 0, &module)
+            let variants = kids_of(&*nodes, kid(&*nodes, item, 2))
+            let mut k: usize = 0
+            while k < variants.len() {
+                let fields = kid(&*nodes, *variants.get(k), 1)
+                if fields != 0 {
+                    normalize_types(nodes, fields, &*names, aliases, catalog)
+                }
+                k += 1
+            }
+        } else if is(&*nodes, item, "Fn") {
+            rename_item(nodes, item, 1, &module)
+            normalize_function(nodes, item, names, aliases, catalog)
+        } else if is(&*nodes, item, "Interface") {
+            rename_item(nodes, item, 0, &module)
+            normalize_type_params(nodes, kid(&*nodes, item, 1), &*names, aliases, catalog)
+            let methods = kids_of(&*nodes, kid(&*nodes, item, 2))
+            let mut k: usize = 0
+            while k < methods.len() {
+                normalize_function(nodes, *methods.get(k), names, aliases, catalog)
+                k += 1
+            }
+        } else if is(&*nodes, item, "Impl") {
+            normalize_type_params(nodes, kid(&*nodes, item, 0), &*names, aliases, catalog)
+            let iface = kid(&*nodes, item, 1)
+            if iface != 0 {
+                normalize_type(nodes, iface, &*names, aliases, catalog)
+            }
+            normalize_type(nodes, kid(&*nodes, item, 2), &*names, aliases, catalog)
+            let methods = kids_of(&*nodes, kid(&*nodes, item, 3))
+            let mut k: usize = 0
+            while k < methods.len() {
+                normalize_function(nodes, *methods.get(k), names, aliases, catalog)
+                k += 1
+            }
+        }
+        i += 1
+    }
+}
+
+// les bornes d'un paramètre de type (`T: Interface<A>`) nomment des types
+fn normalize_type_params(nodes: &mut Vec<Node>, params: usize, names: &Names, aliases: &HashMap<string, string>, catalog: &Catalog) {
+    let list = kids_of(&*nodes, params)
+    let mut i: usize = 0
+    while i < list.len() {
+        let param = *list.get(i)
+        if is(&*nodes, param, "TParam") {
+            normalize_types(nodes, kid(&*nodes, param, 1), names, aliases, catalog)
+        }
+        i += 1
+    }
+}
+
+fn normalize_function(nodes: &mut Vec<Node>, function: usize, names: &mut Names, aliases: &HashMap<string, string>, catalog: &Catalog) {
+    normalize_type_params(nodes, kid(&*nodes, function, 2), &*names, aliases, catalog)
+    let params = kids_of(&*nodes, kid(&*nodes, function, 3))
+    let mut i: usize = 0
+    while i < params.len() {
+        let param = *params.get(i)
+        if kid_count(&*nodes, param) == 2 {
+            normalize_type(nodes, kid(&*nodes, param, 1), &*names, aliases, catalog)
+        }
+        i += 1
+    }
+    let ret = kid(&*nodes, function, 4)
+    if ret != 0 {
+        normalize_type(nodes, ret, &*names, aliases, catalog)
+    }
+    names.locals = declared_names(&*nodes, function)
+    let body = kid(&*nodes, function, 5)
+    if body != 0 {
+        normalize_block(nodes, body, &*names, aliases, catalog)
+    }
+    names.locals = Vec::new()
+}
+
+fn normalize_types(nodes: &mut Vec<Node>, list: usize, names: &Names, aliases: &HashMap<string, string>, catalog: &Catalog) {
+    let items = kids_of(&*nodes, list)
+    let mut i: usize = 0
+    while i < items.len() {
+        normalize_type(nodes, *items.get(i), names, aliases, catalog)
+        i += 1
+    }
+}
+
+fn normalize_type(nodes: &mut Vec<Node>, ty: usize, names: &Names, aliases: &HashMap<string, string>, catalog: &Catalog) {
+    if is(&*nodes, ty, "TPath") {
+        let args = kids_of(&*nodes, kid(&*nodes, ty, 1))
+        let mut i: usize = 0
+        while i < args.len() {
+            let arg = *args.get(i)
+            if !is(&*nodes, arg, "Lifetime") {
+                normalize_type(nodes, arg, names, aliases, catalog)
+            }
+            i += 1
+        }
+        let path = kid(&*nodes, ty, 0)
+        let resolved = resolve_reference(&*nodes, path, &names.current, aliases, catalog)
+        if resolved.kind == 3 {
+            if parser::starts_with(&resolved.full, "core::ffi::") {
+                replace_one(nodes, path, last_segment(&resolved.full))
+            } else {
+                replace_one(nodes, path, String.from(&resolved.full))
+            }
+        }
+    } else if is(&*nodes, ty, "Ref") {
+        normalize_type(nodes, kid(&*nodes, ty, 1), names, aliases, catalog)
+    } else if is(&*nodes, ty, "RawPtr") || is(&*nodes, ty, "Dyn") || is(&*nodes, ty, "Array") {
+        normalize_type(nodes, kid(&*nodes, ty, 0), names, aliases, catalog)
+    } else if is(&*nodes, ty, "FnPtr") {
+        normalize_types(nodes, kid(&*nodes, ty, 0), names, aliases, catalog)
+        let ret = kid(&*nodes, ty, 1)
+        if ret != 0 {
+            normalize_type(nodes, ret, names, aliases, catalog)
+        }
+    }
+}
+
+fn normalize_block(nodes: &mut Vec<Node>, block: usize, names: &Names, aliases: &HashMap<string, string>, catalog: &Catalog) {
+    let statements = kids_of(&*nodes, block)
+    let mut i: usize = 0
+    while i < statements.len() {
+        normalize_statement(nodes, *statements.get(i), names, aliases, catalog)
+        i += 1
+    }
+}
+
+fn normalize_statement(nodes: &mut Vec<Node>, s: usize, names: &Names, aliases: &HashMap<string, string>, catalog: &Catalog) {
+    if is(&*nodes, s, "Let") {
+        let ty = kid(&*nodes, s, 1)
+        if ty != 0 {
+            normalize_type(nodes, ty, names, aliases, catalog)
+        }
+        normalize_expr(nodes, kid(&*nodes, s, 2), names, aliases, catalog)
+    } else if is(&*nodes, s, "Assign") {
+        normalize_expr(nodes, kid(&*nodes, s, 0), names, aliases, catalog)
+        normalize_expr(nodes, kid(&*nodes, s, 1), names, aliases, catalog)
+    } else if is(&*nodes, s, "Return") {
+        let value = kid(&*nodes, s, 0)
+        if value != 0 {
+            normalize_expr(nodes, value, names, aliases, catalog)
+        }
+    } else if is(&*nodes, s, "If") {
+        normalize_expr(nodes, kid(&*nodes, s, 0), names, aliases, catalog)
+        normalize_block(nodes, kid(&*nodes, s, 1), names, aliases, catalog)
+        let other = kid(&*nodes, s, 2)
+        if other != 0 {
+            if is(&*nodes, other, "Block") {
+                normalize_block(nodes, other, names, aliases, catalog)
+            } else {
+                normalize_statement(nodes, other, names, aliases, catalog)
+            }
+        }
+    } else if is(&*nodes, s, "While") {
+        normalize_expr(nodes, kid(&*nodes, s, 0), names, aliases, catalog)
+        normalize_block(nodes, kid(&*nodes, s, 1), names, aliases, catalog)
+    } else if is(&*nodes, s, "For") {
+        normalize_expr(nodes, kid(&*nodes, s, 1), names, aliases, catalog)
+        normalize_expr(nodes, kid(&*nodes, s, 2), names, aliases, catalog)
+        normalize_block(nodes, kid(&*nodes, s, 3), names, aliases, catalog)
+    } else if is(&*nodes, s, "Match") {
+        normalize_expr(nodes, kid(&*nodes, s, 0), names, aliases, catalog)
+        let arms = kids_of(&*nodes, kid(&*nodes, s, 1))
+        let mut i: usize = 0
+        while i < arms.len() {
+            let arm = *arms.get(i)
+            normalize_pattern(nodes, kid(&*nodes, arm, 0), names, aliases, catalog)
+            let guard = kid(&*nodes, arm, 1)
+            if guard != 0 {
+                normalize_expr(nodes, guard, names, aliases, catalog)
+            }
+            let body = kid(&*nodes, arm, 2)
+            if is(&*nodes, body, "Block") {
+                normalize_block(nodes, body, names, aliases, catalog)
+            } else {
+                normalize_expr(nodes, body, names, aliases, catalog)
+            }
+            i += 1
+        }
+    } else if is(&*nodes, s, "Unsafe") {
+        normalize_block(nodes, kid(&*nodes, s, 0), names, aliases, catalog)
+    } else if is(&*nodes, s, "Try") {
+        normalize_block(nodes, kid(&*nodes, s, 0), names, aliases, catalog)
+        let handlers = kids_of(&*nodes, kid(&*nodes, s, 1))
+        let mut i: usize = 0
+        while i < handlers.len() {
+            let handler = *handlers.get(i)
+            let ty = kid(&*nodes, handler, 0)
+            if ty != 0 {
+                normalize_type(nodes, ty, names, aliases, catalog)
+            }
+            normalize_block(nodes, kid(&*nodes, handler, 2), names, aliases, catalog)
+            i += 1
+        }
+    } else if is(&*nodes, s, "Raise") || is(&*nodes, s, "ExprStmt") {
+        normalize_expr(nodes, kid(&*nodes, s, 0), names, aliases, catalog)
+    }
+}
+
+fn normalize_exprs(nodes: &mut Vec<Node>, list: usize, names: &Names, aliases: &HashMap<string, string>, catalog: &Catalog) {
+    let items = kids_of(&*nodes, list)
+    let mut i: usize = 0
+    while i < items.len() {
+        normalize_expr(nodes, *items.get(i), names, aliases, catalog)
+        i += 1
+    }
+}
+
+fn normalize_expr(nodes: &mut Vec<Node>, e: usize, names: &Names, aliases: &HashMap<string, string>, catalog: &Catalog) {
+    if is(&*nodes, e, "EPath") {
+        let path = kid(&*nodes, e, 0)
+        normalize_variant_path(nodes, path, names, aliases, catalog)
+        normalize_function_value(nodes, path, names, aliases, catalog)
+    } else if is(&*nodes, e, "Call") {
+        let callee = kid(&*nodes, e, 0)
+        if is(&*nodes, callee, "EPath") {
+            normalize_call_path(nodes, kid(&*nodes, callee, 0), names, aliases, catalog)
+        } else {
+            normalize_expr(nodes, callee, names, aliases, catalog)
+        }
+        let type_args = kids_of(&*nodes, kid(&*nodes, e, 1))
+        let mut i: usize = 0
+        while i < type_args.len() {
+            let arg = *type_args.get(i)
+            if !is(&*nodes, arg, "Lifetime") {
+                normalize_type(nodes, arg, names, aliases, catalog)
+            }
+            i += 1
+        }
+        normalize_exprs(nodes, kid(&*nodes, e, 2), names, aliases, catalog)
+    } else if is(&*nodes, e, "Member") {
+        normalize_expr(nodes, kid(&*nodes, e, 0), names, aliases, catalog)
+    } else if is(&*nodes, e, "Index") || is(&*nodes, e, "Binary") {
+        normalize_expr(nodes, kid(&*nodes, e, 0), names, aliases, catalog)
+        normalize_expr(nodes, kid(&*nodes, e, 1), names, aliases, catalog)
+    } else if (is(&*nodes, e, "Question") || is(&*nodes, e, "Await") || is(&*nodes, e, "Unary")
+        || is(&*nodes, e, "Borrow") || is(&*nodes, e, "Paren")) {
+        normalize_expr(nodes, kid(&*nodes, e, 0), names, aliases, catalog)
+    } else if is(&*nodes, e, "Cast") {
+        normalize_expr(nodes, kid(&*nodes, e, 0), names, aliases, catalog)
+        normalize_type(nodes, kid(&*nodes, e, 1), names, aliases, catalog)
+    } else if is(&*nodes, e, "StructLit") {
+        let path = kid(&*nodes, e, 0)
+        let resolved = resolve_reference(&*nodes, path, &names.current, aliases, catalog)
+        if resolved.kind == 3 {
+            replace_one(nodes, path, String.from(&resolved.full))
+        }
+        let fields = kids_of(&*nodes, kid(&*nodes, e, 1))
+        let mut i: usize = 0
+        while i < fields.len() {
+            normalize_expr(nodes, kid(&*nodes, *fields.get(i), 1), names, aliases, catalog)
+            i += 1
+        }
+    } else if is(&*nodes, e, "ArrayLit") {
+        normalize_exprs(nodes, kid(&*nodes, e, 0), names, aliases, catalog)
+    }
+}
+
+fn normalize_call_path(nodes: &mut Vec<Node>, path: usize, names: &Names, aliases: &HashMap<string, string>, catalog: &Catalog) {
+    let resolved = resolve_reference(&*nodes, path, &names.current, aliases, catalog)
+    if resolved.kind == 2 {
+        replace_one(nodes, path, String.from(&resolved.full))
+    } else if resolved.kind == 4 || resolved.kind == 5 {
+        let parts = split_last(&resolved.full)
+        if parts.len() == 2 {
+            replace_path(nodes, path, &parts)
+        }
+    }
+}
+
+// fonction nommée utilisée comme valeur, sauf si une liaison locale de la
+// fonction porte ce nom
+fn normalize_function_value(nodes: &mut Vec<Node>, path: usize, names: &Names, aliases: &HashMap<string, string>, catalog: &Catalog) {
+    if kid_count(&*nodes, path) == 0 {
+        return
+    }
+    let first = text_of(&*nodes, kid(&*nodes, path, 0))
+    if tree::contains_string(&names.locals, &first) {
+        return
+    }
+    let resolved = resolve_reference(&*nodes, path, &names.current, aliases, catalog)
+    if resolved.kind == 2 {
+        replace_one(nodes, path, String.from(&resolved.full))
+    }
+}
+
+fn normalize_variant_path(nodes: &mut Vec<Node>, path: usize, names: &Names, aliases: &HashMap<string, string>, catalog: &Catalog) {
+    let resolved = resolve_reference(&*nodes, path, &names.current, aliases, catalog)
+    if resolved.kind == 4 {
+        let parts = split_last(&resolved.full)
+        if parts.len() == 2 {
+            replace_path(nodes, path, &parts)
+        }
+    }
+}
+
+fn normalize_pattern(nodes: &mut Vec<Node>, p: usize, names: &Names, aliases: &HashMap<string, string>, catalog: &Catalog) {
+    if is(&*nodes, p, "PPath") {
+        normalize_variant_path(nodes, kid(&*nodes, p, 0), names, aliases, catalog)
+    } else if is(&*nodes, p, "PTuple") {
+        normalize_variant_path(nodes, kid(&*nodes, p, 0), names, aliases, catalog)
+        let args = kids_of(&*nodes, kid(&*nodes, p, 1))
+        let mut i: usize = 0
+        while i < args.len() {
+            normalize_pattern(nodes, *args.get(i), names, aliases, catalog)
+            i += 1
+        }
+    } else if is(&*nodes, p, "PStruct") {
+        let path = kid(&*nodes, p, 0)
+        let resolved = resolve_reference(&*nodes, path, &names.current, aliases, catalog)
+        if resolved.kind == 3 {
+            replace_one(nodes, path, String.from(&resolved.full))
+        }
+        let fields = kids_of(&*nodes, kid(&*nodes, p, 1))
+        let mut i: usize = 0
+        while i < fields.len() {
+            normalize_pattern(nodes, kid(&*nodes, *fields.get(i), 1), names, aliases, catalog)
+            i += 1
+        }
+    }
+}
+
+// ----- liaisons déclarées d'une fonction (`unique::declared_names`) -----
+
+fn add_name(out: &mut Vec<string>, name: string) {
+    if !tree::contains_string(&*out, &name) {
+        out.push(name)
+    }
+}
+
+fn declared_in_pattern(nodes: &Vec<Node>, p: usize, out: &mut Vec<string>) {
+    if is(nodes, p, "PBind") {
+        let name = text_of(nodes, kid(nodes, p, 0))
+        if !tree::starts_uppercase(&name) {
+            add_name(out, name)
+        }
+    } else if is(nodes, p, "PTuple") {
+        let args = kid(nodes, p, 1)
+        let mut i: usize = 0
+        while i < kid_count(nodes, args) {
+            declared_in_pattern(nodes, kid(nodes, args, i), out)
+            i += 1
+        }
+    } else if is(nodes, p, "PStruct") {
+        let fields = kid(nodes, p, 1)
+        let mut i: usize = 0
+        while i < kid_count(nodes, fields) {
+            declared_in_pattern(nodes, kid(nodes, kid(nodes, fields, i), 1), out)
+            i += 1
+        }
+    }
+}
+
+fn declared_in_block(nodes: &Vec<Node>, block: usize, out: &mut Vec<string>) {
+    let mut i: usize = 0
+    while i < kid_count(nodes, block) {
+        declared_in_statement(nodes, kid(nodes, block, i), out)
+        i += 1
+    }
+}
+
+fn declared_in_statement(nodes: &Vec<Node>, s: usize, out: &mut Vec<string>) {
+    if is(nodes, s, "Let") {
+        add_name(out, text_of(nodes, kid(nodes, s, 0)))
+    } else if is(nodes, s, "If") {
+        declared_in_block(nodes, kid(nodes, s, 1), out)
+        let other = kid(nodes, s, 2)
+        if other != 0 {
+            if is(nodes, other, "Block") {
+                declared_in_block(nodes, other, out)
+            } else {
+                declared_in_statement(nodes, other, out)
+            }
+        }
+    } else if is(nodes, s, "While") {
+        declared_in_block(nodes, kid(nodes, s, 1), out)
+    } else if is(nodes, s, "For") {
+        add_name(out, text_of(nodes, kid(nodes, s, 0)))
+        declared_in_block(nodes, kid(nodes, s, 3), out)
+    } else if is(nodes, s, "Match") {
+        let arms = kid(nodes, s, 1)
+        let mut i: usize = 0
+        while i < kid_count(nodes, arms) {
+            let arm = kid(nodes, arms, i)
+            declared_in_pattern(nodes, kid(nodes, arm, 0), out)
+            let body = kid(nodes, arm, 2)
+            if is(nodes, body, "Block") {
+                declared_in_block(nodes, body, out)
+            }
+            i += 1
+        }
+    } else if is(nodes, s, "Unsafe") {
+        declared_in_block(nodes, kid(nodes, s, 0), out)
+    } else if is(nodes, s, "Try") {
+        declared_in_block(nodes, kid(nodes, s, 0), out)
+        let handlers = kid(nodes, s, 1)
+        let mut i: usize = 0
+        while i < kid_count(nodes, handlers) {
+            let handler = kid(nodes, handlers, i)
+            let binding = kid(nodes, handler, 1)
+            if binding != 0 {
+                add_name(out, text_of(nodes, binding))
+            }
+            declared_in_block(nodes, kid(nodes, handler, 2), out)
+            i += 1
+        }
+    }
+}
+
+fn declared_names(nodes: &Vec<Node>, function: usize) -> Vec<string> {
+    let mut out: Vec<string> = Vec::new()
+    let params = kid(nodes, function, 3)
+    let mut i: usize = 0
+    while i < kid_count(nodes, params) {
+        let param = kid(nodes, params, i)
+        let first = kid(nodes, param, 0)
+        if is(nodes, first, "Receiver") {
+            add_name(&mut out, String.from("self"))
+        } else {
+            add_name(&mut out, text_of(nodes, first))
+        }
+        i += 1
+    }
+    let body = kid(nodes, function, 5)
+    if body != 0 {
+        declared_in_block(nodes, body, &mut out)
+    }
+    return out
+}
+
+// ----- texte de `nova project` -----
+
+fn push_diagnostics(out: &mut StringBuilder, list: &Vec<Located>) {
+    let mut i: usize = 0
+    while i < list.len() {
+        let located = list.get(i)
+        let d = &located.diagnostic
+        out.push_str("! ")
+        out.push_str(&located.path)
+        out.push_str(" ")
+        tree::push_usize(out, d.start)
+        out.push_str(" ")
+        tree::push_usize(out, d.end)
+        out.push_str(" ")
+        out.push_str(&d.cause)
+        out.push_str("|")
+        parser::push_optional(out, &d.expected)
+        out.push_str("|")
+        parser::push_optional(out, &d.found)
+        out.push_str("|")
+        parser::push_optional(out, &d.help)
+        out.push_str("\n")
+        i += 1
+    }
+}
+
+// Le texte de `nova project` : pour chaque fichier, son chemin et son
+// module, l'AST aux chemins qualifiés et ses interfaces visibles ; puis les
+// diagnostics du chargement et des imports. `Err` : racine illisible.
+fn render(root: &str) -> Result<string, string> {
+    match load(root) {
+        Ok(project) => {
+            let mut loaded = project
+            let imports = resolve_imports(&mut loaded)
+            let mut out = StringBuilder::new()
+            let mut f: usize = 0
+            while f < loaded.files.len() {
+                let file = loaded.files.get(f)
+                out.push_str("= ")
+                out.push_str(&file.path)
+                out.push_str(" [")
+                let module = join_path(&file.module)
+                out.push_str(&module)
+                out.push_str("]\n")
+                parser::dump_node(&mut out, &file.parsed.parser.nodes, file.parsed.root, 0)
+                out.push_str("visible")
+                let mut v: usize = 0
+                while v < file.visible.len() {
+                    out.push_str(" ")
+                    out.push_str(file.visible.get(v))
+                    v += 1
+                }
+                out.push_str("\n")
+                f += 1
+            }
+            push_diagnostics(&mut out, &loaded.diagnostics)
+            push_diagnostics(&mut out, &imports)
+            return Ok(out.to_string())
+        }
+        Err(message) => {
+            return Err(message)
+        }
+    }
+}
