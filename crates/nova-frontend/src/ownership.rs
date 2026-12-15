@@ -2565,21 +2565,75 @@ impl<'a> Analyzer<'a> {
         let entry = env.scopes.clone();
         let mut exits = Vec::new();
         self.analyze_block(env, then_branch);
-        exits.push(env.scopes.clone());
+        // une branche qui quitte toujours la fonction (`return`, `raise`,
+        // `panic`) n'atteint pas la suite : son état n'y est pas fusionné
+        if !self.block_leaves_function(then_branch) {
+            exits.push(env.scopes.clone());
+        }
         env.scopes = entry.clone();
         match else_branch {
             Some(ElseBranch::Block(block)) => {
                 self.analyze_block(env, block);
-                exits.push(env.scopes.clone());
+                if !self.block_leaves_function(block) {
+                    exits.push(env.scopes.clone());
+                }
             }
             Some(ElseBranch::If(nested)) => {
                 self.analyze_statement(env, nested);
-                exits.push(env.scopes.clone());
+                if !self.statement_leaves_function(nested) {
+                    exits.push(env.scopes.clone());
+                }
             }
             None => exits.push(entry.clone()),
         }
         env.scopes = entry;
         self.merge_states(env, &exits);
+    }
+
+    /// Le bloc quitte-t-il toujours la fonction (sa dernière instruction est
+    /// `return`, `raise`, `panic(..)`, ou un `if`/`else` dont toutes les
+    /// branches la quittent) ? `break` et `continue` n'en sont pas : l'état
+    /// qu'ils emportent compte pour la boucle.
+    fn block_leaves_function(&self, block: &Block) -> bool {
+        block
+            .statements
+            .last()
+            .is_some_and(|last| self.statement_leaves_function(last))
+    }
+
+    fn statement_leaves_function(&self, statement: &Statement) -> bool {
+        match &statement.kind {
+            StatementKind::Return { .. } | StatementKind::Raise { .. } => true,
+            StatementKind::Expr(expr) => self.is_panic_call(expr),
+            StatementKind::UnsafeBlock(block) => self.block_leaves_function(block),
+            StatementKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            } => {
+                self.block_leaves_function(then_branch)
+                    && match else_branch {
+                        ElseBranch::Block(block) => self.block_leaves_function(block),
+                        ElseBranch::If(nested) => self.statement_leaves_function(nested),
+                    }
+            }
+            _ => false,
+        }
+    }
+
+    /// Appel du builtin `panic` (une fonction utilisateur `panic` prime).
+    fn is_panic_call(&self, expr: &Expr) -> bool {
+        let ExprKind::Call { callee, .. } = &expr.kind else {
+            return false;
+        };
+        let ExprKind::Path(path) = &callee.kind else {
+            return false;
+        };
+        path.segments.len() == 1
+            && path.segments[0].name == "panic"
+            && !self
+                .program
+                .is_some_and(|program| program.functions.contains_key("panic"))
     }
 
     /// `match` : chaque bras déclare ses variables de motif (héritant de la
@@ -2638,7 +2692,13 @@ impl<'a> Analyzer<'a> {
                 }
             });
             self.clear_temp_borrows(env);
-            exits.push(env.scopes.clone());
+            let leaves = match &arm.body {
+                MatchArmBody::Block(block) => self.block_leaves_function(block),
+                MatchArmBody::Expr(expr) => self.is_panic_call(expr),
+            };
+            if !leaves {
+                exits.push(env.scopes.clone());
+            }
         }
         env.scopes = entry.clone();
         exits.push(entry);

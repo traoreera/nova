@@ -6,9 +6,15 @@ use super::*;
 /// Dispatch sur le type statique (TypeEnv) ; les flottants f32 sont
 /// promus en double pour `%g`, char en `wint_t` pour `%lc`.
 pub(super) fn emit_print(args: &[Expr], gen: &mut FnGen) -> Result<(LTy, String), CodegenError> {
+    // tous les arguments sont évalués avant le premier affichage : un
+    // argument qui écrit lui-même (processus enfant, `print` imbriqué dans
+    // une fonction) ne s'intercale pas au milieu de la ligne
+    let mut values = Vec::with_capacity(args.len());
     for arg in args {
         let (t, v) = eval_expr(arg, gen)?;
-        let ty = expr_ty(arg, gen);
+        values.push((t, v, expr_ty(arg, gen)));
+    }
+    for (t, v, ty) in values {
         match &ty {
             Ty::Bool => {
                 let sel = gen.fresh_var("pb");
@@ -482,6 +488,11 @@ fn emit_question_early_return(
             ret_idx
         );
         rresult = next;
+    }
+    // le retour anticipé quitte la fonction : les liaisons vivantes sont
+    // détruites comme pour un `return`
+    for drop in gen.unwind.return_drops.clone() {
+        emit_drop_local(&drop, gen)?;
     }
     let _ = writeln!(gen.out, "  ret {} {}", rlayout.lty.llvm(), rresult);
     Ok(())

@@ -4854,7 +4854,7 @@ impl<'a> FnChecker<'a> {
 /// confronté au type concret du receveur : `b.get()` sur `Box<i64>` fixe
 /// `T = i64`, et un impl niché comme `Option<Result<T, E>>` lie `T`/`E` dans
 /// les arguments internes (même règle que `impl_pre_bound` du codegen).
-fn impl_pre_bound(sig: &crate::resolve::FnSig, recv_ty: &Ty) -> HashMap<String, Ty> {
+pub(crate) fn impl_pre_bound(sig: &crate::resolve::FnSig, recv_ty: &Ty) -> HashMap<String, Ty> {
     let mut pre_bound: HashMap<String, Ty> = HashMap::new();
     let mut cur = recv_ty;
     while let Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } = cur {

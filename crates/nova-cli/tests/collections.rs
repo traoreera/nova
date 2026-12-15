@@ -2500,3 +2500,168 @@ fn main() -> i32 {
     assert_eq!(run.code, Some(0), "{}", run.sortie());
     assert_eq!(run.lignes(), vec!["1126"]);
 }
+
+#[test]
+fn motif_de_structure_sur_sujet_temporaire_generique() {
+    // `v.pop()` rend `Option<T>` : le MIR doit instancier `T` par le
+    // receveur pour extraire les champs du motif de structure
+    let run = compiler_et_executer(
+        r#"
+use std::collections::vec::Vec;
+
+struct Coupure {
+    index: usize,
+    original: string,
+}
+
+struct Etat {
+    coupures: Vec<Coupure>,
+}
+
+impl Etat {
+    fn vider(&mut self) -> usize {
+        let mut total: usize = 0
+        while self.coupures.len() > 0 {
+            match self.coupures.pop() {
+                Some(Coupure { index, original }) => {
+                    print(index, original)
+                    total = total + index
+                }
+                None => {}
+            }
+        }
+        return total
+    }
+}
+
+fn main() -> i32 {
+    let mut v: Vec<Coupure> = Vec::new()
+    v.push(Coupure { index: 7, original: String.from("a") })
+    match v.pop() {
+        Some(Coupure { index, original }) => print(index, original)
+        None => print("vide")
+    }
+    let mut e = Etat { coupures: Vec::new() }
+    e.coupures.push(Coupure { index: 1, original: String.from("b") })
+    e.coupures.push(Coupure { index: 2, original: String.from("c") })
+    print(e.vider())
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(run.lignes(), vec!["7 a", "2 c", "1 b", "3"]);
+}
+
+#[test]
+fn string_from_sur_une_reference_de_string() {
+    let run = compiler_et_executer(
+        r#"
+struct Mot {
+    texte: string,
+}
+
+fn copier(r: &string) -> string {
+    return String.from(r)
+}
+
+fn main() -> i32 {
+    let s: string = String.from("abc")
+    let m = Mot { texte: String.from("déf") }
+    let r = &m
+    print(copier(&s), String.from(&r.texte), String.from(&s))
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(run.lignes(), vec!["abc déf abc"]);
+}
+
+#[test]
+fn liaison_affectee_dans_un_bras_survit_au_bras() {
+    let run = compiler_et_executer(
+        r#"
+fn choisir(n: i32) -> Option<string> {
+    let mut out: Option<string> = None
+    match n {
+        1 => {
+            out = Some(String.from("un"))
+        }
+        _ => {}
+    }
+    return out
+}
+
+fn main() -> i32 {
+    print(choisir(1).unwrap_or(String.from("?")), choisir(2).unwrap_or(String.from("?")))
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(run.lignes(), vec!["un ?"]);
+}
+
+#[test]
+fn retour_anticipe_par_question_detruit_les_locales() {
+    let run = compiler_et_executer(
+        r#"
+struct Trace {
+    nom: string,
+}
+
+impl Trace {
+    fn drop(&mut self) {
+        print("drop", self.nom)
+    }
+}
+
+fn etape(n: i32) -> Option<i32> {
+    let t = Trace { nom: String.from("t") }
+    let x = if_positif(n)?
+    print("suite", x)
+    return Some(x)
+}
+
+fn if_positif(n: i32) -> Option<i32> {
+    if n > 0 {
+        return Some(n)
+    }
+    return None
+}
+
+fn main() -> i32 {
+    let a = etape(-1)
+    print(a.is_none())
+    let b = etape(4)
+    print(b.is_some())
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(
+        run.lignes(),
+        vec!["drop t", "true", "suite 4", "drop t", "true"]
+    );
+}
+
+#[test]
+fn print_evalue_tous_ses_arguments_avant_d_afficher() {
+    let run = compiler_et_executer(
+        r#"
+fn bruit() -> i32 {
+    print("dedans")
+    return 3
+}
+
+fn main() -> i32 {
+    print("avant", bruit())
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(run.lignes(), vec!["dedans", "avant 3"]);
+}

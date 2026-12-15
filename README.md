@@ -15,6 +15,7 @@ cargo run -p nova-cli -- build examples/ffi/with_c.nx -o /tmp/with_c --link exam
 cargo run -p nova-cli -- build examples/hello.nx -o /tmp/hello_arm --target aarch64-unknown-linux-gnu --cc aarch64-linux-gnu-gcc
 cargo run -p nova-cli -- header examples/ffi/library.nx -o library.h
 cargo run -p nova-cli -- tokens examples/hello.nx
+cargo run -p nova-cli -- ast examples/hello.nx
 ```
 
 `check` exécute les phases lexicales, syntaxiques et sémantiques. `build` émet
@@ -28,7 +29,9 @@ alignement dans l'en-tête. Les types et champs non représentables en C sont
 rejetés avec un diagnostic. `tokens` imprime les tokens du lexer (un par
 ligne : genre, début et fin en octets) puis ses diagnostics ; c'est la
 référence du lexer écrit en NOVA (`selfhost/lexer.nx`, voir
-`docs/auto-hebergement.md`).
+`docs/auto-hebergement.md`) ; `ast` imprime de même l'arbre syntaxique (un nœud par ligne,
+indenté, avec ses positions) puis les diagnostics, référence de
+`selfhost/parser.nx`.
 
 ### Cibles
 

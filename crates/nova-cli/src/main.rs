@@ -39,6 +39,7 @@ fn main() -> ExitCode {
         ),
         "header" => header(path, output_arg(&args)),
         "tokens" => tokens(path),
+        "ast" => ast(path),
         _ => {
             usage();
             ExitCode::from(2)
@@ -55,6 +56,7 @@ fn usage() {
     eprintln!("         pour un exécutable, --link accepte des sources C, objets ou archives");
     eprintln!("  header génère les déclarations C des fonctions exportées");
     eprintln!("  tokens imprime les tokens et diagnostics lexicaux (référence du lexer NOVA)");
+    eprintln!("  ast    imprime l'AST brut et les diagnostics (référence du parseur NOVA)");
 }
 
 fn analyze_project(
@@ -186,6 +188,24 @@ fn check(path: &Path) -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// AST brut du parseur, avant `unique` (`ast_dump`), puis ses diagnostics.
+fn ast(path: &Path) -> ExitCode {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("{} : {error}", path.display());
+            return ExitCode::from(1);
+        }
+    };
+    let source = SourceFile::new(path.display().to_string(), text);
+    let output = nova_frontend::parser::parse_raw(&source);
+    print!(
+        "{}",
+        nova_frontend::ast_dump::dump(&output.file, &output.diagnostics)
+    );
+    ExitCode::SUCCESS
 }
 
 /// Sortie de référence du lexer, comparée à celle de `selfhost/` : une ligne

@@ -75,7 +75,23 @@ jusqu'au bout :
    `std::text` (`byte_at`, `substring`, `StringBuilder::push_byte`).
    Contraintes rencontrées : pas de continuation de ligne hors parenthèses, et
    `return` interdit comme bras-expression d'un `match` (il faut un bloc).
-3. **Parseur**, même critère sur l'AST (sérialisé en texte des deux côtés).
+3. **Parseur** (`selfhost/parser.nx`), même critère sur l'AST — **fait**.
+   `nova ast <fichier>` (module `ast_dump`, sur `parser::parse_raw`, donc
+   avant renommage des liaisons et expansion des interfaces) imprime l'arbre
+   un nœud par ligne avec ses positions, puis les diagnostics ;
+   `selfhost/main.nx ast <entrée.nx> <sortie>` écrit le même texte. Le test
+   compare les deux sur `std/`, `examples/`, `selfhost/`, une source riche en
+   erreurs et plus de 500 extraits de source pris dans les tests Rust. Le
+   parseur NOVA (environ 2 500 lignes, contre 2 100 de Rust) range l'AST dans
+   une arène de nœuds génériques (nom, positions, attributs, enfants). Le
+   port a révélé cinq défauts du compilateur, corrigés (nova.md §23.11) : un
+   déplacement dans une branche terminée par `return` comptait encore après
+   le `if` ; `String.from(&s)` sur un `&string` mesurait la chaîne avec
+   `strlen` ; une liaison possédée déclarée hors d'un bras de `match` puis
+   affectée dans le bras était détruite à la fin du bras ; le retour anticipé
+   de `?` ne détruisait pas les locales ; un motif de structure dans une
+   variante sur un sujet temporaire générique (`match v.pop()`) n'extrayait
+   pas ses champs.
 4. **Phases sémantiques** une à une (`resolve`, `types`, `ownership`, HIR, MIR),
    chacune comparée à la version Rust ; c'est le gros du travail.
 5. **Codegen** : critère « IR LLVM identique à l'octet près », la méthode déjà

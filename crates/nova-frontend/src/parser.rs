@@ -34,13 +34,24 @@ pub fn parse(source: &SourceFile) -> ParseOutput {
 /// (`project::resolve_imports`), quand le nom d'une interface est qualifié
 /// (`std::cmp::Ord`) et que celles des autres fichiers sont connues.
 pub fn parse_unexpanded(source: &SourceFile) -> ParseOutput {
-    let (tokens, mut diagnostics) = lex(source);
-    let mut parser = Parser::new(source, tokens);
-    let mut file = parser.parse_file();
-    diagnostics.append(&mut parser.diagnostics);
+    let ParseOutput {
+        mut file,
+        diagnostics,
+    } = parse_raw(source);
     // noms de liaisons uniques par fonction : le TypeEnv, l'ownership et le
     // codegen les indexent par nom (voir `unique`)
     crate::unique::uniquify_file(&mut file);
+    ParseOutput { file, diagnostics }
+}
+
+/// Sortie brute du parseur, avant tout renommage (`unique`) ni expansion :
+/// c'est ce qu'écrit `nova ast` (`ast_dump`) et ce que reproduit le parseur
+/// écrit en NOVA (`selfhost/parser.nx`).
+pub fn parse_raw(source: &SourceFile) -> ParseOutput {
+    let (tokens, mut diagnostics) = lex(source);
+    let mut parser = Parser::new(source, tokens);
+    let file = parser.parse_file();
+    diagnostics.append(&mut parser.diagnostics);
     ParseOutput { file, diagnostics }
 }
 

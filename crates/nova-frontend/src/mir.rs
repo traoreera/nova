@@ -50,6 +50,9 @@ pub struct BasicBlock {
 pub struct UnwindContext {
     pub drops: Vec<String>,
     pub target: Option<(String, usize)>,
+    /// Toutes les liaisons à détruire pour quitter la fonction depuis ce
+    /// point, `try` englobants compris : le retour anticipé de `?`.
+    pub return_drops: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -332,14 +335,32 @@ impl<'a> FnCtx<'a> {
             .rev()
             .flat_map(|scope| scope.iter().rev().cloned())
             .collect();
-        UnwindContext { drops, target }
+        let return_drops = self
+            .scopes
+            .iter()
+            .rev()
+            .flat_map(|scope| scope.iter().rev().cloned())
+            .collect();
+        UnwindContext {
+            drops,
+            target,
+            return_drops,
+        }
     }
 
     /// `let` + enregistrement dans la portée courante si non copiable.
     /// Si la valeur est un déplacement (`let b = a` sur non-copiable),
     /// la source est retirée des portées : elle ne sera pas détruite.
     fn emit_let(&mut self, name: String, value: Expr) {
-        let needs_drop = !self.expr_copyable(&value);
+        // `let mut out: Option<string> = None` : la valeur initiale est
+        // copiable, mais la liaison ne l'est pas — une affectation ultérieure
+        // (dans un bras, une branche) lui donnera une valeur à détruire dans
+        // sa portée de déclaration
+        let binding_owned = self
+            .bindings
+            .and_then(|b| b.get(&name))
+            .is_some_and(|t| !t.is_copyable() && !matches!(t, crate::types::Ty::Ref { .. }));
+        let needs_drop = binding_owned || !self.expr_copyable(&value);
         self.consume_moves_in_expr(&value);
         self.emit(MirStatement::Let {
             name: name.clone(),
@@ -347,6 +368,8 @@ impl<'a> FnCtx<'a> {
         });
         if needs_drop {
             self.register_owned(name);
+        } else if let Some(depth) = self.scopes.len().checked_sub(1) {
+            self.decl_depth.insert(name, depth);
         }
     }
 
@@ -548,33 +571,29 @@ impl<'a> FnCtx<'a> {
         if let Some(Ty::FnPtr { ret, .. }) = self.expr_ty(callee) {
             return (!crate::types::contains_type_param(&ret)).then_some(*ret);
         }
+        // `a.b.m()` : receveur quelconque, typé récursivement
+        if let ExprKind::FieldAccess { base, field } = &callee.kind {
+            let recv_ty = self.expr_ty(base)?;
+            return self.method_ret_ty(callee.span, &recv_ty, &field.name);
+        }
         let ExprKind::Path(path) = &callee.kind else {
             return None;
         };
         let segs: Vec<&str> = path.segments.iter().map(|s| s.name.as_str()).collect();
+        // `x.m()` : paramètres de l'`impl` liés par le receveur
+        if segs.len() == 2 {
+            if let Some(recv_ty) = self.bindings.and_then(|b| b.get(segs[0])) {
+                return self.method_ret_ty(callee.span, &recv_ty.clone(), segs[1]);
+            }
+        }
         let ret = match segs.len() {
             1 => self.program.functions.get(segs[0]).map(|s| s.ret.clone()),
-            2 => {
-                // `x.m()` : type du receveur puis table des méthodes ;
-                // `T::f()` : même table indexée par le nom du type.
-                if let Some(recv_ty) = self.bindings.and_then(|b| b.get(segs[0])) {
-                    let mut ty = recv_ty.clone();
-                    while let Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } = &ty {
-                        ty = (**inner).clone();
-                    }
-                    // struct/enum ou type primitif (`impl Interface for i64`) ;
-                    // pour une méthode d'interface via une borne, la signature
-                    // de l'interface mentionne `Self` : type inconnu ici
-                    self.method_sig_for_call(callee.span, &ty, segs[1])
-                        .filter(|(_, from_interface)| !from_interface)
-                        .map(|(sig, _)| sig.ret.clone())
-                } else {
-                    self.program
-                        .methods
-                        .get(&(segs[0].to_string(), segs[1].to_string()))
-                        .map(|s| s.ret.clone())
-                }
-            }
+            // `T::f()` : table des méthodes indexée par le nom du type
+            2 => self
+                .program
+                .methods
+                .get(&(segs[0].to_string(), segs[1].to_string()))
+                .map(|s| s.ret.clone()),
             _ => None,
         }?;
         if crate::types::contains_type_param(&ret) {
@@ -671,6 +690,34 @@ impl<'a> FnCtx<'a> {
     /// vérificateur (`@slot` direct, `@bound` via une borne) ou, à défaut,
     /// l'unique candidate. Le booléen vaut `true` pour la signature d'une
     /// *interface* (receveur de type paramètre).
+    /// Type de retour de `recv.m(..)`, les paramètres de l'`impl` liés par
+    /// le receveur (`v.pop()` sur `Vec<S>` : `Option<S>`). `None` si un
+    /// paramètre reste libre ou si la méthode vient d'une interface.
+    fn method_ret_ty(
+        &self,
+        callee_span: crate::source::Span,
+        recv_ty: &crate::types::Ty,
+        method: &str,
+    ) -> Option<crate::types::Ty> {
+        let (sig, from_interface) = self.method_sig_for_call(callee_span, recv_ty, method)?;
+        if from_interface {
+            return None;
+        }
+        let bound = crate::types::impl_pre_bound(sig, recv_ty);
+        let args: Vec<crate::types::Ty> = sig
+            .type_params
+            .iter()
+            .map(|p| {
+                bound
+                    .get(p)
+                    .cloned()
+                    .unwrap_or_else(|| crate::types::Ty::TypeParam(p.clone()))
+            })
+            .collect();
+        let ret = crate::types::instantiate(&sig.ret, &sig.type_params, &args);
+        (!crate::types::contains_type_param(&ret)).then_some(ret)
+    }
+
     fn method_sig_for_call(
         &self,
         callee_span: crate::source::Span,

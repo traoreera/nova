@@ -13,7 +13,19 @@ pub(super) fn emit_string_from(
             message: "String.from attend exactement 1 argument".into(),
         });
     };
-    let (t, v) = eval_expr(arg, gen)?;
+    let (t, mut v) = eval_expr(arg, gen)?;
+    // `&string` : pointeur vers la paire `{ptr, len}`, lue sur place (avant,
+    // ce pointeur était pris pour une chaîne C et mesuré par `strlen`)
+    let is_string_ref = matches!(&t, LTy::Ptr)
+        && matches!(expr_ty(arg, gen), Ty::Ref { inner, .. } if matches!(*inner, Ty::String));
+    let t = if is_string_ref {
+        let pair = gen.fresh_var("strref");
+        let _ = writeln!(gen.out, "  {pair} = load {{ ptr, i64 }}, ptr {v}");
+        v = pair;
+        str_fat()
+    } else {
+        t
+    };
     // &str/string = { ptr, i64 len } : longueur exacte, les '\0'
     // intérieurs sont préservés (plus de strlen)
     let (src, len) = if is_str_fat(&t) {

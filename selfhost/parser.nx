@@ -1,0 +1,2503 @@
+// Parseur de NOVA écrit en NOVA : port fidèle de
+// `crates/nova-frontend/src/parser.rs` (étape 3 de docs/auto-hebergement.md).
+//
+// L'AST est une arène de nœuds génériques (`Node`) : un nom, un span
+// facultatif, des attributs déjà écrits et des enfants (indices dans
+// l'arène). Le nœud 0 représente une option vide (`_`) ; une liste est un
+// nœud `*`. `dump` écrit exactement le texte de `nova ast` (voir
+// `crates/nova-frontend/src/ast_dump.rs`) ; le test
+// `nova-cli/tests/selfhost.rs` compare les deux.
+//
+// Une fonction d'analyse rend `Some(nœud)` ou `None` en cas d'erreur, comme
+// le `Result<_, ()>` du parseur Rust.
+//
+// Les tokens sont réduits à une classe, un span et leur texte : un mot-clé ou
+// une ponctuation se reconnaît à son texte (`fn`, `>>`).
+
+use std::collections::vec::Vec;
+use std::text;
+use std::text::StringBuilder;
+use lexer::Lexed;
+use lexer::TokenKind;
+use lexer::Diagnostic;
+
+// Classes de tokens
+//   0 identifiant, 1 `_`, 2 entier, 3 flottant, 4 chaîne, 5 chaîne C,
+//   6 caractère, 7 durée de vie, 8 mot-clé, 9 ponctuation,
+//   10 fin de ligne, 11 fin de fichier, 12 erreur
+struct PTok {
+    cls: i64,
+    start: usize,
+    end: usize,
+    text: string,
+}
+
+struct Split {
+    index: usize,
+    original: PTok,
+}
+
+struct Checkpoint {
+    pos: usize,
+    splits: usize,
+    diagnostics: usize,
+}
+
+struct Node {
+    name: string,
+    has_span: bool,
+    start: usize,
+    end: usize,
+    // texte brut d'un identifiant, d'un segment ou d'une durée de vie
+    text: string,
+    // suite de la ligne du nœud, espaces compris (` "nom"`, ` mut`…)
+    atoms: string,
+    kids: Vec<usize>,
+}
+
+struct Parsed {
+    parser: Parser,
+    root: usize,
+    diagnostics: Vec<Diagnostic>,
+}
+
+struct Parser {
+    toks: Vec<PTok>,
+    pos: usize,
+    diagnostics: Vec<Diagnostic>,
+    splits: Vec<Split>,
+    last_end: usize,
+    impl_params: Vec<string>,
+    nodes: Vec<Node>,
+}
+
+fn class_of(kind: &TokenKind) -> i64 {
+    let mut cls: i64 = 12
+    match kind {
+        Identifier => {
+            cls = 0
+        }
+        Underscore => {
+            cls = 1
+        }
+        IntegerLiteral => {
+            cls = 2
+        }
+        FloatLiteral => {
+            cls = 3
+        }
+        StringLiteral => {
+            cls = 4
+        }
+        CStringLiteral => {
+            cls = 5
+        }
+        CharLiteral => {
+            cls = 6
+        }
+        Lifetime => {
+            cls = 7
+        }
+        Kw(_) => {
+            cls = 8
+        }
+        Punct(_) => {
+            cls = 9
+        }
+        Newline => {
+            cls = 10
+        }
+        Eof => {
+            cls = 11
+        }
+        Error => {
+            cls = 12
+        }
+    }
+    return cls
+}
+
+fn cat(a: &str, b: &str) -> string {
+    let mut out = StringBuilder::new()
+    out.push_str(a)
+    out.push_str(b)
+    return out.to_string()
+}
+
+fn cat3(a: &str, b: &str, c: &str) -> string {
+    let mut out = StringBuilder::new()
+    out.push_str(a)
+    out.push_str(b)
+    out.push_str(c)
+    return out.to_string()
+}
+
+fn some_text(value: &str) -> Option<string> {
+    return Some(String.from(value))
+}
+
+fn push_usize(out: &mut StringBuilder, value: usize) {
+    if value >= 10 {
+        push_usize(out, value / 10)
+    }
+    let digit: usize = value % 10 + 48
+    out.push_byte(try_as<u8>(digit).unwrap())
+}
+
+// ` début:fin`
+fn span_text(start: usize, end: usize) -> string {
+    let mut out = StringBuilder::new()
+    out.push_str(" ")
+    push_usize(&mut out, start)
+    out.push_str(":")
+    push_usize(&mut out, end)
+    return out.to_string()
+}
+
+// ` "texte"`, avec `\\`, `"`, `\n`, `\r`, `\t` et `\0` échappés
+fn quote(value: &str) -> string {
+    let mut out = StringBuilder::new()
+    out.push_str(" \"")
+    let len = mem.str_len(value)
+    let mut i: usize = 0
+    while i < len {
+        let b: u8 = text::byte_at(value, i)
+        if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b == 0 {
+            out.push_str("\\0")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_str("\"")
+    return out.to_string()
+}
+
+fn starts_with(value: &str, prefix: &str) -> bool {
+    let n = mem.str_len(prefix)
+    if mem.str_len(value) < n {
+        return false
+    }
+    return text::substring(value, 0, n) == prefix
+}
+
+fn ends_with(value: &str, suffix: &str) -> bool {
+    let n = mem.str_len(suffix)
+    let len = mem.str_len(value)
+    if len < n {
+        return false
+    }
+    return text::substring(value, len - n, len) == suffix
+}
+
+// Longueur en octets du caractère UTF-8 dont `lead` est le premier octet.
+fn utf8_len(lead: u8) -> usize {
+    if lead < 128 {
+        return 1
+    }
+    if lead < 224 {
+        return 2
+    }
+    if lead < 240 {
+        return 3
+    }
+    return 4
+}
+
+fn push_escaped(out: &mut StringBuilder, b: u8) {
+    if b == 110 {
+        out.push_byte(10)
+    } else if b == 114 {
+        out.push_byte(13)
+    } else if b == 116 {
+        out.push_byte(9)
+    } else if b == 48 {
+        out.push_byte(0)
+    } else {
+        out.push_byte(b)
+    }
+}
+
+fn decode_string(lexeme: &str) -> string {
+    let mut inner = String.from(lexeme)
+    if starts_with(&inner, "c\"") {
+        inner = text::substring(&inner, 2, mem.str_len(&inner))
+    }
+    if starts_with(&inner, "\"") {
+        inner = text::substring(&inner, 1, mem.str_len(&inner))
+    }
+    if ends_with(&inner, "\"") {
+        inner = text::substring(&inner, 0, mem.str_len(&inner) - 1)
+    }
+    let mut out = StringBuilder::new()
+    let len = mem.str_len(&inner)
+    let mut i: usize = 0
+    while i < len {
+        let b: u8 = text::byte_at(&inner, i)
+        if b == 92 {
+            if i + 1 < len {
+                push_escaped(&mut out, text::byte_at(&inner, i + 1))
+                i += 2
+            } else {
+                out.push_byte(92)
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    return out.to_string()
+}
+
+fn decode_char(lexeme: &str) -> string {
+    let mut inner = String.from(lexeme)
+    if starts_with(&inner, "'") {
+        inner = text::substring(&inner, 1, mem.str_len(&inner))
+    }
+    if ends_with(&inner, "'") {
+        inner = text::substring(&inner, 0, mem.str_len(&inner) - 1)
+    }
+    if !starts_with(&inner, "\\") {
+        return inner
+    }
+    let len = mem.str_len(&inner)
+    if len < 2 {
+        return String.from("")
+    }
+    let b: u8 = text::byte_at(&inner, 1)
+    if b == 110 || b == 114 || b == 116 || b == 48 {
+        let mut out = StringBuilder::new()
+        push_escaped(&mut out, b)
+        return out.to_string()
+    }
+    let mut end: usize = utf8_len(b) + 1
+    if end > len {
+        end = len
+    }
+    return text::substring(&inner, 1, end)
+}
+
+fn parse(source: &str, lexed: &Lexed) -> Parsed {
+    let mut toks: Vec<PTok> = Vec::new()
+    let mut i: usize = 0
+    while i < lexed.tokens.len() {
+        let token = lexed.tokens.get(i)
+        toks.push(PTok {
+            cls: class_of(&token.kind),
+            start: token.start,
+            end: token.end,
+            text: text::substring(source, token.start, token.end),
+        })
+        i += 1
+    }
+    let mut parser = Parser {
+        toks: toks,
+        pos: 0,
+        diagnostics: Vec::new(),
+        splits: Vec::new(),
+        last_end: 0,
+        impl_params: Vec::new(),
+        nodes: Vec::new(),
+    }
+    // nœud 0 : option vide
+    parser.nodes.push(Node {
+        name: String.from("_"),
+        has_span: false,
+        start: 0,
+        end: 0,
+        text: String.from(""),
+        atoms: String.from(""),
+        kids: Vec::new(),
+    })
+    let root = parser.parse_file()
+    // diagnostics du lexer, puis ceux du parseur
+    let mut diagnostics: Vec<Diagnostic> = Vec::new()
+    let mut j: usize = 0
+    while j < lexed.diagnostics.len() {
+        diagnostics.push(copy_diagnostic(lexed.diagnostics.get(j)))
+        j += 1
+    }
+    let mut k: usize = 0
+    while k < parser.diagnostics.len() {
+        diagnostics.push(copy_diagnostic(parser.diagnostics.get(k)))
+        k += 1
+    }
+    return Parsed { parser: parser, root: root, diagnostics: diagnostics }
+}
+
+fn copy_option(value: &Option<string>) -> Option<string> {
+    let mut out: Option<string> = None
+    match value {
+        Some(t) => {
+            out = Some(String.from(t))
+        }
+        None => {}
+    }
+    return out
+}
+
+fn copy_diagnostic(d: &Diagnostic) -> Diagnostic {
+    return Diagnostic {
+        start: d.start,
+        end: d.end,
+        cause: String.from(&d.cause),
+        expected: copy_option(&d.expected),
+        found: copy_option(&d.found),
+        help: copy_option(&d.help),
+    }
+}
+
+fn copy_tok(tok: &PTok) -> PTok {
+    return PTok { cls: tok.cls, start: tok.start, end: tok.end, text: String.from(&tok.text) }
+}
+
+impl Parser {
+    // ----- arène -----
+
+    fn mk(&mut self, name: &str, has_span: bool, start: usize, end: usize, atoms: string, kids: Vec<usize>) -> usize {
+        self.nodes.push(Node {
+            name: String.from(name),
+            has_span: has_span,
+            start: start,
+            end: end,
+            text: String.from(""),
+            atoms: atoms,
+            kids: kids,
+        })
+        return self.nodes.len() - 1
+    }
+
+    // nœud à span sans enfant
+    fn leaf(&mut self, name: &str, start: usize, end: usize, atoms: string) -> usize {
+        return self.mk(name, true, start, end, atoms, Vec::new())
+    }
+
+    // nœud à span avec un enfant
+    fn wrap(&mut self, name: &str, start: usize, end: usize, atoms: string, kid: usize) -> usize {
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(kid)
+        return self.mk(name, true, start, end, atoms, kids)
+    }
+
+    fn list(&mut self, items: Vec<usize>) -> usize {
+        return self.mk("*", false, 0, 0, String.from(""), items)
+    }
+
+    // `Ident`, `Seg` ou `Lifetime` : le texte brut est gardé à part
+    fn named(&mut self, name: &str, start: usize, end: usize, raw: &str) -> usize {
+        let index = self.leaf(name, start, end, quote(raw))
+        let node = self.nodes.get_mut(index)
+        node.text = String.from(raw)
+        return index
+    }
+
+    fn add_kid(&mut self, node: usize, kid: usize) {
+        let n = self.nodes.get_mut(node)
+        n.kids.push(kid)
+    }
+
+    fn kid(&self, node: usize, index: usize) -> usize {
+        let n = self.nodes.get(node)
+        return *n.kids.get(index)
+    }
+
+    fn kid_count(&self, node: usize) -> usize {
+        let n = self.nodes.get(node)
+        return n.kids.len()
+    }
+
+    fn is(&self, node: usize, name: &str) -> bool {
+        let n = self.nodes.get(node)
+        return n.name == name
+    }
+
+    fn start_of(&self, node: usize) -> usize {
+        let n = self.nodes.get(node)
+        return n.start
+    }
+
+    fn end_of(&self, node: usize) -> usize {
+        let n = self.nodes.get(node)
+        return n.end
+    }
+
+    fn text_of(&self, node: usize) -> string {
+        let n = self.nodes.get(node)
+        return String.from(&n.text)
+    }
+
+    // span d'un type (`TPath` n'en a pas : c'est celui de son chemin)
+    fn type_start(&self, ty: usize) -> usize {
+        if self.is(ty, "TPath") {
+            return self.start_of(self.kid(ty, 0))
+        }
+        return self.start_of(ty)
+    }
+
+    fn type_end(&self, ty: usize) -> usize {
+        if self.is(ty, "TPath") {
+            return self.end_of(self.kid(ty, 0))
+        }
+        return self.end_of(ty)
+    }
+
+    // ----- accès aux tokens -----
+
+    fn cur_index(&self) -> usize {
+        let len = self.toks.len()
+        if self.pos < len {
+            return self.pos
+        }
+        return len - 1
+    }
+
+    fn cls(&self) -> i64 {
+        let tok = self.toks.get(self.cur_index())
+        return tok.cls
+    }
+
+    fn cur_start(&self) -> usize {
+        let tok = self.toks.get(self.cur_index())
+        return tok.start
+    }
+
+    fn cur_end(&self) -> usize {
+        let tok = self.toks.get(self.cur_index())
+        return tok.end
+    }
+
+    fn cur_text(&self) -> string {
+        let tok = self.toks.get(self.cur_index())
+        return String.from(&tok.text)
+    }
+
+    fn at_cls(&self, cls: i64) -> bool {
+        return self.cls() == cls
+    }
+
+    fn at_kw(&self, keyword: &str) -> bool {
+        let tok = self.toks.get(self.cur_index())
+        return tok.cls == 8 && tok.text == keyword
+    }
+
+    fn at_punct(&self, punct: &str) -> bool {
+        let tok = self.toks.get(self.cur_index())
+        return tok.cls == 9 && tok.text == punct
+    }
+
+    // avance d'un token et rend son début
+    fn bump(&mut self) -> usize {
+        let tok = self.toks.get(self.pos)
+        let start = tok.start
+        let end = tok.end
+        if self.pos + 1 < self.toks.len() {
+            self.pos += 1
+        }
+        self.last_end = end
+        return start
+    }
+
+    fn node_end(&self, start: usize) -> usize {
+        if self.last_end > start {
+            return self.last_end
+        }
+        return start
+    }
+
+    fn checkpoint(&self) -> Checkpoint {
+        return Checkpoint {
+            pos: self.pos,
+            splits: self.splits.len(),
+            diagnostics: self.diagnostics.len(),
+        }
+    }
+
+    fn restore(&mut self, checkpoint: Checkpoint) {
+        while self.splits.len() > checkpoint.splits {
+            match self.splits.pop() {
+                Some(Split { index, original }) => {
+                    if index + 1 < self.toks.len() {
+                        self.remove_tok(index + 1)
+                    }
+                    self.toks.set(index, original)
+                }
+                None => {}
+            }
+        }
+        while self.diagnostics.len() > checkpoint.diagnostics {
+            match self.diagnostics.pop() {
+                Some(_) => {}
+                None => {}
+            }
+        }
+        self.pos = checkpoint.pos
+        let mut index: usize = 0
+        if self.pos > 0 {
+            index = self.pos - 1
+        }
+        if index < self.toks.len() {
+            self.last_end = self.tok_end(index)
+        } else {
+            self.last_end = 0
+        }
+    }
+
+    fn tok_end(&self, index: usize) -> usize {
+        let tok = self.toks.get(index)
+        return tok.end
+    }
+
+    fn remove_tok(&mut self, index: usize) {
+        let mut j = index
+        while j + 1 < self.toks.len() {
+            let next = copy_tok(self.toks.get(j + 1))
+            self.toks.set(j, next)
+            j += 1
+        }
+        match self.toks.pop() {
+            Some(_) => {}
+            None => {}
+        }
+    }
+
+    fn insert_tok(&mut self, index: usize, tok: PTok) {
+        self.toks.push(tok)
+        let mut j = self.toks.len() - 1
+        while j > index {
+            let a = copy_tok(self.toks.get(j - 1))
+            let b = copy_tok(self.toks.get(j))
+            self.toks.set(j - 1, b)
+            self.toks.set(j, a)
+            j -= 1
+        }
+    }
+
+    // Coupe le token courant à deux caractères (`>>`, `&&`) en deux tokens
+    // d'un caractère `text`. Annulable par `restore`.
+    fn split_double(&mut self, piece: &str) {
+        let index = self.pos
+        let token = copy_tok(self.toks.get(index))
+        let mid = token.start + 1
+        let first = PTok { cls: 9, start: token.start, end: mid, text: String.from(piece) }
+        let second = PTok { cls: 9, start: mid, end: token.end, text: String.from(piece) }
+        self.toks.set(index, first)
+        self.insert_tok(index + 1, second)
+        self.splits.push(Split { index: index, original: token })
+    }
+
+    // ----- diagnostics -----
+
+    fn describe(&self) -> string {
+        let cls = self.cls()
+        if cls == 10 {
+            return String.from("fin de ligne")
+        }
+        if cls == 11 {
+            return String.from("fin de fichier")
+        }
+        if cls == 12 {
+            return String.from("token invalide")
+        }
+        let text = self.cur_text()
+        return cat3("'", &text, "'")
+    }
+
+    fn error(&mut self, start: usize, end: usize, cause: string, expected: Option<string>) {
+        let found = self.describe()
+        self.diagnostics.push(Diagnostic {
+            start: start,
+            end: end,
+            cause: cause,
+            expected: expected,
+            found: Some(found),
+            help: None,
+        })
+    }
+
+    fn expected_error(&mut self, expected: &str) {
+        let start = self.cur_start()
+        let end = self.cur_end()
+        self.error(start, end, cat(expected, " attendu"), some_text(expected))
+    }
+
+    fn recover(&mut self, top_level: bool) {
+        while true {
+            let cls = self.cls()
+            if cls == 10 || cls == 11 {
+                return
+            }
+            if self.at_punct("}") {
+                if top_level {
+                    self.bump()
+                }
+                return
+            }
+            self.bump()
+        }
+    }
+
+    // ----- utilitaires -----
+
+    fn skip_newlines(&mut self) -> usize {
+        let mut count: usize = 0
+        while self.at_cls(10) {
+            self.bump()
+            count += 1
+        }
+        return count
+    }
+
+    fn at_line_end(&self) -> bool {
+        return self.at_cls(10) || self.at_cls(11) || self.at_punct("}")
+    }
+
+    // rend le début du token consommé
+    fn expect_punct(&mut self, punct: &str, what: &str) -> Option<usize> {
+        if self.at_punct(punct) {
+            return Some(self.bump())
+        }
+        self.expected_error(what)
+        return None
+    }
+
+    fn expect_keyword(&mut self, keyword: &str, what: &str) -> Option<usize> {
+        if self.at_kw(keyword) {
+            return Some(self.bump())
+        }
+        self.expected_error(what)
+        return None
+    }
+
+    fn expect_identifier(&mut self, what: &str) -> Option<usize> {
+        if self.at_cls(0) {
+            return Some(self.ident_here("Ident"))
+        }
+        self.expected_error(what)
+        return None
+    }
+
+    // consomme le token courant comme nœud `Ident`/`Seg`
+    fn ident_here(&mut self, name: &str) -> usize {
+        let start = self.cur_start()
+        let end = self.cur_end()
+        let raw = self.cur_text()
+        self.bump()
+        return self.named(name, start, end, &raw)
+    }
+
+    // ----- fichier source -----
+
+    fn parse_file(&mut self) -> usize {
+        let tok = self.toks.get(0)
+        let file_start = tok.start
+        self.skip_newlines()
+        let mut items: Vec<usize> = Vec::new()
+        while true {
+            self.skip_newlines()
+            if self.at_cls(11) {
+                break
+            }
+            match self.parse_top_level_item() {
+                Some(item) => {
+                    items.push(item)
+                    if self.skip_newlines() == 0 && !self.at_cls(11) {
+                        self.expected_error("retour à la ligne entre les déclarations")
+                        self.recover(true)
+                    }
+                }
+                None => {
+                    self.recover(true)
+                }
+            }
+        }
+        let end = self.node_end(file_start)
+        return self.mk("File", true, file_start, end, String.from(""), items)
+    }
+
+    fn parse_mod_decl(&mut self) -> Option<usize> {
+        let start = self.expect_keyword("mod", "'mod'")?
+        let name = self.expect_identifier("nom de module")?
+        self.expect_punct(";", "';' après la déclaration de module")?
+        return Some(self.wrap("Mod", start, self.node_end(start), String.from(""), name))
+    }
+
+    fn parse_path(&mut self) -> Option<usize> {
+        let first = self.expect_path_segment()?
+        let start = self.start_of(first)
+        let mut segments: Vec<usize> = Vec::new()
+        segments.push(first)
+        while self.at_punct("::") {
+            self.bump()
+            let segment = self.expect_path_segment()?
+            segments.push(segment)
+        }
+        let end = self.node_end(start)
+        return Some(self.mk("Path", true, start, end, String.from(""), segments))
+    }
+
+    fn expect_path_segment(&mut self) -> Option<usize> {
+        if self.at_cls(0) || self.at_kw("self") {
+            return Some(self.ident_here("Seg"))
+        }
+        self.expected_error("segment de chemin")
+        return None
+    }
+
+    // ----- déclarations de premier niveau -----
+
+    fn parse_top_level_item(&mut self) -> Option<usize> {
+        let start = self.cur_start()
+        let attributes = self.parse_attributes()?
+        let has_attributes = self.kid_count(attributes) > 0
+        if self.at_kw("mod") {
+            if has_attributes {
+                self.expected_error("'struct' ou 'fn' après les attributs")
+                return None
+            }
+            return self.parse_mod_decl()
+        }
+        if self.at_kw("use") {
+            if has_attributes {
+                self.expected_error("'struct' ou 'fn' après les attributs")
+                return None
+            }
+            return self.parse_use_decl(start)
+        }
+        if self.at_kw("struct") {
+            return self.parse_struct_decl(start, attributes)
+        }
+        if self.at_kw("enum") {
+            if has_attributes {
+                self.expected_error("'struct' ou 'fn' après les attributs")
+                return None
+            }
+            return self.parse_enum_decl(start)
+        }
+        if self.at_kw("interface") {
+            if has_attributes {
+                self.expected_error("'struct' ou 'fn' après les attributs")
+                return None
+            }
+            return self.parse_interface_decl(start)
+        }
+        if self.at_kw("impl") {
+            if has_attributes {
+                self.expected_error("'struct' ou 'fn' après les attributs")
+                return None
+            }
+            return self.parse_impl_decl(start)
+        }
+        if self.at_kw("fn") || self.at_kw("async") || self.at_kw("unsafe") {
+            return self.parse_function_tail(start, attributes)
+        }
+        self.expected_error("déclaration de premier niveau")
+        return None
+    }
+
+    fn parse_attributes(&mut self) -> Option<usize> {
+        let mut attributes: Vec<usize> = Vec::new()
+        if !self.at_punct("@") {
+            return Some(self.list(attributes))
+        }
+        while true {
+            let attribute = self.parse_attribute()?
+            attributes.push(attribute)
+            let checkpoint = self.checkpoint()
+            let newlines = self.skip_newlines()
+            if newlines > 0 && self.at_punct("@") {
+                continue
+            }
+            self.restore(checkpoint)
+            break
+        }
+        if self.skip_newlines() == 0 {
+            self.expected_error("retour à la ligne après les attributs")
+            return None
+        }
+        return Some(self.list(attributes))
+    }
+
+    fn parse_attribute(&mut self) -> Option<usize> {
+        let start = self.expect_punct("@", "'@'")?
+        let name = self.expect_identifier("nom d'attribut")?
+        let mut args: Vec<usize> = Vec::new()
+        if self.at_punct("(") {
+            self.bump()
+            if !self.at_punct(")") {
+                while true {
+                    let arg = self.parse_attribute_arg()?
+                    args.push(arg)
+                    if self.at_punct(",") {
+                        self.bump()
+                        if self.at_punct(")") {
+                            break
+                        }
+                        continue
+                    }
+                    break
+                }
+            }
+            self.expect_punct(")", "')'")?
+        }
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(name)
+        kids.push(self.list(args))
+        return Some(self.mk("Attr", true, start, self.node_end(start), String.from(""), kids))
+    }
+
+    fn parse_attribute_arg(&mut self) -> Option<usize> {
+        let cls = self.cls()
+        if cls == 0 {
+            return self.expect_identifier("argument d'attribut")
+        }
+        let start = self.cur_start()
+        let end = self.cur_end()
+        let raw = self.cur_text()
+        if cls == 2 {
+            self.bump()
+            return Some(self.leaf("LInt", start, end, quote(&raw)))
+        }
+        if cls == 4 || cls == 5 {
+            self.bump()
+            let decoded = decode_string(&raw)
+            return Some(self.leaf("LStr", start, end, quote(&decoded)))
+        }
+        self.expected_error("identifiant ou littéral dans l'attribut")
+        return None
+    }
+
+    fn parse_use_decl(&mut self, start: usize) -> Option<usize> {
+        self.expect_keyword("use", "'use'")?
+        let path = self.parse_path()?
+        let mut alias: usize = 0
+        if self.at_kw("as") {
+            self.bump()
+            alias = self.expect_identifier("alias d'import")?
+        }
+        self.expect_punct(";", "';' après l'import")?
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(path)
+        kids.push(alias)
+        return Some(self.mk("Use", true, start, self.node_end(start), String.from(""), kids))
+    }
+
+    fn parse_struct_decl(&mut self, start: usize, attributes: usize) -> Option<usize> {
+        self.expect_keyword("struct", "'struct'")?
+        let name = self.expect_identifier("nom de structure")?
+        let type_params = self.parse_type_params()?
+        self.expect_punct("{", "'{'")?
+        let fields = self.parse_member_list(0)?
+        self.expect_punct("}", "'}'")?
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(attributes)
+        kids.push(name)
+        kids.push(type_params)
+        kids.push(fields)
+        return Some(self.mk("Struct", true, start, self.node_end(start), String.from(""), kids))
+    }
+
+    fn parse_struct_field(&mut self) -> Option<usize> {
+        let start = self.cur_start()
+        let name = self.expect_identifier("nom de champ")?
+        self.expect_punct(":", "':'")?
+        let ty = self.parse_type()?
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(name)
+        kids.push(ty)
+        return Some(self.mk("Field", true, start, self.node_end(start), String.from(""), kids))
+    }
+
+    fn parse_enum_decl(&mut self, start: usize) -> Option<usize> {
+        self.expect_keyword("enum", "'enum'")?
+        let name = self.expect_identifier("nom d'enum")?
+        let type_params = self.parse_type_params()?
+        self.expect_punct("{", "'{'")?
+        let variants = self.parse_member_list(1)?
+        self.expect_punct("}", "'}'")?
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(name)
+        kids.push(type_params)
+        kids.push(variants)
+        return Some(self.mk("Enum", true, start, self.node_end(start), String.from(""), kids))
+    }
+
+    fn parse_enum_variant(&mut self) -> Option<usize> {
+        let start = self.cur_start()
+        let name = self.expect_identifier("nom de variante")?
+        let mut fields: usize = 0
+        if self.at_punct("(") {
+            self.bump()
+            fields = self.parse_type_list()?
+            self.expect_punct(")", "')'")?
+        }
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(name)
+        kids.push(fields)
+        return Some(self.mk("Variant", true, start, self.node_end(start), String.from(""), kids))
+    }
+
+    fn parse_type_list(&mut self) -> Option<usize> {
+        let mut types: Vec<usize> = Vec::new()
+        if self.at_punct(")") {
+            return Some(self.list(types))
+        }
+        while true {
+            let ty = self.parse_type()?
+            types.push(ty)
+            if self.at_punct(",") {
+                self.bump()
+                if self.at_punct(")") {
+                    break
+                }
+                continue
+            }
+            break
+        }
+        return Some(self.list(types))
+    }
+
+    // méthodes d'une interface ou d'un `impl`, jusqu'à `}`
+    fn parse_methods(&mut self) -> usize {
+        let mut methods: Vec<usize> = Vec::new()
+        while !self.at_punct("}") && !self.at_cls(11) {
+            match self.parse_method_decl() {
+                Some(method) => {
+                    methods.push(method)
+                }
+                None => {
+                    self.recover(false)
+                }
+            }
+            if self.at_punct("}") || self.at_cls(11) {
+                break
+            }
+            if self.skip_newlines() == 0 {
+                self.expected_error("retour à la ligne entre les méthodes")
+                self.recover(false)
+            }
+        }
+        return self.list(methods)
+    }
+
+    fn parse_interface_decl(&mut self, start: usize) -> Option<usize> {
+        self.expect_keyword("interface", "'interface'")?
+        let name = self.expect_identifier("nom d'interface")?
+        let type_params = self.parse_type_params()?
+        self.expect_punct("{", "'{'")?
+        self.skip_newlines()
+        let methods = self.parse_methods()
+        self.expect_punct("}", "'}'")?
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(name)
+        kids.push(type_params)
+        kids.push(methods)
+        return Some(self.mk("Interface", true, start, self.node_end(start), String.from(""), kids))
+    }
+
+    fn parse_impl_decl(&mut self, start: usize) -> Option<usize> {
+        self.expect_keyword("impl", "'impl'")?
+        let type_params = self.parse_type_params()?
+        let first = self.parse_type()?
+        let mut iface: usize = 0
+        let mut ty = first
+        if self.at_kw("for") {
+            self.bump()
+            iface = first
+            ty = self.parse_type()?
+        }
+        self.parse_where_clause(type_params)?
+        self.expect_punct("{", "'{'")?
+        self.skip_newlines()
+        // paramètres de l'`impl`, pour expliquer une clause `where` de
+        // méthode ; ceux d'un `impl` englobant sont rétablis ensuite
+        let mut outer: Vec<string> = Vec::new()
+        let mut o: usize = 0
+        while o < self.impl_params.len() {
+            outer.push(String.from(self.impl_params.get(o)))
+            o += 1
+        }
+        self.clear_impl_params()
+        let mut i: usize = 0
+        while i < self.kid_count(type_params) {
+            let param = self.kid(type_params, i)
+            if self.is(param, "TParam") {
+                self.impl_params.push(self.text_of(self.kid(param, 0)))
+            }
+            i += 1
+        }
+        let methods = self.parse_methods()
+        self.clear_impl_params()
+        let mut r: usize = 0
+        while r < outer.len() {
+            self.impl_params.push(String.from(outer.get(r)))
+            r += 1
+        }
+        self.expect_punct("}", "'}'")?
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(type_params)
+        kids.push(iface)
+        kids.push(ty)
+        kids.push(methods)
+        return Some(self.mk("Impl", true, start, self.node_end(start), String.from(""), kids))
+    }
+
+    fn clear_impl_params(&mut self) {
+        while self.impl_params.len() > 0 {
+            match self.impl_params.pop() {
+                Some(_) => {}
+                None => {}
+            }
+        }
+    }
+
+    fn parse_method_decl(&mut self) -> Option<usize> {
+        let start = self.cur_start()
+        let attributes = self.parse_attributes()?
+        return self.parse_function_tail(start, attributes)
+    }
+
+    fn parse_function_tail(&mut self, start: usize, attributes: usize) -> Option<usize> {
+        let mut atoms = StringBuilder::new()
+        if self.at_kw("async") {
+            self.bump()
+            atoms.push_str(" async")
+        }
+        if self.at_kw("unsafe") {
+            self.bump()
+            atoms.push_str(" unsafe")
+        }
+        self.expect_keyword("fn", "'fn'")?
+        let name = self.expect_identifier("nom de fonction")?
+        let type_params = self.parse_type_params()?
+        self.expect_punct("(", "'('")?
+        let params = self.parse_parameter_list()?
+        self.expect_punct(")", ")")?
+        let mut return_type: usize = 0
+        if self.at_punct("->") {
+            self.bump()
+            return_type = self.parse_type()?
+        }
+        self.parse_where_clause(type_params)?
+        let mut body: usize = 0
+        if self.at_punct("{") {
+            body = self.parse_block()?
+        }
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(attributes)
+        kids.push(name)
+        kids.push(type_params)
+        kids.push(params)
+        kids.push(return_type)
+        kids.push(body)
+        return Some(self.mk("Fn", true, start, self.node_end(start), atoms.to_string(), kids))
+    }
+
+    fn parse_parameter_list(&mut self) -> Option<usize> {
+        let mut params: Vec<usize> = Vec::new()
+        if self.at_punct(")") {
+            return Some(self.list(params))
+        }
+        while true {
+            let param = self.parse_parameter()?
+            params.push(param)
+            if self.at_punct(",") {
+                self.bump()
+                if self.at_punct(")") {
+                    break
+                }
+                continue
+            }
+            break
+        }
+        return Some(self.list(params))
+    }
+
+    fn parse_parameter(&mut self) -> Option<usize> {
+        let start = self.cur_start()
+        let mut kids: Vec<usize> = Vec::new()
+        if self.at_punct("&") || self.at_kw("self") {
+            let receiver = self.parse_receiver()?
+            kids.push(receiver)
+            return Some(self.mk("Param", true, start, self.node_end(start), String.from(""), kids))
+        }
+        let name = self.expect_identifier("paramètre")?
+        self.expect_punct(":", "':'")?
+        let ty = self.parse_type()?
+        kids.push(name)
+        kids.push(ty)
+        return Some(self.mk("Param", true, start, self.node_end(start), String.from(""), kids))
+    }
+
+    fn parse_receiver(&mut self) -> Option<usize> {
+        let start = self.cur_start()
+        if self.at_kw("self") {
+            self.bump()
+            return Some(self.wrap("Receiver", start, self.node_end(start), String.from(" value"), 0))
+        }
+        self.expect_punct("&", "'&'")?
+        let lifetime = self.parse_lifetime()
+        let mut kind = String.from(" ref")
+        if self.at_kw("mut") {
+            self.bump()
+            kind = String.from(" refmut")
+        }
+        self.expect_keyword("self", "'self'")?
+        return Some(self.wrap("Receiver", start, self.node_end(start), kind, lifetime))
+    }
+
+    // durée de vie facultative (0 si absente)
+    fn parse_lifetime(&mut self) -> usize {
+        if !self.at_cls(7) {
+            return 0
+        }
+        let start = self.cur_start()
+        let end = self.cur_end()
+        let raw = self.cur_text()
+        self.bump()
+        // le texte sans les apostrophes de tête
+        let mut from: usize = 0
+        while from < mem.str_len(&raw) && text::byte_at(&raw, from) == 39 {
+            from += 1
+        }
+        let name = text::substring(&raw, from, mem.str_len(&raw))
+        return self.named("Lifetime", start, end, &name)
+    }
+
+    // ----- paramètres et arguments de type -----
+
+    fn parse_type_params(&mut self) -> Option<usize> {
+        let mut params: Vec<usize> = Vec::new()
+        if !self.at_punct("<") {
+            return Some(self.list(params))
+        }
+        self.bump()
+        while true {
+            let param = self.parse_type_param()?
+            params.push(param)
+            if self.at_punct(",") {
+                self.bump()
+                if self.at_type_close() {
+                    break
+                }
+                continue
+            }
+            break
+        }
+        self.expect_type_close("'>'")?
+        return Some(self.list(params))
+    }
+
+    // `where T: Interface + Autre<A>, U: Troisième` : les bornes rejoignent
+    // le paramètre de type du même nom dans `type_params`.
+    fn parse_where_clause(&mut self, type_params: usize) -> Option<bool> {
+        let checkpoint = self.checkpoint()
+        self.skip_newlines()
+        if !self.at_kw("where") {
+            self.restore(checkpoint)
+            return Some(true)
+        }
+        self.bump()
+        while true {
+            self.skip_newlines()
+            if self.at_punct("{") {
+                break
+            }
+            let name = self.expect_identifier("paramètre de type après 'where'")?
+            if !self.at_punct(":") {
+                let start = self.cur_start()
+                let end = self.cur_end()
+                self.error(start, end, String.from("seule une borne `T: Interface` est acceptée dans une clause `where`"), some_text("':'"))
+                return None
+            }
+            self.bump()
+            let mut bounds: Vec<usize> = Vec::new()
+            while true {
+                let bound = self.parse_type()?
+                bounds.push(bound)
+                if self.at_punct("+") {
+                    self.bump()
+                    continue
+                }
+                break
+            }
+            let raw = self.text_of(name)
+            let mut target: usize = 0
+            let mut i: usize = 0
+            while i < self.kid_count(type_params) {
+                let param = self.kid(type_params, i)
+                if target == 0 && self.is(param, "TParam") && self.text_of(self.kid(param, 0)) == raw {
+                    target = self.kid(param, 1)
+                }
+                i += 1
+            }
+            if target != 0 {
+                let mut j: usize = 0
+                while j < bounds.len() {
+                    self.add_kid(target, *bounds.get(j))
+                    j += 1
+                }
+            } else {
+                let mut is_impl_param = false
+                let mut k: usize = 0
+                while k < self.impl_params.len() {
+                    if self.impl_params.get(k) == raw {
+                        is_impl_param = true
+                    }
+                    k += 1
+                }
+                let start = self.start_of(name)
+                let end = self.end_of(name)
+                if is_impl_param {
+                    self.diagnostics.push(Diagnostic {
+                        start: start,
+                        end: end,
+                        cause: cat3("'", &raw, "' est un paramètre de l'`impl` : la borne se pose sur l'`impl`"),
+                        expected: None,
+                        found: None,
+                        help: some_text("écrire `impl<T: Interface> …` ou `impl<T> … where T: Interface`"),
+                    })
+                } else {
+                    self.diagnostics.push(Diagnostic {
+                        start: start,
+                        end: end,
+                        cause: cat3("paramètre de type '", &raw, "' inconnu dans la clause `where`"),
+                        expected: None,
+                        found: None,
+                        help: some_text("le paramètre doit être déclaré dans la liste `<…>` de cet élément"),
+                    })
+                }
+            }
+            if self.at_punct(",") {
+                self.bump()
+                continue
+            }
+            break
+        }
+        let after = self.checkpoint()
+        self.skip_newlines()
+        if !self.at_punct("{") {
+            self.restore(after)
+        }
+        return Some(true)
+    }
+
+    fn parse_type_param(&mut self) -> Option<usize> {
+        if self.at_cls(7) {
+            return Some(self.parse_lifetime())
+        }
+        let name = self.expect_identifier("paramètre de type")?
+        let mut bounds: Vec<usize> = Vec::new()
+        if self.at_punct(":") {
+            self.bump()
+            while true {
+                let bound = self.parse_type()?
+                bounds.push(bound)
+                if self.at_punct("+") {
+                    self.bump()
+                    continue
+                }
+                break
+            }
+        }
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(name)
+        kids.push(self.list(bounds))
+        return Some(self.mk("TParam", false, 0, 0, String.from(""), kids))
+    }
+
+    fn parse_type_args_after_lt(&mut self) -> Option<usize> {
+        let mut args: Vec<usize> = Vec::new()
+        while true {
+            let arg = self.parse_type_arg()?
+            args.push(arg)
+            if self.at_punct(",") {
+                self.bump()
+                if self.at_type_close() {
+                    break
+                }
+                continue
+            }
+            break
+        }
+        self.expect_type_close("'>'")?
+        return Some(self.list(args))
+    }
+
+    fn parse_type_arg(&mut self) -> Option<usize> {
+        if self.at_cls(7) {
+            return Some(self.parse_lifetime())
+        }
+        return self.parse_type()
+    }
+
+    fn at_type_close(&self) -> bool {
+        return self.at_punct(">") || self.at_punct(">>")
+    }
+
+    fn expect_type_close(&mut self, what: &str) -> Option<bool> {
+        if self.at_punct(">") {
+            self.bump()
+            return Some(true)
+        }
+        if self.at_punct(">>") {
+            self.split_double(">")
+            self.bump()
+            return Some(true)
+        }
+        self.expected_error(what)
+        return None
+    }
+
+    // ----- types -----
+
+    fn parse_type(&mut self) -> Option<usize> {
+        let start = self.cur_start()
+        let end = self.cur_end()
+        if self.at_kw("void") {
+            self.bump()
+            return Some(self.leaf("Void", start, end, String.from("")))
+        }
+        if self.at_kw("bool") {
+            self.bump()
+            return Some(self.leaf("Bool", start, end, String.from("")))
+        }
+        if self.at_kw("char") {
+            self.bump()
+            return Some(self.leaf("Char", start, end, String.from("")))
+        }
+        if self.at_kw("Self") {
+            self.bump()
+            return Some(self.leaf("SelfType", start, end, String.from("")))
+        }
+        // `dyn Interface<A>` : objet-interface
+        if self.at_kw("dyn") {
+            self.bump()
+            let iface = self.parse_type()?
+            if !self.is(iface, "TPath") {
+                let s = self.type_start(iface)
+                let e = self.type_end(iface)
+                self.error(s, e, String.from("une iface est attendue après `dyn`"), None)
+                return None
+            }
+            return Some(self.wrap("Dyn", start, self.node_end(start), String.from(""), iface))
+        }
+        if self.at_kw("fn") {
+            return self.parse_fn_ptr_type(start)
+        }
+        // `&&T` : référence vers une référence, coupée en deux `&`
+        if self.at_punct("&&") {
+            self.split_double("&")
+            return self.parse_type()
+        }
+        if self.at_punct("&") {
+            self.bump()
+            let lifetime = self.parse_lifetime()
+            let mut atoms = String.from("")
+            if self.at_kw("mut") {
+                self.bump()
+                atoms = String.from(" mut")
+            }
+            let inner = self.parse_type()?
+            let mut kids: Vec<usize> = Vec::new()
+            kids.push(lifetime)
+            kids.push(inner)
+            return Some(self.mk("Ref", true, start, self.node_end(start), atoms, kids))
+        }
+        if self.at_punct("*") {
+            self.bump()
+            let mut atoms = String.from("")
+            if self.at_kw("mut") {
+                self.bump()
+                atoms = String.from(" mut")
+            } else if self.at_kw("const") {
+                self.bump()
+                atoms = String.from(" const")
+            } else {
+                self.expected_error("'const' ou 'mut'")
+                return None
+            }
+            let inner = self.parse_type()?
+            return Some(self.wrap("RawPtr", start, self.node_end(start), atoms, inner))
+        }
+        if self.at_punct("[") {
+            return self.parse_array_type(start)
+        }
+        if self.at_cls(0) {
+            return self.parse_named_type()
+        }
+        self.expected_error("type")
+        return None
+    }
+
+    fn parse_fn_ptr_type(&mut self, start: usize) -> Option<usize> {
+        self.bump()
+        self.expect_punct("(", "'('")?
+        let mut params: Vec<usize> = Vec::new()
+        if !self.at_punct(")") {
+            while true {
+                let param = self.parse_type()?
+                params.push(param)
+                if self.at_punct(",") {
+                    self.bump()
+                    if self.at_punct(")") {
+                        break
+                    }
+                    continue
+                }
+                break
+            }
+        }
+        self.expect_punct(")", "')'")?
+        let mut ret: usize = 0
+        if self.at_punct("->") {
+            self.bump()
+            ret = self.parse_type()?
+        }
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(self.list(params))
+        kids.push(ret)
+        return Some(self.mk("FnPtr", true, start, self.node_end(start), String.from(""), kids))
+    }
+
+    fn parse_array_type(&mut self, start: usize) -> Option<usize> {
+        self.bump()
+        let elem = self.parse_type()?
+        self.expect_punct(";", "';'")?
+        if !self.at_cls(2) {
+            self.expected_error("taille de tableau")
+            return None
+        }
+        let len_start = self.cur_start()
+        let len_end = self.cur_end()
+        let len = self.cur_text()
+        self.bump()
+        self.expect_punct("]", "']'")?
+        let quoted = quote(&len)
+        let len_span = span_text(len_start, len_end)
+        let atoms = cat(&quoted, &len_span)
+        return Some(self.wrap("Array", start, self.node_end(start), atoms, elem))
+    }
+
+    fn parse_named_type(&mut self) -> Option<usize> {
+        let name = self.cur_text()
+        let start = self.cur_start()
+        let end = self.cur_end()
+        if (name == "i8" || name == "i16" || name == "i32" || name == "i64" || name == "i128"
+            || name == "u8" || name == "u16" || name == "u32" || name == "u64" || name == "u128"
+            || name == "isize" || name == "usize") {
+            self.bump()
+            return Some(self.leaf("Int", start, end, quote(&name)))
+        }
+        if name == "f32" || name == "f64" {
+            self.bump()
+            return Some(self.leaf("Float", start, end, quote(&name)))
+        }
+        if name == "string" {
+            self.bump()
+            return Some(self.leaf("String", start, end, String.from("")))
+        }
+        if name == "str" {
+            self.bump()
+            return Some(self.leaf("Str", start, end, String.from("")))
+        }
+        return self.parse_path_type()
+    }
+
+    fn parse_path_type(&mut self) -> Option<usize> {
+        let path = self.parse_path()?
+        let mut type_args: usize = 0
+        if self.at_punct("<") {
+            let checkpoint = self.checkpoint()
+            self.bump()
+            match self.parse_type_args_after_lt() {
+                Some(args) => {
+                    type_args = args
+                }
+                None => {
+                    self.restore(checkpoint)
+                }
+            }
+        }
+        if type_args == 0 {
+            type_args = self.list(Vec::new())
+        }
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(path)
+        kids.push(type_args)
+        return Some(self.mk("TPath", false, 0, 0, String.from(""), kids))
+    }
+
+    // ----- listes à séparateurs -----
+
+    // `mode` 0 : champs de structure ; 1 : variantes d'enum
+    fn parse_member_list(&mut self, mode: i64) -> Option<usize> {
+        self.skip_newlines()
+        let mut items: Vec<usize> = Vec::new()
+        while !self.at_punct("}") && !self.at_cls(11) {
+            if mode == 0 {
+                let field = self.parse_struct_field()?
+                items.push(field)
+            } else {
+                let variant = self.parse_enum_variant()?
+                items.push(variant)
+            }
+            let checkpoint = self.checkpoint()
+            let had_newline = self.skip_newlines() > 0
+            if self.at_punct(",") {
+                self.bump()
+                self.skip_newlines()
+                if self.at_punct("}") {
+                    break
+                }
+                continue
+            }
+            if self.at_punct("}") {
+                break
+            }
+            if had_newline {
+                continue
+            }
+            self.restore(checkpoint)
+            self.expected_error("séparateur entre les membres")
+            self.recover(false)
+        }
+        return Some(self.list(items))
+    }
+
+    // ----- blocs et instructions -----
+
+    fn parse_block(&mut self) -> Option<usize> {
+        let start = self.expect_punct("{", "'{'")?
+        self.skip_newlines()
+        let mut statements: Vec<usize> = Vec::new()
+        while !self.at_punct("}") && !self.at_cls(11) {
+            match self.parse_statement() {
+                Some(statement) => {
+                    statements.push(statement)
+                }
+                None => {
+                    self.recover(false)
+                }
+            }
+            let newlines = self.skip_newlines()
+            if self.at_punct("}") || self.at_cls(11) {
+                break
+            }
+            if newlines == 0 {
+                self.expected_error("retour à la ligne entre les instructions")
+                self.recover(false)
+            }
+        }
+        self.expect_punct("}", "'}'")?
+        return Some(self.mk("Block", true, start, self.node_end(start), String.from(""), statements))
+    }
+
+    // Une instruction est un nœud nommé par son genre, au span de
+    // l'instruction ; `stmt` le construit une fois ses enfants connus.
+    fn stmt(&mut self, name: &str, start: usize, atoms: string, kids: Vec<usize>) -> usize {
+        return self.mk(name, true, start, self.node_end(start), atoms, kids)
+    }
+
+    fn parse_statement(&mut self) -> Option<usize> {
+        let start = self.cur_start()
+        if self.at_kw("if") {
+            return self.parse_if_statement(start)
+        }
+        let mut kids: Vec<usize> = Vec::new()
+        if self.at_kw("let") {
+            return self.parse_let_stmt(start)
+        }
+        if self.at_kw("return") {
+            self.bump()
+            let mut value: usize = 0
+            if !self.at_line_end() {
+                value = self.parse_expression(0, false)?
+            }
+            kids.push(value)
+            return Some(self.stmt("Return", start, String.from(""), kids))
+        }
+        if self.at_kw("while") {
+            self.bump()
+            let condition = self.parse_expression(0, true)?
+            let body = self.parse_block()?
+            kids.push(condition)
+            kids.push(body)
+            return Some(self.stmt("While", start, String.from(""), kids))
+        }
+        if self.at_kw("for") {
+            return self.parse_for_stmt(start)
+        }
+        if self.at_kw("match") {
+            return self.parse_match_stmt(start)
+        }
+        if self.at_kw("break") {
+            self.bump()
+            return Some(self.stmt("Break", start, String.from(""), kids))
+        }
+        if self.at_kw("continue") {
+            self.bump()
+            return Some(self.stmt("Continue", start, String.from(""), kids))
+        }
+        if self.at_kw("unsafe") {
+            self.bump()
+            let block = self.parse_block()?
+            kids.push(block)
+            return Some(self.stmt("Unsafe", start, String.from(""), kids))
+        }
+        if self.at_kw("try") {
+            return self.parse_try_stmt(start)
+        }
+        if self.at_kw("raise") {
+            self.bump()
+            let value = self.parse_expression(0, false)?
+            kids.push(value)
+            return Some(self.stmt("Raise", start, String.from(""), kids))
+        }
+        if self.at_kw("else") || self.at_kw("except") {
+            self.expected_error("instruction")
+            return None
+        }
+        return self.parse_expr_or_assignment(start)
+    }
+
+    fn parse_if_statement(&mut self, start: usize) -> Option<usize> {
+        self.expect_keyword("if", "'if'")?
+        let condition = self.parse_expression(0, true)?
+        let then_branch = self.parse_block()?
+        let mut else_branch: usize = 0
+        if self.at_kw("else") {
+            self.bump()
+            if self.at_kw("if") {
+                let nested_start = self.cur_start()
+                else_branch = self.parse_if_statement(nested_start)?
+            } else {
+                else_branch = self.parse_block()?
+            }
+        }
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(condition)
+        kids.push(then_branch)
+        kids.push(else_branch)
+        return Some(self.stmt("If", start, String.from(""), kids))
+    }
+
+    fn parse_let_stmt(&mut self, start: usize) -> Option<usize> {
+        self.expect_keyword("let", "'let'")?
+        let mut atoms = String.from("")
+        if self.at_kw("mut") {
+            self.bump()
+            atoms = String.from(" mut")
+        }
+        let name = self.expect_identifier("nom de variable")?
+        let mut ty: usize = 0
+        if self.at_punct(":") {
+            self.bump()
+            ty = self.parse_type()?
+        }
+        self.expect_punct("=", "'='")?
+        let value = self.parse_expression(0, false)?
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(name)
+        kids.push(ty)
+        kids.push(value)
+        return Some(self.stmt("Let", start, atoms, kids))
+    }
+
+    fn parse_for_stmt(&mut self, start: usize) -> Option<usize> {
+        self.expect_keyword("for", "'for'")?
+        let name = self.expect_identifier("variable de boucle")?
+        self.expect_keyword("in", "'in'")?
+        let iterable = self.parse_expression(0, true)?
+        self.expect_punct("..", "'..'")?
+        let end = self.parse_expression(0, true)?
+        let body = self.parse_block()?
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(name)
+        kids.push(iterable)
+        kids.push(end)
+        kids.push(body)
+        return Some(self.stmt("For", start, String.from(""), kids))
+    }
+
+    fn parse_match_stmt(&mut self, start: usize) -> Option<usize> {
+        self.expect_keyword("match", "'match'")?
+        let scrutinee = self.parse_expression(0, true)?
+        self.expect_punct("{", "'{'")?
+        self.skip_newlines()
+        let mut arms: Vec<usize> = Vec::new()
+        while !self.at_punct("}") && !self.at_cls(11) {
+            let arm = self.parse_match_arm()?
+            arms.push(arm)
+            let checkpoint = self.checkpoint()
+            let had_newline = self.skip_newlines() > 0
+            if self.at_punct(",") {
+                self.bump()
+                self.skip_newlines()
+                if self.at_punct("}") {
+                    break
+                }
+                continue
+            }
+            if self.at_punct("}") {
+                break
+            }
+            if had_newline {
+                continue
+            }
+            self.restore(checkpoint)
+            self.expected_error("séparateur entre les bras de 'match'")
+            self.recover(false)
+        }
+        self.expect_punct("}", "'}'")?
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(scrutinee)
+        kids.push(self.list(arms))
+        return Some(self.stmt("Match", start, String.from(""), kids))
+    }
+
+    fn parse_match_arm(&mut self) -> Option<usize> {
+        let start = self.cur_start()
+        let pattern = self.parse_pattern()?
+        let mut guard: usize = 0
+        if self.at_kw("if") {
+            self.bump()
+            guard = self.parse_expression(0, false)?
+        }
+        self.expect_punct("=>", "'=>'")?
+        let mut body: usize = 0
+        if self.at_punct("{") {
+            body = self.parse_block()?
+        } else {
+            body = self.parse_expression(0, false)?
+        }
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(pattern)
+        kids.push(guard)
+        kids.push(body)
+        return Some(self.mk("Arm", true, start, self.node_end(start), String.from(""), kids))
+    }
+
+    // `{ a, b: motif, .. }` après le chemin d'un motif de structure
+    fn parse_struct_pattern(&mut self, path: usize) -> Option<usize> {
+        let start = self.start_of(path)
+        self.expect_punct("{", "'{'")?
+        self.skip_newlines()
+        let mut fields: Vec<usize> = Vec::new()
+        let mut atoms = String.from("")
+        while !self.at_punct("}") && !self.at_cls(11) {
+            if self.at_punct("..") {
+                self.bump()
+                atoms = String.from(" rest")
+                self.skip_newlines()
+                break
+            }
+            let name = self.expect_identifier("nom de champ")?
+            let mut pattern: usize = 0
+            if self.at_punct(":") {
+                self.bump()
+                pattern = self.parse_pattern()?
+            } else {
+                let raw = self.text_of(name)
+                let copy = self.named("Ident", self.start_of(name), self.end_of(name), &raw)
+                pattern = self.mk("PBind", false, 0, 0, String.from(""), Vec::new())
+                self.add_kid(pattern, copy)
+            }
+            let mut field_kids: Vec<usize> = Vec::new()
+            field_kids.push(name)
+            field_kids.push(pattern)
+            fields.push(self.mk("PField", false, 0, 0, String.from(""), field_kids))
+            self.skip_newlines()
+            if self.at_punct(",") {
+                self.bump()
+                self.skip_newlines()
+                continue
+            }
+            break
+        }
+        self.expect_punct("}", "'}'")?
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(path)
+        kids.push(self.list(fields))
+        return Some(self.mk("PStruct", true, start, self.node_end(start), atoms, kids))
+    }
+
+    // littéral du token courant (consommé)
+    fn literal_here(&mut self) -> usize {
+        let cls = self.cls()
+        let start = self.cur_start()
+        let end = self.cur_end()
+        let raw = self.cur_text()
+        self.bump()
+        if cls == 2 {
+            return self.leaf("LInt", start, end, quote(&raw))
+        }
+        if cls == 3 {
+            return self.leaf("LFloat", start, end, quote(&raw))
+        }
+        if cls == 4 {
+            let decoded = decode_string(&raw)
+            return self.leaf("LStr", start, end, quote(&decoded))
+        }
+        if cls == 5 {
+            let decoded = decode_string(&raw)
+            return self.leaf("LCStr", start, end, quote(&decoded))
+        }
+        let decoded = decode_char(&raw)
+        return self.leaf("LChar", start, end, quote(&decoded))
+    }
+
+    fn bool_here(&mut self) -> usize {
+        let start = self.cur_start()
+        let end = self.cur_end()
+        let mut atoms = String.from(" false")
+        if self.at_kw("true") {
+            atoms = String.from(" true")
+        }
+        self.bump()
+        return self.leaf("LBool", start, end, atoms)
+    }
+
+    fn at_literal(&self) -> bool {
+        let cls = self.cls()
+        return cls == 2 || cls == 3 || cls == 4 || cls == 5 || cls == 6
+    }
+
+    fn parse_pattern(&mut self) -> Option<usize> {
+        let start = self.cur_start()
+        let end = self.cur_end()
+        if self.at_cls(1) {
+            self.bump()
+            return Some(self.leaf("PWild", start, end, String.from("")))
+        }
+        if self.at_literal() {
+            let literal = self.literal_here()
+            return Some(self.wrap("PLit", start, end, String.from(""), literal))
+        }
+        if self.at_kw("true") || self.at_kw("false") {
+            let literal = self.bool_here()
+            return Some(self.wrap("PLit", start, end, String.from(""), literal))
+        }
+        if self.at_cls(0) {
+            let path = self.parse_path()?
+            if self.at_punct("{") {
+                return self.parse_struct_pattern(path)
+            }
+            if self.at_punct("(") {
+                self.bump()
+                let mut args: Vec<usize> = Vec::new()
+                if !self.at_punct(")") {
+                    while true {
+                        let arg = self.parse_pattern()?
+                        args.push(arg)
+                        if self.at_punct(",") {
+                            self.bump()
+                            if self.at_punct(")") {
+                                break
+                            }
+                            continue
+                        }
+                        break
+                    }
+                }
+                self.expect_punct(")", "')'")?
+                let path_start = self.start_of(path)
+                let mut kids: Vec<usize> = Vec::new()
+                kids.push(path)
+                kids.push(self.list(args))
+                return Some(self.mk("PTuple", true, path_start, self.node_end(path_start), String.from(""), kids))
+            }
+            if self.kid_count(path) == 1 {
+                let segment = self.kid(path, 0)
+                let raw = self.text_of(segment)
+                let ident = self.named("Ident", self.start_of(segment), self.end_of(segment), &raw)
+                let mut kids: Vec<usize> = Vec::new()
+                kids.push(ident)
+                return Some(self.mk("PBind", false, 0, 0, String.from(""), kids))
+            }
+            let mut path_kids: Vec<usize> = Vec::new()
+            path_kids.push(path)
+            return Some(self.mk("PPath", false, 0, 0, String.from(""), path_kids))
+        }
+        self.expected_error("motif")
+        return None
+    }
+
+    fn parse_try_stmt(&mut self, start: usize) -> Option<usize> {
+        self.expect_keyword("try", "'try'")?
+        let body = self.parse_block()?
+        if self.skip_newlines() == 0 {
+            self.expected_error("retour à la ligne avant 'except'")
+        }
+        let mut handlers: Vec<usize> = Vec::new()
+        while self.at_kw("except") {
+            let handler = self.parse_except_clause()?
+            handlers.push(handler)
+            let checkpoint = self.checkpoint()
+            let newlines = self.skip_newlines()
+            if newlines > 0 && self.at_kw("except") {
+                continue
+            }
+            self.restore(checkpoint)
+            break
+        }
+        if handlers.len() == 0 {
+            self.expected_error("clause 'except'")
+            return None
+        }
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(body)
+        kids.push(self.list(handlers))
+        return Some(self.stmt("Try", start, String.from(""), kids))
+    }
+
+    fn parse_except_clause(&mut self) -> Option<usize> {
+        let start = self.expect_keyword("except", "'except'")?
+        let mut ty: usize = 0
+        let mut binding: usize = 0
+        if !self.at_punct("{") {
+            ty = self.parse_type()?
+            if self.at_kw("as") {
+                self.bump()
+                binding = self.expect_identifier("nom de liaison")?
+            }
+        }
+        let body = self.parse_block()?
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(ty)
+        kids.push(binding)
+        kids.push(body)
+        return Some(self.mk("Except", true, start, self.node_end(start), String.from(""), kids))
+    }
+
+    fn assignment_op(&self) -> string {
+        if self.at_punct("=") {
+            return String.from("Assign")
+        }
+        if self.at_punct("+=") {
+            return String.from("Add")
+        }
+        if self.at_punct("-=") {
+            return String.from("Sub")
+        }
+        if self.at_punct("*=") {
+            return String.from("Mul")
+        }
+        if self.at_punct("/=") {
+            return String.from("Div")
+        }
+        if self.at_punct("%=") {
+            return String.from("Rem")
+        }
+        return String.from("")
+    }
+
+    fn is_place(&self, expr: usize) -> bool {
+        if self.is(expr, "EPath") || self.is(expr, "Member") || self.is(expr, "Index") {
+            return true
+        }
+        if self.is(expr, "Unary") {
+            let n = self.nodes.get(expr)
+            return starts_with(&n.atoms, " Deref ")
+        }
+        return false
+    }
+
+    fn parse_expr_or_assignment(&mut self, start: usize) -> Option<usize> {
+        let expr = self.parse_expression(0, false)?
+        let op = self.assignment_op()
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(expr)
+        if op == "" {
+            return Some(self.stmt("ExprStmt", start, String.from(""), kids))
+        }
+        if !self.is_place(expr) {
+            let s = self.cur_start()
+            let e = self.cur_end()
+            self.error(s, e, String.from("le côté gauche d'une affectation doit être un emplacement"), some_text("variable, champ ou indice"))
+            return None
+        }
+        let op_start = self.cur_start()
+        let op_end = self.cur_end()
+        self.bump()
+        let value = self.parse_expression(0, false)?
+        kids.push(value)
+        let op_span = span_text(op_start, op_end)
+        let atoms = cat3(" ", &op, &op_span)
+        return Some(self.stmt("Assign", start, atoms, kids))
+    }
+
+    // ----- expressions (Pratt) -----
+
+    fn parse_expression(&mut self, min_bp: i64, stop_at_brace: bool) -> Option<usize> {
+        let mut lhs = self.parse_prefix(stop_at_brace)?
+        let mut compared = false
+        while true {
+            let postfix = self.postfix_kind()
+            if postfix == 1 {
+                lhs = self.parse_postfix(lhs)?
+                continue
+            }
+            if postfix == 2 {
+                let call = self.try_generic_call(lhs)
+                if call != 0 {
+                    lhs = call
+                    continue
+                }
+            }
+            let lbp = self.binary_lbp()
+            if lbp == 0 {
+                break
+            }
+            if lbp < min_bp {
+                break
+            }
+            let is_comparison = lbp == 30
+            if is_comparison && compared {
+                break
+            }
+            let op = self.binary_name()
+            let op_start = self.cur_start()
+            let op_end = self.cur_end()
+            self.bump()
+            let rhs = self.parse_expression(lbp + 1, stop_at_brace)?
+            if is_comparison {
+                compared = true
+            }
+            let start = self.start_of(lhs)
+            let mut end = self.end_of(rhs)
+            if end < start {
+                end = start
+            }
+            let mut kids: Vec<usize> = Vec::new()
+            kids.push(lhs)
+            kids.push(rhs)
+            let op_span = span_text(op_start, op_end)
+            let atoms = cat3(" ", &op, &op_span)
+            lhs = self.mk("Binary", true, start, end, atoms, kids)
+        }
+        return Some(lhs)
+    }
+
+    fn unary(&mut self, op: &str, start: usize, end: usize, stop_at_brace: bool) -> Option<usize> {
+        self.bump()
+        let expr = self.parse_expression(100, stop_at_brace)?
+        let op_span = span_text(start, end)
+        let atoms = cat3(" ", op, &op_span)
+        return Some(self.wrap("Unary", start, self.node_end(start), atoms, expr))
+    }
+
+    fn parse_prefix(&mut self, stop_at_brace: bool) -> Option<usize> {
+        let start = self.cur_start()
+        let end = self.cur_end()
+        if self.at_punct("!") {
+            return self.unary("Not", start, end, stop_at_brace)
+        }
+        if self.at_punct("-") {
+            return self.unary("Neg", start, end, stop_at_brace)
+        }
+        if self.at_punct("~") {
+            return self.unary("BitNot", start, end, stop_at_brace)
+        }
+        if self.at_punct("*") {
+            return self.unary("Deref", start, end, stop_at_brace)
+        }
+        // `&&x` : emprunt d'un emprunt
+        if self.at_punct("&&") {
+            self.split_double("&")
+            return self.parse_prefix(stop_at_brace)
+        }
+        if self.at_punct("&") {
+            self.bump()
+            let mut atoms = String.from("")
+            if self.at_kw("mut") {
+                self.bump()
+                atoms = String.from(" mut")
+            }
+            let expr = self.parse_expression(100, stop_at_brace)?
+            let amp_span = span_text(start, end)
+            let full = cat(&atoms, &amp_span)
+            return Some(self.wrap("Borrow", start, self.node_end(start), full, expr))
+        }
+        if self.at_kw("await") {
+            self.bump()
+            let expr = self.parse_expression(100, stop_at_brace)?
+            return Some(self.wrap("Await", start, self.node_end(start), span_text(start, end), expr))
+        }
+        return self.parse_primary(stop_at_brace)
+    }
+
+    fn parse_primary(&mut self, stop_at_brace: bool) -> Option<usize> {
+        let start = self.cur_start()
+        let end = self.cur_end()
+        if self.at_literal() {
+            let literal = self.literal_here()
+            return Some(self.wrap("Lit", start, end, String.from(""), literal))
+        }
+        if self.at_kw("true") || self.at_kw("false") {
+            let literal = self.bool_here()
+            return Some(self.wrap("Lit", start, end, String.from(""), literal))
+        }
+        if self.at_kw("self") {
+            self.bump()
+            let segment = self.named("Seg", start, end, "self")
+            let path = self.wrap("Path", start, end, String.from(""), segment)
+            return Some(self.wrap("EPath", start, end, String.from(""), path))
+        }
+        if self.at_cls(0) {
+            let path = self.parse_path()?
+            if !stop_at_brace && self.at_punct("{") {
+                let fields = self.parse_struct_literal_fields()?
+                let mut kids: Vec<usize> = Vec::new()
+                kids.push(path)
+                kids.push(fields)
+                return Some(self.mk("StructLit", true, start, self.node_end(start), String.from(""), kids))
+            }
+            let path_start = self.start_of(path)
+            let path_end = self.end_of(path)
+            return Some(self.wrap("EPath", path_start, path_end, String.from(""), path))
+        }
+        if self.at_punct("(") {
+            self.bump()
+            let inner = self.parse_expression(0, false)?
+            self.expect_punct(")", "')'")?
+            return Some(self.wrap("Paren", start, self.node_end(start), String.from(""), inner))
+        }
+        if self.at_punct("[") {
+            self.bump()
+            let elements = self.parse_argument_list()?
+            self.expect_punct("]", "']'")?
+            return Some(self.wrap("ArrayLit", start, self.node_end(start), String.from(""), elements))
+        }
+        self.expected_error("expression")
+        return None
+    }
+
+    fn parse_struct_literal_fields(&mut self) -> Option<usize> {
+        self.expect_punct("{", "'{'")?
+        self.skip_newlines()
+        let mut fields: Vec<usize> = Vec::new()
+        while !self.at_punct("}") && !self.at_cls(11) {
+            let field = self.parse_struct_literal_field()?
+            fields.push(field)
+            let checkpoint = self.checkpoint()
+            let had_newline = self.skip_newlines() > 0
+            if self.at_punct(",") {
+                self.bump()
+                self.skip_newlines()
+                if self.at_punct("}") {
+                    break
+                }
+                continue
+            }
+            if self.at_punct("}") {
+                break
+            }
+            if had_newline {
+                continue
+            }
+            self.restore(checkpoint)
+            self.expected_error("séparateur entre les champs")
+            self.recover(false)
+        }
+        self.expect_punct("}", "'}'")?
+        return Some(self.list(fields))
+    }
+
+    fn parse_struct_literal_field(&mut self) -> Option<usize> {
+        let start = self.cur_start()
+        let name = self.expect_identifier("nom de champ")?
+        self.expect_punct(":", "':'")?
+        let value = self.parse_expression(0, false)?
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(name)
+        kids.push(value)
+        return Some(self.mk("FieldInit", true, start, self.node_end(start), String.from(""), kids))
+    }
+
+    // appelé après `(` ou `[`
+    fn parse_argument_list(&mut self) -> Option<usize> {
+        let mut args: Vec<usize> = Vec::new()
+        if self.at_punct(")") || self.at_punct("]") {
+            return Some(self.list(args))
+        }
+        while true {
+            let arg = self.parse_expression(0, false)?
+            args.push(arg)
+            if self.at_punct(",") {
+                self.bump()
+                if self.at_punct(")") || self.at_punct("]") {
+                    break
+                }
+                continue
+            }
+            break
+        }
+        return Some(self.list(args))
+    }
+
+    // ----- suffixes -----
+
+    // 1 : suffixe simple ; 2 : appel générique possible ; 0 : aucun
+    fn postfix_kind(&self) -> i64 {
+        if self.at_punct(".") || self.at_punct("[") || self.at_punct("?") || self.at_kw("as") || self.at_punct("(") {
+            return 1
+        }
+        if self.at_punct("<") {
+            return 2
+        }
+        return 0
+    }
+
+    fn parse_postfix(&mut self, lhs: usize) -> Option<usize> {
+        let lhs_start = self.start_of(lhs)
+        if self.at_punct(".") {
+            self.bump()
+            let field = self.expect_identifier("nom de champ")?
+            // `x.m(` : chemin `[x, m]`
+            if self.at_punct("(") || self.at_punct("<") {
+                if self.is(lhs, "EPath") {
+                    let path = self.kid(lhs, 0)
+                    if self.kid_count(path) == 1 {
+                        let end = self.node_end(lhs_start)
+                        let raw = self.text_of(field)
+                        let segment = self.named("Seg", self.start_of(field), self.end_of(field), &raw)
+                        let mut segments: Vec<usize> = Vec::new()
+                        segments.push(self.kid(path, 0))
+                        segments.push(segment)
+                        let merged = self.mk("Path", true, lhs_start, end, String.from(""), segments)
+                        return Some(self.wrap("EPath", lhs_start, end, String.from(""), merged))
+                    }
+                }
+            }
+            let mut kids: Vec<usize> = Vec::new()
+            kids.push(lhs)
+            kids.push(field)
+            return Some(self.mk("Member", true, lhs_start, self.node_end(lhs_start), String.from(""), kids))
+        }
+        if self.at_punct("[") {
+            self.bump()
+            let index = self.parse_expression(0, false)?
+            self.expect_punct("]", "']'")?
+            let mut kids: Vec<usize> = Vec::new()
+            kids.push(lhs)
+            kids.push(index)
+            return Some(self.mk("Index", true, lhs_start, self.node_end(lhs_start), String.from(""), kids))
+        }
+        if self.at_punct("?") {
+            let q_start = self.cur_start()
+            let q_end = self.cur_end()
+            self.bump()
+            return Some(self.wrap("Question", lhs_start, self.node_end(lhs_start), span_text(q_start, q_end), lhs))
+        }
+        if self.at_kw("as") {
+            let as_start = self.cur_start()
+            let as_end = self.cur_end()
+            self.bump()
+            let ty = self.parse_type()?
+            let mut kids: Vec<usize> = Vec::new()
+            kids.push(lhs)
+            kids.push(ty)
+            return Some(self.mk("Cast", true, lhs_start, self.node_end(lhs_start), span_text(as_start, as_end), kids))
+        }
+        // `(`
+        self.bump()
+        let args = self.parse_argument_list()?
+        self.expect_punct(")", "')'")?
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(lhs)
+        kids.push(self.list(Vec::new()))
+        kids.push(args)
+        return Some(self.mk("Call", true, lhs_start, self.node_end(lhs_start), String.from(""), kids))
+    }
+
+    // `<…>` n'est une liste d'arguments de type que si `(` suit le `>`
+    // final ; sinon tout est annulé (0).
+    fn try_generic_call(&mut self, lhs: usize) -> usize {
+        let checkpoint = self.checkpoint()
+        self.bump()
+        let mut type_args: usize = 0
+        match self.parse_type_args_after_lt() {
+            Some(args) => {
+                type_args = args
+            }
+            None => {}
+        }
+        if type_args == 0 || !self.at_punct("(") {
+            self.restore(checkpoint)
+            return 0
+        }
+        self.bump()
+        let mut args: usize = 0
+        match self.parse_argument_list() {
+            Some(list) => {
+                args = list
+            }
+            None => {}
+        }
+        if args == 0 || !self.at_punct(")") {
+            self.restore(checkpoint)
+            return 0
+        }
+        self.bump()
+        let lhs_start = self.start_of(lhs)
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(lhs)
+        kids.push(type_args)
+        kids.push(args)
+        return self.mk("Call", true, lhs_start, self.node_end(lhs_start), String.from(""), kids)
+    }
+
+    fn binary_lbp(&self) -> i64 {
+        if self.at_punct("||") {
+            return 10
+        }
+        if self.at_punct("&&") {
+            return 20
+        }
+        if self.at_punct("==") || self.at_punct("!=") || self.at_punct("<") || self.at_punct("<=") || self.at_punct(">") || self.at_punct(">=") {
+            return 30
+        }
+        if self.at_punct("|") {
+            return 40
+        }
+        if self.at_punct("^") {
+            return 50
+        }
+        if self.at_punct("&") {
+            return 60
+        }
+        if self.at_punct("<<") || self.at_punct(">>") {
+            return 70
+        }
+        if self.at_punct("+") || self.at_punct("-") {
+            return 80
+        }
+        if self.at_punct("*") || self.at_punct("/") || self.at_punct("%") {
+            return 90
+        }
+        return 0
+    }
+
+    fn binary_name(&self) -> string {
+        let text = self.cur_text()
+        if text == "||" {
+            return String.from("Or")
+        }
+        if text == "&&" {
+            return String.from("And")
+        }
+        if text == "==" {
+            return String.from("Eq")
+        }
+        if text == "!=" {
+            return String.from("NotEq")
+        }
+        if text == "<" {
+            return String.from("Less")
+        }
+        if text == "<=" {
+            return String.from("LessEq")
+        }
+        if text == ">" {
+            return String.from("Greater")
+        }
+        if text == ">=" {
+            return String.from("GreaterEq")
+        }
+        if text == "|" {
+            return String.from("BitOr")
+        }
+        if text == "^" {
+            return String.from("BitXor")
+        }
+        if text == "&" {
+            return String.from("BitAnd")
+        }
+        if text == "<<" {
+            return String.from("Shl")
+        }
+        if text == ">>" {
+            return String.from("Shr")
+        }
+        if text == "+" {
+            return String.from("Add")
+        }
+        if text == "-" {
+            return String.from("Sub")
+        }
+        if text == "*" {
+            return String.from("Mul")
+        }
+        if text == "/" {
+            return String.from("Div")
+        }
+        return String.from("Rem")
+    }
+}
+
+// ----- texte de l'AST -----
+
+fn dump_node(out: &mut StringBuilder, nodes: &Vec<Node>, index: usize, depth: usize) {
+    let mut d: usize = 0
+    while d < depth {
+        out.push_str("  ")
+        d += 1
+    }
+    let node = nodes.get(index)
+    out.push_str(&node.name)
+    if node.has_span {
+        let span = span_text(node.start, node.end)
+        out.push_str(&span)
+    }
+    out.push_str(&node.atoms)
+    out.push_str("\n")
+    let mut i: usize = 0
+    while i < node.kids.len() {
+        dump_node(out, nodes, *node.kids.get(i), depth + 1)
+        i += 1
+    }
+}
+
+fn push_optional(out: &mut StringBuilder, value: &Option<string>) {
+    match value {
+        Some(t) => out.push_str(t)
+        None => {}
+    }
+}
+
+// Le texte de `nova ast` : l'arbre, puis les diagnostics.
+fn dump(parsed: &Parsed) -> string {
+    let mut out = StringBuilder::new()
+    dump_node(&mut out, &parsed.parser.nodes, parsed.root, 0)
+    let diagnostics = &parsed.diagnostics
+    let mut j: usize = 0
+    while j < diagnostics.len() {
+        let d = diagnostics.get(j)
+        out.push_str("! ")
+        push_usize(&mut out, d.start)
+        out.push_str(" ")
+        push_usize(&mut out, d.end)
+        out.push_str(" ")
+        out.push_str(&d.cause)
+        out.push_str("|")
+        push_optional(&mut out, &d.expected)
+        out.push_str("|")
+        push_optional(&mut out, &d.found)
+        out.push_str("|")
+        push_optional(&mut out, &d.help)
+        out.push_str("\n")
+        j += 1
+    }
+    return out.to_string()
+}

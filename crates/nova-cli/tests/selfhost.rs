@@ -1,12 +1,15 @@
-//! Auto-hébergement, étape 2 (`docs/auto-hebergement.md`) : le lexer écrit
-//! en NOVA (`selfhost/lexer.nx`) doit produire exactement les mêmes tokens et
-//! les mêmes diagnostics que `lexer.rs`.
+//! Auto-hébergement (`docs/auto-hebergement.md`) : le lexer et le parseur
+//! écrits en NOVA (`selfhost/lexer.nx`, `selfhost/parser.nx`) doivent
+//! produire exactement les mêmes tokens, le même AST et les mêmes diagnostics
+//! que `lexer.rs` et `parser.rs`.
 //!
 //! Le programme `selfhost/main.nx` est compilé par le vrai binaire `nova`,
-//! puis exécuté sur chaque fichier `.nx` de `std/`, `examples/` et
-//! `selfhost/`, ainsi que sur des sources d'erreur écrites ici. Sa sortie est
-//! comparée octet pour octet à celle de `nova tokens`, qui imprime le résultat
-//! du lexer Rust dans le même format.
+//! puis exécuté (`tokens` ou `ast`) sur chaque fichier `.nx` de `std/`,
+//! `examples/` et `selfhost/`, sur chaque source `r#"…"#` des tests Rust du
+//! dépôt (programmes acceptés et rejetés : le corpus du parseur, les cas de
+//! typage et d'ownership…) et sur des sources d'erreur écrites ici. Sa sortie
+//! est comparée octet pour octet à celle de `nova tokens` / `nova ast`, qui
+//! impriment le résultat du lexer et du parseur Rust dans le même format.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -83,19 +86,88 @@ const CAS_D_ERREUR: &[(&str, &str)] = &[
     ),
 ];
 
-#[test]
-fn lexer_nova_identique_au_lexer_rust() {
-    let nova = env!("CARGO_BIN_EXE_nova");
-    let racine = racine();
-    let bac = Bac::nouveau();
-    let lexer = bac.0.join("lexer");
+/// Source qui exerce la reprise sur erreur du parseur, les coupures de `>>`
+/// et `&&`, les appels génériques annulés et les clauses `where`.
+const PARSEUR_ERREURS: &str = r#"@repr(C)
+@align(8, "x", 3,)
+struct S<'a, T: Ord + Show<i64>> { a: &'a mut T, b: [u8; 4], c: *const fn(i64, &&str) -> bool, }
+@inline
+mod m;
+enum E<T> { A(T, Vec<Vec<T>>), B, C() }
+interface I<P> {
+    fn m(&self) -> P
+    fn d(&'a mut self, x: dyn I<P>) { }
+    oops
+}
+impl<T> I<T> for S<T> where T: Ord, U: Bad, { fn m(self) -> T where T: X { return a?.b[0] as i64 } }
+fn f() where Z: A
+{
+    let x = a < b > (c)
+    let y = make<Outer<Inner>>(v) >> 2
+    let z = &&x && !y || -z == ~w
+    let p = P { a: 1, b: 2
+      c: 3 }
+    let q = [1, 2, 3,]
+    x += await g()
+    f() = 3
+    match o { Some(Point { x, y: 0, .. }) if x > 0 => {}, Ok(None) => print(1) Err(_) => {} }
+    try { raise E } except E as e { } except { }
+    try { }
+    for i in 0..n { break }
+    while c { continue }
+    unsafe { *p = 1 }
+    if a { } else if b { } else { }
+    else
+    let = 3
+    let r: dyn 5 = 1
+    let s: *i64 = 2
+    return
+}
+fn g(
+async unsafe fn h() -> Self { return 'a' + '\n' + c"x\0" + 1.5e3 + true }
+use a::b::c as d;
+use x
+struct T { a: i64 b: i64 }
+}
+"#;
 
-    let build = Command::new(nova)
-        .current_dir(&racine)
+/// Les sources `r#"…"#` des tests Rust du dépôt.
+fn sources_des_tests(racine: &Path) -> Vec<String> {
+    let mut fichiers = Vec::new();
+    for crate_dir in ["crates/nova-frontend/tests", "crates/nova-cli/tests"] {
+        let mut entrees: Vec<_> = fs::read_dir(racine.join(crate_dir))
+            .expect("lecture des tests")
+            .map(|e| e.expect("entrée").path())
+            .filter(|p| p.extension().is_some_and(|e| e == "rs"))
+            .collect();
+        entrees.sort();
+        fichiers.extend(entrees);
+    }
+    let mut sources = Vec::new();
+    for fichier in fichiers {
+        let texte = fs::read_to_string(&fichier).expect("lecture d'un test");
+        let mut reste = texte.as_str();
+        while let Some(debut) = reste.find("r#\"") {
+            let apres = &reste[debut + 3..];
+            let Some(fin) = apres.find("\"#") else {
+                break;
+            };
+            sources.push(apres[..fin].to_string());
+            reste = &apres[fin + 2..];
+        }
+    }
+    sources
+}
+
+/// Compile `selfhost/main.nx` dans `bac` et rend le chemin de l'exécutable.
+fn construire(racine: &Path, bac: &Bac) -> PathBuf {
+    let executable = bac.0.join("selfhost");
+    let build = Command::new(env!("CARGO_BIN_EXE_nova"))
+        .current_dir(racine)
         .arg("build")
         .arg(racine.join("selfhost/main.nx"))
         .arg("-o")
-        .arg(&lexer)
+        .arg(&executable)
         .output()
         .expect("lancement de nova build");
     assert!(
@@ -103,46 +175,81 @@ fn lexer_nova_identique_au_lexer_rust() {
         "compilation de selfhost/main.nx :\n{}",
         String::from_utf8_lossy(&build.stderr)
     );
+    executable
+}
+
+/// Compare, pour chaque source, `selfhost <mode>` à `nova <mode>`.
+fn comparer(mode: &str, sources_ecrites: &[(&str, &str)], avec_tests: bool) {
+    let nova = env!("CARGO_BIN_EXE_nova");
+    let racine = racine();
+    let bac = Bac::nouveau();
+    let executable = construire(&racine, &bac);
 
     let mut sources = Vec::new();
     for dir in ["std", "examples", "selfhost"] {
         fichiers_nx(&racine.join(dir), &mut sources);
     }
     assert!(sources.len() > 30, "sources trouvées : {}", sources.len());
-    for (nom, texte) in CAS_D_ERREUR {
+    for (nom, texte) in sources_ecrites {
         let chemin = bac.0.join(format!("{nom}.nx"));
-        fs::write(&chemin, texte).expect("écriture du cas d'erreur");
+        fs::write(&chemin, texte).expect("écriture d'un cas");
         sources.push(chemin);
     }
+    if avec_tests {
+        let extraits = sources_des_tests(&racine);
+        assert!(
+            extraits.len() > 300,
+            "extraits trouvés : {}",
+            extraits.len()
+        );
+        for (index, texte) in extraits.iter().enumerate() {
+            let chemin = bac.0.join(format!("extrait_{index}.nx"));
+            fs::write(&chemin, texte).expect("écriture d'un extrait");
+            sources.push(chemin);
+        }
+    }
 
-    let sortie = bac.0.join("tokens.txt");
+    let sortie = bac.0.join("sortie.txt");
     let mut differences = Vec::new();
     for source in &sources {
         let reference = Command::new(nova)
-            .arg("tokens")
+            .arg(mode)
             .arg(source)
             .output()
-            .expect("lancement de nova tokens");
-        assert!(reference.status.success(), "nova tokens {source:?}");
+            .expect("lancement de la référence Rust");
+        assert!(reference.status.success(), "nova {mode} {source:?}");
         let _ = fs::remove_file(&sortie);
-        let execution = Command::new(&lexer)
+        let execution = Command::new(&executable)
+            .arg(mode)
             .arg(source)
             .arg(&sortie)
             .output()
-            .expect("lancement du lexer NOVA");
+            .expect("lancement de selfhost");
         assert!(
             execution.status.success(),
-            "lexer NOVA sur {source:?} : {:?}\n{}",
+            "selfhost {mode} sur {source:?} : {:?}\n{}",
             execution.status,
             String::from_utf8_lossy(&execution.stderr)
         );
-        let obtenu = fs::read(&sortie).expect("lecture de la sortie du lexer NOVA");
+        let obtenu = fs::read(&sortie).expect("lecture de la sortie de selfhost");
         if obtenu != reference.stdout {
             differences.push(source.display().to_string());
         }
     }
     assert!(
         differences.is_empty(),
-        "le lexer NOVA diffère du lexer Rust sur : {differences:#?}"
+        "selfhost {mode} diffère de la référence Rust sur : {differences:#?}"
     );
+}
+
+#[test]
+fn lexer_nova_identique_au_lexer_rust() {
+    comparer("tokens", CAS_D_ERREUR, false);
+}
+
+#[test]
+fn parseur_nova_identique_au_parseur_rust() {
+    let mut cas: Vec<(&str, &str)> = CAS_D_ERREUR.to_vec();
+    cas.push(("parseur_erreurs", PARSEUR_ERREURS));
+    comparer("ast", &cas, true);
 }

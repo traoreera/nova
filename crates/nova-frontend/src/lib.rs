@@ -1,4 +1,5 @@
 pub mod ast;
+pub mod ast_dump;
 pub mod codegen;
 pub mod diagnostic;
 pub mod hir;

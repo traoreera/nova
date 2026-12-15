@@ -1821,3 +1821,10 @@ Une liaison de type `&mut T` n'est pas copiable : en v0.1, la passer en argument
 ### **23.10 Ordre d'évaluation de `return`**
 
 - L'expression de `return valeur` est entièrement évaluée avant la destruction des liaisons locales. Elle peut donc lire des liaisons qui seront détruites à la sortie de la fonction : `return mem.string_from_raw(copie.ptr, copie.len)` copie le contenu de `copie` avant de détruire `copie`.
+
+### **23.11 Branches qui quittent la fonction et retour par `?`**
+
+- Une branche de `if` ou de `match` qui quitte toujours la fonction (`return`, `raise`, appel de `panic`, bloc `unsafe` ou `if`/`else` dont toutes les branches quittent) ne compte pas dans l'état de possession après l'instruction : `if c { consume(s) return 1 }` suivi de `consume(s)` est accepté. `break` et `continue` ne quittent pas la fonction : un déplacement suivi de `break` reste un déplacement possible après la boucle.
+- Le retour anticipé de `?` (`None` ou `Err` propagé) détruit les liaisons locales vivantes, comme `return`, avant de rendre la main.
+- Le type d'un sujet de `match` temporaire rendu par une méthode générique (`v.pop()` sur `Vec<S>`) est connu après substitution des paramètres liés par le receveur : `Some(S { a, b })` en extrait les champs.
+- `print(a, b, …)` évalue tous ses arguments, de gauche à droite, avant d'écrire quoi que ce soit : un argument qui écrit lui-même sur la sortie (fonction qui appelle `print`, processus enfant) le fait avant la ligne.

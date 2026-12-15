@@ -1995,3 +1995,64 @@ fn f(a: &mut Acc) {{
         "{errs:?}"
     );
 }
+
+#[test]
+fn deplacement_dans_une_branche_qui_quitte_la_fonction_est_accepte() {
+    // la branche `if` sort toujours de la fonction : après le `if`, `s`
+    // n'a pas été déplacé sur le chemin qui continue
+    let errors = check(
+        r#"
+fn make() -> string { return "" }
+fn consume(s: string) {}
+fn f(c: bool) -> i32 {
+    let s = make()
+    if c {
+        consume(s)
+        return 1
+    }
+    consume(s)
+    return 0
+}
+fn g(c: i32) {
+    let s = make()
+    match c {
+        0 => {
+            consume(s)
+            panic("zéro")
+        }
+        _ => {}
+    }
+    consume(s)
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn deplacement_dans_une_branche_qui_continue_reste_une_erreur() {
+    let errors = check(
+        r#"
+fn make() -> string { return "" }
+fn consume(s: string) {}
+fn f(c: bool) {
+    let s = make()
+    while c {
+        if c {
+            consume(s)
+            break
+        }
+    }
+    consume(s)
+}
+fn g(c: bool) {
+    let s = make()
+    if c {
+        consume(s)
+    }
+    consume(s)
+}
+"#,
+    );
+    assert_eq!(errors.len(), 2, "{errors:?}");
+}

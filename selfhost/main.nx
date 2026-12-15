@@ -1,29 +1,51 @@
-// Outil d'amorçage : `lexer <entrée.nx> <sortie>` écrit dans `sortie` les
-// tokens et diagnostics lexicaux de `entrée.nx`, au format de
-// `nova tokens` (voir `lexer.nx`).
+// Outil d'amorçage : `selfhost <mode> <entrée.nx> <sortie>` écrit dans
+// `sortie`, selon `mode` :
+//   tokens  les tokens et diagnostics lexicaux, au format de `nova tokens`
+//           (voir `lexer.nx`) ;
+//   ast     l'AST brut et les diagnostics, au format de `nova ast`
+//           (voir `parser.nx`).
 
 mod lexer;
+mod parser;
 
 use std::env;
 use std::filesystem;
 
+fn render(mode: &str, source: &string) -> Option<string> {
+    let lexed = lexer::lex(source)
+    if mode == "tokens" {
+        return Some(lexer::dump(&lexed))
+    }
+    if mode == "ast" {
+        let parsed = parser::parse(source, &lexed)
+        return Some(parser::dump(&parsed))
+    }
+    return None
+}
+
 fn main() -> i32 {
     let args = env::args()
-    if args.len() != 3 {
-        print("usage : lexer <entrée.nx> <sortie>")
+    if args.len() != 4 {
+        print("usage : selfhost <tokens|ast> <entrée.nx> <sortie>")
         return 2
     }
-    match filesystem::read_to_string(args.get(1)) {
+    match filesystem::read_to_string(args.get(2)) {
         Ok(source) => {
-            let lexed = lexer::lex(&source)
-            let dumped = lexer::dump(&lexed)
-            match filesystem::write(args.get(2), &dumped) {
-                Ok(_) => {
-                    return 0
+            match render(args.get(1), &source) {
+                Some(dumped) => {
+                    match filesystem::write(args.get(3), &dumped) {
+                        Ok(_) => {
+                            return 0
+                        }
+                        Err(e) => {
+                            print("écriture impossible :", e.message())
+                            return 1
+                        }
+                    }
                 }
-                Err(e) => {
-                    print("écriture impossible :", e.message())
-                    return 1
+                None => {
+                    print("mode inconnu : tokens ou ast")
+                    return 2
                 }
             }
         }
