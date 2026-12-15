@@ -720,82 +720,118 @@ fn default_data_layout(target: &str) -> Option<&'static str> {
     None
 }
 
-fn link_binary(
-    path: &Path,
-    ir: &str,
-    out_path: &Path,
-    link_inputs: &[PathBuf],
-    target: Option<&str>,
-    cc: &str,
-) -> ExitCode {
-    let tmp = env::temp_dir().join(format!(
-        "nova_{}_{}",
-        std::process::id(),
-        out_path.file_name().unwrap_or_default().to_string_lossy()
-    ));
-    let ll = tmp.with_extension("ll");
-    let bc = tmp.with_extension("bc");
-    let obj = tmp.with_extension("o");
-    let fiber_obj = tmp.with_extension("fiber.o");
-    let c_objects: Vec<PathBuf> = (0..link_inputs.len())
-        .map(|index| tmp.with_extension(format!("link{index}.o")))
-        .collect();
+/// Lance un outil externe et convertit son échec en message.
+fn run_tool(cmd: &str, args: &[OsString]) -> Result<(), String> {
+    let status = std::process::Command::new(cmd)
+        .args(args)
+        .status()
+        .map_err(|e| format!("{cmd} introuvable : {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{cmd} a échoué ({status})"))
+    }
+}
 
-    let run = |cmd: &str, args: &[&OsStr]| -> Result<(), String> {
-        let status = std::process::Command::new(cmd)
-            .args(args)
-            .status()
-            .map_err(|e| format!("{cmd} introuvable : {e}"))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("{cmd} a échoué ({status})"))
+/// Fichiers intermédiaires et options d'une édition de liens :
+/// `.ll` → `.bc` (llvm-as) → `.o` (llc), runtime async et unités C
+/// compilés par `cc`, puis liaison finale par `cc`.
+struct LinkPlan<'a> {
+    ll: PathBuf,
+    bc: PathBuf,
+    obj: PathBuf,
+    fiber_obj: PathBuf,
+    /// un objet par entrée `--link` (utilisé seulement pour les `.c`)
+    c_objects: Vec<PathBuf>,
+    link_inputs: &'a [PathBuf],
+    target: Option<&'a str>,
+    cc: &'a str,
+    /// `--target` n'est passé à cc que pour clang ; sinon l'outilchaîne
+    /// (préfixe gcc croisé, ex. aarch64-linux-gnu-gcc) fait foi.
+    cc_target: Option<&'a str>,
+}
+
+impl<'a> LinkPlan<'a> {
+    fn new(
+        out_path: &Path,
+        link_inputs: &'a [PathBuf],
+        target: Option<&'a str>,
+        cc: &'a str,
+    ) -> Self {
+        let tmp = env::temp_dir().join(format!(
+            "nova_{}_{}",
+            std::process::id(),
+            out_path.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        LinkPlan {
+            ll: tmp.with_extension("ll"),
+            bc: tmp.with_extension("bc"),
+            obj: tmp.with_extension("o"),
+            fiber_obj: tmp.with_extension("fiber.o"),
+            c_objects: (0..link_inputs.len())
+                .map(|index| tmp.with_extension(format!("link{index}.o")))
+                .collect(),
+            link_inputs,
+            target,
+            cc,
+            cc_target: target.filter(|_| cc_accepts_target_flag(cc)),
         }
-    };
+    }
 
-    // `--target` n'est passé à cc que pour clang ; sinon l'outilchaîne
-    // (préfixe gcc croisé, ex. aarch64-linux-gnu-gcc) fait foi.
-    let cc_target = target.filter(|_| cc_accepts_target_flag(cc));
-    let result = (|| -> Result<(), String> {
-        fs::write(&ll, ir).map_err(|e| format!("écriture {} : {e}", ll.display()))?;
-        run(
+    /// `-pthread` et, pour clang, `--target <triple>` : préfixe de tout
+    /// appel à cc.
+    fn cc_base_args(&self) -> Vec<OsString> {
+        let mut args = vec![OsString::from("-pthread")];
+        if let Some(target) = self.cc_target {
+            args.push(OsString::from("--target"));
+            args.push(OsString::from(target));
+        }
+        args
+    }
+
+    /// IR textuel → bitcode → objet natif.
+    fn assemble(&self, ir: &str) -> Result<(), String> {
+        fs::write(&self.ll, ir).map_err(|e| format!("écriture {} : {e}", self.ll.display()))?;
+        run_tool(
             "llvm-as",
-            &[ll.as_os_str(), OsStr::new("-o"), bc.as_os_str()],
+            &[
+                self.ll.as_os_str().to_os_string(),
+                OsString::from("-o"),
+                self.bc.as_os_str().to_os_string(),
+            ],
         )?;
         let mut llc_args: Vec<OsString> = Vec::new();
-        if let Some(target) = target {
+        if let Some(target) = self.target {
             llc_args.push(OsString::from("-mtriple"));
             llc_args.push(OsString::from(target));
         }
         llc_args.extend([
             OsString::from("-relocation-model=pic"),
             OsString::from("-filetype=obj"),
-            bc.as_os_str().to_os_string(),
+            self.bc.as_os_str().to_os_string(),
             OsString::from("-o"),
-            obj.as_os_str().to_os_string(),
+            self.obj.as_os_str().to_os_string(),
         ]);
-        let llc_arg_refs: Vec<&OsStr> = llc_args.iter().map(OsString::as_os_str).collect();
-        run("llc", &llc_arg_refs)?;
-        let mut compiler = std::process::Command::new(cc)
-            .args({
-                let mut a: Vec<OsString> = vec![OsString::from("-pthread")];
-                if let Some(target) = cc_target {
-                    a.push(OsString::from("--target"));
-                    a.push(OsString::from(target));
-                }
-                a.extend([
-                    OsString::from("-x"),
-                    OsString::from("c"),
-                    OsString::from("-c"),
-                    OsString::from("-o"),
-                    fiber_obj.as_os_str().to_os_string(),
-                    OsString::from("-"),
-                ]);
-                a
-            })
+        run_tool("llc", &llc_args)
+    }
+
+    /// Compile le runtime async embarqué (`runtime/async.c`), transmis à cc
+    /// sur l'entrée standard.
+    fn compile_async_runtime(&self) -> Result<(), String> {
+        let mut args = self.cc_base_args();
+        args.extend([
+            OsString::from("-x"),
+            OsString::from("c"),
+            OsString::from("-c"),
+            OsString::from("-o"),
+            self.fiber_obj.as_os_str().to_os_string(),
+            OsString::from("-"),
+        ]);
+        let mut compiler = std::process::Command::new(self.cc)
+            .args(args)
             .stdin(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("{cc} introuvable : {e}"))?;
+            .map_err(|e| format!("{} introuvable : {e}", self.cc))?;
         {
             let mut stdin = compiler
                 .stdin
@@ -811,49 +847,71 @@ fn link_binary(
         if !status.success() {
             return Err(format!("compilation du runtime async échouée ({status})"));
         }
-        for (input, c_object) in link_inputs.iter().zip(&c_objects) {
-            if input.extension() == Some(OsStr::new("c")) {
-                let mut args: Vec<OsString> = vec![OsString::from("-pthread")];
-                if let Some(target) = cc_target {
-                    args.push(OsString::from("--target"));
-                    args.push(OsString::from(target));
-                }
+        Ok(())
+    }
+
+    /// Entrées `--link` : chaque `.c` compilé en objet ; `.o`/`.a` tels quels.
+    fn link_objects(&self) -> impl Iterator<Item = (&'a PathBuf, &PathBuf, bool)> {
+        self.link_inputs
+            .iter()
+            .zip(&self.c_objects)
+            .map(|(input, object)| (input, object, input.extension() == Some(OsStr::new("c"))))
+    }
+
+    fn compile_c_inputs(&self) -> Result<(), String> {
+        for (input, c_object, is_c) in self.link_objects() {
+            if is_c {
+                let mut args = self.cc_base_args();
                 args.extend([
                     OsString::from("-c"),
                     input.as_os_str().to_os_string(),
                     OsString::from("-o"),
                     c_object.as_os_str().to_os_string(),
                 ]);
-                let refs: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
-                run(cc, &refs)?;
+                run_tool(self.cc, &args)?;
             }
         }
-        let mut link_args: Vec<OsString> = vec![OsString::from("-pthread")];
-        if let Some(target) = cc_target {
-            link_args.push(OsString::from("--target"));
-            link_args.push(OsString::from(target));
-        }
-        link_args.push(obj.as_os_str().to_os_string());
-        link_args.push(fiber_obj.as_os_str().to_os_string());
-        for (input, c_object) in link_inputs.iter().zip(&c_objects) {
-            if input.extension() == Some(OsStr::new("c")) {
-                link_args.push(c_object.as_os_str().to_os_string());
-            } else {
-                link_args.push(input.as_os_str().to_os_string());
-            }
-        }
-        link_args.extend([OsString::from("-o"), out_path.as_os_str().to_os_string()]);
-        let refs: Vec<&OsStr> = link_args.iter().map(OsString::as_os_str).collect();
-        run(cc, &refs)
-    })();
-
-    let _ = fs::remove_file(&ll);
-    let _ = fs::remove_file(&bc);
-    let _ = fs::remove_file(&obj);
-    let _ = fs::remove_file(&fiber_obj);
-    for c_object in &c_objects {
-        let _ = fs::remove_file(c_object);
+        Ok(())
     }
+
+    /// Liaison finale : objet NOVA, runtime async, entrées `--link`.
+    fn link(&self, out_path: &Path) -> Result<(), String> {
+        let mut args = self.cc_base_args();
+        args.push(self.obj.as_os_str().to_os_string());
+        args.push(self.fiber_obj.as_os_str().to_os_string());
+        for (input, c_object, is_c) in self.link_objects() {
+            let object = if is_c { c_object } else { input };
+            args.push(object.as_os_str().to_os_string());
+        }
+        args.extend([OsString::from("-o"), out_path.as_os_str().to_os_string()]);
+        run_tool(self.cc, &args)
+    }
+
+    fn remove_temporaries(&self) {
+        for file in [&self.ll, &self.bc, &self.obj, &self.fiber_obj]
+            .into_iter()
+            .chain(&self.c_objects)
+        {
+            let _ = fs::remove_file(file);
+        }
+    }
+}
+
+fn link_binary(
+    path: &Path,
+    ir: &str,
+    out_path: &Path,
+    link_inputs: &[PathBuf],
+    target: Option<&str>,
+    cc: &str,
+) -> ExitCode {
+    let plan = LinkPlan::new(out_path, link_inputs, target, cc);
+    let result = plan
+        .assemble(ir)
+        .and_then(|()| plan.compile_async_runtime())
+        .and_then(|()| plan.compile_c_inputs())
+        .and_then(|()| plan.link(out_path));
+    plan.remove_temporaries();
 
     match result {
         Ok(()) => {
@@ -866,13 +924,10 @@ fn link_binary(
                 "liaison impossible ({e}) — IR émis dans {}",
                 fallback.display()
             );
-            match fs::write(&fallback, ir) {
-                Ok(()) => ExitCode::from(1),
-                Err(e2) => {
-                    eprintln!("écriture du .ll de repli impossible : {e2}");
-                    ExitCode::from(1)
-                }
+            if let Err(e2) = fs::write(&fallback, ir) {
+                eprintln!("écriture du .ll de repli impossible : {e2}");
             }
+            ExitCode::from(1)
         }
     }
 }
