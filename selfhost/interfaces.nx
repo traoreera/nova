@@ -1,0 +1,727 @@
+// Méthodes par défaut des interfaces : port fidèle de
+// `crates/nova-frontend/src/interfaces.rs` sur l'arène du parseur NOVA.
+//
+// Une méthode d'interface qui a un corps est recopiée dans chaque
+// `impl Interface<A> for X` qui ne la redéfinit pas, les paramètres de
+// l'interface remplacés par les arguments de l'`impl` ; ses appels sur
+// `Self` visent l'interface (`self.m@I()`). Puis les appels qualifiés
+// `Interface::m(x, a)` deviennent `x.m@Interface(a)`.
+//
+// Les interfaces de tous les fichiers sont d'abord recopiées dans une arène
+// à part (`Interfaces`), comme le `HashMap` de déclarations clonées côté
+// Rust : un fichier peut ensuite être modifié pendant qu'on les lit.
+
+use std::collections::vec::Vec;
+use std::text::StringBuilder;
+use parser::Node;
+use tree::kid;
+use tree::kid_count;
+use tree::kids_of;
+use tree::is;
+use tree::text_of;
+
+struct Iface {
+    // nom (qualifié dans un projet), paramètres de type, nœud de la
+    // déclaration dans l'arène `Interfaces.nodes`, noms des méthodes
+    name: string,
+    params: Vec<string>,
+    decl: usize,
+    methods: Vec<string>,
+}
+
+struct Interfaces {
+    nodes: Vec<Node>,
+    list: Vec<Iface>,
+}
+
+// Ce qu'une réécriture d'appels doit savoir. `mode` 1 : appels qualifiés
+// `Interface::m(x)` ; 2 : appels sur `Self` dans une méthode recopiée.
+struct Rewrite {
+    mode: i64,
+    names: Vec<string>,
+    methods: Vec<Vec<string>>,
+    selfish: Vec<string>,
+    own_methods: Vec<string>,
+    id: string,
+}
+
+fn new_interfaces() -> Interfaces {
+    return Interfaces { nodes: tree::new_arena(), list: Vec::new() }
+}
+
+// `interface_slot_id(nom, [])` : le nom, `::` remplacé par `.`
+fn slot_id(name: &str) -> string {
+    let mut out = StringBuilder::new()
+    let n = mem.str_len(name)
+    let mut i: usize = 0
+    while i < n {
+        let b = std::text::byte_at(name, i)
+        if b == 58 && i + 1 < n && std::text::byte_at(name, i + 1) == 58 {
+            out.push_str(".")
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    return out.to_string()
+}
+
+fn slot(method: &str, id: &str) -> string {
+    let mut out = StringBuilder::new()
+    out.push_str(method)
+    out.push_str("@")
+    out.push_str(id)
+    return out.to_string()
+}
+
+fn type_param_names(nodes: &Vec<Node>, params: usize) -> Vec<string> {
+    let mut out: Vec<string> = Vec::new()
+    let mut i: usize = 0
+    while i < kid_count(nodes, params) {
+        let param = kid(nodes, params, i)
+        if is(nodes, param, "TParam") {
+            out.push(text_of(nodes, kid(nodes, param, 0)))
+        }
+        i += 1
+    }
+    return out
+}
+
+impl Interfaces {
+    fn find(&self, name: &str) -> Option<usize> {
+        let mut i: usize = 0
+        while i < self.list.len() {
+            let entry = self.list.get(i)
+            if entry.name == name {
+                return Some(i)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    // recopie les interfaces du fichier (une déclaration du même nom
+    // remplace la précédente, comme `HashMap::insert`)
+    fn collect(&mut self, nodes: &Vec<Node>, root: usize) {
+        let mut i: usize = 0
+        while i < kid_count(nodes, root) {
+            let item = kid(nodes, root, i)
+            if is(nodes, item, "Interface") {
+                let decl = tree::copy_into(nodes, item, &mut self.nodes)
+                let name = text_of(nodes, kid(nodes, item, 0))
+                let params = type_param_names(nodes, kid(nodes, item, 1))
+                let mut methods: Vec<string> = Vec::new()
+                let list = kid(nodes, item, 2)
+                let mut j: usize = 0
+                while j < kid_count(nodes, list) {
+                    methods.push(text_of(nodes, kid(nodes, kid(nodes, list, j), 1)))
+                    j += 1
+                }
+                let entry = Iface { name: String.from(&name), params: params, decl: decl, methods: methods }
+                match self.find(&name) {
+                    Some(k) => self.list.set(k, entry)
+                    None => self.list.push(entry)
+                }
+            }
+            i += 1
+        }
+    }
+
+    // développe les méthodes par défaut dans les `impl` du fichier, puis
+    // réécrit ses appels qualifiés
+    fn expand(&self, nodes: &mut Vec<Node>, root: usize) {
+        if self.list.len() == 0 {
+            return
+        }
+        let items = kids_of(&*nodes, root)
+        let mut i: usize = 0
+        while i < items.len() {
+            let item = *items.get(i)
+            if is(&*nodes, item, "Impl") {
+                self.expand_impl(nodes, item)
+            }
+            i += 1
+        }
+        let mut rewrite = Rewrite {
+            mode: 1,
+            names: Vec::new(),
+            methods: Vec::new(),
+            selfish: Vec::new(),
+            own_methods: Vec::new(),
+            id: String.from(""),
+        }
+        let mut k: usize = 0
+        while k < self.list.len() {
+            let entry = self.list.get(k)
+            rewrite.names.push(String.from(&entry.name))
+            rewrite.methods.push(copy_strings(&entry.methods))
+            k += 1
+        }
+        let mut j: usize = 0
+        while j < items.len() {
+            let item = *items.get(j)
+            if is(&*nodes, item, "Fn") {
+                visit_function(nodes, item, &rewrite)
+            } else if is(&*nodes, item, "Impl") || is(&*nodes, item, "Interface") {
+                let list = kids_of(&*nodes, kid(&*nodes, item, 3 - is_interface(&*nodes, item)))
+                let mut m: usize = 0
+                while m < list.len() {
+                    visit_function(nodes, *list.get(m), &rewrite)
+                    m += 1
+                }
+            }
+            j += 1
+        }
+    }
+
+    fn expand_impl(&self, nodes: &mut Vec<Node>, imp: usize) {
+        let iface_ty = kid(&*nodes, imp, 1)
+        if iface_ty == 0 || !is(&*nodes, iface_ty, "TPath") {
+            return
+        }
+        let path = kid(&*nodes, iface_ty, 0)
+        let count = kid_count(&*nodes, path)
+        if count == 0 {
+            return
+        }
+        let name = text_of(&*nodes, kid(&*nodes, path, count - 1))
+        let mut index: usize = 0
+        match self.find(&name) {
+            Some(i) => {
+                index = i
+            }
+            None => {
+                return
+            }
+        }
+        let entry = self.list.get(index)
+        // paramètres de l'interface → arguments donnés par l'`impl`
+        let mut args: Vec<usize> = Vec::new()
+        let type_args = kids_of(&*nodes, kid(&*nodes, iface_ty, 1))
+        let mut a: usize = 0
+        while a < type_args.len() {
+            let arg = *type_args.get(a)
+            if !is(&*nodes, arg, "Lifetime") {
+                args.push(arg)
+            }
+            a += 1
+        }
+        if entry.params.len() != args.len() {
+            return
+        }
+        let id = slot_id(&entry.name)
+        let decl_methods = kids_of(&self.nodes, kid(&self.nodes, entry.decl, 2))
+        let mut m: usize = 0
+        while m < decl_methods.len() {
+            let method = *decl_methods.get(m)
+            m += 1
+            if kid(&self.nodes, method, 5) == 0 {
+                continue
+            }
+            let method_name = text_of(&self.nodes, kid(&self.nodes, method, 1))
+            let impl_methods = kid(&*nodes, imp, 3)
+            let mut present = false
+            let mut k: usize = 0
+            while k < kid_count(&*nodes, impl_methods) {
+                if text_of(&*nodes, kid(&*nodes, kid(&*nodes, impl_methods, k), 1)) == method_name {
+                    present = true
+                }
+                k += 1
+            }
+            if present {
+                continue
+            }
+            let copy = tree::copy_into(&self.nodes, method, nodes)
+            substitute_in_function(nodes, copy, &entry.params, &args)
+            qualify_self_calls(nodes, copy, &entry.methods, &id)
+            tree::add_kid(nodes, impl_methods, copy)
+        }
+    }
+}
+
+// position de la liste des méthodes : 2 pour une interface, 3 pour un `impl`
+fn is_interface(nodes: &Vec<Node>, item: usize) -> usize {
+    if is(nodes, item, "Interface") {
+        return 1
+    }
+    return 0
+}
+
+fn copy_strings(values: &Vec<string>) -> Vec<string> {
+    let mut out: Vec<string> = Vec::new()
+    let mut i: usize = 0
+    while i < values.len() {
+        out.push(String.from(values.get(i)))
+        i += 1
+    }
+    return out
+}
+
+// Développement dans un fichier seul (`parser::parse`)
+fn expand_defaults(nodes: &mut Vec<Node>, root: usize) {
+    let mut set = new_interfaces()
+    set.collect(&*nodes, root)
+    set.expand(nodes, root)
+}
+
+// ----- substitution des paramètres de l'interface -----
+
+// `T` isolé → copie de l'argument donné ; rend le nœud qui remplace `ty`
+fn subst_type(nodes: &mut Vec<Node>, ty: usize, params: &Vec<string>, args: &Vec<usize>) -> usize {
+    if is(&*nodes, ty, "TPath") {
+        let path = kid(&*nodes, ty, 0)
+        let type_args = kid(&*nodes, ty, 1)
+        if kid_count(&*nodes, type_args) == 0 && kid_count(&*nodes, path) == 1 {
+            let name = text_of(&*nodes, kid(&*nodes, path, 0))
+            // `HashMap` construit par `zip` : le dernier paramètre de ce nom gagne
+            let mut i = params.len()
+            while i > 0 {
+                i -= 1
+                if params.get(i) == name {
+                    return tree::copy_within(nodes, *args.get(i))
+                }
+            }
+        }
+        let n = kid_count(&*nodes, type_args)
+        let mut j: usize = 0
+        while j < n {
+            let arg = kid(&*nodes, type_args, j)
+            if !is(&*nodes, arg, "Lifetime") {
+                let replaced = subst_type(nodes, arg, params, args)
+                tree::set_kid(nodes, type_args, j, replaced)
+            }
+            j += 1
+        }
+        return ty
+    }
+    if is(&*nodes, ty, "Ref") {
+        let replaced = subst_type(nodes, kid(&*nodes, ty, 1), params, args)
+        tree::set_kid(nodes, ty, 1, replaced)
+    } else if is(&*nodes, ty, "RawPtr") || is(&*nodes, ty, "Dyn") || is(&*nodes, ty, "Array") {
+        let replaced = subst_type(nodes, kid(&*nodes, ty, 0), params, args)
+        tree::set_kid(nodes, ty, 0, replaced)
+    } else if is(&*nodes, ty, "FnPtr") {
+        let list = kid(&*nodes, ty, 0)
+        let n = kid_count(&*nodes, list)
+        let mut j: usize = 0
+        while j < n {
+            let replaced = subst_type(nodes, kid(&*nodes, list, j), params, args)
+            tree::set_kid(nodes, list, j, replaced)
+            j += 1
+        }
+        let ret = kid(&*nodes, ty, 1)
+        if ret != 0 {
+            let replaced = subst_type(nodes, ret, params, args)
+            tree::set_kid(nodes, ty, 1, replaced)
+        }
+    }
+    return ty
+}
+
+// remplace l'enfant `index` de `node` (un type) par sa substitution
+fn subst_kid(nodes: &mut Vec<Node>, node: usize, index: usize, params: &Vec<string>, args: &Vec<usize>) {
+    let ty = kid(&*nodes, node, index)
+    if ty == 0 {
+        return
+    }
+    let replaced = subst_type(nodes, ty, params, args)
+    tree::set_kid(nodes, node, index, replaced)
+}
+
+fn substitute_in_function(nodes: &mut Vec<Node>, function: usize, params: &Vec<string>, args: &Vec<usize>) {
+    let type_params = kids_of(&*nodes, kid(&*nodes, function, 2))
+    let mut i: usize = 0
+    while i < type_params.len() {
+        let param = *type_params.get(i)
+        if is(&*nodes, param, "TParam") {
+            let bounds = kid(&*nodes, param, 1)
+            let n = kid_count(&*nodes, bounds)
+            let mut j: usize = 0
+            while j < n {
+                subst_kid(nodes, bounds, j, params, args)
+                j += 1
+            }
+        }
+        i += 1
+    }
+    let value_params = kids_of(&*nodes, kid(&*nodes, function, 3))
+    let mut k: usize = 0
+    while k < value_params.len() {
+        let param = *value_params.get(k)
+        if is(&*nodes, kid(&*nodes, param, 0), "Ident") {
+            subst_kid(nodes, param, 1, params, args)
+        }
+        k += 1
+    }
+    subst_kid(nodes, function, 4, params, args)
+    let body = kid(&*nodes, function, 5)
+    if body != 0 {
+        subst_block(nodes, body, params, args)
+    }
+}
+
+fn subst_block(nodes: &mut Vec<Node>, block: usize, params: &Vec<string>, args: &Vec<usize>) {
+    let statements = kids_of(&*nodes, block)
+    let mut i: usize = 0
+    while i < statements.len() {
+        subst_statement(nodes, *statements.get(i), params, args)
+        i += 1
+    }
+}
+
+fn subst_statement(nodes: &mut Vec<Node>, s: usize, params: &Vec<string>, args: &Vec<usize>) {
+    if is(&*nodes, s, "Let") {
+        subst_kid(nodes, s, 1, params, args)
+        subst_expr(nodes, kid(&*nodes, s, 2), params, args)
+    } else if is(&*nodes, s, "Assign") {
+        subst_expr(nodes, kid(&*nodes, s, 0), params, args)
+        subst_expr(nodes, kid(&*nodes, s, 1), params, args)
+    } else if is(&*nodes, s, "Return") {
+        let value = kid(&*nodes, s, 0)
+        if value != 0 {
+            subst_expr(nodes, value, params, args)
+        }
+    } else if is(&*nodes, s, "If") {
+        subst_expr(nodes, kid(&*nodes, s, 0), params, args)
+        subst_block(nodes, kid(&*nodes, s, 1), params, args)
+        let other = kid(&*nodes, s, 2)
+        if other != 0 {
+            if is(&*nodes, other, "Block") {
+                subst_block(nodes, other, params, args)
+            } else {
+                subst_statement(nodes, other, params, args)
+            }
+        }
+    } else if is(&*nodes, s, "While") {
+        subst_expr(nodes, kid(&*nodes, s, 0), params, args)
+        subst_block(nodes, kid(&*nodes, s, 1), params, args)
+    } else if is(&*nodes, s, "For") {
+        subst_expr(nodes, kid(&*nodes, s, 1), params, args)
+        subst_expr(nodes, kid(&*nodes, s, 2), params, args)
+        subst_block(nodes, kid(&*nodes, s, 3), params, args)
+    } else if is(&*nodes, s, "Match") {
+        subst_expr(nodes, kid(&*nodes, s, 0), params, args)
+        let arms = kids_of(&*nodes, kid(&*nodes, s, 1))
+        let mut i: usize = 0
+        while i < arms.len() {
+            let arm = *arms.get(i)
+            let guard = kid(&*nodes, arm, 1)
+            if guard != 0 {
+                subst_expr(nodes, guard, params, args)
+            }
+            let body = kid(&*nodes, arm, 2)
+            if is(&*nodes, body, "Block") {
+                subst_block(nodes, body, params, args)
+            } else {
+                subst_expr(nodes, body, params, args)
+            }
+            i += 1
+        }
+    } else if is(&*nodes, s, "Unsafe") {
+        subst_block(nodes, kid(&*nodes, s, 0), params, args)
+    } else if is(&*nodes, s, "Try") {
+        subst_block(nodes, kid(&*nodes, s, 0), params, args)
+        let handlers = kids_of(&*nodes, kid(&*nodes, s, 1))
+        let mut i: usize = 0
+        while i < handlers.len() {
+            let handler = *handlers.get(i)
+            subst_kid(nodes, handler, 0, params, args)
+            subst_block(nodes, kid(&*nodes, handler, 2), params, args)
+            i += 1
+        }
+    } else if is(&*nodes, s, "Raise") || is(&*nodes, s, "ExprStmt") {
+        subst_expr(nodes, kid(&*nodes, s, 0), params, args)
+    }
+}
+
+fn subst_exprs(nodes: &mut Vec<Node>, list: usize, params: &Vec<string>, args: &Vec<usize>) {
+    let items = kids_of(&*nodes, list)
+    let mut i: usize = 0
+    while i < items.len() {
+        subst_expr(nodes, *items.get(i), params, args)
+        i += 1
+    }
+}
+
+fn subst_expr(nodes: &mut Vec<Node>, e: usize, params: &Vec<string>, args: &Vec<usize>) {
+    if is(&*nodes, e, "Call") {
+        subst_expr(nodes, kid(&*nodes, e, 0), params, args)
+        let type_args = kid(&*nodes, e, 1)
+        let n = kid_count(&*nodes, type_args)
+        let mut j: usize = 0
+        while j < n {
+            if !is(&*nodes, kid(&*nodes, type_args, j), "Lifetime") {
+                subst_kid(nodes, type_args, j, params, args)
+            }
+            j += 1
+        }
+        subst_exprs(nodes, kid(&*nodes, e, 2), params, args)
+    } else if is(&*nodes, e, "Member") {
+        subst_expr(nodes, kid(&*nodes, e, 0), params, args)
+    } else if is(&*nodes, e, "Index") || is(&*nodes, e, "Binary") {
+        subst_expr(nodes, kid(&*nodes, e, 0), params, args)
+        subst_expr(nodes, kid(&*nodes, e, 1), params, args)
+    } else if (is(&*nodes, e, "Question") || is(&*nodes, e, "Await") || is(&*nodes, e, "Unary")
+        || is(&*nodes, e, "Borrow") || is(&*nodes, e, "Paren")) {
+        subst_expr(nodes, kid(&*nodes, e, 0), params, args)
+    } else if is(&*nodes, e, "Cast") {
+        subst_expr(nodes, kid(&*nodes, e, 0), params, args)
+        subst_kid(nodes, e, 1, params, args)
+    } else if is(&*nodes, e, "StructLit") {
+        let fields = kids_of(&*nodes, kid(&*nodes, e, 1))
+        let mut i: usize = 0
+        while i < fields.len() {
+            subst_expr(nodes, kid(&*nodes, *fields.get(i), 1), params, args)
+            i += 1
+        }
+    } else if is(&*nodes, e, "ArrayLit") {
+        subst_exprs(nodes, kid(&*nodes, e, 0), params, args)
+    }
+}
+
+// ----- réécriture des appels -----
+
+// Dans une méthode par défaut recopiée, `self.m(..)` ou `other.m(..)`
+// (receveur de type `Self`) vise l'interface de la méthode.
+fn qualify_self_calls(nodes: &mut Vec<Node>, function: usize, own_methods: &Vec<string>, id: &str) {
+    let mut selfish: Vec<string> = Vec::new()
+    let params = kids_of(&*nodes, kid(&*nodes, function, 3))
+    let mut i: usize = 0
+    while i < params.len() {
+        let param = *params.get(i)
+        let first = kid(&*nodes, param, 0)
+        if is(&*nodes, first, "Receiver") {
+            selfish.push(String.from("self"))
+        } else {
+            let mut ty = kid(&*nodes, param, 1)
+            while is(&*nodes, ty, "Ref") {
+                ty = kid(&*nodes, ty, 1)
+            }
+            if is(&*nodes, ty, "SelfType") {
+                selfish.push(text_of(&*nodes, first))
+            }
+        }
+        i += 1
+    }
+    let rewrite = Rewrite {
+        mode: 2,
+        names: Vec::new(),
+        methods: Vec::new(),
+        selfish: selfish,
+        own_methods: copy_strings(own_methods),
+        id: String.from(id),
+    }
+    visit_function(nodes, function, &rewrite)
+}
+
+fn visit_function(nodes: &mut Vec<Node>, function: usize, rewrite: &Rewrite) {
+    let body = kid(&*nodes, function, 5)
+    if body != 0 {
+        visit_block(nodes, body, rewrite)
+    }
+}
+
+fn visit_block(nodes: &mut Vec<Node>, block: usize, rewrite: &Rewrite) {
+    let statements = kids_of(&*nodes, block)
+    let mut i: usize = 0
+    while i < statements.len() {
+        visit_statement(nodes, *statements.get(i), rewrite)
+        i += 1
+    }
+}
+
+fn visit_statement(nodes: &mut Vec<Node>, s: usize, rewrite: &Rewrite) {
+    if is(&*nodes, s, "Let") {
+        visit_expr(nodes, kid(&*nodes, s, 2), rewrite)
+    } else if is(&*nodes, s, "Assign") {
+        visit_expr(nodes, kid(&*nodes, s, 0), rewrite)
+        visit_expr(nodes, kid(&*nodes, s, 1), rewrite)
+    } else if is(&*nodes, s, "Return") {
+        let value = kid(&*nodes, s, 0)
+        if value != 0 {
+            visit_expr(nodes, value, rewrite)
+        }
+    } else if is(&*nodes, s, "If") {
+        visit_expr(nodes, kid(&*nodes, s, 0), rewrite)
+        visit_block(nodes, kid(&*nodes, s, 1), rewrite)
+        let other = kid(&*nodes, s, 2)
+        if other != 0 {
+            if is(&*nodes, other, "Block") {
+                visit_block(nodes, other, rewrite)
+            } else {
+                visit_statement(nodes, other, rewrite)
+            }
+        }
+    } else if is(&*nodes, s, "While") {
+        visit_expr(nodes, kid(&*nodes, s, 0), rewrite)
+        visit_block(nodes, kid(&*nodes, s, 1), rewrite)
+    } else if is(&*nodes, s, "For") {
+        visit_expr(nodes, kid(&*nodes, s, 1), rewrite)
+        visit_expr(nodes, kid(&*nodes, s, 2), rewrite)
+        visit_block(nodes, kid(&*nodes, s, 3), rewrite)
+    } else if is(&*nodes, s, "Match") {
+        visit_expr(nodes, kid(&*nodes, s, 0), rewrite)
+        let arms = kids_of(&*nodes, kid(&*nodes, s, 1))
+        let mut i: usize = 0
+        while i < arms.len() {
+            let arm = *arms.get(i)
+            let guard = kid(&*nodes, arm, 1)
+            if guard != 0 {
+                visit_expr(nodes, guard, rewrite)
+            }
+            let body = kid(&*nodes, arm, 2)
+            if is(&*nodes, body, "Block") {
+                visit_block(nodes, body, rewrite)
+            } else {
+                visit_expr(nodes, body, rewrite)
+            }
+            i += 1
+        }
+    } else if is(&*nodes, s, "Unsafe") {
+        visit_block(nodes, kid(&*nodes, s, 0), rewrite)
+    } else if is(&*nodes, s, "Try") {
+        visit_block(nodes, kid(&*nodes, s, 0), rewrite)
+        let handlers = kids_of(&*nodes, kid(&*nodes, s, 1))
+        let mut i: usize = 0
+        while i < handlers.len() {
+            visit_block(nodes, kid(&*nodes, *handlers.get(i), 2), rewrite)
+            i += 1
+        }
+    } else if is(&*nodes, s, "Raise") || is(&*nodes, s, "ExprStmt") {
+        visit_expr(nodes, kid(&*nodes, s, 0), rewrite)
+    }
+}
+
+fn visit_exprs(nodes: &mut Vec<Node>, list: usize, rewrite: &Rewrite) {
+    let items = kids_of(&*nodes, list)
+    let mut i: usize = 0
+    while i < items.len() {
+        visit_expr(nodes, *items.get(i), rewrite)
+        i += 1
+    }
+}
+
+// sous-expressions d'abord, puis l'expression elle-même
+fn visit_expr(nodes: &mut Vec<Node>, e: usize, rewrite: &Rewrite) {
+    if is(&*nodes, e, "Call") {
+        visit_expr(nodes, kid(&*nodes, e, 0), rewrite)
+        visit_exprs(nodes, kid(&*nodes, e, 2), rewrite)
+        if rewrite.mode == 1 {
+            qualify_interface_call(nodes, e, rewrite)
+        } else {
+            qualify_self_call(nodes, e, rewrite)
+        }
+    } else if is(&*nodes, e, "Member") {
+        visit_expr(nodes, kid(&*nodes, e, 0), rewrite)
+    } else if is(&*nodes, e, "Index") || is(&*nodes, e, "Binary") {
+        visit_expr(nodes, kid(&*nodes, e, 0), rewrite)
+        visit_expr(nodes, kid(&*nodes, e, 1), rewrite)
+    } else if (is(&*nodes, e, "Question") || is(&*nodes, e, "Await") || is(&*nodes, e, "Unary")
+        || is(&*nodes, e, "Borrow") || is(&*nodes, e, "Cast") || is(&*nodes, e, "Paren")) {
+        visit_expr(nodes, kid(&*nodes, e, 0), rewrite)
+    } else if is(&*nodes, e, "StructLit") {
+        let fields = kids_of(&*nodes, kid(&*nodes, e, 1))
+        let mut i: usize = 0
+        while i < fields.len() {
+            visit_expr(nodes, kid(&*nodes, *fields.get(i), 1), rewrite)
+            i += 1
+        }
+    } else if is(&*nodes, e, "ArrayLit") {
+        visit_exprs(nodes, kid(&*nodes, e, 0), rewrite)
+    }
+}
+
+// `Interface::m(x, a)` → `x.m@Interface(a)`
+fn qualify_interface_call(nodes: &mut Vec<Node>, call: usize, rewrite: &Rewrite) {
+    let callee = kid(&*nodes, call, 0)
+    if !is(&*nodes, callee, "EPath") {
+        return
+    }
+    let path = kid(&*nodes, callee, 0)
+    let count = kid_count(&*nodes, path)
+    let args = kid(&*nodes, call, 2)
+    if count < 2 || kid_count(&*nodes, args) == 0 {
+        return
+    }
+    let mut prefix = StringBuilder::new()
+    let mut i: usize = 0
+    while i + 1 < count {
+        if i > 0 {
+            prefix.push_str("::")
+        }
+        let segment = text_of(&*nodes, kid(&*nodes, path, i))
+        prefix.push_str(&segment)
+        i += 1
+    }
+    let iface_name = prefix.to_string()
+    let method_seg = kid(&*nodes, path, count - 1)
+    let method = text_of(&*nodes, method_seg)
+    let mut k: usize = 0
+    while k < rewrite.names.len() {
+        if rewrite.names.get(k) == iface_name {
+            if !tree::contains_string(rewrite.methods.get(k), &method) {
+                return
+            }
+            let id = slot_id(&iface_name)
+            let name = slot(&method, &id)
+            let old_args = kids_of(&*nodes, args)
+            let receiver = *old_args.get(0)
+            let mut rest: Vec<usize> = Vec::new()
+            let mut a: usize = 1
+            while a < old_args.len() {
+                rest.push(*old_args.get(a))
+                a += 1
+            }
+            tree::set_kids(nodes, args, rest)
+            let field = tree::new_ident(nodes, &name, tree::start_of(&*nodes, method_seg), tree::end_of(&*nodes, method_seg))
+            let mut kids: Vec<usize> = Vec::new()
+            kids.push(receiver)
+            kids.push(field)
+            let start = tree::start_of(&*nodes, callee)
+            let end = tree::end_of(&*nodes, callee)
+            let member = tree::push_node(nodes, "Member", true, start, end, "", String.from(""), kids)
+            tree::set_kid(nodes, call, 0, member)
+            return
+        }
+        k += 1
+    }
+}
+
+// `self.m(..)` (chemin `[receveur, méthode]` ou accès de champ) → `m@I`
+fn qualify_self_call(nodes: &mut Vec<Node>, call: usize, rewrite: &Rewrite) {
+    let callee = kid(&*nodes, call, 0)
+    let mut target: usize = 0
+    if is(&*nodes, callee, "EPath") {
+        let path = kid(&*nodes, callee, 0)
+        if kid_count(&*nodes, path) != 2 {
+            return
+        }
+        let head = text_of(&*nodes, kid(&*nodes, path, 0))
+        if !tree::contains_string(&rewrite.selfish, &head) {
+            return
+        }
+        target = kid(&*nodes, path, 1)
+    } else if is(&*nodes, callee, "Member") {
+        let base = kid(&*nodes, callee, 0)
+        if !is(&*nodes, base, "EPath") {
+            return
+        }
+        let path = kid(&*nodes, base, 0)
+        if kid_count(&*nodes, path) != 1 {
+            return
+        }
+        let head = text_of(&*nodes, kid(&*nodes, path, 0))
+        if !tree::contains_string(&rewrite.selfish, &head) {
+            return
+        }
+        target = kid(&*nodes, callee, 1)
+    } else {
+        return
+    }
+    let name = text_of(&*nodes, target)
+    if !tree::contains_byte(&name, 64) && tree::contains_string(&rewrite.own_methods, &name) {
+        let qualified = slot(&name, &rewrite.id)
+        tree::rename(nodes, target, &qualified)
+    }
+}

@@ -365,3 +365,95 @@ fn resolve_nova_identique_au_resolve_rust() {
     cas.push(("resolve_cas", RESOLVE_CAS));
     comparer("resolve", &cas, true);
 }
+
+/// Renommage des liaisons (`unique`) et développement des méthodes par
+/// défaut (`interfaces`) : masquage, portées, `Interface::m(x)`, appels sur
+/// `self` dans une méthode par défaut, `impl` dont l'interface est inconnue.
+const PARSED_CAS: &str = r#"
+interface Mesure<U> {
+    fn taille(&self) -> U
+    fn double(&self, n: U) -> Pair<U> {
+        let x = self.taille()
+        let x = Mesure::taille(self)
+        return Pair { a: x, b: n }
+    }
+    fn nom(&self) -> string {
+        return String.from("mesure")
+    }
+}
+
+interface Vide {
+    fn rien(&self) {
+    }
+}
+
+struct Pair<T> {
+    a: T,
+    b: T,
+}
+
+struct Boite {
+    v: i64,
+}
+
+impl Mesure<i64> for Boite {
+    fn taille(&self) -> i64 {
+        return self.v
+    }
+    fn nom(&self) -> string {
+        return String.from("boite")
+    }
+}
+
+impl Mesure for Pair<i64> {
+    fn taille(&self) -> i64 {
+        return self.a
+    }
+}
+
+impl Inconnue for Boite {
+}
+
+impl Vide for Boite {
+}
+
+fn f(x: i64, y: Option<i64>) -> i64 {
+    let x = x + 1
+    let mut t = x
+    for i in 0..x {
+        let t = i
+        let x = t * 2
+    }
+    match y {
+        Some(x) => {
+            let y = x
+        }
+        None => {
+            let x = 3
+        }
+    }
+    try {
+        let x = 4
+    }
+    except i64 as x {
+        let x = x
+    }
+    while t > 0 {
+        let x = t
+        t = t - x
+    }
+    let b = Boite { v: x }
+    let n = Mesure::taille(&b)
+    let m = Mesure::double(&b, n)
+    return x
+}
+"#;
+
+#[test]
+fn unique_et_interfaces_nova_identiques_au_rust() {
+    let mut cas: Vec<(&str, &str)> = CAS_D_ERREUR.to_vec();
+    cas.push(("parseur_erreurs", PARSEUR_ERREURS));
+    cas.push(("resolve_cas", RESOLVE_CAS));
+    cas.push(("parsed_cas", PARSED_CAS));
+    comparer("parsed", &cas, true);
+}

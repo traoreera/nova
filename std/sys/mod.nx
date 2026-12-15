@@ -119,3 +119,9 @@ fn readdir(dir: *mut u8) -> *mut u8
 
 @extern("C")
 fn closedir(dir: *mut u8) -> i32
+
+@extern("C")
+fn getenv(name: *mut u8) -> *mut u8
+
+@extern("C")
+fn realpath(path: *mut u8, resolved: *mut u8) -> *mut u8

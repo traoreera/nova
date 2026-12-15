@@ -4,12 +4,18 @@
 //           (voir `lexer.nx`) ;
 //   ast     l'AST brut et les diagnostics, au format de `nova ast`
 //           (voir `parser.nx`) ;
+//   parsed  l'AST après renommage des liaisons et recopie des méthodes par
+//           défaut, au format de `nova parsed` (voir `unique.nx`,
+//           `interfaces.nx`) ;
 //   resolve la table des symboles du fichier, au format de `nova resolve`
 //           (voir `resolve.nx`).
 
 mod lexer;
 mod parser;
 mod resolve;
+mod tree;
+mod unique;
+mod interfaces;
 
 use std::env;
 use std::filesystem;
@@ -23,6 +29,13 @@ fn render(mode: &str, source: &string) -> Option<string> {
         let parsed = parser::parse(source, &lexed)
         return Some(parser::dump(&parsed))
     }
+    if mode == "parsed" {
+        let mut parsed = parser::parse(source, &lexed)
+        let root = parsed.root
+        unique::uniquify_file(&mut parsed.parser.nodes, root)
+        interfaces::expand_defaults(&mut parsed.parser.nodes, root)
+        return Some(parser::dump(&parsed))
+    }
     if mode == "resolve" {
         let parsed = parser::parse(source, &lexed)
         return Some(resolve::render(&parsed.parser.nodes, parsed.root, &parsed.diagnostics))
@@ -33,7 +46,7 @@ fn render(mode: &str, source: &string) -> Option<string> {
 fn main() -> i32 {
     let args = env::args()
     if args.len() != 4 {
-        print("usage : selfhost <tokens|ast|resolve> <entrée.nx> <sortie>")
+        print("usage : selfhost <tokens|ast|parsed|resolve> <entrée.nx> <sortie>")
         return 2
     }
     match filesystem::read_to_string(args.get(2)) {
@@ -51,7 +64,7 @@ fn main() -> i32 {
                     }
                 }
                 None => {
-                    print("mode inconnu : tokens, ast ou resolve")
+                    print("mode inconnu : tokens, ast, parsed ou resolve")
                     return 2
                 }
             }

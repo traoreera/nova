@@ -106,9 +106,18 @@ jusqu'au bout :
      `x.a < y.a` libérait les champs comparés, car `x.a` arrive comme un
      chemin à deux segments et n'était pas reconnu comme un emplacement
      (`types::is_place_expr_with` sait maintenant quelles têtes de chemin
-     sont des liaisons). Restent avant `types` : le renommage des liaisons
-     (`unique`), l'expansion des méthodes par défaut (`interfaces`) et le
-     chargement des modules (`project`).
+     sont des liaisons).
+   - **`unique` et `interfaces`** (`selfhost/unique.nx`,
+     `selfhost/interfaces.nx`, sur les outils d'arène de `selfhost/tree.nx`)
+     — **faits**. `nova parsed <fichier>` écrit l'arbre que rend
+     `parser::parse` pour un fichier seul : liaisons renommées (`x`, `x·2`…),
+     méthodes par défaut recopiées dans chaque `impl`, appels
+     `Interface::m(x)` et appels sur `self` des copies qualifiés
+     (`x.m@Interface`). `selfhost/main.nx parsed` écrit le même texte. Le port
+     a révélé deux défauts du générateur : `&&` et `||` évaluaient toujours
+     leur opérande droit (`nova.md` §23.12), et le résultat possédé d'un
+     appel ignoré en instruction n'était jamais détruit. Reste avant `types` :
+     le chargement des modules et la normalisation des chemins (`project`).
 5. **Codegen** : critère « IR LLVM identique à l'octet près », la méthode déjà
    utilisée pour valider les refactorisations.
 6. **Amorçage** : le compilateur NOVA, compilé par le compilateur Rust, se

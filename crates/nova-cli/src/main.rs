@@ -40,6 +40,7 @@ fn main() -> ExitCode {
         "header" => header(path, output_arg(&args)),
         "tokens" => tokens(path),
         "ast" => ast(path),
+        "parsed" => parsed(path),
         "resolve" => resolve_symbols(path),
         _ => {
             usage();
@@ -58,6 +59,7 @@ fn usage() {
     eprintln!("  header génère les déclarations C des fonctions exportées");
     eprintln!("  tokens imprime les tokens et diagnostics lexicaux (référence du lexer NOVA)");
     eprintln!("  ast    imprime l'AST brut et les diagnostics (référence du parseur NOVA)");
+    eprintln!("  parsed imprime l'AST après renommage des liaisons et méthodes par défaut");
     eprintln!("  resolve imprime la table des symboles du fichier (référence de resolve NOVA)");
 }
 
@@ -203,6 +205,26 @@ fn ast(path: &Path) -> ExitCode {
     };
     let source = SourceFile::new(path.display().to_string(), text);
     let output = nova_frontend::parser::parse_raw(&source);
+    print!(
+        "{}",
+        nova_frontend::ast_dump::dump(&output.file, &output.diagnostics)
+    );
+    ExitCode::SUCCESS
+}
+
+/// AST d'un fichier seul tel que le rend `parser::parse` : liaisons
+/// renommées (`unique`) et méthodes par défaut des interfaces recopiées
+/// (`interfaces`) ; référence de `selfhost/unique.nx` et `interfaces.nx`.
+fn parsed(path: &Path) -> ExitCode {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("{} : {error}", path.display());
+            return ExitCode::from(1);
+        }
+    };
+    let source = SourceFile::new(path.display().to_string(), text);
+    let output = nova_frontend::parser::parse(&source);
     print!(
         "{}",
         nova_frontend::ast_dump::dump(&output.file, &output.diagnostics)

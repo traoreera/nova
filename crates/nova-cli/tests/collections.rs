@@ -2692,3 +2692,101 @@ fn main() -> i32 {
     assert_eq!(run.code, Some(0), "{}", run.sortie());
     assert_eq!(run.lignes(), vec!["true false true true", "b c"]);
 }
+
+#[test]
+fn et_ou_logiques_court_circuitent_l_operande_droit() {
+    // `&&`/`||` n'évaluent pas leur droite quand la gauche suffit
+    // (nova.md §22) : sinon `i < n && byte_at(s, i)` lit hors du texte
+    let run = compiler_et_executer(
+        r#"
+use std::collections::vec::Vec;
+
+fn trace(nom: &str, v: bool) -> bool {
+    print(nom)
+    return v
+}
+
+fn lit(v: &Vec<i64>, i: usize) -> bool {
+    return i < v.len() && *v.get(i) == 7
+}
+
+fn echoue(x: i64) -> bool {
+    if x > 0 {
+        raise 3
+    }
+    return true
+}
+
+fn main() -> i32 {
+    let mut v: Vec<i64> = Vec::new()
+    v.push(7)
+    let a = trace("a", false) && trace("b", true) && trace("c", true)
+    let o = trace("d", true) || trace("e", false)
+    let m = trace("f", false) || trace("g", true) && trace("h", false)
+    print(a, o, m, lit(&v, 0), lit(&v, 5))
+    try {
+        let r = false && echoue(1)
+        let s = true && echoue(1)
+        print(r, s)
+    }
+    except i32 as e {
+        print("exception")
+    }
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(
+        run.lignes(),
+        vec![
+            "a",
+            "d",
+            "f",
+            "g",
+            "h",
+            "false true false true false",
+            "exception"
+        ]
+    );
+}
+
+#[test]
+fn resultat_possede_ignore_est_detruit_a_la_fin_de_l_instruction() {
+    // `f()` en instruction, `f` rendant une valeur possédée : le résultat
+    // ignoré est détruit tout de suite (il fuyait)
+    let run = compiler_et_executer(
+        r#"
+use std::collections::vec::Vec;
+struct Bruit {
+    n: i64,
+}
+impl Bruit {
+    fn drop(&mut self) {
+        print("drop", self.n)
+    }
+}
+fn fabrique(n: i64) -> Bruit {
+    return Bruit { n: n }
+}
+fn texte() -> string {
+    return String.from("abc")
+}
+fn main() -> i32 {
+    let mut v: Vec<string> = Vec::new()
+    v.push(String.from("x"))
+    v.push(texte())
+    v.pop()
+    fabrique(1)
+    print("milieu")
+    let mut w: Vec<Bruit> = Vec::new()
+    w.push(fabrique(2))
+    w.pop()
+    print("fin", v.len())
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(run.lignes(), vec!["drop 1", "milieu", "drop 2", "fin 1"]);
+}

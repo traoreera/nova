@@ -1,13 +1,32 @@
-// Environnement du processus : arguments de la ligne de commande.
+// Environnement du processus : arguments de la ligne de commande et
+// variables d'environnement.
 //
 // Usage :
 //   use std::env;
 //   let args = env::args()
 //   print(args.len())   // 1 + nombre d'arguments
 //   print(*args.get(0)) // nom du programme
+//   match env::var("HOME") { Some(home) => print(home)  None => {} }
 
 use std::collections::vec::Vec;
+use std::io;
 use std::sys;
+
+// Valeur de la variable d'environnement `name` (copiée), `None` si elle
+// n'est pas définie. Les octets ne sont pas validés en UTF-8.
+fn var(name: &str) -> Option<string> {
+    let key = io::c_string(name)
+    let mut raw: *mut u8 = key.ptr
+    unsafe { raw = sys::getenv(key.ptr) }
+    if mem.is_null(raw) {
+        return None
+    }
+    let mut len: u64 = 0
+    unsafe { len = sys::strlen(raw) }
+    let mut value = String.from("")
+    unsafe { value = mem.string_from_raw(raw, len) }
+    return Some(value)
+}
 
 // Arguments du programme, nom du programme compris (indice 0), copiés dans
 // des `string` possédées. Les octets ne sont pas validés en UTF-8.

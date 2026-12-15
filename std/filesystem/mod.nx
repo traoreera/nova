@@ -167,6 +167,29 @@ fn rename(from: &str, to: &str) -> Result<Done, IoError> {
     return status_result(status)
 }
 
+// Chemin absolu de `path`, liens symboliques, `.` et `..` résolus
+// (`realpath`) ; erreur si `path` n'existe pas.
+fn canonicalize(path: &str) -> Result<string, IoError> {
+    let name = io::c_string(path)
+    // tampon de `PATH_MAX` octets : `realpath` y écrit le résultat
+    let mut buffer: *mut u8 = name.ptr
+    unsafe { buffer = mem.cast<u8>(mem.alloc(4096)) }
+    let mut resolved: *mut u8 = buffer
+    unsafe { resolved = sys::realpath(name.ptr, buffer) }
+    if mem.is_null(resolved) {
+        let error = io::last_error()
+        unsafe { mem.free(buffer) }
+        return Err(error)
+    }
+    let mut out = String.from("")
+    unsafe {
+        let len: u64 = sys::strlen(buffer)
+        out = mem.string_from_raw(buffer, len)
+        mem.free(buffer)
+    }
+    return Ok(out)
+}
+
 // Noms des entrées du répertoire `path`, sans `.` ni `..`, triés par octets.
 fn read_dir(path: &str) -> Result<Vec<string>, IoError> {
     let name = io::c_string(path)

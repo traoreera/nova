@@ -363,3 +363,68 @@ fn main() -> i32 {
     reussit(&run);
     assert_eq!(run.lignes(), vec!["4 1"]);
 }
+
+#[test]
+fn variables_d_environnement() {
+    let bac = Bac::nouveau();
+    let run = executer(
+        &bac,
+        r#"
+use std::env;
+
+fn main() -> i32 {
+    match env::var("PATH") {
+        Some(v) => print("PATH", v)
+        None => print("PATH absente")
+    }
+    match env::var("NOVA_VARIABLE_QUI_N_EXISTE_PAS") {
+        Some(v) => print("inattendu", v)
+        None => print("absente")
+    }
+    return 0
+}
+"#,
+        &[],
+    );
+    reussit(&run);
+    let attendu = match std::env::var("PATH") {
+        Ok(path) => format!("PATH {path}"),
+        Err(_) => "PATH absente".to_string(),
+    };
+    assert_eq!(run.lignes(), vec![attendu, "absente".to_string()]);
+}
+
+#[test]
+fn chemin_canonique() {
+    let bac = Bac::nouveau();
+    fs::create_dir_all(bac.chemin("a/b")).expect("création des répertoires");
+    fs::write(bac.chemin("a/f.txt"), "x").expect("écriture");
+    let run = executer(
+        &bac,
+        r#"
+use std::filesystem;
+
+fn main() -> i32 {
+    match filesystem::canonicalize("{DIR}/a/b/../f.txt") {
+        Ok(p) => print(p)
+        Err(e) => print("erreur", e.message())
+    }
+    match filesystem::canonicalize("{DIR}/a/absent") {
+        Ok(p) => print(p)
+        Err(e) => print("erreur", e.message())
+    }
+    return 0
+}
+"#,
+        &[],
+    );
+    reussit(&run);
+    let canonique = fs::canonicalize(bac.chemin("a/f.txt")).expect("canonicalize");
+    assert_eq!(
+        run.lignes(),
+        vec![
+            canonique.display().to_string(),
+            "erreur fichier ou répertoire introuvable".to_string()
+        ]
+    );
+}

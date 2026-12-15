@@ -319,6 +319,9 @@ pub(super) fn eval_binary(
     right: &Expr,
     gen: &mut FnGen,
 ) -> Result<(LTy, String), CodegenError> {
+    if matches!(op, BinaryOp::And | BinaryOp::Or) {
+        return eval_short_circuit(op, left, right, gen);
+    }
     let operand_expected = binary_operand_expected(op, gen);
     gen.expected = operand_expected.clone();
     let left_result = eval_expr(left, gen);
@@ -385,6 +388,50 @@ pub(super) fn eval_binary(
     } else {
         Ok((common, t))
     }
+}
+
+/// `a && b` / `a || b` : l'opérande droit n'est évalué que si le gauche ne
+/// suffit pas (nova.md §22, ordre d'évaluation). Chaque opérande se termine
+/// par un bloc nommé ici, car son évaluation peut ouvrir d'autres blocs
+/// (appels vérifiant une exception) : le `phi` cite ces blocs de sortie.
+fn eval_short_circuit(
+    op: BinaryOp,
+    left: &Expr,
+    right: &Expr,
+    gen: &mut FnGen,
+) -> Result<(LTy, String), CodegenError> {
+    gen.expected = None;
+    let (lty, lval) = eval_expr(left, gen)?;
+    let lval = coerce(&lval, &lty, &LTy::Bool, gen)?;
+    let left_end = gen.fresh_block("sc_gauche");
+    let rhs = gen.fresh_block("sc_droite");
+    let right_end = gen.fresh_block("sc_droite_fin");
+    let join = gen.fresh_block("sc_fin");
+    let _ = writeln!(gen.out, "  br label %{left_end}");
+    let _ = writeln!(gen.out, "{left_end}:");
+    // `&&` : gauche faux → résultat faux ; `||` : gauche vrai → vrai
+    let (on_true, on_false, short) = if op == BinaryOp::And {
+        (&rhs, &join, "false")
+    } else {
+        (&join, &rhs, "true")
+    };
+    let _ = writeln!(
+        gen.out,
+        "  br i1 {lval}, label %{on_true}, label %{on_false}"
+    );
+    let _ = writeln!(gen.out, "{rhs}:");
+    let (rty, rval) = eval_expr(right, gen)?;
+    let rval = coerce(&rval, &rty, &LTy::Bool, gen)?;
+    let _ = writeln!(gen.out, "  br label %{right_end}");
+    let _ = writeln!(gen.out, "{right_end}:");
+    let _ = writeln!(gen.out, "  br label %{join}");
+    let _ = writeln!(gen.out, "{join}:");
+    let t = gen.fresh_var("bin");
+    let _ = writeln!(
+        gen.out,
+        "  {t} = phi i1 [ {short}, %{left_end} ], [ {rval}, %{right_end} ]"
+    );
+    Ok((LTy::Bool, t))
 }
 
 /// Opérande déjà évalué d'une comparaison de texte.

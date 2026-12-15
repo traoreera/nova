@@ -439,6 +439,28 @@ impl<'a> FnCtx<'a> {
         }
     }
 
+    /// `f()` en instruction, `f` rendant une valeur possédée (`string`,
+    /// structure à détruire…) : le résultat ignoré doit être détruit.
+    fn discarded_owned_result(&self, expr: &Expr) -> bool {
+        matches!(expr.kind, ExprKind::Call { .. })
+            && self
+                .expr_ty(expr)
+                .is_some_and(|t| !t.is_copyable() && !matches!(t, crate::types::Ty::Ref { .. }))
+    }
+
+    /// Lie le résultat ignoré à une variable cachée, détruite dès la fin de
+    /// l'instruction (et non à la sortie de la portée).
+    fn drop_discarded_result(&mut self, expr: Expr) {
+        let name = self.fresh("tmp");
+        self.emit_let(name.clone(), expr);
+        if let Some(scope) = self.scopes.last_mut() {
+            if scope.last() == Some(&name) {
+                scope.pop();
+            }
+        }
+        self.emit(MirStatement::Drop { name });
+    }
+
     /// Enregistre `name` dans la portée courante comme valeur possédée.
     fn register_owned(&mut self, name: String) {
         if let Some(depth) = self.scopes.len().checked_sub(1) {
@@ -1049,8 +1071,12 @@ impl<'a> FnCtx<'a> {
                     self.lower_panic(msg);
                 } else {
                     let expr = self.hoist_borrowed_temporaries(expr);
-                    self.consume_moves_in_expr(&expr);
-                    self.emit(MirStatement::Eval(Box::new(expr)))
+                    if self.discarded_owned_result(&expr) {
+                        self.drop_discarded_result(expr);
+                    } else {
+                        self.consume_moves_in_expr(&expr);
+                        self.emit(MirStatement::Eval(Box::new(expr)))
+                    }
                 }
             }
             HirStmt::Return { value } => {
