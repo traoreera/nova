@@ -88,6 +88,10 @@ pub enum MirStatement {
     /// liaisons de bras : son étiquette est invalidée pour que sa
     /// destruction de fin de `match` ne retombe pas sur des champs à zéro
     ForgetVariant { subject: String },
+    /// `name = value`, évalué au type de retour de la fonction : la valeur
+    /// d'un `return` est calculée avant les destructions de fin de fonction,
+    /// qui pourraient libérer ce qu'elle lit (`return f(local.champ)`)
+    LetReturn { name: String, value: Box<Expr> },
     /// mise à jour du drop flag de `name` (déplacement : `false`). Les
     /// initialisations (`Let`, `LetVariant`, `Assign`, paramètres)
     /// remettent le flag à vrai sans instruction dédiée.
@@ -1004,10 +1008,31 @@ impl<'a> FnCtx<'a> {
                 if let Some(v) = value {
                     self.consume_moves_in_expr(v);
                 }
+                // la valeur est calculée avant les destructions qu'elle
+                // pourrait lire ; un nom ou un littéral n'en a pas besoin
+                let pending_drops = self.scopes.iter().any(|scope| !scope.is_empty());
+                let value = match value {
+                    Some(v)
+                        if pending_drops
+                            && !matches!(v.kind, ExprKind::Path(_) | ExprKind::Literal(_)) =>
+                    {
+                        let name = self.fresh("ret");
+                        self.emit(MirStatement::LetReturn {
+                            name: name.clone(),
+                            value: Box::new(v.clone()),
+                        });
+                        // étendue vide : les décisions du typage enregistrées
+                        // sur celle de la valeur (`@coerce`…) ne s'appliquent
+                        // qu'une fois, au calcul de la valeur
+                        let mut span = v.span;
+                        span.end = span.start;
+                        span.end_position = span.start_position;
+                        Some(path_expr(&name, span))
+                    }
+                    other => other.clone(),
+                };
                 self.drop_scopes_to(0);
-                self.seal(Terminator::Return {
-                    value: value.clone(),
-                });
+                self.seal(Terminator::Return { value });
             }
             HirStmt::Break => match self.loops.last() {
                 Some(loop_) => {

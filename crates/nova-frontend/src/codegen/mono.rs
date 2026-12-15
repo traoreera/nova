@@ -447,6 +447,10 @@ pub(super) fn scan_function_calls(
         }
         for stmt in &block.statements {
             match stmt {
+                MirStatement::LetReturn { name, value } => {
+                    let ty = expr_ty(value, &gen);
+                    gen.sem_vars.insert(name.clone(), ty);
+                }
                 MirStatement::Let { name, value } => {
                     let ty = env_map
                         .get(name)
@@ -513,7 +517,9 @@ pub(super) fn scan_function_calls(
                         queue_drop_instances(&ty, program, pending, &mut seen);
                     }
                 }
-                MirStatement::Eval(expr) | MirStatement::LetExc { value: expr, .. } => {
+                MirStatement::Eval(expr)
+                | MirStatement::LetExc { value: expr, .. }
+                | MirStatement::LetReturn { value: expr, .. } => {
                     scan_expr(expr, &gen, pending, done)?;
                 }
                 MirStatement::Drop { name } => {

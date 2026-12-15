@@ -516,3 +516,35 @@ fn f() {
         .iter()
         .any(|s| matches!(s, MirStatement::Drop { name } if *name == hidden)));
 }
+
+#[test]
+fn valeur_du_return_calculee_avant_les_destructions() {
+    let f = lower_fn(
+        r#"
+fn make() -> string { return "" }
+fn len_of(s: &string) -> i64 { return 0 }
+fn f() -> i64 {
+    let s = make()
+    return len_of(&s) + 1
+}
+"#,
+        "f",
+    );
+    // `len_of(&s) + 1` lit `s` : la valeur est rangée (`LetReturn`) avant
+    // le `Drop` de `s`, sinon elle lirait une chaîne libérée
+    let ret = f
+        .blocks
+        .iter()
+        .find(|b| matches!(&b.terminator, Terminator::Return { value: Some(_) }))
+        .expect("bloc return avec valeur");
+    let order: Vec<&str> = ret
+        .statements
+        .iter()
+        .filter_map(|s| match s {
+            MirStatement::LetReturn { .. } => Some("valeur"),
+            MirStatement::Drop { name } if name == "s" => Some("drop"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, vec!["valeur", "drop"]);
+}

@@ -22,6 +22,9 @@ pub(super) fn emit_block(block: &BasicBlock, gen: &mut FnGen) -> Result<(), Code
             MirStatement::LetExc { name, value } => {
                 emit_let_exc(name, value, gen)?;
             }
+            MirStatement::LetReturn { name, value } => {
+                emit_let_return(name, value, gen)?;
+            }
             MirStatement::Assign { target, value } => {
                 emit_assign(target, value, gen)?;
             }
@@ -869,6 +872,32 @@ pub(super) fn emit_assign(
         ptr_ty(&tlty),
         tptr
     );
+    Ok(())
+}
+
+/// Valeur d'un `return` calculée avant les destructions de fin de fonction :
+/// évaluée au type de retour, comme dans `emit_return`, puis rangée.
+fn emit_let_return(name: &str, value: &Expr, gen: &mut FnGen) -> Result<(), CodegenError> {
+    gen.expected = Some(gen.ret_sem.clone());
+    let r = eval_expr(value, gen);
+    gen.expected = None;
+    let (vty, val) = r?;
+    let ret_ty = gen.ret_ty.clone();
+    let val = coerce(&val, &vty, &ret_ty, gen).map_err(|e| CodegenError {
+        message: format!("return : {}", e.message),
+    })?;
+    let alloca = gen.fresh_var(name);
+    let _ = writeln!(gen.out, "  {} = alloca {}", alloca, ret_ty.llvm());
+    let _ = writeln!(
+        gen.out,
+        "  store {} {}, {} {}",
+        ret_ty.llvm(),
+        val,
+        ptr_ty(&ret_ty),
+        alloca
+    );
+    gen.vars.insert(name.to_string(), (alloca, ret_ty));
+    gen.sem_vars.insert(name.to_string(), gen.ret_sem.clone());
     Ok(())
 }
 
