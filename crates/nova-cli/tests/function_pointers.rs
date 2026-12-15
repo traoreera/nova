@@ -724,15 +724,11 @@ fn main() -> i32 {
 // ----------------------------------------------------------------------
 
 #[test]
-fn fonction_generique_externe_async_ou_unsafe_ne_sont_pas_des_valeurs() {
+fn fonction_generique_async_ou_unsafe_ne_sont_pas_des_valeurs() {
     let cas = [
         (
             "fn ident<T>(x: T) -> T {\n    return x\n}\nfn main() -> i32 {\n    let f = ident\n    return 0\n}\n",
             "fonction générique",
-        ),
-        (
-            "@extern(\"C\")\nfn abs(x: i32) -> i32\nfn main() -> i32 {\n    let f = abs\n    return 0\n}\n",
-            "extern/export",
         ),
         (
             "async fn job() -> i32 {\n    return 1\n}\nfn main() -> i32 {\n    let f = job\n    return 0\n}\n",
@@ -750,6 +746,16 @@ fn fonction_generique_externe_async_ou_unsafe_ne_sont_pas_des_valeurs() {
             "{raison} : {erreur}"
         );
     }
+}
+
+#[test]
+fn fonction_extern_est_un_rappel_c_pas_un_pointeur_nova() {
+    // la valeur d'une fonction `@extern`/`@export` est un `extern fn`
+    // (ABI C, nova.md §23.15), incompatible avec un `fn` NOVA
+    let erreur = doit_etre_refuse(
+        "@extern(\"C\")\nfn abs(x: i32) -> i32\nfn main() -> i32 {\n    let f: fn(i32) -> i32 = abs\n    return 0\n}\n",
+    );
+    assert!(erreur.contains("extern fn(i32) -> i32"), "{erreur}");
 }
 
 #[test]

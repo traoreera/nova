@@ -1843,3 +1843,11 @@ Une liaison de type `&mut T` n'est pas copiable : en v0.1, la passer en argument
 
 - `@link("nom")` accompagne `@extern("C")` sur une fonction : la bibliothèque est passée à l'éditeur de liens en `-lnom` (après les objets du programme), une seule fois quel que soit le nombre de déclarations. Le nom est non vide et ne contient que des lettres et chiffres ASCII, `_`, `-`, `.`, `+` (« @link attend le nom d'une bibliothèque ») ; `@link` sans `@extern` est une erreur (« @link exige une fonction @extern("C") »). `std::sys` déclare ainsi la libm (`@link("m")`), sur laquelle repose `std::math`.
 - Les fonctions et méthodes NOVA ordinaires ont un symbole dans un espace propre (`nova.<nom>` en IR, `.` étant impossible dans un identifiant C) : une fonction du programme nommée comme une fonction C (`strlen`, `sin`) ne la redéfinit pas. Seules les fonctions `@extern`/`@export` (et les méthodes `@export`, `Type_méthode`) portent leur nom C nu.
+
+### **23.15 Rappels C (`extern fn`)**
+
+- Le type `extern fn(A, B) -> R` désigne l'adresse d'une fonction d'ABI C : sans slot d'exception, il est distinct de `fn(A, B) -> R` (aucune conversion dans un sens ni dans l'autre). `extern` n'est réservé que devant `fn`, en position de type.
+- La valeur d'une fonction `@export("C")` (son adaptateur C) ou `@extern("C")` est un `extern fn` ; il est copiable, ni comparable ni hachable, comme un pointeur NOVA. Il est accepté par l'ABI C (signatures `@extern`/`@export`, champs `@repr(C)`) dès que ses paramètres et son retour le sont ; un `fn(..)` NOVA y reste refusé.
+- Appeler un `extern fn` exige `unsafe` (il peut venir du C). Une exception ou un `panic` d'une fonction `@export` appelée ainsi s'arrête à la frontière C (§22.7) : le programme se termine.
+- `nova header` écrit un rappel en déclarateur C : `R (*nom)(A, B)`.
+- Pour `mem.write(p, i, v)`, un littéral numérique sans suffixe prend le type pointé quand celui-ci est numérique de même nature (`mem.write(p: *mut i64, 0, 42)` écrit un `i64`) ; sinon le type écrit reste celui de la valeur.

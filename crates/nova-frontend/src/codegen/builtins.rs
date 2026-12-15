@@ -154,7 +154,11 @@ pub(super) fn mem_elem_ty(
         return Ok(gen.ty_of(t));
     }
     if name == "write" {
-        return Ok(expr_ty(&args[2], gen));
+        return Ok(types::mem_write_elem(
+            &args[2],
+            expr_ty(&args[2], gen),
+            &expr_ty(&args[0], gen),
+        ));
     }
     Err(CodegenError {
         message: format!("mem.{name} exige un argument de type"),
@@ -440,7 +444,11 @@ fn emit_mem_elem_access(
             Ok((lty, v))
         }
         "write" => {
-            let (vt, vv) = eval_expr(&args[2], gen)?;
+            // un littéral sans suffixe adopte le type écrit (`mem_write_elem`)
+            let saved = gen.expected.replace(elem.clone());
+            let value = eval_expr(&args[2], gen);
+            gen.expected = saved;
+            let (vt, vv) = value?;
             let cv = coerce_int(&vv, &vt, &lty, gen)?;
             let _ = writeln!(gen.out, "  store {} {}, ptr {}", lty.llvm(), cv, p);
             Ok((LTy::Void, String::new()))

@@ -135,6 +135,7 @@ pub(super) fn function_value(path: &crate::ast::Path, gen: &FnGen) -> Option<(St
         Ty::FnPtr {
             params: sig.params.clone(),
             ret: Box::new(sig.ret.clone()),
+            c_abi: sig.is_extern || sig.is_export,
         },
     ))
 }

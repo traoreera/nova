@@ -648,9 +648,8 @@ fn emit_c_struct(
     output.push_str(&format!("struct {} {{\n", c_name(&structure.name.name)));
     for field in &structure.fields {
         output.push_str(&format!(
-            "    {} {};\n",
-            c_type(&field.ty, file)?,
-            field.name.name
+            "    {};\n",
+            c_declarator(&field.ty, &field.name.name, file)?
         ));
     }
     let align = program
@@ -720,7 +719,7 @@ fn emit_c_declaration(
     for param in &function.params {
         match &param.kind {
             ParamKind::Named { name, ty } => {
-                params.push(format!("{} {}", c_type(ty, file)?, name.name));
+                params.push(c_declarator(ty, &name.name, file)?);
             }
             ParamKind::Receiver(receiver) => {
                 let (Some(_owner), Some(owner_ty)) = (owner, owner_ty) else {
@@ -745,6 +744,37 @@ fn emit_c_declaration(
         params.join(", ")
     ));
     Ok(())
+}
+
+/// Déclaration C d'un paramètre ou d'un champ `name` de type `ty` : `T name`,
+/// ou `R (*name)(A, B)` pour un rappel `extern fn(A, B) -> R` (`name` vide :
+/// déclarateur abstrait, pour un rappel en paramètre d'un autre rappel).
+fn c_declarator(ty: &Type, name: &str, file: &AstFile) -> Result<String, String> {
+    match ty {
+        Type::FnPtr {
+            params,
+            ret,
+            c_abi: true,
+            ..
+        } => {
+            let ret = match ret.as_deref() {
+                Some(ret) => c_type(ret, file)?,
+                None => "void".to_string(),
+            };
+            let params = params
+                .iter()
+                .map(|param| c_declarator(param, "", file))
+                .collect::<Result<Vec<_>, _>>()?;
+            let params = if params.is_empty() {
+                "void".to_string()
+            } else {
+                params.join(", ")
+            };
+            Ok(format!("{ret} (*{name})({params})"))
+        }
+        _ if name.is_empty() => c_type(ty, file),
+        _ => Ok(format!("{} {name}", c_type(ty, file)?)),
+    }
 }
 
 fn c_type(ty: &Type, file: &AstFile) -> Result<String, String> {

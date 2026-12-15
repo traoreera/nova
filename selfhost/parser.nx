@@ -1403,7 +1403,13 @@ impl Parser {
             return Some(self.wrap("Dyn", start, self.node_end(start), String.from(""), iface))
         }
         if self.at_kw("fn") {
-            return self.parse_fn_ptr_type(start)
+            return self.parse_fn_ptr_type(start, false)
+        }
+        // `extern fn(A) -> R` : pointeur de fonction C (`extern` n'est
+        // réservé que devant `fn`, en position de type)
+        if self.at_cls(0) && self.cur_text() == "extern" && self.next_is_fn() {
+            self.bump()
+            return self.parse_fn_ptr_type(start, true)
         }
         // `&&T` : référence vers une référence, coupée en deux `&`
         if self.at_punct("&&") {
@@ -1450,7 +1456,16 @@ impl Parser {
         return None
     }
 
-    fn parse_fn_ptr_type(&mut self, start: usize) -> Option<usize> {
+    // le token suivant est le mot-clé `fn`
+    fn next_is_fn(&self) -> bool {
+        if self.pos + 1 >= self.toks.len() {
+            return false
+        }
+        let tok = self.toks.get(self.pos + 1)
+        return tok.cls == 8 && tok.text == "fn"
+    }
+
+    fn parse_fn_ptr_type(&mut self, start: usize, c_abi: bool) -> Option<usize> {
         self.bump()
         self.expect_punct("(", "'('")?
         let mut params: Vec<usize> = Vec::new()
@@ -1477,7 +1492,11 @@ impl Parser {
         let mut kids: Vec<usize> = Vec::new()
         kids.push(self.list(params))
         kids.push(ret)
-        return Some(self.mk("FnPtr", true, start, self.node_end(start), String.from(""), kids))
+        let mut atoms = String.from("")
+        if c_abi {
+            atoms = String.from(" extern")
+        }
+        return Some(self.mk("FnPtr", true, start, self.node_end(start), atoms, kids))
     }
 
     fn parse_array_type(&mut self, start: usize) -> Option<usize> {

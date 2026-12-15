@@ -239,14 +239,16 @@ fn eval_path_method_call(
 /// Appel à travers un pointeur de fonction (`f(x)`, `(s.op)(x)`). Toute
 /// fonction NOVA ordinaire reçoit un slot d'exception en dernier argument ;
 /// l'adresse d'une telle fonction est donc appelable avec cette convention
-/// quel que soit le site d'appel (le vérificateur écarte les `extern`,
-/// `export`, `async`, génériques et `unsafe`).
+/// quel que soit le site d'appel (le vérificateur écarte les `async`,
+/// génériques et `unsafe`). Un `extern fn` (adresse d'une fonction
+/// `@extern`/`@export`, ou reçue du C) suit l'ABI C : ni slot d'exception
+/// ni vérification après l'appel.
 pub(super) fn emit_indirect_call(
     callee: &Expr,
     args: &[Expr],
     gen: &mut FnGen,
 ) -> Result<(LTy, String), CodegenError> {
-    let Ty::FnPtr { params, ret } = expr_ty(callee, gen) else {
+    let Ty::FnPtr { params, ret, c_abi } = expr_ty(callee, gen) else {
         return Err(CodegenError {
             message: "appel indirect : le callee n'est pas un pointeur de fonction".into(),
         });
@@ -264,6 +266,23 @@ pub(super) fn emit_indirect_call(
         null_moved_string(arg, gen);
     }
     let ret_lty = ty_llvm(&ret, gen.program)?;
+    if c_abi {
+        let call_args = arg_strs.join(", ");
+        if ret_lty == LTy::Void {
+            let _ = writeln!(gen.out, "  call void {}({})", target, call_args);
+            return Ok((LTy::Void, String::new()));
+        }
+        let result = gen.fresh_var("ccall");
+        let _ = writeln!(
+            gen.out,
+            "  {} = call {} {}({})",
+            result,
+            ret_lty.llvm(),
+            target,
+            call_args
+        );
+        return Ok((ret_lty, result));
+    }
     let slot = gen.fresh_var("call_exc_out");
     let _ = writeln!(gen.out, "  {} = alloca {{ ptr, i64 }}", slot);
     let _ = writeln!(

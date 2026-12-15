@@ -702,7 +702,10 @@ impl Resolver {
             } else {
                 kids.push(self.ty_of(nodes, ret_node))
             }
-            return self.mk_ty(12, "", false, 0, kids)
+            // `extern fn` : drapeau levé (ABI C, nova.md §23.15)
+            let node = nodes.get(ty)
+            let c_abi = node.atoms == " extern"
+            return self.mk_ty(12, "", c_abi, 0, kids)
         }
         if is(nodes, ty, "Dyn") {
             let inner = self.ty_of(nodes, kid(nodes, ty, 0))
@@ -894,6 +897,9 @@ impl Resolver {
             self.push_ty(out, *t.kids.get(0))
             out.push_str(">")
         } else if kind == 12 {
+            if t.flag {
+                out.push_str("extern ")
+            }
             out.push_str("fn(")
             let n = t.kids.len() - 1
             let mut i: usize = 0

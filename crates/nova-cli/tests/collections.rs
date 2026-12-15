@@ -2953,3 +2953,30 @@ fn main() -> i32 {
         ]
     );
 }
+
+#[test]
+fn mem_write_d_un_litteral_prend_le_type_pointe() {
+    // `mem.write(p: *mut i64, 0, 42)` écrit 8 octets : sans cela le littéral
+    // (i32) ne remplissait que la moitié de l'élément
+    let run = compiler_et_executer(
+        r#"
+fn main() -> i32 {
+    unsafe {
+        let p = mem.cast<i64>(mem.alloc(16))
+        mem.write(p, 0, -1)
+        mem.write(p, 1, 0)
+        mem.write(p, 0, 42)
+        let q = mem.cast<f32>(mem.alloc(8))
+        mem.write(q, 0, 0.5)
+        mem.write(q, 1, 2.0)
+        print(mem.read<i64>(p, 0), mem.read<i64>(p, 1), mem.read<f32>(q, 0) + mem.read<f32>(q, 1))
+        mem.free(mem.cast<u8>(p))
+        mem.free(mem.cast<u8>(q))
+    }
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(run.lignes(), vec!["42 0 2.5"]);
+}

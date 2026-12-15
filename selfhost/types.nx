@@ -446,6 +446,22 @@ fn abi_c_type_ok(r: &Resolver, ty: usize, allow_void: bool, indirect: bool, visi
     if kind == 8 {
         return abi_c_type_ok(r, *t.kids.get(0), true, true, visiting)
     }
+    // rappel C : `extern fn(A) -> R` à composantes compatibles ; un `fn(..)`
+    // NOVA (slot d'exception caché) reste refusé
+    if kind == 12 {
+        if !t.flag {
+            return false
+        }
+        let n = t.kids.len() - 1
+        let mut p: usize = 0
+        while p < n {
+            if !abi_c_type_ok(r, *t.kids.get(p), false, false, visiting) {
+                return false
+            }
+            p += 1
+        }
+        return abi_c_type_ok(r, *t.kids.get(n), true, false, visiting)
+    }
     if kind != 10 {
         return false
     }

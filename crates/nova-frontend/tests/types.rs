@@ -1796,6 +1796,58 @@ fn generique_extern_async_unsafe_et_sans_corps_ne_sont_pas_des_valeurs() {
 }
 
 #[test]
+fn rappels_c_extern_fn_distincts_des_pointeurs_nova() {
+    let prelude = r#"
+@export("C")
+fn c_double(x: i32) -> i32 {
+    return x * 2
+}
+fn nova_double(x: i32) -> i32 {
+    return x * 2
+}
+@extern("C")
+fn c_apply(f: extern fn(i32) -> i32, x: i32) -> i32
+fn nova_apply(f: fn(i32) -> i32, x: i32) -> i32 {
+    return f(x)
+}
+"#;
+    // une fonction @export a pour valeur un `extern fn`, appelable en unsafe
+    let ok = check(&format!(
+        "{prelude}fn main() {{\n    let f = c_double\n    let mut r: i32 = 0\n    unsafe {{ r = f(2) + c_apply(f, 3) }}\n}}\n"
+    ));
+    assert!(ok.is_empty(), "{ok:?}");
+    // appel hors unsafe
+    let errors = check(&format!(
+        "{prelude}fn main() {{\n    let f = c_double\n    let r = f(2)\n}}\n"
+    ));
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("appel d'un pointeur de fonction C hors bloc unsafe")),
+        "{errors:?}"
+    );
+    // un pointeur NOVA ne remplace pas un rappel C, ni l'inverse
+    for body in [
+        "    let mut r: i32 = 0\n    unsafe { r = c_apply(nova_double, 3) }\n",
+        "    let r = nova_apply(c_double, 3)\n",
+    ] {
+        let errors = check(&format!("{prelude}fn main() {{\n{body}}}\n"));
+        assert!(
+            errors.iter().any(|e| e.contains("extern fn(i32) -> i32")),
+            "{body} : {errors:?}"
+        );
+    }
+    // l'ABI C refuse un `fn` NOVA et un rappel à composante non C
+    for decl in [
+        "@extern(\"C\")\nfn take(f: fn(i32) -> i32) -> i32\n",
+        "@extern(\"C\")\nfn take(f: extern fn(string) -> i32) -> i32\n",
+    ] {
+        let errors = check(&format!("{decl}fn main() {{\n}}\n"));
+        assert!(!errors.is_empty(), "{decl} : {errors:?}");
+    }
+}
+
+#[test]
 fn pointeurs_de_fonction_ne_se_comparent_ni_ne_se_hachent() {
     let errors = check_fns(
         r#"

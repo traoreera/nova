@@ -319,8 +319,13 @@ impl Writer {
                 self.ty(elem);
                 self.close();
             }
-            Type::FnPtr { params, ret, span } => {
-                self.open("FnPtr", Some(*span), "");
+            Type::FnPtr {
+                params,
+                ret,
+                c_abi,
+                span,
+            } => {
+                self.open("FnPtr", Some(*span), if *c_abi { " extern" } else { "" });
                 self.list(params, Self::ty);
                 self.option(ret.as_deref(), Self::ty);
                 self.close();

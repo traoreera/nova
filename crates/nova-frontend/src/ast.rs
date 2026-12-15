@@ -506,10 +506,12 @@ pub enum Type {
         len_span: Span,
         span: Span,
     },
-    /// pointeur de fonction `fn(A, B) -> R` (sans capture)
+    /// pointeur de fonction `fn(A, B) -> R` (sans capture) ; `extern fn(A) -> R`
+    /// (`c_abi`) : pointeur vers une fonction d'ABI C (rappel C, nova.md §23.15)
     FnPtr {
         params: Vec<Type>,
         ret: Option<Box<Type>>,
+        c_abi: bool,
         span: Span,
     },
     /// objet-interface `dyn Interface<A>` : toujours derrière une référence

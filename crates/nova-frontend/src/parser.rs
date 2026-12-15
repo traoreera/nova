@@ -1008,7 +1008,19 @@ impl<'a> Parser<'a> {
                 })
             }
             // `fn(A, B) -> R` : pointeur de fonction (sans capture)
-            TokenKind::Keyword(Keyword::Fn) => self.parse_fn_ptr_type(start),
+            TokenKind::Keyword(Keyword::Fn) => self.parse_fn_ptr_type(start, false),
+            // `extern fn(A) -> R` : pointeur de fonction C (`extern` n'est un
+            // mot réservé que devant `fn`, en position de type)
+            TokenKind::Identifier
+                if self.cur().lexeme == "extern"
+                    && self
+                        .tokens
+                        .get(self.pos + 1)
+                        .is_some_and(|t| t.kind == TokenKind::Keyword(Keyword::Fn)) =>
+            {
+                self.bump();
+                self.parse_fn_ptr_type(start, true)
+            }
             // `&&T` : le lexeur produit `&&` ; c'est une référence vers une
             // référence, on coupe en deux `&`
             TokenKind::Punctuation(Punctuation::AmpersandAmpersand) => {
@@ -1061,8 +1073,8 @@ impl<'a> Parser<'a> {
     }
 
     /// `fn(A, B) -> R` : type pointeur de fonction (le mot-clé `fn` est le
-    /// jeton courant).
-    fn parse_fn_ptr_type(&mut self, start: usize) -> Result<Type, ()> {
+    /// jeton courant ; `c_abi` : précédé de `extern`).
+    fn parse_fn_ptr_type(&mut self, start: usize, c_abi: bool) -> Result<Type, ()> {
         self.bump();
         self.expect_punct(Punctuation::LeftParen, "'('")?;
         let mut params = Vec::new();
@@ -1089,6 +1101,7 @@ impl<'a> Parser<'a> {
         Ok(Type::FnPtr {
             params,
             ret,
+            c_abi,
             span: self.node_span(start),
         })
     }

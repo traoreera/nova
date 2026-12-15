@@ -759,6 +759,15 @@ fn exportee(p: Pointe) -> Pointe2 {
 @extern("C")
 fn rend_char() -> char
 
+@extern("C")
+fn rappels(a: extern fn(i32) -> i32, b: fn(i32) -> i32, c: extern fn(string), d: extern fn(extern fn() -> u8)) -> extern fn(f64) -> bool
+
+@repr(C)
+struct AvecRappel {
+    bon: extern fn(*mut u8) -> i32,
+    mauvais: fn(i32) -> i32,
+}
+
 fn main() -> i32 {
     return 0
 }

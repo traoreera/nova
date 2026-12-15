@@ -54,6 +54,9 @@ pub enum Ty {
     FnPtr {
         params: Vec<Ty>,
         ret: Box<Ty>,
+        /// `extern fn(..)` : adresse d'une fonction d'ABI C (sans slot
+        /// d'exception) ; distinct d'un pointeur NOVA (nova.md §23.15)
+        c_abi: bool,
     },
     /// objet-interface `dyn I<A>` : valeur de type inconnu qui implémente
     /// l'interface ; sans taille, donc toujours derrière une référence ou un
@@ -147,16 +150,17 @@ impl Ty {
                 }
             }
             Ty::Future(inner) => format!("Future<{}>", inner.display()),
-            Ty::FnPtr { params, ret } => {
+            Ty::FnPtr { params, ret, c_abi } => {
                 let list = params
                     .iter()
                     .map(|p| p.display())
                     .collect::<Vec<_>>()
                     .join(", ");
+                let head = if *c_abi { "extern fn" } else { "fn" };
                 if ret.is_void() {
-                    format!("fn({list})")
+                    format!("{head}({list})")
                 } else {
-                    format!("fn({list}) -> {}", ret.display())
+                    format!("{head}({list}) -> {}", ret.display())
                 }
             }
             Ty::Dyn { interface, args } => {
@@ -231,9 +235,12 @@ pub fn ty_of(ty: &Type) -> Ty {
             elem: Box::new(ty_of(elem)),
             len: len.parse().unwrap_or(0),
         },
-        Type::FnPtr { params, ret, .. } => Ty::FnPtr {
+        Type::FnPtr {
+            params, ret, c_abi, ..
+        } => Ty::FnPtr {
             params: params.iter().map(ty_of).collect(),
             ret: Box::new(ret.as_deref().map(ty_of).unwrap_or(Ty::Void)),
+            c_abi: *c_abi,
         },
         Type::Dyn { interface, .. } => match ty_of(interface) {
             Ty::Adt { name, args } => Ty::Dyn {
@@ -384,7 +391,7 @@ pub(crate) fn dyn_dispatchable(sig: &crate::resolve::FnSig) -> bool {
             Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => mentions_self(inner),
             Ty::Array { elem, .. } => mentions_self(elem),
             Ty::Future(inner) => mentions_self(inner),
-            Ty::FnPtr { params, ret } => params.iter().any(mentions_self) || mentions_self(ret),
+            Ty::FnPtr { params, ret, .. } => params.iter().any(mentions_self) || mentions_self(ret),
             _ => false,
         }
     }
@@ -410,7 +417,9 @@ pub(crate) fn unsized_by_value(ty: &Ty) -> bool {
         }
         Ty::Array { elem, .. } => unsized_by_value(elem),
         Ty::Future(inner) => unsized_by_value(inner),
-        Ty::FnPtr { params, ret } => params.iter().any(unsized_by_value) || unsized_by_value(ret),
+        Ty::FnPtr { params, ret, .. } => {
+            params.iter().any(unsized_by_value) || unsized_by_value(ret)
+        }
         _ => false,
     }
 }
@@ -444,7 +453,7 @@ pub(crate) fn dyn_problem(ty: &Ty, program: &Program) -> Option<String> {
         Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => dyn_problem(inner, program),
         Ty::Array { elem, .. } => dyn_problem(elem, program),
         Ty::Future(inner) => dyn_problem(inner, program),
-        Ty::FnPtr { params, ret } => params
+        Ty::FnPtr { params, ret, .. } => params
             .iter()
             .find_map(|p| dyn_problem(p, program))
             .or_else(|| dyn_problem(ret, program)),
@@ -1152,6 +1161,18 @@ fn abi_c_type_ok(
             visiting.remove(name);
             fields_compatible
         }
+        // rappel C : `extern fn(A) -> R` à composantes compatibles ; un
+        // `fn(..)` NOVA (slot d'exception caché) reste refusé
+        Ty::FnPtr {
+            params,
+            ret,
+            c_abi: true,
+        } => {
+            params
+                .iter()
+                .all(|p| abi_c_type_ok(p, false, false, program, visiting))
+                && abi_c_type_ok(ret, true, false, program, visiting)
+        }
         _ => false,
     }
 }
@@ -1429,12 +1450,13 @@ pub(crate) fn substitute_self(ty: Ty, self_ty: Option<&Ty>) -> Ty {
             mutable,
             inner: Box::new(substitute_self(*inner, self_ty)),
         },
-        (Ty::FnPtr { params, ret }, Some(_)) => Ty::FnPtr {
+        (Ty::FnPtr { params, ret, c_abi }, Some(_)) => Ty::FnPtr {
             params: params
                 .into_iter()
                 .map(|p| substitute_self(p, self_ty))
                 .collect(),
             ret: Box::new(substitute_self(*ret, self_ty)),
+            c_abi,
         },
         (other, _) => other,
     }
@@ -2303,19 +2325,19 @@ impl<'a> FnChecker<'a> {
 
     /// Type d'une fonction nommée utilisée comme valeur : `fn(A, B) -> R`.
     /// Seules les fonctions NOVA ordinaires ont une adresse interchangeable :
-    /// une fonction générique n'a pas d'instance unique, une `extern`/`export`
-    /// suit l'ABI C (pas de slot d'exception), une `async` rend une future et
-    /// une `unsafe` exigerait un type de pointeur `unsafe fn`.
+    /// une fonction générique n'a pas d'instance unique, une `async` rend une
+    /// future et une `unsafe` exigerait un type de pointeur `unsafe fn`. Une
+    /// fonction `@extern`/`@export` suit l'ABI C (pas de slot d'exception) :
+    /// sa valeur est un `extern fn(A) -> R` (rappel C, nova.md §23.15).
     fn fn_value_ty(&mut self, sig: &crate::resolve::FnSig, name: &str, span: Span) -> Ty {
+        let c_abi = sig.is_extern || sig.is_export;
         let reason = if !sig.type_params.is_empty() {
             Some("fonction générique : elle n'a pas d'adresse unique")
-        } else if sig.is_extern || sig.is_export {
-            Some("fonction extern/export : son ABI C n'est pas celle d'un pointeur NOVA")
         } else if sig.is_async {
             Some("fonction async : elle rend une future")
-        } else if sig.is_unsafe {
+        } else if sig.is_unsafe && !c_abi {
             Some("fonction unsafe")
-        } else if !sig.has_body {
+        } else if !sig.has_body && !c_abi {
             Some("fonction sans corps")
         } else {
             None
@@ -2331,14 +2353,24 @@ impl<'a> FnChecker<'a> {
         Ty::FnPtr {
             params: sig.params.clone(),
             ret: Box::new(sig.ret.clone()),
+            c_abi,
         }
     }
 
     /// Appel à travers un pointeur de fonction : `f(x)` avec `f: fn(A) -> R`.
+    /// Un `extern fn` peut désigner n'importe quelle fonction C : son appel
+    /// exige `unsafe`, comme celui d'une fonction `@extern`.
     fn indirect_call_ty(&mut self, callee_ty: &Ty, args: &[Expr], span: Span) -> Ty {
-        let Ty::FnPtr { params, ret } = callee_ty else {
+        let Ty::FnPtr { params, ret, c_abi } = callee_ty else {
             return Ty::Error;
         };
+        if *c_abi && self.in_unsafe == 0 {
+            self.diagnostic(
+                span,
+                "appel d'un pointeur de fonction C hors bloc unsafe",
+                Some("encadrer l'appel dans unsafe { }"),
+            );
+        }
         if params.len() != args.len() {
             self.diagnostic(
                 span,
@@ -2922,7 +2954,7 @@ impl<'a> FnChecker<'a> {
 
     /// Infère l'argument pointeur d'un builtin `mem.*` et signale s'il n'est
     /// pas un pointeur brut.
-    fn mem_raw_ptr_arg(&mut self, name: &str, arg: &Expr) {
+    fn mem_raw_ptr_arg(&mut self, name: &str, arg: &Expr) -> Ty {
         let pty = self.infer(arg, None);
         if !matches!(pty, Ty::RawPtr { .. }) {
             self.diagnostic(
@@ -2934,6 +2966,7 @@ impl<'a> FnChecker<'a> {
                 None,
             );
         }
+        pty
     }
 
     /// `mem.read/write/drop_in_place/addr` : pointeur brut, indices entiers,
@@ -2945,7 +2978,7 @@ impl<'a> FnChecker<'a> {
         type_args: &[crate::ast::TypeArg],
         span: Span,
     ) -> Ty {
-        self.mem_raw_ptr_arg(name, &args[0]);
+        let pointer_ty = self.mem_raw_ptr_arg(name, &args[0]);
         for (i, a) in args.iter().enumerate().skip(1) {
             let aty = self.infer(a, None);
             if name == "write" && i == 2 {
@@ -2963,7 +2996,10 @@ impl<'a> FnChecker<'a> {
         // inféré de la valeur pour `mem.write`
         let elem_ty = match type_args.first() {
             Some(crate::ast::TypeArg::Type(t)) => substitute_params(ty_of(t), &self.type_params),
-            _ if name == "write" => self.infer(&args[2], None),
+            _ if name == "write" => {
+                let value_ty = self.infer(&args[2], None);
+                mem_write_elem(&args[2], value_ty, &pointer_ty)
+            }
             _ => {
                 self.diagnostic(
                     span,
@@ -5115,6 +5151,26 @@ fn is_untyped_numeric_literal(expr: &Expr) -> bool {
     }
 }
 
+/// Type écrit par `mem.write(p, i, v)` : celui de la valeur, sauf pour un
+/// littéral numérique sans suffixe, qui prend le type pointé quand il est
+/// numérique de même nature (`mem.write(p: *mut i64, 0, 42)` écrit un `i64`,
+/// pas un `i32` qui ne remplirait que la moitié de l'élément).
+pub(crate) fn mem_write_elem(value: &Expr, value_ty: Ty, pointer_ty: &Ty) -> Ty {
+    match (pointer_ty, &value_ty) {
+        (Ty::RawPtr { inner, .. }, Ty::Int { .. })
+            if matches!(**inner, Ty::Int { .. }) && is_untyped_numeric_literal(value) =>
+        {
+            (**inner).clone()
+        }
+        (Ty::RawPtr { inner, .. }, Ty::Float { .. })
+            if matches!(**inner, Ty::Float { .. }) && is_untyped_numeric_literal(value) =>
+        {
+            (**inner).clone()
+        }
+        _ => value_ty,
+    }
+}
+
 /// `true` si le type contient un `Ty::Error` (inférence incomplète).
 fn ty_has_error(ty: &Ty) -> bool {
     match ty {
@@ -5123,7 +5179,7 @@ fn ty_has_error(ty: &Ty) -> bool {
         Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => ty_has_error(inner),
         Ty::Array { elem, .. } => ty_has_error(elem),
         Ty::Future(inner) => ty_has_error(inner),
-        Ty::FnPtr { params, ret } => params.iter().any(ty_has_error) || ty_has_error(ret),
+        Ty::FnPtr { params, ret, .. } => params.iter().any(ty_has_error) || ty_has_error(ret),
         _ => false,
     }
 }
@@ -5505,12 +5561,17 @@ pub(crate) fn substitute_params(ty: Ty, params: &[String]) -> Ty {
             len,
         },
         Ty::Future(inner) => Ty::Future(Box::new(substitute_params(*inner, params))),
-        Ty::FnPtr { params: ps, ret } => Ty::FnPtr {
+        Ty::FnPtr {
+            params: ps,
+            ret,
+            c_abi,
+        } => Ty::FnPtr {
             params: ps
                 .into_iter()
                 .map(|p| substitute_params(p, params))
                 .collect(),
             ret: Box::new(substitute_params(*ret, params)),
+            c_abi,
         },
         Ty::Dyn { interface, args } => Ty::Dyn {
             interface,
@@ -5558,10 +5619,12 @@ pub(crate) fn collect_type_params(expected: &Ty, actual: &Ty, map: &mut HashMap<
             Ty::FnPtr {
                 params: ep,
                 ret: er,
+                ..
             },
             Ty::FnPtr {
                 params: ap,
                 ret: ar,
+                ..
             },
         ) => {
             for (e, a) in ep.iter().zip(ap.iter()) {
@@ -5603,9 +5666,14 @@ pub(crate) fn instantiate(ty: &Ty, params: &[String], args: &[Ty]) -> Ty {
             len: *len,
         },
         Ty::Future(inner) => Ty::Future(Box::new(instantiate(inner, params, args))),
-        Ty::FnPtr { params: ps, ret } => Ty::FnPtr {
+        Ty::FnPtr {
+            params: ps,
+            ret,
+            c_abi,
+        } => Ty::FnPtr {
             params: ps.iter().map(|p| instantiate(p, params, args)).collect(),
             ret: Box::new(instantiate(ret, params, args)),
+            c_abi: *c_abi,
         },
         Ty::Dyn {
             interface,
@@ -5626,7 +5694,7 @@ pub(crate) fn contains_type_param(ty: &Ty) -> bool {
         Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => contains_type_param(inner),
         Ty::Array { elem, .. } => contains_type_param(elem),
         Ty::Future(inner) => contains_type_param(inner),
-        Ty::FnPtr { params, ret } => {
+        Ty::FnPtr { params, ret, .. } => {
             params.iter().any(contains_type_param) || contains_type_param(ret)
         }
         _ => false,

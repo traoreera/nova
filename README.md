@@ -29,7 +29,11 @@ C (`.c`), objets (`.o`) ou archives (`.a`). `header` vérifie la source et
 génère les déclarations C des fonctions `@export("C")` ainsi que les
 structures `@repr(C)` compatibles ; les structures `@align(N)` conservent leur
 alignement dans l'en-tête. Les types et champs non représentables en C sont
-rejetés avec un diagnostic. `tokens` imprime les tokens du lexer (un par
+rejetés avec un diagnostic. Un rappel C se type `extern fn(A) -> R` : la
+valeur d'une fonction `@export("C")` (ou `@extern("C")`) en est un, qu'on
+passe au C (`qsort(base, n, 8, compare)`) ou qu'on appelle en `unsafe` ;
+l'en-tête l'écrit `R (*nom)(A)`. `@link("m")` sur une fonction `@extern`
+fait lier `-lm`. `tokens` imprime les tokens du lexer (un par
 ligne : genre, début et fin en octets) puis ses diagnostics ; c'est la
 référence du lexer écrit en NOVA (`selfhost/lexer.nx`, voir
 `docs/auto-hebergement.md`) ; `ast` imprime de même l'arbre syntaxique (un nœud par ligne,
