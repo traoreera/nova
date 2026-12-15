@@ -1,0 +1,1007 @@
+// Vérification des types, écrite en NOVA : port de
+// `crates/nova-frontend/src/types.rs`, étape 4 de docs/auto-hebergement.md.
+//
+// Première partie : le programme fusionné de tous les fichiers d'un projet
+// (`resolve::collect` par fichier puis `Program::merge_file`) et les
+// vérifications des seules déclarations (`types::check_declarations`) :
+// types récursifs par valeur, layout C, `dyn` dans les champs, ABI C,
+// conformité des `impl` d'interface et signature de `drop`. `render` écrit
+// le texte de `nova decls`. Les corps de fonctions viendront ensuite.
+//
+// Les types sémantiques sont ceux de `resolve.nx` : indices dans l'arène
+// `Program.tys` du `Resolver` global (genres documentés dans `resolve.nx`).
+
+use std::collections::vec::Vec;
+use std::text::StringBuilder;
+use lexer::Diagnostic;
+use parser::Node;
+use resolve::Resolver;
+use resolve::Ty;
+use resolve::StructInfo;
+use resolve::FnSig;
+use project::Located;
+use project::Project;
+use tree::kid;
+use tree::kid_count;
+use tree::kids_of;
+use tree::is;
+use tree::text_of;
+use tree::start_of;
+use tree::end_of;
+
+// ----- arène des types -----
+
+fn kind_of(r: &Resolver, ty: usize) -> i64 {
+    let t = r.program.tys.get(ty)
+    return t.kind
+}
+
+fn name_of(r: &Resolver, ty: usize) -> string {
+    let t = r.program.tys.get(ty)
+    return String.from(&t.name)
+}
+
+fn kids_of_ty(r: &Resolver, ty: usize) -> Vec<usize> {
+    let t = r.program.tys.get(ty)
+    return resolve::copy_usizes(&t.kids)
+}
+
+fn kid_ty(r: &Resolver, ty: usize, index: usize) -> usize {
+    let t = r.program.tys.get(ty)
+    return *t.kids.get(index)
+}
+
+// même genre, mêmes attributs, mêmes enfants (égalité de `types::Ty`)
+fn ty_eq(r: &Resolver, a: usize, b: usize) -> bool {
+    if a == b {
+        return true
+    }
+    let x = r.program.tys.get(a)
+    let y = r.program.tys.get(b)
+    if x.kind != y.kind || x.name != y.name || x.flag != y.flag || x.num != y.num || x.kids.len() != y.kids.len() {
+        return false
+    }
+    let mut i: usize = 0
+    while i < x.kids.len() {
+        if !ty_eq(&*r, *x.kids.get(i), *y.kids.get(i)) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn tys_eq(r: &Resolver, a: &Vec<usize>, b: &Vec<usize>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let mut i: usize = 0
+    while i < a.len() {
+        if !ty_eq(&*r, *a.get(i), *b.get(i)) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// copie du nœud `ty` avec d'autres enfants
+fn with_kids(r: &mut Resolver, ty: usize, kids: Vec<usize>) -> usize {
+    let t = r.program.tys.get(ty)
+    let kind = t.kind
+    let name = String.from(&t.name)
+    let flag = t.flag
+    let num = t.num
+    return r.mk_ty(kind, &name, flag, num, kids)
+}
+
+fn position_of(names: &Vec<string>, name: &str) -> Option<usize> {
+    let mut i: usize = 0
+    while i < names.len() {
+        if names.get(i) == name {
+            return Some(i)
+        }
+        i += 1
+    }
+    return None
+}
+
+// `substitute_self` : `Self` → `self_ty` (pas sous `dyn`)
+fn substitute_self(r: &mut Resolver, ty: usize, self_ty: usize) -> usize {
+    let kind = kind_of(&*r, ty)
+    if kind == 14 {
+        return self_ty
+    }
+    if kind == 7 || kind == 8 || kind == 9 || kind == 10 || kind == 11 || kind == 12 {
+        let old = kids_of_ty(&*r, ty)
+        let mut kids: Vec<usize> = Vec::new()
+        let mut i: usize = 0
+        while i < old.len() {
+            kids.push(substitute_self(r, *old.get(i), self_ty))
+            i += 1
+        }
+        return with_kids(r, ty, kids)
+    }
+    return ty
+}
+
+// `substitute_params` : un ADT nommé comme un paramètre devient ce paramètre
+fn substitute_params(r: &mut Resolver, ty: usize, params: &Vec<string>) -> usize {
+    let kind = kind_of(&*r, ty)
+    if kind == 10 {
+        let name = name_of(&*r, ty)
+        if resolve::contains_string(params, &name) {
+            return r.mk_ty(15, &name, false, 0, Vec::new())
+        }
+    }
+    if kind == 7 || kind == 8 || kind == 9 || kind == 10 || kind == 11 || kind == 12 || kind == 13 {
+        let old = kids_of_ty(&*r, ty)
+        let mut kids: Vec<usize> = Vec::new()
+        let mut i: usize = 0
+        while i < old.len() {
+            kids.push(substitute_params(r, *old.get(i), params))
+            i += 1
+        }
+        return with_kids(r, ty, kids)
+    }
+    return ty
+}
+
+// `instantiate` : paramètres (ADT de même nom ou paramètre de type) →
+// arguments, `<erreur>` s'il en manque
+fn instantiate(r: &mut Resolver, ty: usize, params: &Vec<string>, args: &Vec<usize>) -> usize {
+    let kind = kind_of(&*r, ty)
+    if kind == 10 || kind == 15 {
+        let name = name_of(&*r, ty)
+        match position_of(params, &name) {
+            Some(i) => {
+                if i < args.len() {
+                    return *args.get(i)
+                }
+                return r.simple_ty(16)
+            }
+            None => {}
+        }
+    }
+    if kind == 7 || kind == 8 || kind == 9 || kind == 10 || kind == 11 || kind == 12 || kind == 13 {
+        let old = kids_of_ty(&*r, ty)
+        let mut kids: Vec<usize> = Vec::new()
+        let mut i: usize = 0
+        while i < old.len() {
+            kids.push(instantiate(r, *old.get(i), params, args))
+            i += 1
+        }
+        return with_kids(r, ty, kids)
+    }
+    return ty
+}
+
+fn display(r: &Resolver, ty: usize) -> string {
+    return r.display(ty)
+}
+
+fn number(value: usize) -> string {
+    let mut out = StringBuilder::new()
+    tree::push_usize(&mut out, value)
+    return out.to_string()
+}
+
+// ----- diagnostics -----
+
+struct Checks {
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl Checks {
+    fn add(&mut self, start: usize, end: usize, cause: string, help: Option<string>) {
+        self.diagnostics.push(Diagnostic { start: start, end: end, cause: cause, expected: None, found: None, help: help })
+    }
+}
+
+fn type_start(nodes: &Vec<Node>, ty: usize) -> usize {
+    return resolve::type_start(nodes, ty)
+}
+
+fn type_end(nodes: &Vec<Node>, ty: usize) -> usize {
+    return resolve::type_end(nodes, ty)
+}
+
+// ----- types récursifs par valeur -----
+
+struct Visit {
+    name: string,
+    args: Vec<usize>,
+}
+
+fn struct_position(r: &Resolver, name: &str) -> Option<usize> {
+    return r.struct_index(name)
+}
+
+// `value_reaches` : `ty` contient-il `target` par valeur ?
+fn value_reaches(r: &mut Resolver, ty: usize, target: usize, visiting: &mut Vec<Visit>) -> bool {
+    let kind = kind_of(&*r, ty)
+    if kind == 9 {
+        return value_reaches(r, kid_ty(&*r, ty, 0), target, visiting)
+    }
+    if kind != 10 {
+        return false
+    }
+    if ty_eq(&*r, ty, target) {
+        return true
+    }
+    let name = name_of(&*r, ty)
+    let args = kids_of_ty(&*r, ty)
+    let mut v: usize = 0
+    while v < visiting.len() {
+        let seen = visiting.get(v)
+        if seen.name == name && tys_eq(&*r, &seen.args, &args) {
+            return false
+        }
+        v += 1
+    }
+    visiting.push(Visit { name: String.from(&name), args: resolve::copy_usizes(&args) })
+    let mut children: Vec<usize> = Vec::new()
+    match r.struct_index(&name) {
+        Some(k) => {
+            let info = r.program.structs.get(k)
+            let params = resolve::copy_strings(&info.type_params)
+            let mut fields: Vec<usize> = Vec::new()
+            let mut f: usize = 0
+            while f < info.fields.len() {
+                let field = info.fields.get(f)
+                fields.push(field.ty)
+                f += 1
+            }
+            let mut i: usize = 0
+            while i < fields.len() {
+                children.push(instantiate(r, *fields.get(i), &params, &args))
+                i += 1
+            }
+        }
+        None => {
+            match r.enum_index(&name) {
+                Some(k) => {
+                    let info = r.program.enums.get(k)
+                    let params = resolve::copy_strings(&info.type_params)
+                    let mut payloads: Vec<usize> = Vec::new()
+                    let mut a: usize = 0
+                    while a < info.variants.len() {
+                        let variant = info.variants.get(a)
+                        let mut b: usize = 0
+                        while b < variant.payload.len() {
+                            payloads.push(*variant.payload.get(b))
+                            b += 1
+                        }
+                        a += 1
+                    }
+                    let mut i: usize = 0
+                    while i < payloads.len() {
+                        children.push(instantiate(r, *payloads.get(i), &params, &args))
+                        i += 1
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    let mut found = false
+    let mut c: usize = 0
+    while c < children.len() && !found {
+        found = value_reaches(r, *children.get(c), target, visiting)
+        c += 1
+    }
+    match visiting.pop() {
+        Some(_) => {}
+        None => {}
+    }
+    return found
+}
+
+fn check_value_recursion(r: &mut Resolver, nodes: &Vec<Node>, root: usize, checks: &mut Checks) {
+    let mut i: usize = 0
+    while i < kid_count(nodes, root) {
+        let item = kid(nodes, root, i)
+        let mut ident: usize = 0
+        let mut fields: Vec<usize> = Vec::new()
+        let mut params: Vec<string> = Vec::new()
+        if is(nodes, item, "Struct") {
+            ident = kid(nodes, item, 1)
+            params = r.type_param_names(nodes, kid(nodes, item, 2))
+            let list = kid(nodes, item, 3)
+            let mut f: usize = 0
+            while f < kid_count(nodes, list) {
+                let raw = r.ty_of(nodes, kid(nodes, kid(nodes, list, f), 1))
+                fields.push(substitute_params(r, raw, &params))
+                f += 1
+            }
+        } else if is(nodes, item, "Enum") {
+            ident = kid(nodes, item, 0)
+            params = r.type_param_names(nodes, kid(nodes, item, 1))
+            let variants = kid(nodes, item, 2)
+            let mut v: usize = 0
+            while v < kid_count(nodes, variants) {
+                let payload = kid(nodes, kid(nodes, variants, v), 1)
+                if payload != 0 {
+                    let mut p: usize = 0
+                    while p < kid_count(nodes, payload) {
+                        let raw = r.ty_of(nodes, kid(nodes, payload, p))
+                        fields.push(substitute_params(r, raw, &params))
+                        p += 1
+                    }
+                }
+                v += 1
+            }
+        }
+        if ident != 0 {
+            let name = text_of(nodes, ident)
+            let mut args: Vec<usize> = Vec::new()
+            let mut p: usize = 0
+            while p < params.len() {
+                args.push(r.mk_ty(15, params.get(p), false, 0, Vec::new()))
+                p += 1
+            }
+            let target = r.adt_ty(&name, args)
+            let mut visiting: Vec<Visit> = Vec::new()
+            let mut found = false
+            let mut f: usize = 0
+            while f < fields.len() && !found {
+                found = value_reaches(r, *fields.get(f), target, &mut visiting)
+                f += 1
+            }
+            if found {
+                let cause = resolve::quoted("le type '", &name, "' est récursif par valeur : taille infinie")
+                checks.add(start_of(nodes, ident), end_of(nodes, ident), cause, Some(String.from("rendre la récursion indirecte via une référence, un pointeur brut ou un Future")))
+            }
+        }
+        i += 1
+    }
+}
+
+// ----- objets-interfaces et layout C -----
+
+fn is_boxed_dyn(r: &Resolver, ty: usize) -> bool {
+    let t = r.program.tys.get(ty)
+    return t.kind == 10 && t.name == "std::boxed::Box" && t.kids.len() == 1 && kind_of(&*r, *t.kids.get(0)) == 13
+}
+
+// `unsized_by_value` : un `dyn I` par valeur (hors référence ou pointeur)
+fn unsized_by_value(r: &Resolver, ty: usize) -> bool {
+    let kind = kind_of(&*r, ty)
+    if kind == 13 {
+        return true
+    }
+    if kind == 10 && is_boxed_dyn(&*r, ty) {
+        return false
+    }
+    if kind == 10 || kind == 9 || kind == 11 || kind == 12 {
+        let kids = kids_of_ty(&*r, ty)
+        let mut i: usize = 0
+        while i < kids.len() {
+            if unsized_by_value(&*r, *kids.get(i)) {
+                return true
+            }
+            i += 1
+        }
+    }
+    return false
+}
+
+// `dyn_problem` : interface inconnue ou mauvais nombre d'arguments
+fn dyn_problem(r: &Resolver, ty: usize) -> Option<string> {
+    let kind = kind_of(&*r, ty)
+    if kind == 13 {
+        let name = name_of(&*r, ty)
+        let args = kids_of_ty(&*r, ty)
+        match r.interface_index(&name) {
+            None => {
+                return Some(resolve::quoted("interface '", &name, "' inconnue"))
+            }
+            Some(k) => {
+                let info = r.program.interfaces.get(k)
+                let expected = info.type_params.len()
+                if expected != args.len() {
+                    let mut out = StringBuilder::new()
+                    out.push_str("l'interface '")
+                    out.push_str(&name)
+                    out.push_str("' attend ")
+                    tree::push_usize(&mut out, expected)
+                    out.push_str(" argument(s) de type, ")
+                    tree::push_usize(&mut out, args.len())
+                    out.push_str(" fourni(s)")
+                    return Some(out.to_string())
+                }
+            }
+        }
+    }
+    if kind == 13 || kind == 10 || kind == 7 || kind == 8 || kind == 9 || kind == 11 || kind == 12 {
+        let kids = kids_of_ty(&*r, ty)
+        let mut i: usize = 0
+        while i < kids.len() {
+            match dyn_problem(&*r, *kids.get(i)) {
+                Some(problem) => {
+                    return Some(problem)
+                }
+                None => {}
+            }
+            i += 1
+        }
+    }
+    return None
+}
+
+// `abi_c_type_ok` : scalaires, pointeurs et structures `@repr(C)` non
+// génériques
+fn abi_c_type_ok(r: &Resolver, ty: usize, allow_void: bool, indirect: bool, visiting: &mut Vec<string>) -> bool {
+    let t = r.program.tys.get(ty)
+    let kind = t.kind
+    if kind == 0 {
+        return allow_void
+    }
+    if kind == 1 || kind == 4 {
+        return true
+    }
+    if kind == 3 {
+        return t.num == 8 || t.num == 16 || t.num == 32 || t.num == 64
+    }
+    if kind == 8 {
+        return abi_c_type_ok(r, *t.kids.get(0), true, true, visiting)
+    }
+    if kind != 10 {
+        return false
+    }
+    let name = String.from(&t.name)
+    if resolve::contains_string(&*visiting, &name) {
+        return indirect
+    }
+    match r.struct_index(&name) {
+        Some(k) => {
+            let info = r.program.structs.get(k)
+            if !info.repr_c || info.type_params.len() > 0 || t.kids.len() > 0 {
+                return false
+            }
+            visiting.push(String.from(&name))
+            let mut ok = true
+            let mut f: usize = 0
+            while f < info.fields.len() && ok {
+                let field = info.fields.get(f)
+                ok = abi_c_type_ok(r, field.ty, false, false, visiting)
+                f += 1
+            }
+            match visiting.pop() {
+                Some(_) => {}
+                None => {}
+            }
+            return ok
+        }
+        None => {
+            return false
+        }
+    }
+}
+
+fn has_attribute(nodes: &Vec<Node>, attrs: usize, name: &str) -> bool {
+    let mut i: usize = 0
+    while i < kid_count(nodes, attrs) {
+        if text_of(nodes, kid(nodes, kid(nodes, attrs, i), 0)) == name {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// `@repr(C)` exactement
+fn is_repr_c(nodes: &Vec<Node>, attrs: usize) -> bool {
+    let mut i: usize = 0
+    while i < kid_count(nodes, attrs) {
+        let attr = kid(nodes, attrs, i)
+        let args = kid(nodes, attr, 1)
+        if text_of(nodes, kid(nodes, attr, 0)) == "repr" && kid_count(nodes, args) == 1 {
+            let arg = kid(nodes, args, 0)
+            if is(nodes, arg, "Ident") && text_of(nodes, arg) == "C" {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn check_struct_fields(r: &mut Resolver, nodes: &Vec<Node>, item: usize, checks: &mut Checks) {
+    let repr_c = is_repr_c(nodes, kid(nodes, item, 0))
+    let list = kid(nodes, item, 3)
+    let mut f: usize = 0
+    while f < kid_count(nodes, list) {
+        let ty_node = kid(nodes, kid(nodes, list, f), 1)
+        let ty = r.ty_of(nodes, ty_node)
+        let start = type_start(nodes, ty_node)
+        let end = type_end(nodes, ty_node)
+        if repr_c {
+            let mut visiting: Vec<string> = Vec::new()
+            if !abi_c_type_ok(&*r, ty, false, false, &mut visiting) {
+                let shown = display(&*r, ty)
+                let cause = resolve::quoted("le type '", &shown, "' du champ n'est pas compatible avec le layout C")
+                checks.add(start, end, cause, None)
+            }
+        } else {
+            match dyn_problem(&*r, ty) {
+                Some(problem) => checks.add(start, end, problem, None)
+                None => {
+                    if unsized_by_value(&*r, ty) {
+                        let shown = display(&*r, ty)
+                        let cause = resolve::quoted("le type '", &shown, "' n'a pas de taille connue")
+                        checks.add(start, end, cause, Some(String.from("un objet-interface se manipule derrière une référence : `&dyn I`, `&mut dyn I`")))
+                    }
+                }
+            }
+        }
+        f += 1
+    }
+}
+
+// `check_c_abi` : signature d'une fonction `@extern`/`@export`
+fn check_c_abi(r: &mut Resolver, nodes: &Vec<Node>, function: usize, has_self: bool, self_ty: usize, checks: &mut Checks) {
+    let attrs = kid(nodes, function, 0)
+    if !has_attribute(nodes, attrs, "extern") && !has_attribute(nodes, attrs, "export") {
+        return
+    }
+    let params = kid(nodes, function, 3)
+    let mut i: usize = 0
+    while i < kid_count(nodes, params) {
+        let param = kid(nodes, params, i)
+        if kid_count(nodes, param) == 2 {
+            let mut pty = r.ty_of(nodes, kid(nodes, param, 1))
+            if has_self {
+                pty = substitute_self(r, pty, self_ty)
+            }
+            let mut visiting: Vec<string> = Vec::new()
+            let ok = kind_of(&*r, pty) != 0 && abi_c_type_ok(&*r, pty, false, false, &mut visiting)
+            if !ok {
+                checks.add(start_of(nodes, param), end_of(nodes, param), String.from("type de paramètre non compatible ABI C"), Some(String.from("utiliser des scalaires C, des pointeurs ou des structures @repr(C)")))
+            }
+        }
+        i += 1
+    }
+    let ret = kid(nodes, function, 4)
+    if ret != 0 {
+        let mut rty = r.ty_of(nodes, ret)
+        if has_self {
+            rty = substitute_self(r, rty, self_ty)
+        }
+        let mut visiting: Vec<string> = Vec::new()
+        if !abi_c_type_ok(&*r, rty, true, false, &mut visiting) {
+            checks.add(type_start(nodes, ret), type_end(nodes, ret), String.from("type de retour non compatible ABI C"), Some(String.from("@extern/@export n'acceptent que scalaires, pointeurs et void")))
+        }
+    }
+}
+
+// ----- `impl` d'interface et `drop` -----
+
+// receveur déclaré : -1 aucun, 0 `self`, 1 `&self`, 2 `&mut self`
+fn receiver_of(nodes: &Vec<Node>, function: usize) -> i64 {
+    let params = kid(nodes, function, 3)
+    let mut i: usize = 0
+    while i < kid_count(nodes, params) {
+        let first = kid(nodes, kid(nodes, params, i), 0)
+        if is(nodes, first, "Receiver") {
+            if resolve::atoms_are(nodes, first, " refmut") {
+                return 2
+            }
+            if resolve::atoms_are(nodes, first, " ref") {
+                return 1
+            }
+            return 0
+        }
+        i += 1
+    }
+    return 0 - 1
+}
+
+fn show_receiver(code: i64) -> string {
+    if code < 0 {
+        return String.from("sans receveur")
+    }
+    if code == 1 {
+        return String.from("`&self`")
+    }
+    if code == 2 {
+        return String.from("`&mut self`")
+    }
+    return String.from("`self`")
+}
+
+fn check_drop_signature(r: &mut Resolver, nodes: &Vec<Node>, method: usize, checks: &mut Checks) {
+    let params = kid(nodes, method, 3)
+    let mut ok_receiver = false
+    if kid_count(nodes, params) > 0 {
+        let first = kid(nodes, kid(nodes, params, 0), 0)
+        ok_receiver = is(nodes, first, "Receiver") && resolve::atoms_are(nodes, first, " refmut")
+    }
+    let ret = kid(nodes, method, 4)
+    let mut ok_ret = true
+    if ret != 0 {
+        let rty = r.ty_of(nodes, ret)
+        ok_ret = kind_of(&*r, rty) == 0
+    }
+    let ok_shape = kid_count(nodes, params) == 1 && kid_count(nodes, kid(nodes, method, 2)) == 0
+    if !(ok_receiver && ok_ret && ok_shape) {
+        let ident = kid(nodes, method, 1)
+        checks.add(start_of(nodes, ident), end_of(nodes, ident), String.from("signature de 'drop' invalide"), Some(String.from("déclarer 'fn drop(&mut self) -> void' sans paramètre supplémentaire")))
+    }
+}
+
+// `Self` → cible, paramètres de l'interface → arguments de l'`impl`,
+// paramètres propres de la méthode d'interface → ceux de la méthode
+fn expect_ty(r: &mut Resolver, ty: usize, target: usize, iface_params: &Vec<string>, iface_args: &Vec<usize>, own_params: &Vec<string>, own_tys: &Vec<usize>) -> usize {
+    let a = substitute_self(r, ty, target)
+    let b = instantiate(r, a, iface_params, iface_args)
+    return instantiate(r, b, own_params, own_tys)
+}
+
+fn check_interface_method(r: &mut Resolver, nodes: &Vec<Node>, k: usize, m: usize, iface_args: &Vec<usize>, target: usize, method: usize, checks: &mut Checks) {
+    let info = r.program.interfaces.get(k)
+    let iface_name = String.from(&info.name)
+    let iface_params = resolve::copy_strings(&info.type_params)
+    let isig = info.methods.get(m)
+    let sig_params = resolve::copy_usizes(&isig.sig.params)
+    let sig_ret = isig.sig.ret
+    let sig_type_params = resolve::copy_strings(&isig.sig.type_params)
+    let sig_self_ref = isig.sig.self_ref
+    let sig_static = isig.sig.is_static
+    let sig_async = isig.sig.is_async
+
+    let own = r.type_param_names(nodes, kid(nodes, method, 2))
+    let mut own_tys: Vec<usize> = Vec::new()
+    let mut o: usize = 0
+    while o < own.len() {
+        own_tys.push(r.adt_ty(own.get(o), Vec::new()))
+        o += 1
+    }
+    let mut problems: Vec<string> = Vec::new()
+    if own.len() != sig_type_params.len() {
+        let mut p = StringBuilder::new()
+        tree::push_usize(&mut p, sig_type_params.len())
+        p.push_str(" paramètre(s) de type propre(s) attendu(s), ")
+        tree::push_usize(&mut p, own.len())
+        p.push_str(" déclaré(s)")
+        problems.push(p.to_string())
+    }
+    let receiver = receiver_of(nodes, method)
+    let has_receiver = receiver >= 0
+    let mut flattened: i64 = receiver
+    if flattened < 0 {
+        flattened = 0
+    }
+    if has_receiver == sig_static || flattened != sig_self_ref {
+        let mut p = StringBuilder::new()
+        p.push_str("receveur ")
+        let expected = show_receiver(sig_self_ref)
+        p.push_str(&expected)
+        p.push_str(" attendu, ")
+        let mut declared_code: i64 = 0 - 1
+        if has_receiver {
+            declared_code = flattened
+        }
+        let declared = show_receiver(declared_code)
+        p.push_str(&declared)
+        p.push_str(" déclaré")
+        problems.push(p.to_string())
+    }
+    let params = kid(nodes, method, 3)
+    let mut actual: Vec<usize> = Vec::new()
+    let mut i: usize = 0
+    while i < kid_count(nodes, params) {
+        let param = kid(nodes, params, i)
+        if kid_count(nodes, param) == 2 {
+            let raw = r.ty_of(nodes, kid(nodes, param, 1))
+            actual.push(substitute_self(r, raw, target))
+        }
+        i += 1
+    }
+    if actual.len() != sig_params.len() {
+        let mut p = StringBuilder::new()
+        tree::push_usize(&mut p, sig_params.len())
+        p.push_str(" paramètre(s) attendu(s), ")
+        tree::push_usize(&mut p, actual.len())
+        p.push_str(" déclaré(s)")
+        problems.push(p.to_string())
+    } else {
+        let mut j: usize = 0
+        while j < actual.len() {
+            let expected = expect_ty(r, *sig_params.get(j), target, &iface_params, iface_args, &sig_type_params, &own_tys)
+            if !ty_eq(&*r, *actual.get(j), expected) {
+                let mut p = StringBuilder::new()
+                p.push_str("paramètre ")
+                tree::push_usize(&mut p, j + 1)
+                p.push_str(" : '")
+                let shown_expected = display(&*r, expected)
+                p.push_str(&shown_expected)
+                p.push_str("' attendu, '")
+                let shown_actual = display(&*r, *actual.get(j))
+                p.push_str(&shown_actual)
+                p.push_str("' déclaré")
+                problems.push(p.to_string())
+            }
+            j += 1
+        }
+    }
+    let ret = kid(nodes, method, 4)
+    let mut actual_ret = r.simple_ty(0)
+    if ret != 0 {
+        let raw = r.ty_of(nodes, ret)
+        actual_ret = substitute_self(r, raw, target)
+    }
+    let expected_ret = expect_ty(r, sig_ret, target, &iface_params, iface_args, &sig_type_params, &own_tys)
+    if !ty_eq(&*r, actual_ret, expected_ret) {
+        let mut p = StringBuilder::new()
+        p.push_str("retour '")
+        let shown_expected = display(&*r, expected_ret)
+        p.push_str(&shown_expected)
+        p.push_str("' attendu, '")
+        let shown_actual = display(&*r, actual_ret)
+        p.push_str(&shown_actual)
+        p.push_str("' déclaré")
+        problems.push(p.to_string())
+    }
+    if resolve::fn_is_async(nodes, method) != sig_async {
+        problems.push(String.from("`async` ne correspond pas à l'interface"))
+    }
+    if problems.len() > 0 {
+        let ident = kid(nodes, method, 1)
+        let mut cause = StringBuilder::new()
+        cause.push_str("la méthode '")
+        let method_name = text_of(nodes, ident)
+        cause.push_str(&method_name)
+        cause.push_str("' ne respecte pas l'interface '")
+        cause.push_str(&iface_name)
+        cause.push_str("' : ")
+        let mut q: usize = 0
+        while q < problems.len() {
+            if q > 0 {
+                cause.push_str(" ; ")
+            }
+            cause.push_str(problems.get(q))
+            q += 1
+        }
+        checks.add(start_of(nodes, ident), end_of(nodes, ident), cause.to_string(), Some(String.from("reprendre la signature de l'interface (`Self` = le type implémenté)")))
+    }
+}
+
+fn find_method(nodes: &Vec<Node>, methods: usize, name: &str) -> usize {
+    let mut i: usize = 0
+    while i < kid_count(nodes, methods) {
+        let method = kid(nodes, methods, i)
+        if text_of(nodes, kid(nodes, method, 1)) == name {
+            return method
+        }
+        i += 1
+    }
+    return 0
+}
+
+fn check_interface_impl(r: &mut Resolver, nodes: &Vec<Node>, imp: usize, checks: &mut Checks) {
+    let iface_node = kid(nodes, imp, 1)
+    let start = type_start(nodes, iface_node)
+    let end = type_end(nodes, iface_node)
+    let mut bound_name = String.from("")
+    let mut bound_args: Vec<usize> = Vec::new()
+    match r.bound_ref_of(nodes, iface_node) {
+        Some(bound) => {
+            bound_name = String.from(&bound.iface)
+            bound_args = resolve::copy_usizes(&bound.args)
+        }
+        None => {
+            checks.add(start, end, String.from("une interface attendue après `impl`"), None)
+            return
+        }
+    }
+    let mut k: usize = 0
+    match r.interface_index(&bound_name) {
+        Some(found) => {
+            k = found
+        }
+        None => {
+            let cause = resolve::quoted("interface '", &bound_name, "' inconnue")
+            checks.add(start, end, cause, Some(String.from("déclarer `interface Nom { … }` ou l'importer avec `use`")))
+            return
+        }
+    }
+    let info = r.program.interfaces.get(k)
+    let info_name = String.from(&info.name)
+    let param_count = info.type_params.len()
+    if bound_args.len() != param_count {
+        let mut cause = StringBuilder::new()
+        cause.push_str("l'interface '")
+        cause.push_str(&info_name)
+        cause.push_str("' attend ")
+        tree::push_usize(&mut cause, param_count)
+        cause.push_str(" argument(s) de type, ")
+        tree::push_usize(&mut cause, bound_args.len())
+        cause.push_str(" fourni(s)")
+        checks.add(start, end, cause.to_string(), None)
+        return
+    }
+    let ty_node = kid(nodes, imp, 2)
+    let target = r.ty_of(nodes, ty_node)
+    let target_display = display(&*r, target)
+    let methods = kid(nodes, imp, 3)
+    let mut names: Vec<string> = Vec::new()
+    let mut defaults: Vec<bool> = Vec::new()
+    let iface = r.program.interfaces.get(k)
+    let mut n: usize = 0
+    while n < iface.methods.len() {
+        let entry = iface.methods.get(n)
+        names.push(String.from(&entry.name))
+        defaults.push(entry.default)
+        n += 1
+    }
+    let count = names.len()
+    let mut m: usize = 0
+    while m < count {
+        let name = String.from(names.get(m))
+        let has_default = *defaults.get(m)
+        let method = find_method(nodes, methods, &name)
+        if method == 0 {
+            if !has_default {
+                let mut cause = StringBuilder::new()
+                cause.push_str("l'impl de '")
+                cause.push_str(&info_name)
+                cause.push_str("' pour '")
+                cause.push_str(&target_display)
+                cause.push_str("' n'a pas la méthode requise '")
+                cause.push_str(&name)
+                cause.push_str("'")
+                let help = resolve::quoted("ajouter `fn ", &name, "(…)` à cet `impl`")
+                checks.add(type_start(nodes, ty_node), type_end(nodes, ty_node), cause.to_string(), Some(help))
+            }
+        } else {
+            check_interface_method(r, nodes, k, m, &bound_args, target, method, checks)
+        }
+        m += 1
+    }
+    let mut i: usize = 0
+    while i < kid_count(nodes, methods) {
+        let ident = kid(nodes, kid(nodes, methods, i), 1)
+        let name = text_of(nodes, ident)
+        let mut known = false
+        let mut j: usize = 0
+        while j < count {
+            if names.get(j) == name {
+                known = true
+            }
+            j += 1
+        }
+        if !known {
+            let mut cause = StringBuilder::new()
+            cause.push_str("la méthode '")
+            cause.push_str(&name)
+            cause.push_str("' n'appartient pas à l'interface '")
+            cause.push_str(&info_name)
+            cause.push_str("'")
+            checks.add(start_of(nodes, ident), end_of(nodes, ident), cause.to_string(), None)
+        }
+        i += 1
+    }
+}
+
+// ----- vérification d'un fichier -----
+
+// `check_declarations` : `check_typed` sans les corps de fonctions
+fn check_declarations(r: &mut Resolver, nodes: &Vec<Node>, root: usize) -> Vec<Diagnostic> {
+    let mut checks = Checks { diagnostics: Vec::new() }
+    check_value_recursion(r, nodes, root, &mut checks)
+    let mut i: usize = 0
+    while i < kid_count(nodes, root) {
+        let item = kid(nodes, root, i)
+        if is(nodes, item, "Struct") {
+            check_struct_fields(r, nodes, item, &mut checks)
+        } else if is(nodes, item, "Fn") {
+            check_c_abi(r, nodes, item, false, 0, &mut checks)
+        } else if is(nodes, item, "Impl") {
+            let impl_params = r.type_param_names(nodes, kid(nodes, item, 0))
+            let raw = r.ty_of(nodes, kid(nodes, item, 2))
+            let self_ty = substitute_params(r, raw, &impl_params)
+            if kid(nodes, item, 1) != 0 {
+                check_interface_impl(r, nodes, item, &mut checks)
+            }
+            let methods = kid(nodes, item, 3)
+            let mut m: usize = 0
+            while m < kid_count(nodes, methods) {
+                let method = kid(nodes, methods, m)
+                check_c_abi(r, nodes, method, true, self_ty, &mut checks)
+                if text_of(nodes, kid(nodes, method, 1)) == "drop" {
+                    check_drop_signature(r, nodes, method, &mut checks)
+                }
+                m += 1
+            }
+        }
+        i += 1
+    }
+    match checks {
+        Checks { diagnostics } => {
+            return diagnostics
+        }
+    }
+}
+
+// ----- programme fusionné -----
+
+fn locate(out: &mut Vec<Located>, path: &str, diagnostics: &Vec<Diagnostic>) {
+    let mut i: usize = 0
+    while i < diagnostics.len() {
+        out.push(Located { path: String.from(path), diagnostic: parser::copy_diagnostic(diagnostics.get(i)) })
+        i += 1
+    }
+}
+
+// fusionne les tables d'un fichier dans `global` ; rend l'arène des types
+fn absorb(global: &mut Resolver, collected: Resolver, located: &mut Vec<Located>, path: &str) -> Vec<Ty> {
+    match collected {
+        Resolver { program, diagnostics, spans: _ } => {
+            locate(located, path, &diagnostics)
+            match program {
+                resolve::Program { tys, structs, enums, interfaces, impls, functions, methods, index: _ } => {
+                    let merged = global.merge_file(structs, enums, interfaces, impls, functions, methods)
+                    locate(located, path, &merged)
+                    return tys
+                }
+            }
+        }
+    }
+}
+
+// `resolve::collect` sur chaque fichier, dans une seule arène de types, puis
+// `Program::merge_file` ; les diagnostics de chaque fichier à sa suite
+fn collect_project(project: &Project, located: &mut Vec<Located>) -> Resolver {
+    let mut global = Resolver { program: resolve::empty_program(Vec::new()), diagnostics: Vec::new(), spans: false }
+    let mut tys: Vec<Ty> = Vec::new()
+    let mut f: usize = 0
+    while f < project.files.len() {
+        let file = project.files.get(f)
+        let collected = resolve::collect_with(&file.parsed.parser.nodes, file.parsed.root, tys)
+        tys = absorb(&mut global, collected, located, &file.path)
+        f += 1
+    }
+    global.program.tys = tys
+    return global
+}
+
+// Le texte de `nova decls`. `Err` : racine illisible.
+fn render(root: &str) -> Result<string, string> {
+    match project::load(root) {
+        Ok(loaded) => {
+            let mut project = loaded
+            let mut out = StringBuilder::new()
+            if project.diagnostics.len() > 0 {
+                project::push_diagnostics(&mut out, &project.diagnostics)
+                return Ok(out.to_string())
+            }
+            let imports = project::resolve_imports(&mut project)
+            if imports.len() > 0 {
+                project::push_diagnostics(&mut out, &imports)
+                return Ok(out.to_string())
+            }
+            let mut located: Vec<Located> = Vec::new()
+            let mut global = collect_project(&project, &mut located)
+            if located.len() > 0 {
+                project::push_diagnostics(&mut out, &located)
+                return Ok(out.to_string())
+            }
+            let dumped = global.dump()
+            out.push_str(&dumped)
+            let mut checks: Vec<Located> = Vec::new()
+            let mut f: usize = 0
+            while f < project.files.len() {
+                let file = project.files.get(f)
+                let diagnostics = check_declarations(&mut global, &file.parsed.parser.nodes, file.parsed.root)
+                locate(&mut checks, &file.path, &diagnostics)
+                f += 1
+            }
+            project::push_diagnostics(&mut out, &checks)
+            return Ok(out.to_string())
+        }
+        Err(message) => {
+            return Err(message)
+        }
+    }
+}

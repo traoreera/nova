@@ -10,7 +10,9 @@
 //   resolve la table des symboles du fichier, au format de `nova resolve`
 //           (voir `resolve.nx`) ;
 //   project le projet chargé depuis ce fichier racine, chemins qualifiés,
-//           au format de `nova project` (voir `project.nx`).
+//           au format de `nova project` (voir `project.nx`) ;
+//   decls   le programme fusionné du projet et les diagnostics de ses
+//           déclarations, au format de `nova decls` (voir `types.nx`).
 
 mod lexer;
 mod parser;
@@ -19,6 +21,7 @@ mod tree;
 mod unique;
 mod interfaces;
 mod project;
+mod types;
 
 use std::env;
 use std::filesystem;
@@ -61,11 +64,15 @@ fn write_output(path: &str, text: &string) -> i32 {
 fn main() -> i32 {
     let args = env::args()
     if args.len() != 4 {
-        print("usage : selfhost <tokens|ast|parsed|resolve|project> <entrée.nx> <sortie>")
+        print("usage : selfhost <tokens|ast|parsed|resolve|project|decls> <entrée.nx> <sortie>")
         return 2
     }
-    if args.get(1) == "project" {
-        match project::render(args.get(2)) {
+    if args.get(1) == "project" || args.get(1) == "decls" {
+        let mut rendered = project::render(args.get(2))
+        if args.get(1) == "decls" {
+            rendered = types::render(args.get(2))
+        }
+        match rendered {
             Ok(text) => {
                 return write_output(args.get(3), &text)
             }
@@ -82,7 +89,7 @@ fn main() -> i32 {
                     return write_output(args.get(3), &dumped)
                 }
                 None => {
-                    print("mode inconnu : tokens, ast, parsed, resolve ou project")
+                    print("mode inconnu : tokens, ast, parsed, resolve, project ou decls")
                     return 2
                 }
             }

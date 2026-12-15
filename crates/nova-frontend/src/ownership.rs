@@ -2641,6 +2641,14 @@ impl<'a> Analyzer<'a> {
     fn analyze_match(&mut self, env: &mut Env, scrutinee: &Expr, arms: &[MatchArm]) {
         let match_stmt = self.current_stmt;
         self.eval_value(env, scrutinee);
+        // un sujet qui ne peut contenir aucune référence (`self.find(&x.nom)`
+        // rendant `Option<usize>`) libère ses emprunts temporaires avant les
+        // bras, comme la condition d'un `if`
+        if self.expr_ty(scrutinee).is_some_and(|ty| {
+            !semantic_ty_contains_reference(&ty, self.program, &mut HashSet::new())
+        }) {
+            self.clear_temp_borrows(env);
+        }
         // les payloads liés par les motifs héritent de la
         // provenance du scrutinee (`Some(v)` ← `o`)
         let scrutinee_origins = self.reference_origins(env, scrutinee);
@@ -2660,7 +2668,12 @@ impl<'a> Analyzer<'a> {
                         .map(|t| t.is_copyable())
                         .unwrap_or(true);
                     env.declare(&pattern.name, false, copyable);
-                    if !scrutinee_origins.is_empty() {
+                    // une liaison dont le type ne peut contenir aucune
+                    // référence (`Some(info)` ← `v.pop()`, `info: Info`)
+                    // n'hérite d'aucune provenance
+                    if !scrutinee_origins.is_empty()
+                        && !this.binding_known_without_reference(&pattern.name)
+                    {
                         if let Some(binding) = env.lookup_mut(&pattern.name) {
                             binding.reference_origins = scrutinee_origins.clone();
                         }

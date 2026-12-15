@@ -40,7 +40,10 @@ indenté, avec ses positions) puis les diagnostics, référence de
 et recopie des méthodes par défaut (`selfhost/unique.nx`,
 `selfhost/interfaces.nx`) ; `project` charge le projet entier (modules, std)
 et imprime chaque fichier aux chemins qualifiés, ses interfaces visibles et
-les diagnostics de chargement et d'import (`selfhost/project.nx`).
+les diagnostics de chargement et d'import (`selfhost/project.nx`) ; `decls`
+fusionne les tables de tous les fichiers du projet et imprime le programme
+obtenu puis les diagnostics de vérification des déclarations
+(`selfhost/types.nx`).
 
 ### Cibles
 

@@ -319,9 +319,39 @@ fn comparer(mode: &str, sources_ecrites: &[(&str, &str)], avec_tests: bool) {
 /// `nova <mode>`. La bibliothèque standard est désignée par `NOVA_STDLIB`
 /// aux deux outils (`selfhost` ne la cherche pas à côté de l'exécutable).
 fn verifier(mode: &str, executable: &Path, sources: &[PathBuf], racine: &Path, bac: &Bac) {
+    let fils = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let taille = sources.len().div_ceil(fils).max(1);
+    let mut differences: Vec<String> = std::thread::scope(|portee| {
+        let taches: Vec<_> = sources
+            .chunks(taille)
+            .enumerate()
+            .map(|(rang, lot)| {
+                let sortie = bac.0.join(format!("sortie_{rang}.txt"));
+                portee.spawn(move || verifier_lot(mode, executable, lot, racine, &sortie))
+            })
+            .collect();
+        taches
+            .into_iter()
+            .flat_map(|tache| tache.join().expect("fil de comparaison"))
+            .collect()
+    });
+    differences.sort();
+    assert!(
+        differences.is_empty(),
+        "selfhost {mode} diffère de la référence Rust sur : {differences:#?}"
+    );
+}
+
+/// Compare un lot de sources ; rend celles dont les sorties diffèrent.
+fn verifier_lot(
+    mode: &str,
+    executable: &Path,
+    sources: &[PathBuf],
+    racine: &Path,
+    sortie: &Path,
+) -> Vec<String> {
     let nova = env!("CARGO_BIN_EXE_nova");
     let std_dir = racine.join("std");
-    let sortie = bac.0.join("sortie.txt");
     let mut differences = Vec::new();
     for source in sources {
         let reference = Command::new(nova)
@@ -331,12 +361,12 @@ fn verifier(mode: &str, executable: &Path, sources: &[PathBuf], racine: &Path, b
             .output()
             .expect("lancement de la référence Rust");
         assert!(reference.status.success(), "nova {mode} {source:?}");
-        let _ = fs::remove_file(&sortie);
+        let _ = fs::remove_file(sortie);
         let execution = Command::new(executable)
             .env("NOVA_STDLIB", &std_dir)
             .arg(mode)
             .arg(source)
-            .arg(&sortie)
+            .arg(sortie)
             .output()
             .expect("lancement de selfhost");
         assert!(
@@ -345,15 +375,12 @@ fn verifier(mode: &str, executable: &Path, sources: &[PathBuf], racine: &Path, b
             execution.status,
             String::from_utf8_lossy(&execution.stderr)
         );
-        let obtenu = fs::read(&sortie).expect("lecture de la sortie de selfhost");
+        let obtenu = fs::read(sortie).expect("lecture de la sortie de selfhost");
         if obtenu != reference.stdout {
             differences.push(source.display().to_string());
         }
     }
-    assert!(
-        differences.is_empty(),
-        "selfhost {mode} diffère de la référence Rust sur : {differences:#?}"
-    );
+    differences
 }
 
 #[test]
@@ -604,4 +631,224 @@ fn project_nova_identique_au_rust() {
     }
     sources.push(principal);
     verifier("project", &executable, &sources, &racine, &bac);
+}
+
+/// Diagnostics des déclarations : types récursifs par valeur, layout C,
+/// `dyn` dans les champs, ABI C, conformité des `impl` d'interface
+/// (receveur, paramètres, retour, `async`, paramètres propres, méthodes
+/// manquantes ou étrangères, arité), signature de `drop`.
+const DECLS_CAS: &str = r#"
+struct Boucle {
+    suivant: Boucle,
+}
+
+enum Liste {
+    Vide,
+    Noeud(i64, Liste),
+}
+
+struct Enveloppe<T> {
+    valeur: T,
+}
+
+struct Indirecte {
+    suivant: *mut Indirecte,
+    tableau: [Indirecte2; 2],
+}
+
+struct Indirecte2 {
+    retour: Indirecte,
+}
+
+@repr(C)
+struct Pointe {
+    x: i32,
+    nom: string,
+    autre: Pointe2,
+    ok: *mut Pointe,
+    car: char,
+    entier: i128,
+}
+
+@repr(C)
+struct Pointe2 {
+    y: f64,
+}
+
+interface Forme<T> {
+    fn aire(&self) -> T
+    fn nom(&self) -> string {
+        return String.from("forme")
+    }
+    fn creer() -> Self
+    fn grandir(&mut self, facteur: T) -> Self
+    async fn charger(&self) -> i64
+    fn convertir<U>(&self, u: U) -> U
+}
+
+struct Champs {
+    a: dyn Forme<i64>,
+    b: &dyn Inconnue,
+    c: &dyn Forme,
+    d: Enveloppe<dyn Forme<i64>>,
+    e: std::boxed::Box<dyn Forme<i64>>,
+}
+
+struct Carre {
+    cote: i64,
+}
+
+impl Forme<i64> for Carre {
+    fn aire(self) -> i32 {
+        return 0
+    }
+    fn creer(&self) -> Carre {
+        return Carre { cote: 1 }
+    }
+    fn grandir(&mut self, facteur: i32, autre: i64) -> Self {
+        return Carre { cote: facteur }
+    }
+    fn charger(&self) -> i64 {
+        return 1
+    }
+    fn convertir<U, V>(&self, u: U) -> U {
+        return u
+    }
+    fn etrangere(&self) {
+    }
+}
+
+struct Rond {
+    r: i64,
+}
+
+impl Forme<i64> for Rond {
+    fn aire(&self) -> i64 {
+        return 1
+    }
+}
+
+impl Forme for Rond {
+}
+
+impl Inconnue for Rond {
+}
+
+impl Forme<i64, bool> for Carre {
+}
+
+impl Rond {
+    fn drop(&self, x: i64) -> i64 {
+        return x
+    }
+}
+
+impl Carre {
+    fn drop(&mut self) {
+    }
+}
+
+@extern("C")
+fn externe(a: i64, b: string, c: Pointe2, d: void, e: *mut string) -> string
+
+@export("C")
+fn exportee(p: Pointe) -> Pointe2 {
+    return Pointe2 { y: 1.0 }
+}
+
+@extern("C")
+fn rend_char() -> char
+
+fn main() -> i32 {
+    return 0
+}
+"#;
+
+/// Doublons entre modules, signalés à la fusion des tables.
+const DECLS_DOUBLONS: &[(&str, &str)] = &[
+    (
+        "main.nx",
+        r#"mod a;
+mod b;
+
+interface Nom {
+    fn nom(&self) -> i64
+}
+
+struct Carre {
+    cote: i64,
+}
+
+fn main() -> i32 {
+    return 0
+}
+"#,
+    ),
+    (
+        "a.nx",
+        r#"use super::Carre;
+use super::Nom;
+
+impl Carre {
+    fn aire(&self) -> i64 {
+        return self.cote
+    }
+}
+
+impl Nom for Carre {
+    fn nom(&self) -> i64 {
+        return 1
+    }
+}
+"#,
+    ),
+    (
+        "b.nx",
+        r#"use super::Carre;
+use super::Nom;
+
+impl Carre {
+    fn aire(&self) -> i64 {
+        return 2
+    }
+}
+
+impl Nom for Carre {
+    fn nom(&self) -> i64 {
+        return 2
+    }
+}
+
+fn doublon() {
+}
+
+fn doublon() {
+}
+"#,
+    ),
+];
+
+#[test]
+fn decls_nova_identiques_au_rust() {
+    let mut cas: Vec<(&str, &str)> = CAS_D_ERREUR.to_vec();
+    cas.push(("resolve_cas", RESOLVE_CAS));
+    cas.push(("decls_cas", DECLS_CAS));
+    comparer("decls", &cas, true);
+
+    let racine = racine();
+    let bac = Bac::nouveau();
+    let executable = construire(&racine, &bac);
+    let projet = bac.0.join("doublons");
+    for (nom, texte) in DECLS_DOUBLONS {
+        let chemin = projet.join(nom);
+        fs::create_dir_all(chemin.parent().expect("répertoire")).expect("création du projet");
+        fs::write(&chemin, texte).expect("écriture du projet");
+    }
+    verifier(
+        "decls",
+        &executable,
+        &[projet.join("main.nx")],
+        &racine,
+        &bac,
+    );
 }

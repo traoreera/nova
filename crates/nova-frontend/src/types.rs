@@ -655,6 +655,18 @@ fn check_value_recursion(file: &AstFile, program: &Program, diagnostics: &mut Ve
 /// Comme `check`, mais retourne aussi l'environnement de types des
 /// liaisons locales et des paramètres de chaque fonction.
 pub fn check_typed(file: &AstFile, program: &Program) -> (Vec<Diagnostic>, TypeEnv) {
+    check_file(file, program, true)
+}
+
+/// Vérifications des seules déclarations (types récursifs, layout C,
+/// `dyn` dans les champs, ABI C, conformité des `impl` d'interface,
+/// signature de `drop`), sans les corps de fonctions : référence de
+/// `selfhost/types.nx` (`nova decls`).
+pub fn check_declarations(file: &AstFile, program: &Program) -> Vec<Diagnostic> {
+    check_file(file, program, false).0
+}
+
+fn check_file(file: &AstFile, program: &Program, bodies: bool) -> (Vec<Diagnostic>, TypeEnv) {
     let mut diagnostics = Vec::new();
     check_value_recursion(file, program, &mut diagnostics);
     let mut env = TypeEnv::new();
@@ -707,7 +719,7 @@ pub fn check_typed(file: &AstFile, program: &Program) -> (Vec<Diagnostic>, TypeE
             }
             TopLevelItem::Function(function) => {
                 check_c_abi(function, None, program, &mut diagnostics);
-                if let Some(body) = &function.body {
+                if let Some(body) = function.body.as_ref().filter(|_| bodies) {
                     let type_params = crate::resolve::type_param_names(&function.type_params);
                     check_function(
                         function,
@@ -737,7 +749,7 @@ pub fn check_typed(file: &AstFile, program: &Program) -> (Vec<Diagnostic>, TypeE
                     if method.name.name == "drop" {
                         check_drop_signature(method, &mut diagnostics);
                     }
-                    if let Some(body) = &method.body {
+                    if let Some(body) = method.body.as_ref().filter(|_| bodies) {
                         let mut type_params = impl_params.clone();
                         type_params.extend(crate::resolve::type_param_names(&method.type_params));
                         check_function(

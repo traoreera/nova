@@ -147,6 +147,9 @@ struct Program {
 struct Resolver {
     program: Program,
     diagnostics: Vec<Diagnostic>,
+    // `dump` écrit les spans des interfaces et des méthodes ; le programme
+    // fusionné d'un projet ne les garde pas (`Program::merge_file`)
+    spans: bool,
 }
 
 // Contexte d'`impl` d'une fonction à collecter (`ImplContext` côté Rust).
@@ -467,9 +470,29 @@ fn parse_len(value: &str) -> u64 {
 // ----- analyse -----
 
 fn collect(nodes: &Vec<Node>, root: usize) -> Resolver {
+    return collect_with(nodes, root, Vec::new())
+}
+
+// Programme vide dont l'arène des types est `tys`.
+fn empty_program(tys: Vec<Ty>) -> Program {
+    return Program {
+        tys: tys,
+        structs: Vec::new(),
+        enums: Vec::new(),
+        interfaces: Vec::new(),
+        impls: Vec::new(),
+        functions: Vec::new(),
+        methods: Vec::new(),
+        index: Vec::new(),
+    }
+}
+
+// `collect` dans une arène de types déjà commencée : les tables d'un
+// projet partagent ainsi une seule arène (voir `collect_project`).
+fn collect_with(nodes: &Vec<Node>, root: usize, tys: Vec<Ty>) -> Resolver {
     let mut r = Resolver {
         program: Program {
-            tys: Vec::new(),
+            tys: tys,
             structs: Vec::new(),
             enums: Vec::new(),
             interfaces: Vec::new(),
@@ -479,6 +502,7 @@ fn collect(nodes: &Vec<Node>, root: usize) -> Resolver {
             index: Vec::new(),
         },
         diagnostics: Vec::new(),
+        spans: true,
     }
     r.seed_builtin_enums()
     let count = kid_count(nodes, root)
@@ -1015,7 +1039,22 @@ impl Resolver {
     // identifiant de slot d'une implémentation : `Ord`, `Convert<i64>`
     fn iface_slot_id(&mut self, name: &str, args: &Vec<usize>) -> string {
         let adt = self.adt_ty(name, copy_usizes(args))
-        return self.display(adt)
+        let shown = self.display(adt)
+        // `::` → `.` : un slot ne contient pas de `::`
+        let mut out = StringBuilder::new()
+        let n = mem.str_len(&shown)
+        let mut i: usize = 0
+        while i < n {
+            let b = text::byte_at(&shown, i)
+            if b == 58 && i + 1 < n && text::byte_at(&shown, i + 1) == 58 {
+                out.push_str(".")
+                i += 2
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        }
+        return out.to_string()
     }
 
     // ----- attributs -----
@@ -1794,7 +1833,9 @@ impl Resolver {
             out.push_str(&info.name)
             out.push_str(" ")
             push_names(&mut out, &info.type_params)
-            push_span(&mut out, info.start, info.end)
+            if self.spans {
+                push_span(&mut out, info.start, info.end)
+            }
             out.push_str("\n")
             let mut m: usize = 0
             while m < info.methods.len() {
@@ -1869,7 +1910,9 @@ impl Resolver {
             out.push_str(&entry.slot)
             out.push_str(" ")
             self.push_signature(&mut out, &entry.sig)
-            push_span(&mut out, entry.start, entry.end)
+            if self.spans {
+                push_span(&mut out, entry.start, entry.end)
+            }
             out.push_str("\n")
             i += 1
         }
@@ -1915,4 +1958,179 @@ fn render(nodes: &Vec<Node>, root: usize, diagnostics: &Vec<Diagnostic>) -> stri
     }
     let r = collect(nodes, root)
     return r.dump()
+}
+
+// ----- programme fusionné d'un projet (`Program::merge_file`) -----
+
+// les éléments de `values`, dans l'ordre inverse
+fn reversed<T>(values: Vec<T>) -> Vec<T> {
+    let mut source = values
+    let mut out: Vec<T> = Vec::new()
+    let mut going = true
+    while going {
+        match source.pop() {
+            Some(v) => out.push(v)
+            None => {
+                going = false
+            }
+        }
+    }
+    return out
+}
+
+fn method_before(a: &MethodEntry, b: &MethodEntry) -> bool {
+    return a.start < b.start
+}
+
+// `slot` sans son suffixe `@Interface`
+fn plain_method_name(slot: &str) -> string {
+    let n = mem.str_len(slot)
+    let mut i: usize = 0
+    while i < n {
+        if text::byte_at(slot, i) == 64 {
+            return text::substring(slot, 0, i)
+        }
+        i += 1
+    }
+    return String.from(slot)
+}
+
+impl Resolver {
+    // ajoute les tables d'un fichier au programme global ; rend les
+    // diagnostics de doublons (interface ou méthode déjà déclarée ailleurs)
+    fn merge_file(&mut self, structs: Vec<StructInfo>, enums: Vec<EnumInfo>, interfaces: Vec<InterfaceInfo>, impls: Vec<ImplInfo>, functions: Vec<FnEntry>, methods: Vec<MethodEntry>) -> Vec<Diagnostic> {
+        let mut diagnostics: Vec<Diagnostic> = Vec::new()
+        let mut pending_interfaces = reversed(interfaces)
+        let mut going = true
+        while going {
+            match pending_interfaces.pop() {
+                Some(info) => {
+                    let found = self.interface_index(&info.name)
+                    match found {
+                        Some(_) => {
+                            let mut cause = StringBuilder::new()
+                            cause.push_str("l'interface '")
+                            cause.push_str(&info.name)
+                            cause.push_str("' est déjà déclarée dans un autre module")
+                            diagnostics.push(Diagnostic { start: info.start, end: info.end, cause: cause.to_string(), expected: None, found: None, help: None })
+                        }
+                        None => self.program.interfaces.push(info)
+                    }
+                }
+                None => {
+                    going = false
+                }
+            }
+        }
+        // ordre de déclaration (`sort_by_key` sur le début du span)
+        let mut ordered = methods
+        ordered.sort_by(method_before)
+        let mut pending_methods = reversed(ordered)
+        going = true
+        while going {
+            match pending_methods.pop() {
+                Some(entry) => {
+                    match self.method_position(&entry.type_key, &entry.slot) {
+                        Some(_) => {
+                            let mut cause = StringBuilder::new()
+                            let mut help = String.from("")
+                            match &entry.sig.iface {
+                                Some(iface) => {
+                                    cause.push_str("l'interface '")
+                                    cause.push_str(iface)
+                                    cause.push_str("' est déjà implémentée pour le type '")
+                                    cause.push_str(&entry.type_key)
+                                    cause.push_str("' dans un autre module (méthode '")
+                                    let plain = plain_method_name(&entry.slot)
+                                    cause.push_str(&plain)
+                                    cause.push_str("')")
+                                    help = String.from("une interface s'implémente une seule fois par type dans tout le programme")
+                                }
+                                None => {
+                                    cause.push_str("la méthode '")
+                                    cause.push_str(&entry.slot)
+                                    cause.push_str("' est déjà définie pour le type '")
+                                    cause.push_str(&entry.type_key)
+                                    cause.push_str("' dans un autre module")
+                                    help = String.from("une méthode inhérente est unique par type dans tout le programme : renommer l'une des deux")
+                                }
+                            }
+                            diagnostics.push(Diagnostic { start: entry.start, end: entry.end, cause: cause.to_string(), expected: None, found: None, help: Some(help) })
+                        }
+                        None => {
+                            let type_key = String.from(&entry.type_key)
+                            let plain = plain_method_name(&entry.slot)
+                            match entry {
+                                MethodEntry { type_key: _, slot, sig, start, end } => {
+                                    self.insert_method(&type_key, &plain, slot, sig, start, end)
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {
+                    going = false
+                }
+            }
+        }
+        let mut pending_impls = reversed(impls)
+        going = true
+        while going {
+            match pending_impls.pop() {
+                Some(info) => self.program.impls.push(info)
+                None => {
+                    going = false
+                }
+            }
+        }
+        let mut pending_structs = reversed(structs)
+        going = true
+        while going {
+            match pending_structs.pop() {
+                Some(info) => {
+                    let found = self.struct_index(&info.name)
+                    match found {
+                        Some(k) => self.program.structs.set(k, info)
+                        None => self.program.structs.push(info)
+                    }
+                }
+                None => {
+                    going = false
+                }
+            }
+        }
+        let mut pending_enums = reversed(enums)
+        going = true
+        while going {
+            match pending_enums.pop() {
+                Some(info) => {
+                    let found = self.enum_index(&info.name)
+                    match found {
+                        Some(k) => self.program.enums.set(k, info)
+                        None => self.program.enums.push(info)
+                    }
+                }
+                None => {
+                    going = false
+                }
+            }
+        }
+        let mut pending_functions = reversed(functions)
+        going = true
+        while going {
+            match pending_functions.pop() {
+                Some(entry) => {
+                    let found = self.function_index(&entry.name)
+                    match found {
+                        Some(k) => self.program.functions.set(k, entry)
+                        None => self.program.functions.push(entry)
+                    }
+                }
+                None => {
+                    going = false
+                }
+            }
+        }
+        return diagnostics
+    }
 }

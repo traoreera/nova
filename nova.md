@@ -1833,3 +1833,8 @@ Une liaison de type `&mut T` n'est pas copiable : en v0.1, la passer en argument
 
 - `a && b` n'évalue `b` que si `a` vaut `true` ; `a || b` n'évalue `b` que si `a` vaut `false` (règle du §22 sur l'ordre d'évaluation, que le générateur ne respectait pas : `i < n && byte_at(s, i)` lisait hors du texte). Une exception levée par `b` n'est donc levée que si `b` est évalué.
 - Un appel en position d'instruction dont le résultat possédé est ignoré (`f()` rendant une `string`, `v.pop()`, une structure dotée de `drop`) détruit ce résultat à la fin de l'instruction, et non à la sortie de la portée.
+
+### **23.13 Liaisons et sujets de `match` sans référence**
+
+- Une liaison de motif dont le type ne peut contenir aucune référence (entier, `string`, structure ou enum sans champ référence…) n'hérite pas des emprunts ni des origines du sujet filtré : `match pile.pop() { Some(x) => autre.push(x) … }` range `x` dans un autre conteneur même si `pile` contient des références ailleurs dans le programme. Une liaison qui peut contenir une référence garde ces origines (une `&string` sortie d'un `Vec<&string>` local ne peut toujours pas s'en échapper).
+- Si le type du sujet d'un `match` ne peut contenir aucune référence, les emprunts temporaires pris pour l'évaluer (receveur, arguments) prennent fin avant les bras : `match trouver(&items, &cle) { Some(k) => items.set(k, v) None => items.push(v) }` est accepté.

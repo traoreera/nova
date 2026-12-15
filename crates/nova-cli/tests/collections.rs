@@ -2790,3 +2790,111 @@ fn main() -> i32 {
     assert_eq!(run.code, Some(0), "{}", run.sortie());
     assert_eq!(run.lignes(), vec!["drop 1", "milieu", "drop 2", "fin 1"]);
 }
+
+#[test]
+fn valeur_sans_reference_sortie_d_un_conteneur_peut_etre_rangee_ailleurs() {
+    // `Some(info)` ← `pending.pop()` : `Info` ne peut contenir aucune
+    // référence, `info` n'hérite donc pas de la provenance de `pending`
+    let run = compiler_et_executer(
+        r#"
+use std::collections::vec::Vec;
+struct Info {
+    name: string,
+}
+struct Table {
+    items: Vec<Info>,
+}
+impl Table {
+    fn absorb(&mut self, extra: Vec<Info>) {
+        let mut pending = extra
+        let mut going = true
+        while going {
+            match pending.pop() {
+                Some(info) => self.items.push(info)
+                None => {
+                    going = false
+                }
+            }
+        }
+    }
+}
+fn main() -> i32 {
+    let mut t = Table { items: Vec::new() }
+    let mut v: Vec<Info> = Vec::new()
+    v.push(Info { name: String.from("a") })
+    t.absorb(v)
+    print(t.items.len())
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(run.lignes(), vec!["1"]);
+}
+
+#[test]
+fn reference_sortie_d_un_conteneur_local_ne_peut_pas_s_echapper() {
+    // le contraire reste refusé : une valeur qui porte une référence
+    // garde la provenance du conteneur
+    let message = doit_etre_refuse(
+        r#"
+use std::collections::vec::Vec;
+
+fn garde(sortie: &mut Vec<&string>) {
+    let s = String.from("x")
+    let mut locale: Vec<&string> = Vec::new()
+    locale.push(&s)
+    match locale.pop() {
+        Some(r) => sortie.push(r)
+        None => {}
+    }
+}
+
+fn main() -> i32 {
+    let mut v: Vec<&string> = Vec::new()
+    garde(&mut v)
+    return 0
+}
+"#,
+    );
+    assert!(
+        message.contains("sort de sa portée") || message.contains("vit moins"),
+        "{message}"
+    );
+}
+
+#[test]
+fn sujet_de_match_sans_reference_libere_ses_emprunts_avant_les_bras() {
+    // `find(&items, &info.name)` rend `Option<usize>` : les bras peuvent
+    // déplacer `info` et modifier `items`
+    let run = compiler_et_executer(
+        r#"
+use std::collections::vec::Vec;
+struct Info {
+    name: string,
+}
+fn find(items: &Vec<Info>, name: &string) -> Option<usize> {
+    let mut i: usize = 0
+    while i < items.len() {
+        if items.get(i).name == *name {
+            return Some(i)
+        }
+        i += 1
+    }
+    return None
+}
+fn main() -> i32 {
+    let mut items: Vec<Info> = Vec::new()
+    let info = Info { name: String.from("a") }
+    match find(&items, &info.name) {
+        Some(k) => items.set(k, info)
+        None => items.push(info)
+    }
+    print(items.len())
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(run.lignes(), vec!["1"]);
+}

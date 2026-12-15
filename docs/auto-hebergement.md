@@ -129,8 +129,23 @@ jusqu'au bout :
      introuvable, alias déjà pris). La std est cherchée par `NOVA_STDLIB`
      puis `./std` (pas encore à côté de l'exécutable). Le catalogue des
      symboles s'appuie sur `std::collections::HashMap`, et la std a gagné
-     `env::var` et `filesystem::canonicalize` pour l'occasion. Prochaine
-     phase : `types`, sur le programme fusionné de tous les fichiers.
+     `env::var` et `filesystem::canonicalize` pour l'occasion.
+   - **`types`, première partie : programme fusionné et déclarations**
+     (`selfhost/types.nx`, environ 1 000 lignes) — **faite**. `nova decls
+     <racine>` charge le projet, rassemble la table de chaque fichier
+     (`resolve::collect`), les fusionne en un seul programme
+     (`Program::merge_file`, avec ses diagnostics de doublons entre modules)
+     et écrit ce programme comme `nova resolve`, puis les diagnostics de
+     `types::check_declarations` : récursion des valeurs, champs `dyn` par
+     valeur, `@repr(C)`, ABI des `@extern`/`@export`, signature de `drop`,
+     conformité des `impl Interface`. `selfhost/main.nx decls` écrit le même
+     texte. Le port a révélé deux conservatismes de l'ownership (`nova.md`
+     §23.13) : une liaison de motif dont le type ne peut contenir de
+     référence n'hérite plus des origines du sujet (`v.pop()` rangé dans un
+     autre conteneur), et un sujet de `match` sans référence libère ses
+     emprunts temporaires avant les bras. Prochaine partie : le vérificateur
+     des corps de fonction (`FnChecker`), comparé sur l'environnement de
+     types et les choix enregistrés (`@inst`, `@slot`, `@coerce`…).
 5. **Codegen** : critère « IR LLVM identique à l'octet près », la méthode déjà
    utilisée pour valider les refactorisations.
 6. **Amorçage** : le compilateur NOVA, compilé par le compilateur Rust, se

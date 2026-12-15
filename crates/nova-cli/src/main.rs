@@ -43,6 +43,7 @@ fn main() -> ExitCode {
         "parsed" => parsed(path),
         "resolve" => resolve_symbols(path),
         "project" => project_dump(path),
+        "decls" => declarations_dump(path),
         _ => {
             usage();
             ExitCode::from(2)
@@ -274,6 +275,75 @@ fn project_dump(path: &Path) -> ExitCode {
             &nova_frontend::ast_dump::dump_diagnostic(&located.diagnostic)[2..]
         ));
     }
+    print!("{out}");
+    ExitCode::SUCCESS
+}
+
+/// Diagnostics d'un fichier du projet, précédés de son chemin.
+fn located_lines(out: &mut String, diagnostics: &[LocatedDiagnostic]) {
+    for located in diagnostics {
+        out.push_str(&format!(
+            "! {} {}",
+            located.source.path().display(),
+            &nova_frontend::ast_dump::dump_diagnostic(&located.diagnostic)[2..]
+        ));
+    }
+}
+
+/// Programme fusionné de tous les fichiers du projet puis diagnostics des
+/// déclarations (`types::check_declarations`), sans les corps : référence de
+/// `selfhost/types.nx`. Comme `analyze_project`, s'arrête à la première
+/// étape (chargement, imports, table des symboles) qui signale une erreur.
+fn declarations_dump(path: &Path) -> ExitCode {
+    let mut loaded = match project::load(path) {
+        Ok(loaded) => loaded,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut out = String::new();
+    if !loaded.diagnostics.is_empty() {
+        located_lines(&mut out, &loaded.diagnostics);
+        print!("{out}");
+        return ExitCode::SUCCESS;
+    }
+    let imports = project::resolve_imports(&mut loaded);
+    if !imports.is_empty() {
+        located_lines(&mut out, &imports);
+        print!("{out}");
+        return ExitCode::SUCCESS;
+    }
+    let mut program = resolve::Program::default();
+    let mut resolve_diagnostics = Vec::new();
+    for file in &loaded.files {
+        let (module_program, diagnostics) = resolve::collect(&file.ast);
+        for diagnostic in diagnostics
+            .into_iter()
+            .chain(program.merge_file(module_program))
+        {
+            resolve_diagnostics.push(LocatedDiagnostic {
+                source: file.source.clone(),
+                diagnostic,
+            });
+        }
+    }
+    if !resolve_diagnostics.is_empty() {
+        located_lines(&mut out, &resolve_diagnostics);
+        print!("{out}");
+        return ExitCode::SUCCESS;
+    }
+    out.push_str(&nova_frontend::resolve_dump::dump(&program, &[]));
+    let mut checks = Vec::new();
+    for file in &loaded.files {
+        for diagnostic in types::check_declarations(&file.ast, &program) {
+            checks.push(LocatedDiagnostic {
+                source: file.source.clone(),
+                diagnostic,
+            });
+        }
+    }
+    located_lines(&mut out, &checks);
     print!("{out}");
     ExitCode::SUCCESS
 }
