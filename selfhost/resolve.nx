@@ -455,6 +455,25 @@ fn valid_alignment(value: &str) -> bool {
     }
 }
 
+// Nom de bibliothèque accepté par `@link` (`resolve::is_library_name`) :
+// non vide, lettres et chiffres ASCII, `_`, `-`, `.`, `+`.
+fn is_library_name(value: &str) -> bool {
+    let n = mem.str_len(value)
+    if n == 0 {
+        return false
+    }
+    let mut i: usize = 0
+    while i < n {
+        let b = text::byte_at(value, i)
+        let alnum = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        if !alnum && b != 95 && b != 45 && b != 46 && b != 43 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
 // `"10".parse::<u64>().unwrap_or(0)` : longueur d'un tableau
 fn parse_len(value: &str) -> u64 {
     match from_str_radix(value, 10) {
@@ -1059,7 +1078,7 @@ impl Resolver {
 
     // ----- attributs -----
 
-    // `mode` 0 : structure (`repr`, `align`) ; 1 : fonction (`extern`, `export`)
+    // `mode` 0 : structure (`repr`, `align`) ; 1 : fonction (`extern`, `export`, `link`)
     fn validate_attributes(&mut self, nodes: &Vec<Node>, attrs: usize, mode: i64) {
         let mut seen: Vec<string> = Vec::new()
         let mut i: usize = 0
@@ -1068,8 +1087,8 @@ impl Resolver {
             i += 1
             let ident = kid(nodes, attr, 0)
             let name = text_of(nodes, ident)
-            let mut allowed = name == "extern" || name == "export"
-            let mut list = "extern, export"
+            let mut allowed = name == "extern" || name == "export" || name == "link"
+            let mut list = "extern, export, link"
             if mode == 0 {
                 allowed = name == "repr" || name == "align"
                 list = "repr, align"
@@ -1093,6 +1112,12 @@ impl Resolver {
                 valid = single && is(nodes, kid(nodes, args, 0), "Ident") && text_of(nodes, kid(nodes, args, 0)) == "C"
             } else if name == "extern" || name == "export" {
                 valid = single && is(nodes, kid(nodes, args, 0), "LStr") && text_of(nodes, kid(nodes, args, 0)) == "C"
+            } else if name == "link" {
+                valid = single && is(nodes, kid(nodes, args, 0), "LStr")
+                if valid {
+                    let library = text_of(nodes, kid(nodes, args, 0))
+                    valid = is_library_name(&library)
+                }
             } else if name == "align" {
                 valid = false
                 if single && is(nodes, kid(nodes, args, 0), "LInt") {
@@ -1105,6 +1130,9 @@ impl Resolver {
                 let mut help = String.from("seule l'ABI C est supportée en v0.1")
                 if name == "repr" {
                     cause = String.from("@repr attend l'argument C")
+                } else if name == "link" {
+                    cause = String.from("@link attend le nom d'une bibliothèque")
+                    help = String.from("par exemple @link(\"m\") pour libm (lettres, chiffres, '_', '-', '.', '+')")
                 } else if name == "align" {
                     cause = String.from("@align attend une puissance de deux valide pour la cible")
                     help = String.from("utiliser un entier puissance de deux compris entre 1 et 536870912")
@@ -1402,6 +1430,7 @@ impl Resolver {
         let attrs = kid(nodes, function, 0)
         let mut extern_ = false
         let mut export = false
+        let mut link = false
         let mut i: usize = 0
         while i < kid_count(nodes, attrs) {
             let attr_name = text_of(nodes, kid(nodes, kid(nodes, attrs, i), 0))
@@ -1409,6 +1438,8 @@ impl Resolver {
                 extern_ = true
             } else if attr_name == "export" {
                 export = true
+            } else if attr_name == "link" {
+                link = true
             }
             i += 1
         }
@@ -1417,6 +1448,9 @@ impl Resolver {
         let start = start_of(nodes, ident)
         let end = end_of(nodes, ident)
         let has_body = kid(nodes, function, 5) != 0
+        if link && !extern_ {
+            self.diag(start, end, String.from("@link exige une fonction @extern(\"C\")"), None)
+        }
         if extern_ && has_body {
             self.diag(start, end, String.from("@extern(\"C\") exige une fonction sans corps"), None)
         }

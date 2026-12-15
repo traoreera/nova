@@ -145,15 +145,51 @@ fn analyze_project(
 
 /// Pipeline de 22.8 : chargement des modules → lexique → syntaxe → noms →
 /// types → ownership. Retourne l'IR uniquement si tout le projet est valide.
+/// Bibliothèques C nommées par `@link("…")` sur les fonctions `@extern` du
+/// projet (std comprise), sans doublon, dans l'ordre de déclaration :
+/// passées à l'éditeur de liens en `-l<nom>`.
+fn link_libraries(project: &project::LoadedProject) -> Vec<String> {
+    let mut libraries: Vec<String> = Vec::new();
+    let mut add = |function: &nova_frontend::ast::FunctionDecl| {
+        for attribute in &function.attributes {
+            if attribute.name.name != "link" {
+                continue;
+            }
+            if let [nova_frontend::ast::AttributeArg::StringLiteral(
+                nova_frontend::ast::Literal::String { text, .. },
+            )] = attribute.args.as_slice()
+            {
+                if !libraries.contains(text) {
+                    libraries.push(text.clone());
+                }
+            }
+        }
+    };
+    for file in &project.files {
+        for item in &file.ast.items {
+            match item {
+                nova_frontend::ast::TopLevelItem::Function(function) => add(function),
+                nova_frontend::ast::TopLevelItem::Impl(decl) => {
+                    decl.methods.iter().for_each(&mut add)
+                }
+                _ => {}
+            }
+        }
+    }
+    libraries
+}
+
+/// IR LLVM du projet et bibliothèques C à lier (`@link`).
 fn frontend_ir(
     path: &Path,
     emit_ir: bool,
     target: Option<&str>,
-) -> Result<String, Vec<LocatedDiagnostic>> {
+) -> Result<(String, Vec<String>), Vec<LocatedDiagnostic>> {
     let (project, program, env) = analyze_project(path)?;
     if !emit_ir {
-        return Ok(String::new());
+        return Ok((String::new(), Vec::new()));
     }
+    let libraries = link_libraries(&project);
 
     let mut hir_file = hir::HirFile {
         functions: Vec::new(),
@@ -167,7 +203,7 @@ fn frontend_ir(
         data_layout: target.and_then(default_data_layout).map(ToOwned::to_owned),
     };
     match codegen::generate_with_options(&module, &program, &env, &options) {
-        Ok(ir) => Ok(ir),
+        Ok(ir) => Ok((ir, libraries)),
         Err(error) => {
             let source = project.files[0].source.clone();
             let span = Span {
@@ -885,7 +921,7 @@ fn build(
         }
     }
     match frontend_ir(path, true, target.as_deref()) {
-        Ok(ir) => {
+        Ok((ir, libraries)) => {
             let out_path: PathBuf = output_arg.map(PathBuf::from).unwrap_or_else(|| {
                 if path.extension() == Some(OsStr::new(project::SOURCE_EXTENSION)) {
                     path.with_extension("ll")
@@ -899,7 +935,8 @@ fn build(
                 return write_ir(&out_path, &ir);
             }
             // sortie binaire : .ll → .bc → .o → exécutable via cc
-            link_binary(path, &ir, &out_path, link_inputs, target.as_deref(), &cc)
+            let plan = LinkPlan::new(&out_path, link_inputs, &libraries, target.as_deref(), &cc);
+            link_binary(path, &ir, &out_path, &plan)
         }
         Err(diagnostics) => {
             for located in &diagnostics {
@@ -968,6 +1005,8 @@ struct LinkPlan<'a> {
     /// un objet par entrée `--link` (utilisé seulement pour les `.c`)
     c_objects: Vec<PathBuf>,
     link_inputs: &'a [PathBuf],
+    /// bibliothèques `@link`, passées en `-l<nom>` après les objets
+    libraries: &'a [String],
     target: Option<&'a str>,
     cc: &'a str,
     /// `--target` n'est passé à cc que pour clang ; sinon l'outilchaîne
@@ -979,6 +1018,7 @@ impl<'a> LinkPlan<'a> {
     fn new(
         out_path: &Path,
         link_inputs: &'a [PathBuf],
+        libraries: &'a [String],
         target: Option<&'a str>,
         cc: &'a str,
     ) -> Self {
@@ -996,6 +1036,7 @@ impl<'a> LinkPlan<'a> {
                 .map(|index| tmp.with_extension(format!("link{index}.o")))
                 .collect(),
             link_inputs,
+            libraries,
             target,
             cc,
             cc_target: target.filter(|_| cc_accepts_target_flag(cc)),
@@ -1107,6 +1148,11 @@ impl<'a> LinkPlan<'a> {
             let object = if is_c { c_object } else { input };
             args.push(object.as_os_str().to_os_string());
         }
+        args.extend(
+            self.libraries
+                .iter()
+                .map(|name| OsString::from(format!("-l{name}"))),
+        );
         args.extend([OsString::from("-o"), out_path.as_os_str().to_os_string()]);
         run_tool(self.cc, &args)
     }
@@ -1121,15 +1167,7 @@ impl<'a> LinkPlan<'a> {
     }
 }
 
-fn link_binary(
-    path: &Path,
-    ir: &str,
-    out_path: &Path,
-    link_inputs: &[PathBuf],
-    target: Option<&str>,
-    cc: &str,
-) -> ExitCode {
-    let plan = LinkPlan::new(out_path, link_inputs, target, cc);
+fn link_binary(path: &Path, ir: &str, out_path: &Path, plan: &LinkPlan) -> ExitCode {
     let result = plan
         .assemble(ir)
         .and_then(|()| plan.compile_async_runtime())

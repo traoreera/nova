@@ -69,7 +69,7 @@ libres s'importent par `use std::<module>` ou chemin qualifié.
 ```
 std/
 ├── core/         option, result, prelude — types fondamentaux
-├── math/         abs, min, max, clamp, sqrt (Newton), powi — f64 pur
+├── math/         libm (sqrt, sin, exp, ln, pow, floor…) + abs, min, max, clamp, powi
 ├── collections/  vec (`Vec<T>`), vec_deque (`VecDeque<T>`), hash_map (`HashMap<K, V>`)
 ├── env/          args() — arguments de la ligne de commande
 ├── io/           IoError, Done, read_line, read_all — entrée standard et erreurs
@@ -92,7 +92,11 @@ std/
 - `panic(msg)` / `panic()` est un builtin : abandon immédiat
   (`NOVA panic: <msg>` puis abort), les destructeurs du chemin sont
   exécutés et **aucun `except` ne peut l'intercepter**, même sans type.
-- `std::math` — `abs`, `min`, `max`, `clamp`, `sqrt`, `powi` sur `f64`
+- `std::math` — sur `f64` : `abs`, `min`, `max`, `clamp`, `powi`, et par la
+  libm (`@link("m")`) `sqrt`, `cbrt`, `pow`, `hypot`, `exp`, `exp2`, `ln`,
+  `log2`, `log10`, `sin`/`cos`/`tan` et leurs inverses et hyperboliques,
+  `floor`, `ceil`, `round`, `trunc`, `fmod` ; constantes `pi()`, `tau()`,
+  `e()` ; `is_nan`, `is_finite`
   (NOVA pur, pas de libm ; convertir `f32` via `as`).
 
 - `std::collections::vec::Vec<T>` — `new`, `with_capacity`, `reserve`,

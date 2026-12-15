@@ -38,14 +38,14 @@ fn main() -> i64 {
     )
     .expect("codegen");
     assert!(
-        ir.contains("define i64 @add(i64 %a, i64 %b, ptr %nova_exc_out)"),
+        ir.contains("define i64 @nova.add(i64 %a, i64 %b, ptr %nova_exc_out)"),
         "{ir}"
     );
     assert!(
         ir.contains("define i64 @nova_main(ptr %nova_exc_out)"),
         "{ir}"
     );
-    assert!(ir.contains("call i64 @add"), "{ir}");
+    assert!(ir.contains("call i64 @nova.add"), "{ir}");
     assert!(ir.contains("ret i64"), "{ir}");
 }
 
@@ -231,7 +231,7 @@ fn main() -> i64 {
     )
     .expect("codegen");
     let caller = ir
-        .split("define void @caller(ptr %nova_exc_out) {")
+        .split("define void @nova.caller(ptr %nova_exc_out) {")
         .nth(1)
         .expect("caller function")
         .split("\n}\n")
@@ -269,9 +269,9 @@ fn f() -> i64 {
 "#,
     )
     .expect("codegen");
-    assert!(ir.contains("define i64 @f(ptr %nova_exc_out)"), "{ir}");
-    assert!(ir.contains("@Counter_new"), "{ir}");
-    assert!(ir.contains("@Counter_inc"), "{ir}");
+    assert!(ir.contains("define i64 @nova.f(ptr %nova_exc_out)"), "{ir}");
+    assert!(ir.contains("@nova.Counter_new"), "{ir}");
+    assert!(ir.contains("@nova.Counter_inc"), "{ir}");
 }
 
 #[test]
@@ -362,7 +362,7 @@ fn f() -> string {
     assert!(ir.contains("extractvalue { ptr, i64 }"), "{ir}");
     assert!(ir.contains("call ptr @memcpy"), "{ir}");
     assert!(
-        ir.contains("define { ptr, i64 } @f(ptr %nova_exc_out)"),
+        ir.contains("define { ptr, i64 } @nova.f(ptr %nova_exc_out)"),
         "{ir}"
     );
 }
@@ -503,8 +503,8 @@ fn main() -> i64 {
     )
     .expect("codegen");
     assert!(ir.contains("load ptr, ptr"), "{ir}");
-    assert!(ir.contains("define i64 @bump(ptr"), "{ir}");
-    assert!(ir.contains("define i64 @read(ptr"), "{ir}");
+    assert!(ir.contains("define i64 @nova.bump(ptr"), "{ir}");
+    assert!(ir.contains("define i64 @nova.read(ptr"), "{ir}");
 }
 
 #[test]
@@ -529,8 +529,8 @@ fn main() -> i64 {
 "#,
     )
     .expect("codegen");
-    assert!(ir.contains("define i64 @P_sum(ptr"), "{ir}");
-    assert!(ir.contains("define void @P_scale(ptr"), "{ir}");
+    assert!(ir.contains("define i64 @nova.P_sum(ptr"), "{ir}");
+    assert!(ir.contains("define void @nova.P_scale(ptr"), "{ir}");
 }
 
 #[test]
@@ -590,7 +590,7 @@ fn main() -> i64 {
 "#,
     )
     .expect("codegen");
-    assert!(ir.contains("define i64 @read(ptr"), "{ir}");
+    assert!(ir.contains("define i64 @nova.read(ptr"), "{ir}");
     assert!(ir.contains("load i64, ptr"), "{ir}");
 }
 
@@ -611,7 +611,7 @@ fn main() -> i32 {
     )
     .expect("codegen async");
 
-    assert!(ir.contains("define ptr @answer()"), "{ir}");
+    assert!(ir.contains("define ptr @nova.answer()"), "{ir}");
     assert!(
         ir.contains("define internal i1 @nova_async_poll_answer"),
         "{ir}"
@@ -761,11 +761,11 @@ fn main() -> i64 {
     )
     .expect("codegen générique");
     // une définition par combinaison de types, pas de gabarit générique
-    assert!(ir.contains("define i64 @identity_i64("), "{ir}");
-    assert!(ir.contains("define i32 @identity_i32("), "{ir}");
-    assert!(!ir.contains("define i64 @identity("), "{ir}");
-    assert!(ir.contains("call i64 @identity_i64"), "{ir}");
-    assert!(ir.contains("call i32 @identity_i32"), "{ir}");
+    assert!(ir.contains("define i64 @nova.identity_i64("), "{ir}");
+    assert!(ir.contains("define i32 @nova.identity_i32("), "{ir}");
+    assert!(!ir.contains("define i64 @nova.identity("), "{ir}");
+    assert!(ir.contains("call i64 @nova.identity_i64"), "{ir}");
+    assert!(ir.contains("call i32 @nova.identity_i32"), "{ir}");
 }
 
 #[test]
@@ -793,14 +793,14 @@ fn main() -> i64 {
 "#,
     )
     .expect("codegen struct générique");
-    assert!(ir.contains("define { i64 } @Box_new_i64("), "{ir}");
+    assert!(ir.contains("define { i64 } @nova.Box_new_i64("), "{ir}");
     assert!(
-        ir.contains("define { { ptr, i64 } } @Box_new_string("),
+        ir.contains("define { { ptr, i64 } } @nova.Box_new_string("),
         "{ir}"
     );
-    assert!(ir.contains("define ptr @Box_get_i64("), "{ir}");
-    assert!(ir.contains("define ptr @Box_get_string("), "{ir}");
-    assert!(ir.contains("call { i64 } @Box_new_i64"), "{ir}");
+    assert!(ir.contains("define ptr @nova.Box_get_i64("), "{ir}");
+    assert!(ir.contains("define ptr @nova.Box_get_string("), "{ir}");
+    assert!(ir.contains("call { i64 } @nova.Box_new_i64"), "{ir}");
 }
 
 #[test]
@@ -823,7 +823,7 @@ fn main() -> i64 {
     )
     .expect("codegen méthode générique");
     // impl param T=i64 + méthode param U=i64
-    assert!(ir.contains("define i64 @Box_pick_i64_i64("), "{ir}");
+    assert!(ir.contains("define i64 @nova.Box_pick_i64_i64("), "{ir}");
 }
 
 #[test]
@@ -850,8 +850,8 @@ fn main() -> i64 {
 "#,
     )
     .expect("codegen");
-    assert!(ir.contains("@Point_new"), "{ir}");
-    assert!(ir.contains("@Point_dup"), "{ir}");
+    assert!(ir.contains("@nova.Point_new"), "{ir}");
+    assert!(ir.contains("@nova.Point_dup"), "{ir}");
     assert!(ir.contains("call"), "{ir}");
 }
 

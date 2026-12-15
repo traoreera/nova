@@ -622,7 +622,7 @@ pub(super) fn sig_of<'a>(
         let llvm_name = if sig.is_extern || sig.is_export {
             name.rsplit("::").next().unwrap_or(name).to_string()
         } else {
-            sanitize(name)
+            function_symbol(name)
         };
         return Ok((sig, false, llvm_name));
     }
@@ -632,13 +632,39 @@ pub(super) fn sig_of<'a>(
             .methods
             .get(&(type_name.to_string(), method.to_string()))
         {
-            let llvm_name = format!("{}_{}", sanitize(type_name), sanitize(method));
+            let llvm_name = method_symbol(type_name, method, sig.is_export);
             return Ok((sig, true, llvm_name));
         }
     }
     Err(CodegenError {
         message: format!("signature introuvable pour '{name}'"),
     })
+}
+
+/// Symbole LLVM d'une fonction NOVA ordinaire. Le préfixe `nova.` (un `.`
+/// est impossible dans un identifiant C) sépare les fonctions NOVA des
+/// symboles C : une fonction `sin` ou `strlen` du programme ne heurte ni
+/// libm ni la libc. `@extern`/`@export` gardent leur nom C nu.
+pub(super) fn function_symbol(name: &str) -> String {
+    format!("nova.{}", sanitize(name))
+}
+
+/// Symbole LLVM d'une méthode `Type::méthode` : même espace que
+/// [`function_symbol`], sauf une méthode `@export("C")`, appelée par le C
+/// sous le nom `Type_méthode` que lui donne `nova header`.
+pub(super) fn method_symbol(type_name: &str, method: &str, exported: bool) -> String {
+    let base = format!("{}_{}", sanitize(type_name), sanitize(method));
+    if exported {
+        base
+    } else {
+        format!("nova.{base}")
+    }
+}
+
+/// Radical d'un symbole pour en dériver d'autres (`nova_async_body_…`) :
+/// sans le préfixe `nova.` de [`function_symbol`].
+pub(super) fn symbol_stem(llvm_name: &str) -> String {
+    sanitize(llvm_name.strip_prefix("nova.").unwrap_or(llvm_name))
 }
 
 pub(super) fn sanitize(name: &str) -> String {

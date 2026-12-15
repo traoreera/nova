@@ -2898,3 +2898,58 @@ fn main() -> i32 {
     assert_eq!(run.code, Some(0), "{}", run.sortie());
     assert_eq!(run.lignes(), vec!["1"]);
 }
+
+#[test]
+fn fonction_homonyme_d_un_symbole_c_ne_heurte_pas_la_libc() {
+    // `strlen`, `abs`, `free` : noms de la libc, déclarés par la std ;
+    // les fonctions NOVA vivent dans l'espace `nova.` du code généré.
+    let run = compiler_et_executer(
+        r#"
+use std::env;
+
+fn strlen(x: i64) -> i64 {
+    return x + 1
+}
+fn free(x: u64) -> u64 {
+    return x * 2
+}
+fn main() -> i32 {
+    let args = env::args()
+    print(strlen(41), free(args.len()))
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(run.lignes(), vec!["42 2"]);
+}
+
+#[test]
+fn std_math_s_appuie_sur_la_libm() {
+    // `std::sys` déclare la libm avec `@link("m")` : `-lm` est passé à cc.
+    let run = compiler_et_executer(
+        r#"
+use std::math;
+
+fn main() -> i32 {
+    print(math::sqrt(2.0), math::sin(math::pi() / 2.0), math::cos(0.0))
+    print(math::ln(math::e()), math::log2(8.0), math::log10(1000.0), math::exp(0.0))
+    print(math::pow(2.0, 10.0), math::hypot(3.0, 4.0), math::atan2(1.0, 1.0) * 4.0)
+    print(math::floor(-2.5), math::ceil(-2.5), math::round(-2.5), math::trunc(-2.7), math::fmod(-7.0, 3.0))
+    print(math::is_nan(math::sqrt(-1.0)), math::is_finite(1.0), math::is_finite(math::ln(0.0)), math::cbrt(-27.0))
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(
+        run.lignes(),
+        vec![
+            "1.41421 1 1",
+            "1 3 3 1",
+            "1024 5 3.14159",
+            "-3 -2 -3 -2 -1",
+            "true true false -3"
+        ]
+    );
+}

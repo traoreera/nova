@@ -308,7 +308,7 @@ pub(super) fn vtable_methods(
                     source.display()
                 ),
             })?;
-        let llvm_name = format!("{}_{}", sanitize(&type_key), sanitize(&slot));
+        let llvm_name = method_symbol(&type_key, &slot, msig.is_export);
         let (inst_args, symbol) = if msig.type_params.is_empty() {
             (Vec::new(), internal_call_name(&llvm_name, msig))
         } else {

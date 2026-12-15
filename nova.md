@@ -1838,3 +1838,8 @@ Une liaison de type `&mut T` n'est pas copiable : en v0.1, la passer en argument
 
 - Une liaison de motif dont le type ne peut contenir aucune référence (entier, `string`, structure ou enum sans champ référence…) n'hérite pas des emprunts ni des origines du sujet filtré : `match pile.pop() { Some(x) => autre.push(x) … }` range `x` dans un autre conteneur même si `pile` contient des références ailleurs dans le programme. Une liaison qui peut contenir une référence garde ces origines (une `&string` sortie d'un `Vec<&string>` local ne peut toujours pas s'en échapper).
 - Si le type du sujet d'un `match` ne peut contenir aucune référence, les emprunts temporaires pris pour l'évaluer (receveur, arguments) prennent fin avant les bras : `match trouver(&items, &cle) { Some(k) => items.set(k, v) None => items.push(v) }` est accepté.
+
+### **23.14 Bibliothèques C (`@link`) et espace des symboles**
+
+- `@link("nom")` accompagne `@extern("C")` sur une fonction : la bibliothèque est passée à l'éditeur de liens en `-lnom` (après les objets du programme), une seule fois quel que soit le nombre de déclarations. Le nom est non vide et ne contient que des lettres et chiffres ASCII, `_`, `-`, `.`, `+` (« @link attend le nom d'une bibliothèque ») ; `@link` sans `@extern` est une erreur (« @link exige une fonction @extern("C") »). `std::sys` déclare ainsi la libm (`@link("m")`), sur laquelle repose `std::math`.
+- Les fonctions et méthodes NOVA ordinaires ont un symbole dans un espace propre (`nova.<nom>` en IR, `.` étant impossible dans un identifiant C) : une fonction du programme nommée comme une fonction C (`strlen`, `sin`) ne la redéfinit pas. Seules les fonctions `@extern`/`@export` (et les méthodes `@export`, `Type_méthode`) portent leur nom C nu.

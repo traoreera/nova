@@ -515,6 +515,45 @@ fn c() -> i32 { return 2 }
 }
 
 #[test]
+fn attribut_link_exige_un_nom_de_bibliotheque_et_extern() {
+    let file = SourceFile::new(
+        "test.nx",
+        r#"
+@extern("C")
+@link("m")
+fn cbrt(x: f64) -> f64
+@extern("C")
+@link("")
+fn a(x: f64) -> f64
+@extern("C")
+@link("../m -lc")
+fn b(x: f64) -> f64
+@extern("C")
+@link(m)
+fn c(x: f64) -> f64
+@link("m")
+fn d() -> i32 { return 1 }
+"#
+        .to_string(),
+    );
+    let output = parse(&file);
+    let (_program, diags) = resolve::collect(&output.file);
+    let causes: Vec<String> = diags.iter().map(|d| d.cause.clone()).collect();
+    let noms = causes
+        .iter()
+        .filter(|c| c.contains("@link attend le nom d'une bibliothèque"))
+        .count();
+    assert_eq!(noms, 3, "{causes:?}");
+    assert!(
+        causes
+            .iter()
+            .any(|c| c.contains("@link exige une fonction @extern")),
+        "{causes:?}"
+    );
+    assert_eq!(causes.len(), 4, "{causes:?}");
+}
+
+#[test]
 fn async_capture_pointeur_brut_est_rejetee() {
     let errors = check(
         r#"

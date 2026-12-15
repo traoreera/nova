@@ -337,7 +337,7 @@ pub fn collect(file: &AstFile) -> (Program, Vec<Diagnostic>) {
             TopLevelItem::Function(function) => {
                 validate_attributes(
                     &function.attributes,
-                    &["extern", "export"],
+                    &["extern", "export", "link"],
                     &mut diagnostics,
                 );
                 collect_function(
@@ -530,7 +530,11 @@ fn collect_impl(
         }
     }
     for method in &imp.methods {
-        validate_attributes(&method.attributes, &["extern", "export"], diagnostics);
+        validate_attributes(
+            &method.attributes,
+            &["extern", "export", "link"],
+            diagnostics,
+        );
         collect_function(
             program,
             method,
@@ -585,6 +589,11 @@ fn validate_attributes(
                 [crate::ast::AttributeArg::StringLiteral(crate::ast::Literal::String { text, .. })]
                     if text == "C"
             ),
+            "link" => matches!(
+                attr.args.as_slice(),
+                [crate::ast::AttributeArg::StringLiteral(crate::ast::Literal::String { text, .. })]
+                    if is_library_name(text)
+            ),
             "align" => {
                 attr.args.len() == 1
                     && matches!(
@@ -602,6 +611,7 @@ fn validate_attributes(
                     attr.span,
                     match name {
                         "repr" => "@repr attend l'argument C".to_string(),
+                        "link" => "@link attend le nom d'une bibliothèque".to_string(),
                         "align" => {
                             "@align attend une puissance de deux valide pour la cible".to_string()
                         }
@@ -610,12 +620,23 @@ fn validate_attributes(
                 )
                 .with_help(if name == "align" {
                     "utiliser un entier puissance de deux compris entre 1 et 536870912"
+                } else if name == "link" {
+                    "par exemple @link(\"m\") pour libm (lettres, chiffres, '_', '-', '.', '+')"
                 } else {
                     "seule l'ABI C est supportée en v0.1"
                 }),
             );
         }
     }
+}
+
+/// Nom de bibliothèque accepté par `@link` : passé à l'éditeur de liens
+/// en `-l<nom>`, donc non vide et sans espace ni séparateur de chemin.
+pub fn is_library_name(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+'))
 }
 
 fn attribute_alignment(attribute: &crate::ast::Attribute) -> Option<u64> {
@@ -680,14 +701,23 @@ fn collect_function(
     } = *context;
     let mut extern_ = false;
     let mut export = false;
+    let mut link = false;
     // les attributs sont validés en amont par `validate_attributes`
     // (noms connus, sans doublon, argument "C")
     for attr in &function.attributes {
         match attr.name.name.as_str() {
             "extern" => extern_ = true,
             "export" => export = true,
+            "link" => link = true,
             _ => {}
         }
+    }
+    if link && !extern_ {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticPhase::Semantic,
+            function.name.span,
+            "@link exige une fonction @extern(\"C\")",
+        ));
     }
     if extern_ && function.body.is_some() {
         diagnostics.push(Diagnostic::new(

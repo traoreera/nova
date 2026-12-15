@@ -505,7 +505,7 @@ pub(super) fn emit_method_call(
         method,
         site,
     } = *call;
-    let llvm_name = format!("{}_{}", sanitize(type_name), sanitize(method));
+    let llvm_name = method_symbol(type_name, method, msig.is_export);
     // méthode générique : params d'impl liés par le
     // receveur, params propres inférés des arguments
     let inst_args = if msig.type_params.is_empty() {

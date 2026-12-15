@@ -146,7 +146,7 @@ fn body_return_ty(sig: &FnSig, sig_name: &str, function_name: &str) -> Result<Ty
 /// les fonctions async (future) et exportées (wrapper C).
 fn body_symbol(sig: &FnSig, llvm_name: &str) -> String {
     if sig.is_async {
-        format!("nova_async_body_{}", sanitize(llvm_name))
+        format!("nova_async_body_{}", symbol_stem(llvm_name))
     } else if sig.is_export {
         format!("nova_body_{}", sanitize(llvm_name))
     } else {

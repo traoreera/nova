@@ -205,7 +205,7 @@ pub(super) fn emit_user_drop(
                 message: format!("drop de '{name}' : arguments de type non inférés"),
             })?
     };
-    let llvm_name = format!("{}_{}", sanitize(name), "drop");
+    let llvm_name = method_symbol(name, "drop", msig.is_export);
     let call_name = if msig.type_params.is_empty() {
         internal_call_name(&llvm_name, &msig)
     } else {

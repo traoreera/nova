@@ -125,3 +125,101 @@ fn getenv(name: *mut u8) -> *mut u8
 
 @extern("C")
 fn realpath(path: *mut u8, resolved: *mut u8) -> *mut u8
+
+// ----- libm (`-lm`, liée grâce à `@link`) : sur `double` -----
+
+@extern("C")
+@link("m")
+fn sqrt(x: f64) -> f64
+
+@extern("C")
+@link("m")
+fn cbrt(x: f64) -> f64
+
+@extern("C")
+@link("m")
+fn sin(x: f64) -> f64
+
+@extern("C")
+@link("m")
+fn cos(x: f64) -> f64
+
+@extern("C")
+@link("m")
+fn tan(x: f64) -> f64
+
+@extern("C")
+@link("m")
+fn asin(x: f64) -> f64
+
+@extern("C")
+@link("m")
+fn acos(x: f64) -> f64
+
+@extern("C")
+@link("m")
+fn atan(x: f64) -> f64
+
+@extern("C")
+@link("m")
+fn sinh(x: f64) -> f64
+
+@extern("C")
+@link("m")
+fn cosh(x: f64) -> f64
+
+@extern("C")
+@link("m")
+fn tanh(x: f64) -> f64
+
+@extern("C")
+@link("m")
+fn exp(x: f64) -> f64
+
+@extern("C")
+@link("m")
+fn exp2(x: f64) -> f64
+
+@extern("C")
+@link("m")
+fn log(x: f64) -> f64
+
+@extern("C")
+@link("m")
+fn log2(x: f64) -> f64
+
+@extern("C")
+@link("m")
+fn log10(x: f64) -> f64
+
+@extern("C")
+@link("m")
+fn floor(x: f64) -> f64
+
+@extern("C")
+@link("m")
+fn ceil(x: f64) -> f64
+
+@extern("C")
+@link("m")
+fn round(x: f64) -> f64
+
+@extern("C")
+@link("m")
+fn trunc(x: f64) -> f64
+
+@extern("C")
+@link("m")
+fn atan2(x: f64, y: f64) -> f64
+
+@extern("C")
+@link("m")
+fn pow(x: f64, y: f64) -> f64
+
+@extern("C")
+@link("m")
+fn hypot(x: f64, y: f64) -> f64
+
+@extern("C")
+@link("m")
+fn fmod(x: f64, y: f64) -> f64

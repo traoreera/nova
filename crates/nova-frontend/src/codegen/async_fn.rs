@@ -29,7 +29,7 @@ pub(super) fn emit_async_future(
     shared: &mut GenShared,
     out: &mut String,
 ) -> Result<(), CodegenError> {
-    let suffix = sanitize(function.llvm_name);
+    let suffix = symbol_stem(function.llvm_name);
     let has_result = *function.result_ty != LTy::Void;
     let layout = FutureLayout {
         state_ty: format!("%nova_future_state_{suffix}"),
