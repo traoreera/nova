@@ -300,77 +300,101 @@ pub(super) fn emit_deep_free(
             // l'ignore, mais un destructeur utilisateur s'exécuterait sur
             // une valeur zéro (`Option<Res>::None` appellerait `Res::drop`).
             if gen.program.enums.contains_key(name) {
-                if let Ok(layout) = enum_layout(name, args, gen.program) {
-                    let tag = gen.fresh_var("dtag");
-                    let _ = writeln!(
-                        gen.out,
-                        "  {} = extractvalue {} {}, 0",
-                        tag,
-                        layout.lty.llvm(),
-                        val
-                    );
-                    for (variant_tag, _, slots) in &layout.variants {
-                        let to_drop: Vec<_> = slots
-                            .iter()
-                            .rev() // ordre inverse de déclaration
-                            .filter(|(_, _, fty)| !fty.is_copyable())
-                            .collect();
-                        if to_drop.is_empty() {
-                            continue;
-                        }
-                        let active = gen.fresh_var("dactive");
-                        let _ = writeln!(
-                            gen.out,
-                            "  {} = icmp eq i64 {}, {}",
-                            active, tag, variant_tag
-                        );
-                        let drop_label = gen.fresh_block("drop_variant");
-                        let after_label = gen.fresh_block("drop_variant_end");
-                        let _ = writeln!(
-                            gen.out,
-                            "  br i1 {}, label %{}, label %{}\n{}:",
-                            active, drop_label, after_label, drop_label
-                        );
-                        for (idx, flt, fty) in to_drop {
-                            let sub = gen.fresh_var("dsub");
-                            let _ = writeln!(
-                                gen.out,
-                                "  {} = extractvalue {} {}, {}",
-                                sub,
-                                layout.lty.llvm(),
-                                val,
-                                idx
-                            );
-                            emit_deep_free(fty, flt, &sub, gen)?;
-                        }
-                        let _ = writeln!(gen.out, "  br label %{}\n{}:", after_label, after_label);
-                    }
-                }
-                return Ok(());
+                return emit_enum_payload_free(name, args, val, gen);
             }
-            if let (Some(info), LTy::Struct(flts)) = (gen.program.structs.get(name), lty) {
-                // champs détruits dans l'ordre inverse de déclaration ;
-                // les types de champs sont instanciés pour les génériques
-                for (idx, (_, fty)) in info.fields.iter().enumerate().rev() {
-                    let fty = types::instantiate(fty, &info.type_params, args);
-                    if fty.is_copyable() {
-                        continue;
-                    }
-                    let Some(flt) = flts.get(idx) else { continue };
-                    let sub = gen.fresh_var("dsub");
-                    let _ = writeln!(
-                        gen.out,
-                        "  {} = extractvalue {} {}, {}",
-                        sub,
-                        lty.llvm(),
-                        val,
-                        idx
-                    );
-                    emit_deep_free(&fty, flt, &sub, gen)?;
-                }
-            }
+            emit_struct_fields_free(name, args, lty, val, gen)?;
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// Destruction d'un enum : seuls les payloads non copiables de la variante
+/// ACTIVE sont détruits (dispatch sur le tag), en ordre inverse.
+fn emit_enum_payload_free(
+    name: &str,
+    args: &[Ty],
+    val: &str,
+    gen: &mut FnGen,
+) -> Result<(), CodegenError> {
+    let Ok(layout) = enum_layout(name, args, gen.program) else {
+        return Ok(());
+    };
+    let tag = gen.fresh_var("dtag");
+    let _ = writeln!(
+        gen.out,
+        "  {} = extractvalue {} {}, 0",
+        tag,
+        layout.lty.llvm(),
+        val
+    );
+    for (variant_tag, _, slots) in &layout.variants {
+        let to_drop: Vec<_> = slots
+            .iter()
+            .rev() // ordre inverse de déclaration
+            .filter(|(_, _, fty)| !fty.is_copyable())
+            .collect();
+        if to_drop.is_empty() {
+            continue;
+        }
+        let active = gen.fresh_var("dactive");
+        let _ = writeln!(
+            gen.out,
+            "  {} = icmp eq i64 {}, {}",
+            active, tag, variant_tag
+        );
+        let drop_label = gen.fresh_block("drop_variant");
+        let after_label = gen.fresh_block("drop_variant_end");
+        let _ = writeln!(
+            gen.out,
+            "  br i1 {}, label %{}, label %{}\n{}:",
+            active, drop_label, after_label, drop_label
+        );
+        for (idx, flt, fty) in to_drop {
+            let sub = gen.fresh_var("dsub");
+            let _ = writeln!(
+                gen.out,
+                "  {} = extractvalue {} {}, {}",
+                sub,
+                layout.lty.llvm(),
+                val,
+                idx
+            );
+            emit_deep_free(fty, flt, &sub, gen)?;
+        }
+        let _ = writeln!(gen.out, "  br label %{}\n{}:", after_label, after_label);
+    }
+    Ok(())
+}
+
+/// Destruction d'une struct : champs non copiables détruits dans l'ordre
+/// inverse de déclaration ; les types de champs sont instanciés pour les génériques.
+fn emit_struct_fields_free(
+    name: &str,
+    args: &[Ty],
+    lty: &LTy,
+    val: &str,
+    gen: &mut FnGen,
+) -> Result<(), CodegenError> {
+    let (Some(info), LTy::Struct(flts)) = (gen.program.structs.get(name), lty) else {
+        return Ok(());
+    };
+    for (idx, (_, fty)) in info.fields.iter().enumerate().rev() {
+        let fty = types::instantiate(fty, &info.type_params, args);
+        if fty.is_copyable() {
+            continue;
+        }
+        let Some(flt) = flts.get(idx) else { continue };
+        let sub = gen.fresh_var("dsub");
+        let _ = writeln!(
+            gen.out,
+            "  {} = extractvalue {} {}, {}",
+            sub,
+            lty.llvm(),
+            val,
+            idx
+        );
+        emit_deep_free(&fty, flt, &sub, gen)?;
     }
     Ok(())
 }
@@ -770,6 +794,94 @@ pub(super) fn emit_assign(
     Ok(())
 }
 
+/// `return [valeur]` : la valeur est convertie vers le type de retour.
+fn emit_return(value: Option<&Expr>, gen: &mut FnGen) -> Result<(), CodegenError> {
+    match value {
+        Some(expr) => {
+            gen.expected = Some(gen.ret_sem.clone());
+            let r = eval_expr(expr, gen);
+            gen.expected = None;
+            let (vty, val) = r?;
+            let val = coerce(&val, &vty, &gen.ret_ty.clone(), gen).map_err(|e| CodegenError {
+                message: format!("return : {}", e.message),
+            })?;
+            let _ = writeln!(gen.out, "  ret {} {}", gen.ret_ty.llvm(), val);
+        }
+        None => {
+            if gen.ret_ty == LTy::Void {
+                let _ = writeln!(gen.out, "  ret void");
+            } else {
+                let _ = writeln!(gen.out, "  unreachable");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Range la paire d'exception `pair` dans le slot `exception_out` puis
+/// retourne une valeur neutre (`ret void` ou `zeroinitializer`).
+fn emit_store_exception_and_return(pair: &str, exception_out: &str, gen: &mut FnGen) {
+    let _ = writeln!(
+        gen.out,
+        "  store {{ ptr, i64 }} {}, ptr {}",
+        pair, exception_out
+    );
+    if gen.ret_ty == LTy::Void {
+        gen.out.push_str("  ret void\n");
+    } else {
+        let _ = writeln!(gen.out, "  ret {} zeroinitializer", gen.ret_ty.llvm());
+    }
+}
+
+/// `raise valeur` : propage l'exception par le slot de sortie.
+fn emit_raise(value: &Expr, gen: &mut FnGen) -> Result<(), CodegenError> {
+    let pair = eval_exception(value, gen)?;
+    let Some(exception_out) = gen.exception_out.clone() else {
+        return Err(CodegenError {
+            message: "la propagation d'exception async exige un stockage de Future".into(),
+        });
+    };
+    emit_store_exception_and_return(&pair, &exception_out, gen);
+    Ok(())
+}
+
+/// panic : paire { tag "@panic", payload = copie du message } injectée dans
+/// le canal d'exception — aucun `except` ne peut la capturer (tag hors de
+/// tout Ty::display), les destructeurs ont déjà été émis par exit_scopes_to
+/// dans le MIR.
+fn emit_panic(msg: Option<&Expr>, gen: &mut FnGen) -> Result<(), CodegenError> {
+    let payload = match msg {
+        Some(e) => emit_panic_message(e, gen)?,
+        None => "0".to_string(),
+    };
+    let (tag_name, tag_len) = gen.exc_tag_global("@panic");
+    let tag_ptr = gen.fresh_var("tagp");
+    let _ = writeln!(
+        gen.out,
+        "  {} = getelementptr [{} x i8], ptr {}, i64 0, i64 0",
+        tag_ptr, tag_len, tag_name
+    );
+    let p0 = gen.fresh_var("exc0");
+    let _ = writeln!(
+        gen.out,
+        "  {} = insertvalue {{ ptr, i64 }} undef, ptr {}, 0",
+        p0, tag_ptr
+    );
+    let pair = gen.fresh_var("exc");
+    let _ = writeln!(
+        gen.out,
+        "  {} = insertvalue {{ ptr, i64 }} {}, i64 {}, 1",
+        pair, p0, payload
+    );
+    let Some(exception_out) = gen.exception_out.clone() else {
+        return Err(CodegenError {
+            message: "panic exige un stockage d'exception".into(),
+        });
+    };
+    emit_store_exception_and_return(&pair, &exception_out, gen);
+    Ok(())
+}
+
 pub(super) fn emit_terminator(term: &Terminator, gen: &mut FnGen) -> Result<(), CodegenError> {
     match term {
         Terminator::Goto(target) => {
@@ -795,88 +907,9 @@ pub(super) fn emit_terminator(term: &Terminator, gen: &mut FnGen) -> Result<(), 
                 bval, then_block, else_block
             );
         }
-        Terminator::Return { value } => match value {
-            Some(expr) => {
-                gen.expected = Some(gen.ret_sem.clone());
-                let r = eval_expr(expr, gen);
-                gen.expected = None;
-                let (vty, val) = r?;
-                let val =
-                    coerce(&val, &vty, &gen.ret_ty.clone(), gen).map_err(|e| CodegenError {
-                        message: format!("return : {}", e.message),
-                    })?;
-                let _ = writeln!(gen.out, "  ret {} {}", gen.ret_ty.llvm(), val);
-            }
-            None => {
-                if gen.ret_ty == LTy::Void {
-                    let _ = writeln!(gen.out, "  ret void");
-                } else {
-                    let _ = writeln!(gen.out, "  unreachable");
-                }
-            }
-        },
-        Terminator::Raise { value } => {
-            let pair = eval_exception(value, gen)?;
-            let Some(exception_out) = gen.exception_out.clone() else {
-                return Err(CodegenError {
-                    message: "la propagation d'exception async exige un stockage de Future".into(),
-                });
-            };
-            let _ = writeln!(
-                gen.out,
-                "  store {{ ptr, i64 }} {}, ptr {}",
-                pair, exception_out
-            );
-            if gen.ret_ty == LTy::Void {
-                gen.out.push_str("  ret void\n");
-            } else {
-                let _ = writeln!(gen.out, "  ret {} zeroinitializer", gen.ret_ty.llvm());
-            }
-        }
-        Terminator::Panic { msg } => {
-            // panic : paire { tag "@panic", payload = copie du message }
-            // injectée dans le canal d'exception — aucun `except` ne peut
-            // la capturer (tag hors de tout Ty::display), les destructeurs
-            // ont déjà été émis par exit_scopes_to dans le MIR.
-            let payload = match msg {
-                Some(e) => emit_panic_message(e, gen)?,
-                None => "0".to_string(),
-            };
-            let (tag_name, tag_len) = gen.exc_tag_global("@panic");
-            let tag_ptr = gen.fresh_var("tagp");
-            let _ = writeln!(
-                gen.out,
-                "  {} = getelementptr [{} x i8], ptr {}, i64 0, i64 0",
-                tag_ptr, tag_len, tag_name
-            );
-            let p0 = gen.fresh_var("exc0");
-            let _ = writeln!(
-                gen.out,
-                "  {} = insertvalue {{ ptr, i64 }} undef, ptr {}, 0",
-                p0, tag_ptr
-            );
-            let pair = gen.fresh_var("exc");
-            let _ = writeln!(
-                gen.out,
-                "  {} = insertvalue {{ ptr, i64 }} {}, i64 {}, 1",
-                pair, p0, payload
-            );
-            let Some(exception_out) = gen.exception_out.clone() else {
-                return Err(CodegenError {
-                    message: "panic exige un stockage d'exception".into(),
-                });
-            };
-            let _ = writeln!(
-                gen.out,
-                "  store {{ ptr, i64 }} {}, ptr {}",
-                pair, exception_out
-            );
-            if gen.ret_ty == LTy::Void {
-                gen.out.push_str("  ret void\n");
-            } else {
-                let _ = writeln!(gen.out, "  ret {} zeroinitializer", gen.ret_ty.llvm());
-            }
-        }
+        Terminator::Return { value } => emit_return(value.as_ref(), gen)?,
+        Terminator::Raise { value } => emit_raise(value, gen)?,
+        Terminator::Panic { msg } => emit_panic(msg.as_ref(), gen)?,
         Terminator::Switch {
             subject,
             arms,

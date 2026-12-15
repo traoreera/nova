@@ -195,35 +195,79 @@ pub(super) fn call_ret_ty(
     }
     // `base.méthode(...)` : type de retour de la méthode du receveur
     if let ExprKind::FieldAccess { base, field } = &callee.kind {
-        let mut recv_ty = expr_ty(base, gen);
-        if box_autoderef(gen, callee.span) {
-            recv_ty = box_receiver_ty(&recv_ty);
-        }
-        if let Some((interface, iface_args, _)) = dyn_target(&recv_ty) {
-            return dyn_method_sig(
-                gen.program,
-                &interface,
-                &iface_args,
-                types::split_forced(&field.name).0,
-            )
-            .map(|(_, sig)| sig.ret)
+        let recv_ty = expr_ty(base, gen);
+        return method_ret_ty(callee, recv_ty, &field.name, args, type_args, gen)
             .unwrap_or(Ty::Error);
-        }
-        return match resolve_method(gen, callee.span, &recv_ty, &field.name) {
-            Some((_, _, sig)) => generic_ret_ty(
-                sig,
-                type_args,
-                args,
-                &impl_pre_bound(sig, &recv_ty),
-                gen,
-                callee.span,
-            ),
-            None => Ty::Error,
-        };
     }
     let ExprKind::Path(path) = &callee.kind else {
         return Ty::Error;
     };
+    if let Some(ty) = runtime_builtin_ret_ty(path, args, type_args, gen) {
+        return ty;
+    }
+    // builtins `mem.*` (§4.4)
+    if path.segments.len() == 2
+        && path.segments[0].name == "mem"
+        && !gen.program.functions.contains_key("mem::alloc")
+    {
+        return mem_builtin_ret_ty(&path.segments[1].name, type_args, gen);
+    }
+    if path.segments.len() == 1 {
+        return free_call_ret_ty(callee, path, args, type_args, gen);
+    }
+    if path.segments.len() == 2 {
+        if let Some(ty) = path_method_ret_ty(callee, path, args, type_args, gen) {
+            return ty;
+        }
+    }
+    let _ = args;
+    Ty::Error
+}
+
+/// Type de retour d'une méthode sur un receveur de type `recv_ty` (après
+/// auto-déréférencement de `Box`) ; `None` si la méthode est introuvable.
+fn method_ret_ty(
+    callee: &Expr,
+    mut recv_ty: Ty,
+    method: &str,
+    args: &[Expr],
+    type_args: &[crate::ast::TypeArg],
+    gen: &FnGen,
+) -> Option<Ty> {
+    if box_autoderef(gen, callee.span) {
+        recv_ty = box_receiver_ty(&recv_ty);
+    }
+    if let Some((interface, iface_args, _)) = dyn_target(&recv_ty) {
+        return Some(
+            dyn_method_sig(
+                gen.program,
+                &interface,
+                &iface_args,
+                types::split_forced(method).0,
+            )
+            .map(|(_, sig)| sig.ret)
+            .unwrap_or(Ty::Error),
+        );
+    }
+    let (_, _, sig) = resolve_method(gen, callee.span, &recv_ty, method)?;
+    Some(generic_ret_ty(
+        sig,
+        type_args,
+        args,
+        &impl_pre_bound(sig, &recv_ty),
+        gen,
+        callee.span,
+    ))
+}
+
+/// Builtins du runtime non masqués par une fonction utilisateur :
+/// `try_as<T>`, `spawn`, `block_on` et `String::from`.
+fn runtime_builtin_ret_ty(
+    path: &crate::ast::Path,
+    args: &[Expr],
+    type_args: &[crate::ast::TypeArg],
+    gen: &FnGen,
+) -> Option<Ty> {
     if path.segments.len() == 1
         && path.segments[0].name == "try_as"
         && !gen.program.functions.contains_key("try_as")
@@ -232,7 +276,7 @@ pub(super) fn call_ret_ty(
             Some(crate::ast::TypeArg::Type(t)) => gen.ty_of(t),
             _ => Ty::Error,
         };
-        return Ty::Adt {
+        return Some(Ty::Adt {
             name: "Result".to_string(),
             args: vec![
                 target,
@@ -241,170 +285,175 @@ pub(super) fn call_ret_ty(
                     args: vec![],
                 },
             ],
-        };
+        });
     }
     if path.segments.len() == 1
         && path.segments[0].name == "spawn"
         && !gen.program.functions.contains_key("spawn")
     {
-        return args
-            .first()
-            .map(|arg| expr_ty(arg, gen))
-            .and_then(|ty| ty.as_future().cloned())
-            .map(|ty| Ty::Future(Box::new(ty)))
-            .unwrap_or(Ty::Error);
+        return Some(
+            args.first()
+                .map(|arg| expr_ty(arg, gen))
+                .and_then(|ty| ty.as_future().cloned())
+                .map(|ty| Ty::Future(Box::new(ty)))
+                .unwrap_or(Ty::Error),
+        );
     }
     if path.segments.len() == 1
         && path.segments[0].name == "block_on"
         && !gen.program.functions.contains_key("block_on")
     {
-        return args
-            .first()
-            .map(|arg| expr_ty(arg, gen))
-            .and_then(|ty| ty.as_future().cloned())
-            .unwrap_or(Ty::Error);
+        return Some(
+            args.first()
+                .map(|arg| expr_ty(arg, gen))
+                .and_then(|ty| ty.as_future().cloned())
+                .unwrap_or(Ty::Error),
+        );
     }
     if path.segments.len() == 2
         && path.segments[0].name == "String"
         && path.segments[1].name == "from"
     {
-        return Ty::String;
+        return Some(Ty::String);
     }
-    // builtins `mem.*` (§4.4)
-    if path.segments.len() == 2
-        && path.segments[0].name == "mem"
-        && !gen.program.functions.contains_key("mem::alloc")
-    {
-        let u8_ptr = || Ty::RawPtr {
-            mutable: true,
+    None
+}
+
+/// Type de retour du builtin `mem.<name>` (§4.4).
+fn mem_builtin_ret_ty(name: &str, type_args: &[crate::ast::TypeArg], gen: &FnGen) -> Ty {
+    let u8_ptr = || Ty::RawPtr {
+        mutable: true,
+        inner: Box::new(Ty::Int {
+            signed: false,
+            bits: 8,
+        }),
+    };
+    let usize_ty = || Ty::Int {
+        signed: false,
+        bits: 64,
+    };
+    match name {
+        "alloc" | "alloc_aligned" | "realloc" => u8_ptr(),
+        "cast" => type_args
+            .first()
+            .and_then(|a| match a {
+                crate::ast::TypeArg::Type(t) => Some(Ty::RawPtr {
+                    mutable: true,
+                    inner: Box::new(gen.ty_of(t)),
+                }),
+                _ => None,
+            })
+            .unwrap_or(Ty::Error),
+        "read" | "addr" => type_args
+            .first()
+            .and_then(|a| match a {
+                crate::ast::TypeArg::Type(t) => {
+                    let ty = gen.ty_of(t);
+                    if name == "addr" {
+                        Some(Ty::RawPtr {
+                            mutable: true,
+                            inner: Box::new(ty),
+                        })
+                    } else {
+                        Some(ty)
+                    }
+                }
+                _ => None,
+            })
+            .unwrap_or(Ty::Error),
+        "size_of" | "align_of" | "str_len" | "hash" => usize_ty(),
+        "equal" => Ty::Bool,
+        "str_ptr" => Ty::RawPtr {
+            mutable: false,
             inner: Box::new(Ty::Int {
                 signed: false,
                 bits: 8,
             }),
-        };
-        let usize_ty = || Ty::Int {
-            signed: false,
-            bits: 64,
-        };
-        return match path.segments[1].name.as_str() {
-            "alloc" | "alloc_aligned" | "realloc" => u8_ptr(),
-            "cast" => type_args
-                .first()
-                .and_then(|a| match a {
-                    crate::ast::TypeArg::Type(t) => Some(Ty::RawPtr {
-                        mutable: true,
-                        inner: Box::new(gen.ty_of(t)),
-                    }),
-                    _ => None,
-                })
-                .unwrap_or(Ty::Error),
-            "read" | "addr" => type_args
-                .first()
-                .and_then(|a| match a {
-                    crate::ast::TypeArg::Type(t) => {
-                        let ty = gen.ty_of(t);
-                        if path.segments[1].name == "addr" {
-                            Some(Ty::RawPtr {
-                                mutable: true,
-                                inner: Box::new(ty),
-                            })
-                        } else {
-                            Some(ty)
-                        }
-                    }
-                    _ => None,
-                })
-                .unwrap_or(Ty::Error),
-            "size_of" | "align_of" | "str_len" | "hash" => usize_ty(),
-            "equal" => Ty::Bool,
-            "str_ptr" => Ty::RawPtr {
-                mutable: false,
-                inner: Box::new(Ty::Int {
-                    signed: false,
-                    bits: 8,
-                }),
-            },
-            "str_from_raw" => Ty::Ref {
-                mutable: false,
-                inner: Box::new(Ty::Str),
-            },
-            "string_from_raw" => Ty::String,
-            _ => Ty::Void,
-        };
+        },
+        "str_from_raw" => Ty::Ref {
+            mutable: false,
+            inner: Box::new(Ty::Str),
+        },
+        "string_from_raw" => Ty::String,
+        _ => Ty::Void,
     }
-    if path.segments.len() == 1 {
-        let name = &path.segments[0].name;
-        if name == "print" && !gen.program.functions.contains_key(name) {
-            return Ty::Void;
-        }
-        if let Some(sig) = gen.program.functions.get(name) {
-            return generic_ret_ty(sig, type_args, args, &HashMap::new(), gen, callee.span);
-        }
-        // variante d'enum : Some(x) → Option<T de x>…
-        if let Some((e, v)) = variant_ref(path, gen) {
-            let arg_tys: Vec<Ty> = args.iter().map(|a| expr_ty(a, gen)).collect();
-            if let Ok(eargs) = infer_variant_args(&e, &v, &arg_tys, gen) {
-                return Ty::Adt {
-                    name: e,
-                    args: eargs,
-                };
-            }
-            return Ty::Error;
+}
+
+/// Appel à un seul segment : `print`, fonction libre ou constructeur de
+/// variante (`Some(x)` → `Option<T de x>`).
+fn free_call_ret_ty(
+    callee: &Expr,
+    path: &crate::ast::Path,
+    args: &[Expr],
+    type_args: &[crate::ast::TypeArg],
+    gen: &FnGen,
+) -> Ty {
+    let name = &path.segments[0].name;
+    if name == "print" && !gen.program.functions.contains_key(name) {
+        return Ty::Void;
+    }
+    if let Some(sig) = gen.program.functions.get(name) {
+        return generic_ret_ty(sig, type_args, args, &HashMap::new(), gen, callee.span);
+    }
+    // variante d'enum : Some(x) → Option<T de x>…
+    if let Some((e, v)) = variant_ref(path, gen) {
+        let arg_tys: Vec<Ty> = args.iter().map(|a| expr_ty(a, gen)).collect();
+        if let Ok(eargs) = infer_variant_args(&e, &v, &arg_tys, gen) {
+            return Ty::Adt {
+                name: e,
+                args: eargs,
+            };
         }
         return Ty::Error;
     }
-    if path.segments.len() == 2 {
-        // méthode : x.m(...) — type du receveur via env
-        let recv = &path.segments[0].name;
-        let method = &path.segments[1].name;
-        if let Some(mut recv_ty) = gen.binding_ty(recv) {
-            if box_autoderef(gen, callee.span) {
-                recv_ty = box_receiver_ty(&recv_ty);
-            }
-            if let Some((interface, iface_args, _)) = dyn_target(&recv_ty) {
-                return dyn_method_sig(
-                    gen.program,
-                    &interface,
-                    &iface_args,
-                    types::split_forced(method).0,
-                )
-                .map(|(_, sig)| sig.ret)
-                .unwrap_or(Ty::Error);
-            }
-            if let Some((_, _, sig)) = resolve_method(gen, callee.span, &recv_ty, method) {
-                return generic_ret_ty(
-                    sig,
-                    type_args,
-                    args,
-                    &impl_pre_bound(sig, &recv_ty),
-                    gen,
-                    callee.span,
-                );
-            }
-        }
-        // fonction associée d'une interface : `Type::f()` ou `T::f()`
-        if let Some((name, concrete)) = static_call_target(gen, callee.span, recv, method) {
-            if let Ok((sig, _, _)) = sig_of(&name, gen.program) {
-                let pre = concrete
-                    .as_ref()
-                    .map(|c| impl_pre_bound(sig, c))
-                    .unwrap_or_default();
-                return generic_ret_ty(sig, type_args, args, &pre, gen, callee.span);
-            }
-        }
-        // fonction qualifiée A::f ou méthode statique Type::m
-        let joined = path
-            .segments
-            .iter()
-            .map(|s| s.name.as_str())
-            .collect::<Vec<_>>()
-            .join("::");
-        if let Ok((sig, _, _)) = sig_of(&joined, gen.program) {
-            return generic_ret_ty(sig, type_args, args, &HashMap::new(), gen, callee.span);
+    Ty::Error
+}
+
+/// Appel à deux segments : méthode `x.m(...)` sur une liaison, fonction
+/// associée d'interface (`Type::f()`/`T::f()`), puis fonction qualifiée.
+fn path_method_ret_ty(
+    callee: &Expr,
+    path: &crate::ast::Path,
+    args: &[Expr],
+    type_args: &[crate::ast::TypeArg],
+    gen: &FnGen,
+) -> Option<Ty> {
+    // méthode : x.m(...) — type du receveur via env
+    let recv = &path.segments[0].name;
+    let method = &path.segments[1].name;
+    if let Some(recv_ty) = gen.binding_ty(recv) {
+        if let Some(ty) = method_ret_ty(callee, recv_ty, method, args, type_args, gen) {
+            return Some(ty);
         }
     }
-    let _ = args;
-    Ty::Error
+    // fonction associée d'une interface : `Type::f()` ou `T::f()`
+    if let Some((name, concrete)) = static_call_target(gen, callee.span, recv, method) {
+        if let Ok((sig, _, _)) = sig_of(&name, gen.program) {
+            let pre = concrete
+                .as_ref()
+                .map(|c| impl_pre_bound(sig, c))
+                .unwrap_or_default();
+            return Some(generic_ret_ty(sig, type_args, args, &pre, gen, callee.span));
+        }
+    }
+    // fonction qualifiée A::f ou méthode statique Type::m
+    let joined = path
+        .segments
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect::<Vec<_>>()
+        .join("::");
+    if let Ok((sig, _, _)) = sig_of(&joined, gen.program) {
+        return Some(generic_ret_ty(
+            sig,
+            type_args,
+            args,
+            &HashMap::new(),
+            gen,
+            callee.span,
+        ));
+    }
+    None
 }
 
 /// Arguments de type d'un littéral `Box { v: 5 }` → `[i64]` :

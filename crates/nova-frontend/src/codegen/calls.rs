@@ -13,40 +13,7 @@ pub(super) fn eval_call(
         // `base.méthode(...)` : champ, indice ou résultat d'appel comme
         // receveur (le parseur ne fusionne en chemin que `ident.méthode`)
         ExprKind::FieldAccess { base, field } => {
-            let mut recv_ty = expr_ty(base, gen);
-            let derefed;
-            let base: &Expr = if box_autoderef(gen, callee.span) {
-                recv_ty = box_receiver_ty(&recv_ty);
-                derefed = box_receiver(base);
-                &derefed
-            } else {
-                base
-            };
-            if dyn_target(&recv_ty).is_some() {
-                return emit_dyn_method_call(base, &recv_ty, &field.name, args, gen);
-            }
-            let Some((type_name, slot, msig)) =
-                resolve_method(gen, callee.span, &recv_ty, &field.name)
-            else {
-                return Err(CodegenError {
-                    message: format!(
-                        "méthode '{}' introuvable sur '{}'",
-                        field.name,
-                        recv_ty.display()
-                    ),
-                });
-            };
-            return emit_method_call(
-                base,
-                &recv_ty,
-                msig,
-                &type_name,
-                &slot,
-                args,
-                type_args,
-                callee.span,
-                gen,
-            );
+            return eval_field_method_call(callee, base, &field.name, args, type_args, gen);
         }
         // `(s.op)(3)`, `(pick(1))(2)` : le callee est une valeur `fn(..)`
         _ => return emit_indirect_call(callee, args, gen),
@@ -69,47 +36,14 @@ pub(super) fn eval_call(
         && path.segments[0].name == "spawn"
         && !gen.program.functions.contains_key("spawn")
     {
-        let Some(future) = args.first() else {
-            return Err(CodegenError {
-                message: "spawn exige une Future<T>".into(),
-            });
-        };
-        if args.len() != 1 {
-            return Err(CodegenError {
-                message: "spawn attend exactement 1 argument".into(),
-            });
-        }
-        let (future_ty, future_value) = eval_expr(future, gen)?;
-        if future_ty != LTy::Ptr {
-            return Err(CodegenError {
-                message: "la représentation d'une future doit être un pointeur".into(),
-            });
-        }
-        let handle = gen.fresh_var("spawned_future");
-        let _ = writeln!(
-            gen.out,
-            "  {} = call ptr @nova_rt_spawn(ptr {})",
-            handle, future_value
-        );
-        null_moved_string(future, gen);
-        return Ok((LTy::Ptr, handle));
+        return emit_spawn(args, gen);
     }
 
     if path.segments.len() == 1
         && path.segments[0].name == "block_on"
         && !gen.program.functions.contains_key("block_on")
     {
-        let Some(future) = args.first() else {
-            return Err(CodegenError {
-                message: "block_on exige une Future<T>".into(),
-            });
-        };
-        if args.len() != 1 {
-            return Err(CodegenError {
-                message: "block_on attend exactement 1 argument".into(),
-            });
-        }
-        return eval_future_wait(future, gen);
+        return emit_block_on(args, gen);
     }
 
     // builtin `String.from(&str) -> string` : copie dans un buffer
@@ -147,66 +81,159 @@ pub(super) fn eval_call(
 
     // méthode : x.m(args) — le receveur devient le 1er argument (self)
     if path.segments.len() == 2 {
-        let recv_name = &path.segments[0].name;
-        let method = &path.segments[1].name;
-        let is_var = gen.lookup(recv_name).is_some() || gen.binding_ty(recv_name).is_some();
-        if is_var {
-            let mut recv_ty = gen.binding_ty(recv_name).unwrap_or(Ty::Error);
-            // expression du receveur : Path simple (ou `b.ptr` pour une boîte
-            // déréférencée automatiquement)
-            let mut recv_expr = Expr {
-                span: callee.span,
-                kind: ExprKind::Path(crate::ast::Path {
-                    segments: vec![crate::ast::PathSegment {
-                        name: recv_name.clone(),
-                        span: callee.span,
-                    }],
-                    span: callee.span,
-                }),
-            };
-            if box_autoderef(gen, callee.span) {
-                recv_ty = box_receiver_ty(&recv_ty);
-                recv_expr = box_receiver(&recv_expr);
-            }
-            if dyn_target(&recv_ty).is_some() {
-                return emit_dyn_method_call(&recv_expr, &recv_ty, method, args, gen);
-            }
-            if let Some((type_name, slot, msig)) =
-                resolve_method(gen, callee.span, &recv_ty, method)
-            {
-                return emit_method_call(
-                    &recv_expr,
-                    &recv_ty,
-                    msig,
-                    &type_name,
-                    &slot,
-                    args,
-                    type_args,
-                    callee.span,
-                    gen,
-                );
-            }
-        }
-        // fonction associée d'une interface : `Type::f()` ou `T::f()`
-        if let Some((name, concrete)) = static_call_target(gen, callee.span, recv_name, method) {
-            let pre = match (&concrete, sig_of(&name, gen.program)) {
-                (Some(c), Ok((sig, _, _))) => impl_pre_bound(sig, c),
-                _ => HashMap::new(),
-            };
-            return emit_free_call_bound(&name, args, type_args, gen, callee.span, &pre);
-        }
-        // sinon : fonction qualifiée A::f
-        let joined = path
-            .segments
-            .iter()
-            .map(|s| s.name.as_str())
-            .collect::<Vec<_>>()
-            .join("::");
-        return emit_free_call(&joined, args, type_args, gen, callee.span);
+        return eval_path_method_call(callee, path, args, type_args, gen);
     }
 
     let name = path.segments.last().map(|s| s.name.as_str()).unwrap_or("");
     emit_free_call(name, args, type_args, gen, callee.span)
+}
+
+/// `base.méthode(...)` : champ, indice ou résultat d'appel comme receveur
+/// (le parseur ne fusionne en chemin que `ident.méthode`).
+fn eval_field_method_call(
+    callee: &Expr,
+    base: &Expr,
+    method: &str,
+    args: &[Expr],
+    type_args: &[crate::ast::TypeArg],
+    gen: &mut FnGen,
+) -> Result<(LTy, String), CodegenError> {
+    let mut recv_ty = expr_ty(base, gen);
+    let derefed;
+    let base: &Expr = if box_autoderef(gen, callee.span) {
+        recv_ty = box_receiver_ty(&recv_ty);
+        derefed = box_receiver(base);
+        &derefed
+    } else {
+        base
+    };
+    if dyn_target(&recv_ty).is_some() {
+        return emit_dyn_method_call(base, &recv_ty, method, args, gen);
+    }
+    let Some((type_name, slot, msig)) = resolve_method(gen, callee.span, &recv_ty, method) else {
+        return Err(CodegenError {
+            message: format!(
+                "méthode '{}' introuvable sur '{}'",
+                method,
+                recv_ty.display()
+            ),
+        });
+    };
+    let call = MethodCall {
+        recv_expr: base,
+        recv_ty: &recv_ty,
+        msig,
+        type_name: &type_name,
+        method: &slot,
+        site: callee.span,
+    };
+    emit_method_call(&call, args, type_args, gen)
+}
+
+/// Builtin `spawn(future)` : confie la future au runtime et rend son handle.
+fn emit_spawn(args: &[Expr], gen: &mut FnGen) -> Result<(LTy, String), CodegenError> {
+    let Some(future) = args.first() else {
+        return Err(CodegenError {
+            message: "spawn exige une Future<T>".into(),
+        });
+    };
+    if args.len() != 1 {
+        return Err(CodegenError {
+            message: "spawn attend exactement 1 argument".into(),
+        });
+    }
+    let (future_ty, future_value) = eval_expr(future, gen)?;
+    if future_ty != LTy::Ptr {
+        return Err(CodegenError {
+            message: "la représentation d'une future doit être un pointeur".into(),
+        });
+    }
+    let handle = gen.fresh_var("spawned_future");
+    let _ = writeln!(
+        gen.out,
+        "  {} = call ptr @nova_rt_spawn(ptr {})",
+        handle, future_value
+    );
+    null_moved_string(future, gen);
+    Ok((LTy::Ptr, handle))
+}
+
+/// Builtin `block_on(future)` : attend la future jusqu'à son résultat.
+fn emit_block_on(args: &[Expr], gen: &mut FnGen) -> Result<(LTy, String), CodegenError> {
+    let Some(future) = args.first() else {
+        return Err(CodegenError {
+            message: "block_on exige une Future<T>".into(),
+        });
+    };
+    if args.len() != 1 {
+        return Err(CodegenError {
+            message: "block_on attend exactement 1 argument".into(),
+        });
+    }
+    eval_future_wait(future, gen)
+}
+
+/// Appel à deux segments : méthode `x.m(args)` sur une liaison, fonction
+/// associée d'interface (`Type::f()`/`T::f()`), sinon fonction qualifiée `A::f`.
+fn eval_path_method_call(
+    callee: &Expr,
+    path: &crate::ast::Path,
+    args: &[Expr],
+    type_args: &[crate::ast::TypeArg],
+    gen: &mut FnGen,
+) -> Result<(LTy, String), CodegenError> {
+    let recv_name = &path.segments[0].name;
+    let method = &path.segments[1].name;
+    let is_var = gen.lookup(recv_name).is_some() || gen.binding_ty(recv_name).is_some();
+    if is_var {
+        let mut recv_ty = gen.binding_ty(recv_name).unwrap_or(Ty::Error);
+        // expression du receveur : Path simple (ou `b.ptr` pour une boîte
+        // déréférencée automatiquement)
+        let mut recv_expr = Expr {
+            span: callee.span,
+            kind: ExprKind::Path(crate::ast::Path {
+                segments: vec![crate::ast::PathSegment {
+                    name: recv_name.clone(),
+                    span: callee.span,
+                }],
+                span: callee.span,
+            }),
+        };
+        if box_autoderef(gen, callee.span) {
+            recv_ty = box_receiver_ty(&recv_ty);
+            recv_expr = box_receiver(&recv_expr);
+        }
+        if dyn_target(&recv_ty).is_some() {
+            return emit_dyn_method_call(&recv_expr, &recv_ty, method, args, gen);
+        }
+        if let Some((type_name, slot, msig)) = resolve_method(gen, callee.span, &recv_ty, method) {
+            let call = MethodCall {
+                recv_expr: &recv_expr,
+                recv_ty: &recv_ty,
+                msig,
+                type_name: &type_name,
+                method: &slot,
+                site: callee.span,
+            };
+            return emit_method_call(&call, args, type_args, gen);
+        }
+    }
+    // fonction associée d'une interface : `Type::f()` ou `T::f()`
+    if let Some((name, concrete)) = static_call_target(gen, callee.span, recv_name, method) {
+        let pre = match (&concrete, sig_of(&name, gen.program)) {
+            (Some(c), Ok((sig, _, _))) => impl_pre_bound(sig, c),
+            _ => HashMap::new(),
+        };
+        return emit_free_call_bound(&name, args, type_args, gen, callee.span, &pre);
+    }
+    // sinon : fonction qualifiée A::f
+    let joined = path
+        .segments
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect::<Vec<_>>()
+        .join("::");
+    emit_free_call(&joined, args, type_args, gen, callee.span)
 }
 
 /// Appel à travers un pointeur de fonction (`f(x)`, `(s.op)(x)`). Toute
@@ -449,22 +476,35 @@ pub(super) fn emit_dyn_method_call(
     Ok((ret, result))
 }
 
+/// Méthode résolue d'un appel `recv.méthode(args)` : `recv_expr` est le
+/// receveur (liaison, champ, indice, résultat d'appel…) et `recv_ty` son type
+/// sémantique ; `method` est le slot résolu ; `site` est l'étendue du
+/// `callee`, clé de l'instanciation enregistrée par le vérificateur.
+pub(super) struct MethodCall<'a> {
+    pub(super) recv_expr: &'a Expr,
+    pub(super) recv_ty: &'a Ty,
+    pub(super) msig: &'a FnSig,
+    pub(super) type_name: &'a str,
+    pub(super) method: &'a str,
+    pub(super) site: crate::source::Span,
+}
+
 /// Appel de méthode `recv.méthode(args)` : le receveur devient le 1er
-/// argument (`self`). `recv_expr` est le receveur (liaison, champ, indice,
-/// résultat d'appel…) et `recv_ty` son type sémantique ; `site` est l'étendue
-/// du `callee`, clé de l'instanciation enregistrée par le vérificateur.
-#[allow(clippy::too_many_arguments)]
+/// argument (`self`).
 pub(super) fn emit_method_call(
-    recv_expr: &Expr,
-    recv_ty: &Ty,
-    msig: &FnSig,
-    type_name: &str,
-    method: &str,
+    call: &MethodCall<'_>,
     args: &[Expr],
     type_args: &[crate::ast::TypeArg],
-    site: crate::source::Span,
     gen: &mut FnGen,
 ) -> Result<(LTy, String), CodegenError> {
+    let MethodCall {
+        recv_expr,
+        recv_ty,
+        msig,
+        type_name,
+        method,
+        site,
+    } = *call;
     let llvm_name = format!("{}_{}", sanitize(type_name), sanitize(method));
     // méthode générique : params d'impl liés par le
     // receveur, params propres inférés des arguments
@@ -490,6 +530,7 @@ pub(super) fn emit_method_call(
     } else {
         ty_llvm(&self_sem, gen.program)?
     };
+    let recv_is_ref = matches!(recv_ty, Ty::Ref { .. } | Ty::RawPtr { .. });
     let mut arg_strs = Vec::new();
     let all: Vec<&Expr> = std::iter::once(recv_expr).chain(args.iter()).collect();
     for (i, a) in all.iter().enumerate() {
@@ -500,31 +541,8 @@ pub(super) fn emit_method_call(
                 .get(i - 1)
                 .map(|p| types::instantiate(p, &msig.type_params, &inst_args))
         };
-        // self : `&self` reçoit l'adresse du receveur
-        // (ou la référence elle-même) ; `self` par valeur
-        // déréférence une éventuelle référence
         let r = if i == 0 {
-            if self_by_ref {
-                if matches!(recv_ty, Ty::Ref { .. } | Ty::RawPtr { .. }) {
-                    eval_expr(a, gen)
-                } else {
-                    // adresse du receveur : `ptr` direct
-                    place_ptr(a, gen).map(|(_, p, _)| (LTy::Ptr, p))
-                }
-            } else if matches!(recv_ty, Ty::Ref { .. } | Ty::RawPtr { .. }) {
-                // auto-déréférencement : charge la valeur
-                let v = eval_expr(a, gen)?.1;
-                let pointee_sem = match expr_ty(a, gen) {
-                    Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => *inner,
-                    _ => Ty::Error,
-                };
-                let pointee = ty_llvm(&pointee_sem, gen.program)?;
-                let d = gen.fresh_var("drecv");
-                let _ = writeln!(gen.out, "  {} = load {}, ptr {}", d, pointee.llvm(), v);
-                Ok((pointee, d))
-            } else {
-                eval_expr(a, gen)
-            }
+            eval_method_receiver(a, recv_is_ref, self_by_ref, gen)
         } else {
             eval_expr(a, gen)
         };
@@ -543,7 +561,7 @@ pub(super) fn emit_method_call(
         arg_strs.push(format!("{} {}", expected.llvm(), v));
         // le receveur `&self` est emprunté, pas déplacé ;
         // `self` par valeur déplace (sauf auto-déréférencement)
-        if i != 0 || (!self_by_ref && !matches!(recv_ty, Ty::Ref { .. } | Ty::RawPtr { .. })) {
+        if i != 0 || (!self_by_ref && !recv_is_ref) {
             null_moved_string(a, gen);
         }
     }
@@ -581,6 +599,37 @@ pub(super) fn emit_method_call(
         finish_exception_out_call(&slot, gen)?;
     }
     Ok((ret, tname))
+}
+
+/// Évalue le receveur `self` : `&self` reçoit l'adresse du receveur (ou la
+/// référence elle-même) ; `self` par valeur déréférence une éventuelle référence.
+fn eval_method_receiver(
+    recv: &Expr,
+    recv_is_ref: bool,
+    self_by_ref: bool,
+    gen: &mut FnGen,
+) -> Result<(LTy, String), CodegenError> {
+    if self_by_ref {
+        if recv_is_ref {
+            eval_expr(recv, gen)
+        } else {
+            // adresse du receveur : `ptr` direct
+            place_ptr(recv, gen).map(|(_, p, _)| (LTy::Ptr, p))
+        }
+    } else if recv_is_ref {
+        // auto-déréférencement : charge la valeur
+        let v = eval_expr(recv, gen)?.1;
+        let pointee_sem = match expr_ty(recv, gen) {
+            Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => *inner,
+            _ => Ty::Error,
+        };
+        let pointee = ty_llvm(&pointee_sem, gen.program)?;
+        let d = gen.fresh_var("drecv");
+        let _ = writeln!(gen.out, "  {} = load {}, ptr {}", d, pointee.llvm(), v);
+        Ok((pointee, d))
+    } else {
+        eval_expr(recv, gen)
+    }
 }
 
 pub(super) fn eval_future_wait(

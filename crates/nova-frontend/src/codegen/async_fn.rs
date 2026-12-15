@@ -12,6 +12,17 @@ pub(super) struct AsyncFnInfo<'a> {
     pub(super) result_ty: &'a LTy,
 }
 
+/// Noms et disposition de l'état d'une future async : type LLVM de
+/// l'état, symboles des callbacks, index des cases résultat/arguments.
+struct FutureLayout {
+    state_ty: String,
+    poll_name: String,
+    drop_name: String,
+    entry_name: String,
+    args_start: usize,
+    result_field: Option<usize>,
+}
+
 pub(super) fn emit_async_future(
     function: AsyncFnInfo<'_>,
     program: &Program,
@@ -19,13 +30,33 @@ pub(super) fn emit_async_future(
     out: &mut String,
 ) -> Result<(), CodegenError> {
     let suffix = sanitize(function.llvm_name);
-    let state_ty = format!("%nova_future_state_{suffix}");
-    let poll_name = format!("nova_async_poll_{suffix}");
-    let drop_name = format!("nova_async_drop_{suffix}");
-    let entry_name = format!("nova_async_entry_{suffix}");
     let has_result = *function.result_ty != LTy::Void;
-    let args_start = if has_result { 6 } else { 5 };
-    let result_field = has_result.then_some(5);
+    let layout = FutureLayout {
+        state_ty: format!("%nova_future_state_{suffix}"),
+        poll_name: format!("nova_async_poll_{suffix}"),
+        drop_name: format!("nova_async_drop_{suffix}"),
+        entry_name: format!("nova_async_entry_{suffix}"),
+        args_start: if has_result { 6 } else { 5 },
+        result_field: has_result.then_some(5),
+    };
+    emit_future_constructor(&function, &layout, out);
+    emit_future_poll(&function, &layout, out);
+    emit_future_entry(&function, &layout, out);
+    emit_future_drop(&function, &layout, program, shared, out)
+}
+
+/// Émet le type d'état et la fonction publique qui alloue et initialise
+/// la future (callbacks, fibre nulle, arguments recopiés).
+fn emit_future_constructor(function: &AsyncFnInfo<'_>, layout: &FutureLayout, out: &mut String) {
+    let FutureLayout {
+        state_ty,
+        poll_name,
+        drop_name,
+        args_start,
+        ..
+    } = layout;
+    let args_start = *args_start;
+    let has_result = layout.result_field.is_some();
     let mut fields = vec![
         "ptr".to_string(),
         "ptr".to_string(),
@@ -104,6 +135,18 @@ pub(super) fn emit_async_future(
         );
     }
     out.push_str("  ret ptr %future\n}\n\n");
+}
+
+/// Émet le callback de poll : crée ou reprend la fibre, puis recopie
+/// l'exception et le résultat éventuels une fois la future terminée.
+fn emit_future_poll(function: &AsyncFnInfo<'_>, layout: &FutureLayout, out: &mut String) {
+    let FutureLayout {
+        state_ty,
+        poll_name,
+        entry_name,
+        result_field,
+        ..
+    } = layout;
 
     let _ = writeln!(
         out,
@@ -177,6 +220,19 @@ pub(super) fn emit_async_future(
     } else {
         out.push_str("  ret i1 true\n}\n\n");
     }
+}
+
+/// Émet le point d'entrée de la fibre : charge les arguments depuis
+/// l'état, appelle le corps et marque la future terminée.
+fn emit_future_entry(function: &AsyncFnInfo<'_>, layout: &FutureLayout, out: &mut String) {
+    let FutureLayout {
+        state_ty,
+        entry_name,
+        args_start,
+        result_field,
+        ..
+    } = layout;
+    let args_start = *args_start;
 
     let _ = writeln!(out, "define internal void @{}(ptr %future) {{", entry_name);
     out.push_str("bb0:\n");
@@ -245,6 +301,25 @@ pub(super) fn emit_async_future(
         state_ty
     );
     out.push_str("  store i1 true, ptr %entry_done_slot\n  ret void\n}\n\n");
+}
+
+/// Émet le callback de destruction : détruit la fibre, le résultat non
+/// lu et les arguments non copiables, puis libère la future.
+fn emit_future_drop(
+    function: &AsyncFnInfo<'_>,
+    layout: &FutureLayout,
+    program: &Program,
+    shared: &mut GenShared,
+    out: &mut String,
+) -> Result<(), CodegenError> {
+    let FutureLayout {
+        state_ty,
+        drop_name,
+        args_start,
+        result_field,
+        ..
+    } = layout;
+    let args_start = *args_start;
 
     let _ = writeln!(out, "define internal void @{}(ptr %future) {{", drop_name);
     out.push_str("bb0:\n");

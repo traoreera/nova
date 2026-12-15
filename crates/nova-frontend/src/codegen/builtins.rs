@@ -157,63 +157,9 @@ pub(super) fn emit_mem_call(
     type_args: &[crate::ast::TypeArg],
     gen: &mut FnGen,
 ) -> Result<(LTy, String), CodegenError> {
-    let eval_int = |gen: &mut FnGen, arg: &Expr| -> Result<String, CodegenError> {
-        let (t, v) = eval_expr(arg, gen)?;
-        to_i64(&v, &t, gen)
-    };
     match name {
-        "alloc" => {
-            let i = eval_int(gen, &args[0])?;
-            let r = gen.fresh_var("memp");
-            let _ = writeln!(gen.out, "  {} = call ptr @nova_rt_alloc(i64 {})", r, i);
-            Ok((LTy::Ptr, r))
-        }
-        "alloc_aligned" => {
-            let s = eval_int(gen, &args[0])?;
-            let a = eval_int(gen, &args[1])?;
-            let r = gen.fresh_var("memp");
-            let _ = writeln!(
-                gen.out,
-                "  {} = call ptr @nova_rt_alloc_aligned(i64 {}, i64 {})",
-                r, s, a
-            );
-            Ok((LTy::Ptr, r))
-        }
-        "realloc" => {
-            let (_, pv) = eval_expr(&args[0], gen)?;
-            let i = eval_int(gen, &args[1])?;
-            let r = gen.fresh_var("memp");
-            let _ = writeln!(
-                gen.out,
-                "  {} = call ptr @nova_rt_realloc(ptr {}, i64 {})",
-                r, pv, i
-            );
-            Ok((LTy::Ptr, r))
-        }
-        "free" => {
-            let (_, pv) = eval_expr(&args[0], gen)?;
-            let _ = writeln!(gen.out, "  call void @free(ptr {})", pv);
-            Ok((LTy::Void, String::new()))
-        }
-        "cast" => {
-            // réinterprétation : le pointeur brut est déjà `ptr`
-            let (lty, pv) = eval_expr(&args[0], gen)?;
-            if lty == dyn_fat() {
-                // pointeur gras : vers `*mut dyn J` il reste gras, vers un type
-                // concret on ne garde que la donnée
-                let to_dyn = matches!(
-                    type_args.first(),
-                    Some(crate::ast::TypeArg::Type(t)) if matches!(gen.ty_of(t), Ty::Dyn { .. })
-                );
-                if to_dyn {
-                    return Ok((lty, pv));
-                }
-                let thin = gen.fresh_var("dyn_thin");
-                let _ = writeln!(gen.out, "  {thin} = extractvalue {{ ptr, ptr }} {pv}, 0");
-                return Ok((LTy::Ptr, thin));
-            }
-            Ok((LTy::Ptr, pv))
-        }
+        "alloc" | "alloc_aligned" | "realloc" | "free" => emit_mem_alloc(name, args, gen),
+        "cast" => emit_mem_cast(args, type_args, gen),
         "size_of" => {
             let elem = mem_elem_ty(name, args, type_args, gen)?;
             let lty = ty_llvm(&elem, gen.program)?;
@@ -237,140 +183,245 @@ pub(super) fn emit_mem_call(
                 a.to_string(),
             ))
         }
-        // `mem.hash<K>(&k) -> u64` et `mem.equal<K>(&a, &b) -> bool` :
-        // structurels, par référence (la clé n'est ni copiée ni déplacée)
-        "hash" | "equal" => {
-            let key = mem_elem_ty(name, args, type_args, gen)?;
-            let lty = ty_llvm(&key, gen.program)?;
-            let mut loaded = Vec::new();
-            for arg in args {
-                // `&2` : le type clé attendu donne sa largeur au temporaire
-                gen.expected = Some(Ty::Ref {
-                    mutable: false,
-                    inner: Box::new(key.clone()),
-                });
-                let r = eval_expr(arg, gen);
-                gen.expected = None;
-                let (_, ptr) = r?;
-                let v = gen.fresh_var("hkey");
-                let _ = writeln!(gen.out, "  {} = load {}, ptr {}", v, lty.llvm(), ptr);
-                loaded.push(v);
-            }
-            if name == "hash" {
-                let h = emit_hash_value(&key, &lty, &loaded[0], gen)?;
-                Ok((
-                    LTy::Int {
-                        bits: 64,
-                        signed: false,
-                    },
-                    h,
-                ))
-            } else {
-                let e = emit_equal_value(&key, &lty, &loaded[0], &loaded[1], gen)?;
-                Ok((LTy::Bool, e))
-            }
-        }
-        // pointeur de données / longueur d'une chaîne `{ ptr, i64 }`
-        "str_ptr" | "str_len" => {
-            let (t, v) = eval_expr(&args[0], gen)?;
-            if !is_str_fat(&t) {
-                return Err(CodegenError {
-                    message: format!("mem.{name} attend une chaîne (&str ou string)"),
-                });
-            }
-            let field = if name == "str_ptr" { 0 } else { 1 };
-            let r = gen.fresh_var("mstr");
-            let _ = writeln!(
-                gen.out,
-                "  {} = extractvalue {{ ptr, i64 }} {}, {}",
-                r, v, field
-            );
-            if name == "str_ptr" {
-                Ok((LTy::Ptr, r))
-            } else {
-                Ok((
-                    LTy::Int {
-                        bits: 64,
-                        signed: false,
-                    },
-                    r,
-                ))
-            }
-        }
-        // `(pointeur, longueur)` → `&str` (vue) ou `string` (copie NUL-terminée)
-        "str_from_raw" | "string_from_raw" => {
-            let (_, pv) = eval_expr(&args[0], gen)?;
-            let len = eval_int(gen, &args[1])?;
-            let data = if name == "str_from_raw" {
-                pv
-            } else {
-                let size = gen.fresh_var("ssz");
-                let _ = writeln!(gen.out, "  {} = add i64 {}, 1", size, len);
-                let buf = gen.fresh_var("sbuf");
-                let _ = writeln!(gen.out, "  {} = call ptr @nova_rt_alloc(i64 {})", buf, size);
-                let _ = writeln!(
-                    gen.out,
-                    "  call ptr @memcpy(ptr {}, ptr {}, i64 {})",
-                    buf, pv, len
-                );
-                let end = gen.fresh_var("send");
-                let _ = writeln!(
-                    gen.out,
-                    "  {} = getelementptr i8, ptr {}, i64 {}",
-                    end, buf, len
-                );
-                let _ = writeln!(gen.out, "  store i8 0, ptr {}", end);
-                buf
-            };
-            let p0 = gen.fresh_var("sp0");
-            let _ = writeln!(
-                gen.out,
-                "  {} = insertvalue {{ ptr, i64 }} undef, ptr {}, 0",
-                p0, data
-            );
-            let p1 = gen.fresh_var("sp");
-            let _ = writeln!(
-                gen.out,
-                "  {} = insertvalue {{ ptr, i64 }} {}, i64 {}, 1",
-                p1, p0, len
-            );
-            Ok((str_fat(), p1))
-        }
+        "hash" | "equal" => emit_mem_hash_equal(name, args, type_args, gen),
+        "str_ptr" | "str_len" => emit_mem_str_part(name, args, gen),
+        "str_from_raw" | "string_from_raw" => emit_mem_str_from_raw(name, args, gen),
         "addr" | "read" | "write" | "drop_in_place" => {
-            let elem = mem_elem_ty(name, args, type_args, gen)?;
-            // `mem.*<dyn I>` : l'objet n'a ni taille ni indice, le pointeur est gras
-            if matches!(elem, Ty::Dyn { .. }) {
-                return emit_mem_dyn(name, &elem, args, gen);
-            }
-            let lty = ty_llvm(&elem, gen.program)?;
-            let (_, pv) = eval_expr(&args[0], gen)?;
-            let idx = eval_int(gen, &args[1])?;
-            let p = emit_elem_addr(&pv, &idx, &lty, gen);
-            match name {
-                "addr" => Ok((LTy::Ptr, p)),
-                "read" => {
-                    let v = gen.fresh_var("mrd");
-                    let _ = writeln!(gen.out, "  {} = load {}, ptr {}", v, lty.llvm(), p);
-                    Ok((lty, v))
-                }
-                "write" => {
-                    let (vt, vv) = eval_expr(&args[2], gen)?;
-                    let cv = coerce_int(&vv, &vt, &lty, gen)?;
-                    let _ = writeln!(gen.out, "  store {} {}, ptr {}", lty.llvm(), cv, p);
-                    Ok((LTy::Void, String::new()))
-                }
-                _ => {
-                    // drop_in_place : charge l'élément puis destructeur
-                    let v = gen.fresh_var("mdr");
-                    let _ = writeln!(gen.out, "  {} = load {}, ptr {}", v, lty.llvm(), p);
-                    emit_deep_free(&elem, &lty, &v, gen)?;
-                    Ok((LTy::Void, String::new()))
-                }
-            }
+            emit_mem_elem_access(name, args, type_args, gen)
         }
         _ => Err(CodegenError {
             message: format!("mem.{name} inconnu"),
         }),
+    }
+}
+
+/// Évalue un argument entier et le convertit en `i64`.
+fn eval_i64_arg(gen: &mut FnGen, arg: &Expr) -> Result<String, CodegenError> {
+    let (t, v) = eval_expr(arg, gen)?;
+    to_i64(&v, &t, gen)
+}
+
+/// `mem.alloc`, `mem.alloc_aligned`, `mem.realloc` et `mem.free`.
+fn emit_mem_alloc(
+    name: &str,
+    args: &[Expr],
+    gen: &mut FnGen,
+) -> Result<(LTy, String), CodegenError> {
+    match name {
+        "alloc" => {
+            let i = eval_i64_arg(gen, &args[0])?;
+            let r = gen.fresh_var("memp");
+            let _ = writeln!(gen.out, "  {} = call ptr @nova_rt_alloc(i64 {})", r, i);
+            Ok((LTy::Ptr, r))
+        }
+        "alloc_aligned" => {
+            let s = eval_i64_arg(gen, &args[0])?;
+            let a = eval_i64_arg(gen, &args[1])?;
+            let r = gen.fresh_var("memp");
+            let _ = writeln!(
+                gen.out,
+                "  {} = call ptr @nova_rt_alloc_aligned(i64 {}, i64 {})",
+                r, s, a
+            );
+            Ok((LTy::Ptr, r))
+        }
+        "realloc" => {
+            let (_, pv) = eval_expr(&args[0], gen)?;
+            let i = eval_i64_arg(gen, &args[1])?;
+            let r = gen.fresh_var("memp");
+            let _ = writeln!(
+                gen.out,
+                "  {} = call ptr @nova_rt_realloc(ptr {}, i64 {})",
+                r, pv, i
+            );
+            Ok((LTy::Ptr, r))
+        }
+        _ => {
+            let (_, pv) = eval_expr(&args[0], gen)?;
+            let _ = writeln!(gen.out, "  call void @free(ptr {})", pv);
+            Ok((LTy::Void, String::new()))
+        }
+    }
+}
+
+/// `mem.cast<T>(p)` : réinterprétation, le pointeur brut est déjà `ptr`.
+fn emit_mem_cast(
+    args: &[Expr],
+    type_args: &[crate::ast::TypeArg],
+    gen: &mut FnGen,
+) -> Result<(LTy, String), CodegenError> {
+    let (lty, pv) = eval_expr(&args[0], gen)?;
+    if lty == dyn_fat() {
+        // pointeur gras : vers `*mut dyn J` il reste gras, vers un type
+        // concret on ne garde que la donnée
+        let to_dyn = matches!(
+            type_args.first(),
+            Some(crate::ast::TypeArg::Type(t)) if matches!(gen.ty_of(t), Ty::Dyn { .. })
+        );
+        if to_dyn {
+            return Ok((lty, pv));
+        }
+        let thin = gen.fresh_var("dyn_thin");
+        let _ = writeln!(gen.out, "  {thin} = extractvalue {{ ptr, ptr }} {pv}, 0");
+        return Ok((LTy::Ptr, thin));
+    }
+    Ok((LTy::Ptr, pv))
+}
+
+/// `mem.hash<K>(&k) -> u64` et `mem.equal<K>(&a, &b) -> bool` :
+/// structurels, par référence (la clé n'est ni copiée ni déplacée).
+fn emit_mem_hash_equal(
+    name: &str,
+    args: &[Expr],
+    type_args: &[crate::ast::TypeArg],
+    gen: &mut FnGen,
+) -> Result<(LTy, String), CodegenError> {
+    let key = mem_elem_ty(name, args, type_args, gen)?;
+    let lty = ty_llvm(&key, gen.program)?;
+    let mut loaded = Vec::new();
+    for arg in args {
+        // `&2` : le type clé attendu donne sa largeur au temporaire
+        gen.expected = Some(Ty::Ref {
+            mutable: false,
+            inner: Box::new(key.clone()),
+        });
+        let r = eval_expr(arg, gen);
+        gen.expected = None;
+        let (_, ptr) = r?;
+        let v = gen.fresh_var("hkey");
+        let _ = writeln!(gen.out, "  {} = load {}, ptr {}", v, lty.llvm(), ptr);
+        loaded.push(v);
+    }
+    if name == "hash" {
+        let h = emit_hash_value(&key, &lty, &loaded[0], gen)?;
+        Ok((
+            LTy::Int {
+                bits: 64,
+                signed: false,
+            },
+            h,
+        ))
+    } else {
+        let e = emit_equal_value(&key, &lty, &loaded[0], &loaded[1], gen)?;
+        Ok((LTy::Bool, e))
+    }
+}
+
+/// `mem.str_ptr`/`mem.str_len` : pointeur de données / longueur d'une
+/// chaîne `{ ptr, i64 }`.
+fn emit_mem_str_part(
+    name: &str,
+    args: &[Expr],
+    gen: &mut FnGen,
+) -> Result<(LTy, String), CodegenError> {
+    let (t, v) = eval_expr(&args[0], gen)?;
+    if !is_str_fat(&t) {
+        return Err(CodegenError {
+            message: format!("mem.{name} attend une chaîne (&str ou string)"),
+        });
+    }
+    let field = if name == "str_ptr" { 0 } else { 1 };
+    let r = gen.fresh_var("mstr");
+    let _ = writeln!(
+        gen.out,
+        "  {} = extractvalue {{ ptr, i64 }} {}, {}",
+        r, v, field
+    );
+    if name == "str_ptr" {
+        Ok((LTy::Ptr, r))
+    } else {
+        Ok((
+            LTy::Int {
+                bits: 64,
+                signed: false,
+            },
+            r,
+        ))
+    }
+}
+
+/// `(pointeur, longueur)` → `&str` (vue, `str_from_raw`) ou `string`
+/// (copie NUL-terminée, `string_from_raw`).
+fn emit_mem_str_from_raw(
+    name: &str,
+    args: &[Expr],
+    gen: &mut FnGen,
+) -> Result<(LTy, String), CodegenError> {
+    let (_, pv) = eval_expr(&args[0], gen)?;
+    let len = eval_i64_arg(gen, &args[1])?;
+    let data = if name == "str_from_raw" {
+        pv
+    } else {
+        let size = gen.fresh_var("ssz");
+        let _ = writeln!(gen.out, "  {} = add i64 {}, 1", size, len);
+        let buf = gen.fresh_var("sbuf");
+        let _ = writeln!(gen.out, "  {} = call ptr @nova_rt_alloc(i64 {})", buf, size);
+        let _ = writeln!(
+            gen.out,
+            "  call ptr @memcpy(ptr {}, ptr {}, i64 {})",
+            buf, pv, len
+        );
+        let end = gen.fresh_var("send");
+        let _ = writeln!(
+            gen.out,
+            "  {} = getelementptr i8, ptr {}, i64 {}",
+            end, buf, len
+        );
+        let _ = writeln!(gen.out, "  store i8 0, ptr {}", end);
+        buf
+    };
+    let p0 = gen.fresh_var("sp0");
+    let _ = writeln!(
+        gen.out,
+        "  {} = insertvalue {{ ptr, i64 }} undef, ptr {}, 0",
+        p0, data
+    );
+    let p1 = gen.fresh_var("sp");
+    let _ = writeln!(
+        gen.out,
+        "  {} = insertvalue {{ ptr, i64 }} {}, i64 {}, 1",
+        p1, p0, len
+    );
+    Ok((str_fat(), p1))
+}
+
+/// `mem.addr`/`read`/`write`/`drop_in_place` sur l'élément d'indice
+/// donné (en éléments, pas en octets).
+fn emit_mem_elem_access(
+    name: &str,
+    args: &[Expr],
+    type_args: &[crate::ast::TypeArg],
+    gen: &mut FnGen,
+) -> Result<(LTy, String), CodegenError> {
+    let elem = mem_elem_ty(name, args, type_args, gen)?;
+    // `mem.*<dyn I>` : l'objet n'a ni taille ni indice, le pointeur est gras
+    if matches!(elem, Ty::Dyn { .. }) {
+        return emit_mem_dyn(name, &elem, args, gen);
+    }
+    let lty = ty_llvm(&elem, gen.program)?;
+    let (_, pv) = eval_expr(&args[0], gen)?;
+    let idx = eval_i64_arg(gen, &args[1])?;
+    let p = emit_elem_addr(&pv, &idx, &lty, gen);
+    match name {
+        "addr" => Ok((LTy::Ptr, p)),
+        "read" => {
+            let v = gen.fresh_var("mrd");
+            let _ = writeln!(gen.out, "  {} = load {}, ptr {}", v, lty.llvm(), p);
+            Ok((lty, v))
+        }
+        "write" => {
+            let (vt, vv) = eval_expr(&args[2], gen)?;
+            let cv = coerce_int(&vv, &vt, &lty, gen)?;
+            let _ = writeln!(gen.out, "  store {} {}, ptr {}", lty.llvm(), cv, p);
+            Ok((LTy::Void, String::new()))
+        }
+        _ => {
+            // drop_in_place : charge l'élément puis destructeur
+            let v = gen.fresh_var("mdr");
+            let _ = writeln!(gen.out, "  {} = load {}, ptr {}", v, lty.llvm(), p);
+            emit_deep_free(&elem, &lty, &v, gen)?;
+            Ok((LTy::Void, String::new()))
+        }
     }
 }
 

@@ -87,70 +87,7 @@ pub(super) fn coerce_to_dyn(
 pub(super) fn eval_expr_inner(expr: &Expr, gen: &mut FnGen) -> Result<(LTy, String), CodegenError> {
     match &expr.kind {
         ExprKind::Literal(lit) => literal_val(lit, gen),
-        ExprKind::Path(path) => {
-            let name = &path.segments[0].name;
-            let Some((alloca, ty)) = gen.lookup(name) else {
-                // variante sans payload : `None`, `Option::None`…
-                if let Some((e, v)) = variant_ref(path, gen) {
-                    return eval_variant_path(&e, &v, gen);
-                }
-                // fonction nommée comme valeur : son adresse
-                if let Some((joined, _)) = function_value(path, gen) {
-                    let (_, _, llvm_name) = sig_of(&joined, gen.program)?;
-                    return Ok((LTy::Ptr, format!("@{llvm_name}")));
-                }
-                return Err(CodegenError {
-                    message: format!("variable '{}' inconnue", name),
-                });
-            };
-            let t = gen.fresh_var("ld");
-            let _ = writeln!(
-                gen.out,
-                "  {} = load {}, {} {}",
-                t,
-                ty.llvm(),
-                ptr_ty(&ty),
-                alloca
-            );
-            if path.segments.len() == 1 {
-                return Ok((ty, t));
-            }
-            // accès aux champs suivants : extractvalue en chaîne
-            let mut cur_lty = ty;
-            let mut cur_sty = gen.binding_ty(name).unwrap_or(Ty::Error);
-            let mut cur_val = t;
-            for seg in path.segments.iter().skip(1) {
-                // `p.f` avec `p: &S` : déréférencer la référence
-                while let Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } = &cur_sty {
-                    let pointee = ty_llvm(inner, gen.program)?;
-                    if matches!(pointee, LTy::Ptr) || matches!(inner.as_ref(), Ty::Str) {
-                        return Err(CodegenError {
-                            message: format!(
-                                "accès à un champ à travers '{}' non supporté",
-                                inner.display()
-                            ),
-                        });
-                    }
-                    let dl = gen.fresh_var("dref");
-                    let _ = writeln!(
-                        gen.out,
-                        "  {} = load {}, ptr {}",
-                        dl,
-                        pointee.llvm(),
-                        cur_val
-                    );
-                    cur_val = dl;
-                    cur_lty = pointee;
-                    cur_sty = (**inner).clone();
-                }
-                let (next_lty, next_val) =
-                    extract_field(&cur_val, &cur_lty, &cur_sty, &seg.name, gen)?;
-                cur_sty = field_ty_of(&cur_sty, &seg.name, gen);
-                cur_lty = next_lty;
-                cur_val = next_val;
-            }
-            Ok((cur_lty, cur_val))
-        }
+        ExprKind::Path(path) => eval_path_value(path, gen),
         ExprKind::Paren(inner) => eval_expr(inner, gen),
         ExprKind::Unary {
             op, expr: inner, ..
@@ -173,65 +110,138 @@ pub(super) fn eval_expr_inner(expr: &Expr, gen: &mut FnGen) -> Result<(LTy, Stri
         } => eval_call(callee, args, type_args, gen),
         ExprKind::StructLiteral { path, fields } => eval_struct_literal(path, fields, gen),
         ExprKind::FieldAccess { base, field } => eval_field_access(base, &field.name, gen),
-        ExprKind::Borrow { expr: inner, .. } => {
-            if !types::is_place_expr(inner) {
-                // `&5`, `&(a + b)` : valeur temporaire copiable — elle est
-                // rangée dans un emplacement de pile et l'on en prend
-                // l'adresse (le vérificateur refuse les temporaires non
-                // copiables, qu'il faudrait détruire)
-                let hint = match gen.expected.take() {
-                    Some(Ty::Ref { inner, .. }) => Some(*inner),
-                    _ => None,
-                };
-                gen.expected = hint.clone();
-                let r = eval_expr(inner, gen);
-                gen.expected = None;
-                let (mut lty, mut val) = r?;
-                // un littéral entier est évalué en `i32` : le type attendu
-                // (`&i64`) fixe la largeur réellement stockée, car l'adresse
-                // est opaque et sera relue avec la largeur du type attendu
-                if let Some(target) = hint.as_ref().and_then(|t| ty_llvm(t, gen.program).ok()) {
-                    if target != lty {
-                        val = coerce(&val, &lty, &target, gen)?;
-                        lty = target;
-                    }
-                }
-                let slot = gen.fresh_var("btmp");
-                let _ = writeln!(gen.out, "  {} = alloca {}", slot, lty.llvm());
-                let _ = writeln!(
-                    gen.out,
-                    "  store {} {}, {} {}",
-                    lty.llvm(),
-                    val,
-                    ptr_ty(&lty),
-                    slot
-                );
-                return Ok((LTy::Ptr, slot));
-            }
-            // `&*p` / `&mut *p` où `p` pointe vers un objet-interface : le
-            // pointeur gras est déjà la référence
-            if let ExprKind::Unary {
-                op: UnaryOp::Deref,
-                expr: pointer,
-                ..
-            } = &inner.kind
-            {
-                if dyn_target(&expr_ty(pointer, gen)).is_some() {
-                    return eval_expr(pointer, gen);
-                }
-            }
-            // `&x` / `&mut x` : adresse de l'emplacement ; toutes les
-            // variables vivent dans des allocas, le pointeur est direct
-            let (_lty, ptr, _sem) = place_ptr(inner, gen)?;
-            // `&str` est un fat pointer : non produisible par `&`
-            // (le type `str` n'est pas un emplacement valide)
-            Ok((LTy::Ptr, ptr))
-        }
+        ExprKind::Borrow { expr: inner, .. } => eval_borrow(inner, gen),
         ExprKind::Index { base, index } => eval_index(base, index, gen),
         ExprKind::Try { expr, .. } => eval_question(expr, gen),
         ExprKind::Await { expr, .. } => eval_future_wait(expr, gen),
         ExprKind::ArrayLiteral { elements } => eval_array_literal(elements, gen),
     }
+}
+
+/// Chemin en position valeur : liaison (avec accès aux champs suivants
+/// en `extractvalue` chaînés), variante sans payload ou fonction nommée.
+fn eval_path_value(
+    path: &crate::ast::Path,
+    gen: &mut FnGen,
+) -> Result<(LTy, String), CodegenError> {
+    let name = &path.segments[0].name;
+    let Some((alloca, ty)) = gen.lookup(name) else {
+        // variante sans payload : `None`, `Option::None`…
+        if let Some((e, v)) = variant_ref(path, gen) {
+            return eval_variant_path(&e, &v, gen);
+        }
+        // fonction nommée comme valeur : son adresse
+        if let Some((joined, _)) = function_value(path, gen) {
+            let (_, _, llvm_name) = sig_of(&joined, gen.program)?;
+            return Ok((LTy::Ptr, format!("@{llvm_name}")));
+        }
+        return Err(CodegenError {
+            message: format!("variable '{}' inconnue", name),
+        });
+    };
+    let t = gen.fresh_var("ld");
+    let _ = writeln!(
+        gen.out,
+        "  {} = load {}, {} {}",
+        t,
+        ty.llvm(),
+        ptr_ty(&ty),
+        alloca
+    );
+    if path.segments.len() == 1 {
+        return Ok((ty, t));
+    }
+    // accès aux champs suivants : extractvalue en chaîne
+    let mut cur_lty = ty;
+    let mut cur_sty = gen.binding_ty(name).unwrap_or(Ty::Error);
+    let mut cur_val = t;
+    for seg in path.segments.iter().skip(1) {
+        // `p.f` avec `p: &S` : déréférencer la référence
+        while let Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } = &cur_sty {
+            let pointee = ty_llvm(inner, gen.program)?;
+            if matches!(pointee, LTy::Ptr) || matches!(inner.as_ref(), Ty::Str) {
+                return Err(CodegenError {
+                    message: format!(
+                        "accès à un champ à travers '{}' non supporté",
+                        inner.display()
+                    ),
+                });
+            }
+            let dl = gen.fresh_var("dref");
+            let _ = writeln!(
+                gen.out,
+                "  {} = load {}, ptr {}",
+                dl,
+                pointee.llvm(),
+                cur_val
+            );
+            cur_val = dl;
+            cur_lty = pointee;
+            cur_sty = (**inner).clone();
+        }
+        let (next_lty, next_val) = extract_field(&cur_val, &cur_lty, &cur_sty, &seg.name, gen)?;
+        cur_sty = field_ty_of(&cur_sty, &seg.name, gen);
+        cur_lty = next_lty;
+        cur_val = next_val;
+    }
+    Ok((cur_lty, cur_val))
+}
+
+/// `&expr` / `&mut expr` : adresse d'un emplacement, ou d'un temporaire
+/// copiable rangé sur la pile.
+fn eval_borrow(inner: &Expr, gen: &mut FnGen) -> Result<(LTy, String), CodegenError> {
+    if !types::is_place_expr(inner) {
+        // `&5`, `&(a + b)` : valeur temporaire copiable — elle est
+        // rangée dans un emplacement de pile et l'on en prend
+        // l'adresse (le vérificateur refuse les temporaires non
+        // copiables, qu'il faudrait détruire)
+        let hint = match gen.expected.take() {
+            Some(Ty::Ref { inner, .. }) => Some(*inner),
+            _ => None,
+        };
+        gen.expected = hint.clone();
+        let r = eval_expr(inner, gen);
+        gen.expected = None;
+        let (mut lty, mut val) = r?;
+        // un littéral entier est évalué en `i32` : le type attendu
+        // (`&i64`) fixe la largeur réellement stockée, car l'adresse
+        // est opaque et sera relue avec la largeur du type attendu
+        if let Some(target) = hint.as_ref().and_then(|t| ty_llvm(t, gen.program).ok()) {
+            if target != lty {
+                val = coerce(&val, &lty, &target, gen)?;
+                lty = target;
+            }
+        }
+        let slot = gen.fresh_var("btmp");
+        let _ = writeln!(gen.out, "  {} = alloca {}", slot, lty.llvm());
+        let _ = writeln!(
+            gen.out,
+            "  store {} {}, {} {}",
+            lty.llvm(),
+            val,
+            ptr_ty(&lty),
+            slot
+        );
+        return Ok((LTy::Ptr, slot));
+    }
+    // `&*p` / `&mut *p` où `p` pointe vers un objet-interface : le
+    // pointeur gras est déjà la référence
+    if let ExprKind::Unary {
+        op: UnaryOp::Deref,
+        expr: pointer,
+        ..
+    } = &inner.kind
+    {
+        if dyn_target(&expr_ty(pointer, gen)).is_some() {
+            return eval_expr(pointer, gen);
+        }
+    }
+    // `&x` / `&mut x` : adresse de l'emplacement ; toutes les
+    // variables vivent dans des allocas, le pointeur est direct
+    let (_lty, ptr, _sem) = place_ptr(inner, gen)?;
+    // `&str` est un fat pointer : non produisible par `&`
+    // (le type `str` n'est pas un emplacement valide)
+    Ok((LTy::Ptr, ptr))
 }
 
 pub(super) fn eval_unary(
@@ -296,28 +306,7 @@ pub(super) fn eval_binary(
     right: &Expr,
     gen: &mut FnGen,
 ) -> Result<(LTy, String), CodegenError> {
-    // opérations dont le résultat a le type des opérandes : le type attendu
-    // (`let big: i64 = 3000000000 * 2`) va aux deux opérandes, pour que les
-    // littéraux se calculent à la bonne largeur et non en `i32`
-    let operand_expected = if matches!(
-        op,
-        BinaryOp::Add
-            | BinaryOp::Sub
-            | BinaryOp::Mul
-            | BinaryOp::Div
-            | BinaryOp::Rem
-            | BinaryOp::BitAnd
-            | BinaryOp::BitOr
-            | BinaryOp::BitXor
-            | BinaryOp::Shl
-            | BinaryOp::Shr
-    ) {
-        gen.expected
-            .clone()
-            .filter(|t| matches!(t, Ty::Int { .. } | Ty::Float { .. }))
-    } else {
-        None
-    };
+    let operand_expected = binary_operand_expected(op, gen);
     gen.expected = operand_expected.clone();
     let left_result = eval_expr(left, gen);
     gen.expected = operand_expected;
@@ -353,35 +342,68 @@ pub(super) fn eval_binary(
     let rval = coerce(&rval, &rty, &common, gen)?;
 
     let t = gen.fresh_var("bin");
+    let instr = if is_cmp {
+        comparison_instr(op, &common, &lval, &rval)
+    } else {
+        arith_logic_instr(op, &common, &lval, &rval, gen)?
+    };
+    let _ = writeln!(gen.out, "  {} = {}", t, instr);
+    if is_cmp || is_logic {
+        Ok((LTy::Bool, t))
+    } else {
+        Ok((common, t))
+    }
+}
+
+/// Opérations dont le résultat a le type des opérandes : le type attendu
+/// (`let big: i64 = 3000000000 * 2`) va aux deux opérandes, pour que les
+/// littéraux se calculent à la bonne largeur et non en `i32`.
+fn binary_operand_expected(op: BinaryOp, gen: &FnGen) -> Option<Ty> {
+    if matches!(
+        op,
+        BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::Rem
+            | BinaryOp::BitAnd
+            | BinaryOp::BitOr
+            | BinaryOp::BitXor
+            | BinaryOp::Shl
+            | BinaryOp::Shr
+    ) {
+        gen.expected
+            .clone()
+            .filter(|t| matches!(t, Ty::Int { .. } | Ty::Float { .. }))
+    } else {
+        None
+    }
+}
+
+/// Instruction d'une opération arithmétique, bit à bit ou logique sur le
+/// type commun ; émet au préalable les contrôles de division et de décalage.
+fn arith_logic_instr(
+    op: BinaryOp,
+    common: &LTy,
+    lval: &str,
+    rval: &str,
+    gen: &mut FnGen,
+) -> Result<String, CodegenError> {
     let is_float = matches!(common, LTy::Float { .. });
-    let instr = match op {
-        BinaryOp::Add => {
-            if is_float {
-                format!("fadd {} {}, {}", common.llvm(), lval, rval)
-            } else {
-                format!("add {} {}, {}", common.llvm(), lval, rval)
-            }
-        }
-        BinaryOp::Sub => {
-            if is_float {
-                format!("fsub {} {}, {}", common.llvm(), lval, rval)
-            } else {
-                format!("sub {} {}, {}", common.llvm(), lval, rval)
-            }
-        }
-        BinaryOp::Mul => {
-            if is_float {
-                format!("fmul {} {}, {}", common.llvm(), lval, rval)
-            } else {
-                format!("mul {} {}, {}", common.llvm(), lval, rval)
-            }
-        }
+    let float_or_int = |fop: &str, iop: &str| {
+        let op = if is_float { fop } else { iop };
+        format!("{} {} {}, {}", op, common.llvm(), lval, rval)
+    };
+    Ok(match op {
+        BinaryOp::Add => float_or_int("fadd", "add"),
+        BinaryOp::Sub => float_or_int("fsub", "sub"),
+        BinaryOp::Mul => float_or_int("fmul", "mul"),
         BinaryOp::Div => {
             if is_float {
                 format!("fdiv {} {}, {}", common.llvm(), lval, rval)
             } else {
-                emit_div_check(&lval, &rval, &common, gen)?;
-                let op = if int_signed(&common) { "sdiv" } else { "udiv" };
+                emit_div_check(lval, rval, common, gen)?;
+                let op = if int_signed(common) { "sdiv" } else { "udiv" };
                 format!("{} {} {}, {}", op, common.llvm(), lval, rval)
             }
         }
@@ -391,96 +413,52 @@ pub(super) fn eval_binary(
                     message: "'%' sur flottant non supporté".into(),
                 });
             }
-            emit_div_check(&lval, &rval, &common, gen)?;
-            let op = if int_signed(&common) { "srem" } else { "urem" };
+            emit_div_check(lval, rval, common, gen)?;
+            let op = if int_signed(common) { "srem" } else { "urem" };
             format!("{} {} {}, {}", op, common.llvm(), lval, rval)
         }
         BinaryOp::BitAnd => format!("and {} {}, {}", common.llvm(), lval, rval),
         BinaryOp::BitOr => format!("or {} {}, {}", common.llvm(), lval, rval),
         BinaryOp::BitXor => format!("xor {} {}, {}", common.llvm(), lval, rval),
         BinaryOp::Shl => {
-            emit_shift_check(&rval, &common, gen)?;
+            emit_shift_check(rval, common, gen)?;
             format!("shl {} {}, {}", common.llvm(), lval, rval)
         }
         BinaryOp::Shr => {
-            emit_shift_check(&rval, &common, gen)?;
-            let op = if int_signed(&common) { "ashr" } else { "lshr" };
+            emit_shift_check(rval, common, gen)?;
+            let op = if int_signed(common) { "ashr" } else { "lshr" };
             format!("{} {} {}, {}", op, common.llvm(), lval, rval)
-        }
-        BinaryOp::Eq => {
-            if is_float {
-                format!("fcmp oeq {} {}, {}", common.llvm(), lval, rval)
-            } else {
-                format!("icmp eq {} {}, {}", common.llvm(), lval, rval)
-            }
-        }
-        BinaryOp::NotEq => {
-            if is_float {
-                format!("fcmp une {} {}, {}", common.llvm(), lval, rval)
-            } else {
-                format!("icmp ne {} {}, {}", common.llvm(), lval, rval)
-            }
-        }
-        BinaryOp::Less => {
-            if is_float {
-                format!("fcmp olt {} {}, {}", common.llvm(), lval, rval)
-            } else {
-                format!(
-                    "icmp {}lt {} {}, {}",
-                    int_cmp_prefix(&common),
-                    common.llvm(),
-                    lval,
-                    rval
-                )
-            }
-        }
-        BinaryOp::LessEq => {
-            if is_float {
-                format!("fcmp ole {} {}, {}", common.llvm(), lval, rval)
-            } else {
-                format!(
-                    "icmp {}le {} {}, {}",
-                    int_cmp_prefix(&common),
-                    common.llvm(),
-                    lval,
-                    rval
-                )
-            }
-        }
-        BinaryOp::Greater => {
-            if is_float {
-                format!("fcmp ogt {} {}, {}", common.llvm(), lval, rval)
-            } else {
-                format!(
-                    "icmp {}gt {} {}, {}",
-                    int_cmp_prefix(&common),
-                    common.llvm(),
-                    lval,
-                    rval
-                )
-            }
-        }
-        BinaryOp::GreaterEq => {
-            if is_float {
-                format!("fcmp oge {} {}, {}", common.llvm(), lval, rval)
-            } else {
-                format!(
-                    "icmp {}ge {} {}, {}",
-                    int_cmp_prefix(&common),
-                    common.llvm(),
-                    lval,
-                    rval
-                )
-            }
         }
         BinaryOp::Or => format!("or i1 {}, {}", lval, rval),
         BinaryOp::And => format!("and i1 {}, {}", lval, rval),
+        _ => unreachable!("comparaison traitée par comparison_instr"),
+    })
+}
+
+/// Instruction `fcmp`/`icmp` d'une comparaison sur le type commun.
+fn comparison_instr(op: BinaryOp, common: &LTy, lval: &str, rval: &str) -> String {
+    let (fcond, icond) = match op {
+        BinaryOp::Eq => ("oeq", "eq"),
+        BinaryOp::NotEq => ("une", "ne"),
+        BinaryOp::Less => ("olt", "lt"),
+        BinaryOp::LessEq => ("ole", "le"),
+        BinaryOp::Greater => ("ogt", "gt"),
+        BinaryOp::GreaterEq => ("oge", "ge"),
+        _ => unreachable!("opération arithmétique traitée par arith_logic_instr"),
     };
-    let _ = writeln!(gen.out, "  {} = {}", t, instr);
-    if is_cmp || is_logic {
-        Ok((LTy::Bool, t))
+    if matches!(common, LTy::Float { .. }) {
+        format!("fcmp {} {} {}, {}", fcond, common.llvm(), lval, rval)
+    } else if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
+        format!("icmp {} {} {}, {}", icond, common.llvm(), lval, rval)
     } else {
-        Ok((common, t))
+        format!(
+            "icmp {}{} {} {}, {}",
+            int_cmp_prefix(common),
+            icond,
+            common.llvm(),
+            lval,
+            rval
+        )
     }
 }
 

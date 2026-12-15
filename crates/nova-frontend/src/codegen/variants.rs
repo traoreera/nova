@@ -398,6 +398,23 @@ pub(super) fn eval_question(inner: &Expr, gen: &mut FnGen) -> Result<(LTy, Strin
 
     // bloc erreur : construire l'enum du type de retour et retourner
     let _ = writeln!(gen.out, "{}:", err_b);
+    emit_question_early_return(&ename, err_name, &layout, &val, gen)?;
+
+    // bloc de jointure : le payload est la valeur de l'expression
+    let _ = writeln!(gen.out, "{}:", join_b);
+    let _ = err_tag;
+    Ok((ok_slot_lt, payload))
+}
+
+/// Bloc d'erreur de `expr?` : reconstruit la variante d'erreur (`None`/`Err`)
+/// dans l'enum du type de retour, payload converti champ à champ, puis `ret`.
+fn emit_question_early_return(
+    ename: &str,
+    err_name: &str,
+    layout: &EnumLayout,
+    val: &str,
+    gen: &mut FnGen,
+) -> Result<(), CodegenError> {
     let Some((rename, rargs)) = as_enum(&gen.ret_sem, gen.program) else {
         return Err(CodegenError {
             message: "'?' exige un type de retour Option/Result".into(),
@@ -467,9 +484,5 @@ pub(super) fn eval_question(inner: &Expr, gen: &mut FnGen) -> Result<(LTy, Strin
         rresult = next;
     }
     let _ = writeln!(gen.out, "  ret {} {}", rlayout.lty.llvm(), rresult);
-
-    // bloc de jointure : le payload est la valeur de l'expression
-    let _ = writeln!(gen.out, "{}:", join_b);
-    let _ = err_tag;
-    Ok((ok_slot_lt, payload))
+    Ok(())
 }

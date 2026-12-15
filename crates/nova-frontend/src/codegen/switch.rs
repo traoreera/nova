@@ -130,87 +130,18 @@ pub(super) fn emit_match_chain(
         let _ = writeln!(d, "{}:", chk_names[i]);
         match pattern {
             Pattern::Literal { literal, .. } => {
-                // recharge le sujet
-                let ld = format!("%mld_{}", i);
-                let _ = writeln!(
-                    d,
-                    "  {} = load {}, {} {}",
-                    ld,
-                    ty.llvm(),
-                    ptr_ty(ty),
-                    alloca
-                );
-                match literal {
-                    Literal::Float { text, .. } if matches!(ty, LTy::Float { .. }) => {
-                        let eq = format!("%meq_{}", i);
-                        let _ = writeln!(
-                            d,
-                            "  {} = fcmp oeq {} {}, {}",
-                            eq,
-                            ty.llvm(),
-                            ld,
-                            float_literal(text)
-                        );
-                        let next = if i + 1 < n {
-                            chk_names[i + 1].clone()
-                        } else {
-                            chk_names[n].clone()
-                        };
-                        let _ = writeln!(d, "  br i1 {}, label %bb{}, label %{}", eq, target, next);
-                    }
-                    Literal::String { text, .. } if is_str_fat(ty) || *ty == LTy::Ptr => {
-                        let (glob, _len) = gen.string_global(text);
-                        let pat_len = text.len() as i64;
-                        let next = if i + 1 < n {
-                            chk_names[i + 1].clone()
-                        } else {
-                            chk_names[n].clone()
-                        };
-                        if is_str_fat(ty) {
-                            // &str = {ptr,len} : égalité = len égale
-                            // ET memcmp == 0 (pas de sur-lecture)
-                            let sp = format!("%msp_{}", i);
-                            let sl = format!("%msl_{}", i);
-                            let _ = writeln!(d, "  {} = extractvalue {{ ptr, i64 }} {}, 0", sp, ld);
-                            let _ = writeln!(d, "  {} = extractvalue {{ ptr, i64 }} {}, 1", sl, ld);
-                            let le = format!("%mle_{}", i);
-                            let _ = writeln!(d, "  {} = icmp eq i64 {}, {}", le, sl, pat_len);
-                            let mc = format!("%mmc_{}", i);
-                            let _ = writeln!(
-                                d,
-                                "  {} = call i32 @memcmp(ptr {}, ptr {}, i64 {})",
-                                mc, sp, glob, pat_len
-                            );
-                            let me = format!("%mme_{}", i);
-                            let _ = writeln!(d, "  {} = icmp eq i32 {}, 0", me, mc);
-                            let ok = format!("%mok_{}", i);
-                            let _ = writeln!(d, "  {} = and i1 {}, {}", ok, le, me);
-                            let _ =
-                                writeln!(d, "  br i1 {}, label %bb{}, label %{}", ok, target, next);
-                        } else {
-                            // pointeur C NUL-terminé : strcmp
-                            let sc = format!("%msc_{}", i);
-                            let eq = format!("%meq_{}", i);
-                            let _ = writeln!(
-                                d,
-                                "  {} = call i32 @strcmp(ptr {}, ptr {})",
-                                sc, ld, glob
-                            );
-                            let _ = writeln!(d, "  {} = icmp eq i32 {}, 0", eq, sc);
-                            let _ =
-                                writeln!(d, "  br i1 {}, label %bb{}, label %{}", eq, target, next);
-                        }
-                    }
-                    _ => {
-                        return Err(CodegenError {
-                            message: format!(
-                                "motif de match {:?} non supporté sur {}",
-                                std::mem::discriminant(literal),
-                                ty.llvm()
-                            ),
-                        });
-                    }
-                }
+                let next = if i + 1 < n {
+                    chk_names[i + 1].clone()
+                } else {
+                    chk_names[n].clone()
+                };
+                let step = ChainStep {
+                    index: i,
+                    ty,
+                    target: *target,
+                    next: &next,
+                };
+                emit_chain_literal(&mut d, &step, literal, &alloca, gen)?;
             }
             Pattern::Wildcard { .. } | Pattern::Binding { .. } => {
                 let _ = writeln!(d, "  br label %bb{}", target);
@@ -236,6 +167,107 @@ pub(super) fn emit_match_chain(
         gen.deferred.push(d);
     }
     Ok(())
+}
+
+/// Bras littéral `index` d'une chaîne de comparaisons : type du sujet,
+/// bloc MIR cible si égal, bloc de test suivant sinon.
+struct ChainStep<'a> {
+    index: usize,
+    ty: &'a LTy,
+    target: usize,
+    next: &'a str,
+}
+
+/// Recharge le sujet puis le compare au littéral (flottant ou chaîne) du
+/// bras ; écrit le bloc dans `d`.
+fn emit_chain_literal(
+    d: &mut String,
+    step: &ChainStep<'_>,
+    literal: &Literal,
+    alloca: &str,
+    gen: &mut FnGen,
+) -> Result<(), CodegenError> {
+    let ChainStep {
+        index: i,
+        ty,
+        target,
+        next,
+    } = *step;
+    // recharge le sujet
+    let ld = format!("%mld_{}", i);
+    let _ = writeln!(
+        d,
+        "  {} = load {}, {} {}",
+        ld,
+        ty.llvm(),
+        ptr_ty(ty),
+        alloca
+    );
+    match literal {
+        Literal::Float { text, .. } if matches!(ty, LTy::Float { .. }) => {
+            let eq = format!("%meq_{}", i);
+            let _ = writeln!(
+                d,
+                "  {} = fcmp oeq {} {}, {}",
+                eq,
+                ty.llvm(),
+                ld,
+                float_literal(text)
+            );
+            let _ = writeln!(d, "  br i1 {}, label %bb{}, label %{}", eq, target, next);
+        }
+        Literal::String { text, .. } if is_str_fat(ty) || *ty == LTy::Ptr => {
+            let (glob, _len) = gen.string_global(text);
+            emit_chain_str_test(d, step, &ld, &glob, text.len() as i64);
+        }
+        _ => {
+            return Err(CodegenError {
+                message: format!(
+                    "motif de match {:?} non supporté sur {}",
+                    std::mem::discriminant(literal),
+                    ty.llvm()
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Égalité du sujet chargé `ld` avec le littéral chaîne global `glob` :
+/// `&str` = `{ptr, len}` (longueur égale ET `memcmp == 0`, pas de
+/// sur-lecture) ; pointeur C NUL-terminé : `strcmp`.
+fn emit_chain_str_test(d: &mut String, step: &ChainStep<'_>, ld: &str, glob: &str, pat_len: i64) {
+    let ChainStep {
+        index: i,
+        ty,
+        target,
+        next,
+    } = *step;
+    if is_str_fat(ty) {
+        let sp = format!("%msp_{}", i);
+        let sl = format!("%msl_{}", i);
+        let _ = writeln!(d, "  {} = extractvalue {{ ptr, i64 }} {}, 0", sp, ld);
+        let _ = writeln!(d, "  {} = extractvalue {{ ptr, i64 }} {}, 1", sl, ld);
+        let le = format!("%mle_{}", i);
+        let _ = writeln!(d, "  {} = icmp eq i64 {}, {}", le, sl, pat_len);
+        let mc = format!("%mmc_{}", i);
+        let _ = writeln!(
+            d,
+            "  {} = call i32 @memcmp(ptr {}, ptr {}, i64 {})",
+            mc, sp, glob, pat_len
+        );
+        let me = format!("%mme_{}", i);
+        let _ = writeln!(d, "  {} = icmp eq i32 {}, 0", me, mc);
+        let ok = format!("%mok_{}", i);
+        let _ = writeln!(d, "  {} = and i1 {}, {}", ok, le, me);
+        let _ = writeln!(d, "  br i1 {}, label %bb{}, label %{}", ok, target, next);
+    } else {
+        let sc = format!("%msc_{}", i);
+        let eq = format!("%meq_{}", i);
+        let _ = writeln!(d, "  {} = call i32 @strcmp(ptr {}, ptr {})", sc, ld, glob);
+        let _ = writeln!(d, "  {} = icmp eq i32 {}, 0", eq, sc);
+        let _ = writeln!(d, "  br i1 {}, label %bb{}, label %{}", eq, target, next);
+    }
 }
 
 /// `match` sur un enum : compare le tag (i64, slot 0) à chaque variante.
