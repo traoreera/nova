@@ -1160,6 +1160,7 @@ fn scan_function_calls(
         subst_params: subst_params.to_vec(),
         subst_args: subst_args.to_vec(),
         unwind: UnwindContext::default(),
+        drop_flags: HashMap::new(),
         exception_out: None,
         globals: Vec::new(),
         shared: &mut shared,
@@ -1547,6 +1548,7 @@ fn emit_function(
         subst_params: sig.type_params.clone(),
         subst_args: instance_args.to_vec(),
         unwind: UnwindContext::default(),
+        drop_flags: HashMap::new(),
         exception_out: needs_exception_out.then(|| "%nova_exc_out".to_string()),
         globals: Vec::new(),
         shared,
@@ -1604,6 +1606,17 @@ fn emit_function(
         let alloca = gen.fresh_var(&name);
         prologue.push(format!("  {} = alloca {}\n", alloca, LTy::ExcPair.llvm()));
         gen.vars.insert(name, (alloca, LTy::ExcPair));
+    }
+
+    // drop flags : vrai pour un paramètre (possédé dès l'entrée), faux
+    // sinon jusqu'à l'initialisation de la liaison
+    for name in &function.drop_flags {
+        let alloca = gen.fresh_var(&format!("dflag_{name}"));
+        let initial = function.params.contains(name);
+        prologue.push(format!(
+            "  {alloca} = alloca i1\n  store i1 {initial}, ptr {alloca}\n"
+        ));
+        gen.drop_flags.insert(name.clone(), alloca);
     }
 
     for (i, block) in function.blocks.iter().enumerate() {
@@ -1924,6 +1937,7 @@ fn emit_async_future(
         subst_params: Vec::new(),
         subst_args: Vec::new(),
         unwind: UnwindContext::default(),
+        drop_flags: HashMap::new(),
         exception_out: None,
         globals: Vec::new(),
         shared,
@@ -2000,6 +2014,9 @@ struct FnGen<'a> {
     subst_params: Vec<String>,
     subst_args: Vec<Ty>,
     unwind: UnwindContext,
+    /// drop flags de la fonction (`MirFunction::drop_flags`) : liaison →
+    /// alloca `i1` « la valeur est encore possédée »
+    drop_flags: HashMap<String, String>,
     exception_out: Option<String>,
     globals: Vec<String>,
     /// compteur et tables de globals partagés entre fonctions
@@ -2328,6 +2345,10 @@ fn emit_block(block: &BasicBlock, gen: &mut FnGen) -> Result<(), CodegenError> {
         match stmt {
             MirStatement::Let { name, value } => {
                 emit_let(name, value, gen)?;
+                store_drop_flag(name, true, gen);
+            }
+            MirStatement::SetDropFlag { name, value } => {
+                store_drop_flag(name, *value, gen);
             }
             MirStatement::UnwindContext(context) => {
                 gen.unwind = context.clone();
@@ -2348,6 +2369,7 @@ fn emit_block(block: &BasicBlock, gen: &mut FnGen) -> Result<(), CodegenError> {
                 field,
             } => {
                 emit_let_variant(name, subject, variant, *field, gen)?;
+                store_drop_flag(name, true, gen);
             }
             MirStatement::Drop { name } => {
                 emit_drop_local(name, gen)?;
@@ -2383,7 +2405,44 @@ fn emit_forget_variant(subject: &str, gen: &mut FnGen) -> Result<(), CodegenErro
     Ok(())
 }
 
+/// Met à jour le drop flag de `name`, s'il en a un.
+fn store_drop_flag(name: &str, value: bool, gen: &mut FnGen) {
+    if let Some(flag) = gen.drop_flags.get(name) {
+        let _ = writeln!(gen.out, "  store i1 {value}, ptr {flag}");
+    }
+}
+
+/// Si `name` a un drop flag, ouvre un branchement « encore possédée ? » et
+/// rend le label de sortie, à refermer par `close_drop_flag_guard`.
+fn open_drop_flag_guard(name: &str, gen: &mut FnGen) -> Option<String> {
+    let flag = gen.drop_flags.get(name)?.clone();
+    let owned = gen.fresh_var("dflag");
+    let doit = gen.fresh_block("dflag_drop");
+    let skip = gen.fresh_block("dflag_skip");
+    let _ = writeln!(
+        gen.out,
+        "  {owned} = load i1, ptr {flag}\n  br i1 {owned}, label %{doit}, label %{skip}\n{doit}:"
+    );
+    Some(skip)
+}
+
+fn close_drop_flag_guard(skip: Option<String>, gen: &mut FnGen) {
+    if let Some(skip) = skip {
+        let _ = writeln!(gen.out, "  br label %{skip}\n{skip}:");
+    }
+}
+
+/// Destruction d'une liaison en fin de portée (ou sur un chemin de sortie) :
+/// conditionnelle si la liaison porte un drop flag, qui repasse alors à faux.
 fn emit_drop_local(name: &str, gen: &mut FnGen) -> Result<(), CodegenError> {
+    let guard = open_drop_flag_guard(name, gen);
+    emit_drop_local_value(name, gen)?;
+    store_drop_flag(name, false, gen);
+    close_drop_flag_guard(guard, gen);
+    Ok(())
+}
+
+fn emit_drop_local_value(name: &str, gen: &mut FnGen) -> Result<(), CodegenError> {
     if let Some(ty) = gen.sem_ty(name) {
         if !ty.is_copyable() {
             if let Some((alloca, lty)) = gen.lookup(name) {
@@ -2972,9 +3031,11 @@ fn emit_assign(target: &Expr, value: &Expr, gen: &mut FnGen) -> Result<(), Codeg
                 null_moved_string(value, gen);
                 // réaffectation d'une valeur possédée : détruire
                 // l'ancienne valeur en profondeur (la nouvelle est
-                // déjà évaluée)
+                // déjà évaluée) — seulement si elle est encore possédée
+                // quand la liaison porte un drop flag
                 if let Some(bty) = gen.binding_ty(name) {
                     if !bty.is_copyable() {
+                        let guard = open_drop_flag_guard(name, gen);
                         let old = gen.fresh_var("aold");
                         let _ = writeln!(
                             gen.out,
@@ -2985,6 +3046,7 @@ fn emit_assign(target: &Expr, value: &Expr, gen: &mut FnGen) -> Result<(), Codeg
                             alloca
                         );
                         emit_deep_free(&bty, &ty, &old, gen)?;
+                        close_drop_flag_guard(guard, gen);
                     }
                 }
                 let _ = writeln!(
@@ -2995,6 +3057,7 @@ fn emit_assign(target: &Expr, value: &Expr, gen: &mut FnGen) -> Result<(), Codeg
                     ptr_ty(&ty),
                     alloca
                 );
+                store_drop_flag(name, true, gen);
                 return Ok(());
             }
         }

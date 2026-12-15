@@ -31,6 +31,11 @@ pub struct MirFunction {
     pub name: String,
     pub params: Vec<String>,
     pub blocks: Vec<BasicBlock>,
+    /// liaisons à *drop flag* : déplacées sur certains chemins seulement.
+    /// Le codegen leur associe un booléen « encore possédée » (vrai à
+    /// chaque initialisation, faux à chaque déplacement) et rend leurs
+    /// destructions conditionnelles.
+    pub drop_flags: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -75,6 +80,10 @@ pub enum MirStatement {
     /// liaisons de bras : son étiquette est invalidée pour que sa
     /// destruction de fin de `match` ne retombe pas sur des champs à zéro
     ForgetVariant { subject: String },
+    /// mise à jour du drop flag de `name` (déplacement : `false`). Les
+    /// initialisations (`Let`, `LetVariant`, `Assign`, paramètres)
+    /// remettent le flag à vrai sans instruction dédiée.
+    SetDropFlag { name: String, value: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -147,6 +156,9 @@ fn lower_function<'a>(
         temp_counter: 0,
         bindings,
         program,
+        decl_depth: HashMap::new(),
+        flagged: Vec::new(),
+        moved_log: Vec::new(),
     };
     if let Some(body) = &function.body {
         let exit = ctx.new_block();
@@ -154,6 +166,9 @@ fn lower_function<'a>(
         // possédées, ils sont détruits en dernier (spec 22.6)
         ctx.scopes
             .push(function.params.iter().map(|p| p.name.clone()).collect());
+        for p in &function.params {
+            ctx.decl_depth.insert(p.name.clone(), 0);
+        }
         ctx.lower_block(body, exit);
         // chemin de sortie normale : détruire les paramètres dans le
         // bloc de jointure (les `return` les ont déjà fait inline)
@@ -168,10 +183,31 @@ fn lower_function<'a>(
     } else {
         ctx.seal(Terminator::Return { value: None });
     }
+    // seules les liaisons réellement déplacées sur une partie des chemins
+    // gardent leurs mises à jour de flag
+    let flagged = ctx.flagged;
+    let mut blocks = ctx.blocks;
+    for block in &mut blocks {
+        let mut kept = Vec::with_capacity(block.statements.len());
+        for stmt in block.statements.drain(..) {
+            if let MirStatement::SetDropFlag { name, .. } = &stmt {
+                if !flagged.contains(name) {
+                    // retire aussi le contexte d'unwind qui la précède
+                    if matches!(kept.last(), Some(MirStatement::UnwindContext(_))) {
+                        kept.pop();
+                    }
+                    continue;
+                }
+            }
+            kept.push(stmt);
+        }
+        block.statements = kept;
+    }
     MirFunction {
         name: function.name.clone(),
         params: function.params.iter().map(|p| p.name.clone()).collect(),
-        blocks: ctx.blocks,
+        blocks,
+        drop_flags: flagged,
     }
 }
 
@@ -180,6 +216,9 @@ struct LoopCtx {
     cont_block: usize,
     /// profondeur de `scopes` à laquelle continue/break ramènent
     scope_len: usize,
+    /// état des portées externes (`..scope_len`) à chaque `break` et
+    /// `continue` : la sortie de boucle les fusionne avec l'état d'entrée
+    exits: Vec<Vec<Vec<String>>>,
 }
 
 struct ExceptCtx {
@@ -200,6 +239,15 @@ struct FnCtx<'a> {
     /// types des liaisons de la fonction (TypeEnv) pour la copiable
     bindings: Option<&'a HashMap<String, crate::types::Ty>>,
     program: &'a Program,
+    /// indice de la portée qui a déclaré chaque liaison : une
+    /// réinitialisation après déplacement la ré-enregistre là, et non dans
+    /// le bloc courant (qui la détruirait trop tôt)
+    decl_depth: HashMap<String, usize>,
+    /// liaisons qui ont besoin d'un drop flag (voir `MirFunction`)
+    flagged: Vec<String>,
+    /// journal des déplacements, pour les `try` : une exception peut
+    /// surgir entre un déplacement et une réinitialisation du corps
+    moved_log: Vec<String>,
 }
 
 impl<'a> FnCtx<'a> {
@@ -286,9 +334,21 @@ impl<'a> FnCtx<'a> {
             value: Box::new(value),
         });
         if needs_drop {
-            if let Some(scope) = self.scopes.last_mut() {
-                scope.push(name);
-            }
+            self.register_owned(name);
+        }
+    }
+
+    /// Enregistre `name` dans la portée courante comme valeur possédée.
+    fn register_owned(&mut self, name: String) {
+        if let Some(depth) = self.scopes.len().checked_sub(1) {
+            self.decl_depth.insert(name.clone(), depth);
+            self.scopes[depth].push(name);
+        }
+    }
+
+    fn mark_flagged(&mut self, name: &str) {
+        if !self.flagged.iter().any(|n| n == name) {
+            self.flagged.push(name.to_string());
         }
     }
 
@@ -321,11 +381,20 @@ impl<'a> FnCtx<'a> {
                     .map(|t| !t.is_copyable())
                     .unwrap_or(false);
                 if moved {
+                    let mut removed = false;
                     for scope in self.scopes.iter_mut().rev() {
                         if let Some(pos) = scope.iter().position(|n| n == name) {
                             scope.remove(pos);
+                            removed = true;
                             break;
                         }
+                    }
+                    if removed {
+                        self.moved_log.push(name.clone());
+                        self.emit(MirStatement::SetDropFlag {
+                            name: name.clone(),
+                            value: false,
+                        });
                     }
                 }
             }
@@ -721,8 +790,8 @@ impl<'a> FnCtx<'a> {
         for stmt in pre {
             self.emit(stmt);
         }
-        if let Some(scope) = self.scopes.last_mut() {
-            scope.extend(owned);
+        for name in owned {
+            self.register_owned(name);
         }
         for stmt in &block.statements {
             self.lower_stmt(stmt);
@@ -738,19 +807,48 @@ impl<'a> FnCtx<'a> {
     /// branche divergente (qui se termine par `return`…) n'influence pas le
     /// code qui suit : ses déplacements ne doivent pas faire oublier de
     /// détruire la variable sur les autres chemins.
+    ///
+    /// Une liaison encore possédée sur *au moins un* chemin reste à détruire
+    /// (sinon fuite) ; si elle n'est pas possédée sur *tous* les chemins, elle
+    /// reçoit un drop flag : sa destruction sera conditionnelle. Une liaison
+    /// déplacée sur tous les chemins disparaît. Sans chemin qui atteint la
+    /// suite (toutes les branches divergent), l'état d'entrée est conservé :
+    /// le code qui suit est mort.
     fn merge_branch_scopes(
+        &mut self,
         entry: &[Vec<String>],
         reaching: &[Vec<Vec<String>>],
     ) -> Vec<Vec<String>> {
-        let mut merged: Vec<Vec<String>> = entry.to_vec();
-        for after in reaching {
-            for (index, scope) in merged.iter_mut().enumerate() {
-                if let Some(kept) = after.get(index) {
-                    scope.retain(|name| kept.contains(name));
+        if reaching.is_empty() {
+            return entry.to_vec();
+        }
+        let mut merged: Vec<Vec<String>> = Vec::with_capacity(entry.len());
+        for (index, entry_scope) in entry.iter().enumerate() {
+            let mut names: Vec<String> = Vec::new();
+            let candidates = entry_scope
+                .iter()
+                .chain(reaching.iter().filter_map(|r| r.get(index)).flatten());
+            for name in candidates {
+                if names.contains(name) {
+                    continue;
                 }
+                let held = |r: &Vec<Vec<String>>| r.get(index).is_some_and(|s| s.contains(name));
+                if !reaching.iter().any(held) {
+                    continue;
+                }
+                if !reaching.iter().all(held) {
+                    self.mark_flagged(name);
+                }
+                names.push(name.clone());
             }
+            merged.push(names);
         }
         merged
+    }
+
+    /// Les portées `..len` de l'état courant (états de sortie de boucle).
+    fn outer_scopes(&self, len: usize) -> Vec<Vec<String>> {
+        self.scopes.iter().take(len).cloned().collect()
     }
 
     fn lower_stmt(&mut self, stmt: &HirStmt) {
@@ -786,15 +884,30 @@ impl<'a> FnCtx<'a> {
                 // variable simple : la liaison doit être détruite en
                 // fin de portée (ré-enregistrée si elle avait été
                 // déplacée)
-                if !self.expr_copyable(&value) {
-                    if let ExprKind::Path(p) = &target.kind {
-                        if p.segments.len() == 1 {
-                            let n = p.segments[0].name.clone();
-                            let present = self.scopes.iter().any(|sc| sc.contains(&n));
-                            if !present {
-                                if let Some(scope) = self.scopes.last_mut() {
-                                    scope.push(n);
-                                }
+                if let ExprKind::Path(p) = &target.kind {
+                    if p.segments.len() == 1 {
+                        let n = p.segments[0].name.clone();
+                        let owned_ty = self
+                            .bindings
+                            .and_then(|b| b.get(&n))
+                            .is_some_and(|t| !t.is_copyable());
+                        let present = self.scopes.iter().any(|sc| sc.contains(&n));
+                        if !present && (owned_ty || !self.expr_copyable(&value)) {
+                            // réinitialisation d'une liaison déplacée :
+                            // l'ancienne valeur ne doit pas être détruite
+                            // (le flag est faux), la nouvelle l'est dans la
+                            // portée de déclaration
+                            if owned_ty {
+                                self.mark_flagged(&n);
+                            }
+                            let depth = self
+                                .decl_depth
+                                .get(&n)
+                                .copied()
+                                .filter(|d| *d < self.scopes.len())
+                                .unwrap_or(self.scopes.len().saturating_sub(1));
+                            if let Some(scope) = self.scopes.get_mut(depth) {
+                                scope.push(n);
                             }
                         }
                     }
@@ -824,6 +937,7 @@ impl<'a> FnCtx<'a> {
             HirStmt::Break => match self.loops.last() {
                 Some(loop_) => {
                     let (brk, len) = (loop_.break_block, loop_.scope_len);
+                    self.record_loop_exit(len);
                     self.drop_scopes_to(len);
                     self.seal(Terminator::Goto(brk));
                 }
@@ -835,6 +949,7 @@ impl<'a> FnCtx<'a> {
             HirStmt::Continue => match self.loops.last() {
                 Some(loop_) => {
                     let (cont, len) = (loop_.cont_block, loop_.scope_len);
+                    self.record_loop_exit(len);
                     self.drop_scopes_to(len);
                     self.seal(Terminator::Goto(cont));
                 }
@@ -890,6 +1005,25 @@ impl<'a> FnCtx<'a> {
         }
     }
 
+    fn record_loop_exit(&mut self, len: usize) {
+        if !self.diverged() {
+            let state = self.outer_scopes(len);
+            if let Some(loop_) = self.loops.last_mut() {
+                loop_.exits.push(state);
+            }
+        }
+    }
+
+    /// Sortie d'une boucle : l'état d'entrée (condition fausse d'emblée),
+    /// la fin du corps, chaque `break` et chaque `continue`.
+    fn finish_loop(&mut self, entry: Vec<Vec<String>>, body_end: Option<Vec<Vec<String>>>) {
+        let loop_ = self.loops.pop().expect("boucle");
+        let mut reaching = vec![entry.clone()];
+        reaching.extend(body_end);
+        reaching.extend(loop_.exits);
+        self.scopes = self.merge_branch_scopes(&entry, &reaching);
+    }
+
     fn lower_if(
         &mut self,
         condition: &Expr,
@@ -935,7 +1069,7 @@ impl<'a> FnCtx<'a> {
                 reaching.push(entry.clone());
             }
         }
-        self.scopes = Self::merge_branch_scopes(&entry, &reaching);
+        self.scopes = self.merge_branch_scopes(&entry, &reaching);
         self.current = join;
     }
 
@@ -951,14 +1085,17 @@ impl<'a> FnCtx<'a> {
             then_block: body_entry,
             else_block: exit,
         });
+        let entry = self.scopes.clone();
         self.loops.push(LoopCtx {
             break_block: exit,
             cont_block: header,
             scope_len: self.scopes.len(),
+            exits: Vec::new(),
         });
         self.current = body_entry;
-        self.lower_block(body, header);
-        self.loops.pop();
+        let diverged = self.lower_block(body, header);
+        let body_end = (!diverged).then(|| self.scopes.clone());
+        self.finish_loop(entry, body_end);
         self.current = exit;
     }
 
@@ -1001,10 +1138,12 @@ impl<'a> FnCtx<'a> {
             else_block: exit,
         });
 
+        let entry = self.scopes.clone();
         self.loops.push(LoopCtx {
             break_block: exit,
             cont_block: incr,
             scope_len: self.scopes.len(),
+            exits: Vec::new(),
         });
 
         // corps : `let name = __i` puis le corps, puis saut vers incr
@@ -1014,8 +1153,10 @@ impl<'a> FnCtx<'a> {
         for stmt in &body.statements {
             self.lower_stmt(stmt);
         }
+        let diverged = self.diverged();
         self.exit_scopes_to(self.scopes.len().saturating_sub(1));
         self.seal(Terminator::Goto(incr));
+        let body_end = (!diverged).then(|| self.scopes.clone());
 
         self.current = incr;
         self.emit(MirStatement::Assign {
@@ -1037,7 +1178,7 @@ impl<'a> FnCtx<'a> {
             }),
         });
         self.seal(Terminator::Goto(header));
-        self.loops.pop();
+        self.finish_loop(entry, body_end);
         self.current = exit;
     }
 
@@ -1086,6 +1227,9 @@ impl<'a> FnCtx<'a> {
                         self.lower_panic(msg);
                         true
                     } else {
+                        // un bras-expression déplace comme une instruction :
+                        // `Some(v) => consume(r)` consomme `r`
+                        self.consume_moves_in_expr(expr);
                         self.emit(MirStatement::Eval(Box::new(expr.clone())));
                         false
                     };
@@ -1098,7 +1242,7 @@ impl<'a> FnCtx<'a> {
                 reaching.push(self.scopes.clone());
             }
         }
-        self.scopes = Self::merge_branch_scopes(&entry, &reaching);
+        self.scopes = self.merge_branch_scopes(&entry, &reaching);
         self.current = join;
     }
 
@@ -1184,13 +1328,31 @@ impl<'a> FnCtx<'a> {
         let dispatch = self.new_block();
         let propagate = self.new_block();
         let exc = self.fresh("exc");
+        let entry = self.scopes.clone();
+        let log_start = self.moved_log.len();
         self.exceptions.push(ExceptCtx {
             dispatch,
             exc_name: exc.clone(),
             scope_len: self.scopes.len(),
         });
-        self.lower_block(body, join);
+        let mut reaching: Vec<Vec<Vec<String>>> = Vec::new();
+        if !self.lower_block(body, join) {
+            reaching.push(self.scopes.clone());
+        }
         self.exceptions.pop();
+        // l'exception peut surgir n'importe où dans le corps : les
+        // gestionnaires voient l'union de l'état d'entrée et de fin de corps,
+        // et toute liaison déplacée dans le corps porte un flag
+        let body_end = self.scopes.clone();
+        let mut handler_entry = self.merge_branch_scopes(&entry, &[entry.clone(), body_end]);
+        let moved: Vec<String> = self.moved_log[log_start..].to_vec();
+        for name in moved {
+            if handler_entry.iter().any(|s| s.contains(&name)) {
+                self.mark_flagged(&name);
+            }
+        }
+        handler_entry.truncate(entry.len());
+        self.scopes = handler_entry.clone();
 
         // dispatch : SwitchType sur __exc, gestionnaires dans l'ordre
         self.current = dispatch;
@@ -1214,7 +1376,9 @@ impl<'a> FnCtx<'a> {
                 name,
                 value: Box::new(path_expr(&exc, span)),
             });
-            self.exit_scopes_to(scope_len);
+            // sortie divergente : détruire sans dépiler (les gestionnaires
+            // qui suivent voient encore ces portées)
+            self.drop_scopes_to(scope_len);
             self.seal(Terminator::Goto(dispatch));
         } else {
             self.seal(Terminator::Raise {
@@ -1233,8 +1397,12 @@ impl<'a> FnCtx<'a> {
                     }]
                 })
                 .unwrap_or_default();
-            self.lower_block_with_pre(&handler.body, join, pre, Vec::new());
+            self.scopes = handler_entry.clone();
+            if !self.lower_block_with_pre(&handler.body, join, pre, Vec::new()) {
+                reaching.push(self.scopes.clone());
+            }
         }
+        self.scopes = self.merge_branch_scopes(&entry, &reaching);
         self.current = join;
     }
 }

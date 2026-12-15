@@ -339,3 +339,54 @@ fn main() -> i64 {
         "Drop{{a}} manquant pour un receiver &self : {all_drops:?}"
     );
 }
+
+#[test]
+fn deplacement_conditionnel_pose_un_drop_flag() {
+    let f = lower_fn(
+        r#"
+fn make() -> string { return "" }
+fn eat(s: string) { }
+fn f(c: bool) {
+    let s = make()
+    let t = make()
+    if c {
+        eat(s)
+    }
+}
+"#,
+        "f",
+    );
+    // `s` n'est déplacée que sur un chemin : flag ; `t` jamais : pas de flag
+    assert_eq!(f.drop_flags, vec!["s".to_string()]);
+    let all: Vec<&MirStatement> = f.blocks.iter().flat_map(|b| &b.statements).collect();
+    assert!(all.iter().any(|s| matches!(
+        s,
+        MirStatement::SetDropFlag { name, value: false } if name == "s"
+    )));
+    assert!(all
+        .iter()
+        .any(|s| matches!(s, MirStatement::Drop { name } if name == "s")));
+}
+
+#[test]
+fn deplacement_inconditionnel_sans_drop_flag() {
+    let f = lower_fn(
+        r#"
+fn make() -> string { return "" }
+fn eat(s: string) { }
+fn f() {
+    let s = make()
+    eat(s)
+}
+"#,
+        "f",
+    );
+    assert!(f.drop_flags.is_empty());
+    let all: Vec<&MirStatement> = f.blocks.iter().flat_map(|b| &b.statements).collect();
+    assert!(!all
+        .iter()
+        .any(|s| matches!(s, MirStatement::SetDropFlag { .. })));
+    assert!(!all
+        .iter()
+        .any(|s| matches!(s, MirStatement::Drop { name } if name == "s")));
+}

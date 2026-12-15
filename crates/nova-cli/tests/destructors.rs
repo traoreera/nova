@@ -395,3 +395,190 @@ fn main() -> i32 {
     assert_eq!(run.code, Some(0), "{}", run.sortie());
     assert_eq!(run.lignes(), vec!["-3.5", "deux 2.5 -0.5 4", "2.5"]);
 }
+
+// ---------------------------------------------------------------------------
+// Drop flags : une valeur déplacée sur certains chemins seulement est
+// détruite exactement une fois, au bon endroit, selon le chemin réellement
+// pris à l'exécution.
+// ---------------------------------------------------------------------------
+
+const CONSUME: &str = r#"
+fn consume(r: Res) {
+    print("consume", r.id)
+}
+"#;
+
+fn executer_avec_consume(main: &str) -> Vec<String> {
+    executer(&format!("{CONSUME}\n{main}")).lignes()
+}
+
+#[test]
+fn deplacement_dans_un_if_non_pris_detruit_en_fin_de_portee() {
+    // avant : `r` était retiré des destructions dès qu'une branche le
+    // déplaçait, d'où une fuite quand la branche n'était pas prise
+    let source = |c: &str| {
+        format!(
+            r#"
+fn main() -> i32 {{
+    let r = Res {{ id: 1 }}
+    let c = {c}
+    if c {{
+        consume(r)
+    }}
+    print("fin")
+    return 0
+}}
+"#
+        )
+    };
+    assert_eq!(
+        executer_avec_consume(&source("false")),
+        vec!["fin", "drop 1"]
+    );
+    assert_eq!(
+        executer_avec_consume(&source("true")),
+        vec!["consume 1", "drop 1", "fin"]
+    );
+}
+
+#[test]
+fn deplacement_dans_un_bras_expression_de_match() {
+    // avant : un bras `=> consume(r)` ne consommait pas `r`, détruit une
+    // seconde fois (sur une valeur mise à zéro) en fin de fonction
+    let source = |o: &str| {
+        format!(
+            r#"
+fn main() -> i32 {{
+    let r = Res {{ id: 1 }}
+    let o: Option<i64> = {o}
+    match o {{
+        Some(v) => consume(r)
+        None => print("rien")
+    }}
+    print("fin")
+    return 0
+}}
+"#
+        )
+    };
+    assert_eq!(
+        executer_avec_consume(&source("Some(3)")),
+        vec!["consume 1", "drop 1", "fin"]
+    );
+    assert_eq!(
+        executer_avec_consume(&source("None")),
+        vec!["rien", "fin", "drop 1"]
+    );
+}
+
+#[test]
+fn reaffectation_apres_deplacement_ne_detruit_pas_l_ancienne_valeur() {
+    // avant : l'affectation détruisait la valeur déplacée (`drop 0`)
+    assert_eq!(
+        executer_avec_consume(
+            r#"
+fn main() -> i32 {
+    let mut r = Res { id: 1 }
+    consume(r)
+    r = Res { id: 2 }
+    print("fin")
+    return 0
+}
+"#
+        ),
+        vec!["consume 1", "drop 1", "fin", "drop 2"]
+    );
+}
+
+#[test]
+fn reinitialisation_dans_une_branche_vit_jusqu_a_la_portee_de_declaration() {
+    // avant : la nouvelle valeur était détruite à la fin du bloc `if`
+    let source = |c: &str| {
+        format!(
+            r#"
+fn main() -> i32 {{
+    let mut r = Res {{ id: 1 }}
+    let c = {c}
+    if c {{
+        consume(r)
+        r = Res {{ id: 3 }}
+    }}
+    print("fin")
+    return 0
+}}
+"#
+        )
+    };
+    assert_eq!(
+        executer_avec_consume(&source("true")),
+        vec!["consume 1", "drop 1", "fin", "drop 3"]
+    );
+    assert_eq!(
+        executer_avec_consume(&source("false")),
+        vec!["fin", "drop 1"]
+    );
+}
+
+#[test]
+fn deplacement_avant_break_selon_l_iteration() {
+    let source = |k: i64| {
+        format!(
+            r#"
+fn main() -> i32 {{
+    let r = Res {{ id: 1 }}
+    let mut i: i64 = 0
+    while i < 3 {{
+        if i == {k} {{
+            consume(r)
+            break
+        }}
+        i += 1
+    }}
+    print("fin")
+    return 0
+}}
+"#
+        )
+    };
+    assert_eq!(
+        executer_avec_consume(&source(1)),
+        vec!["consume 1", "drop 1", "fin"]
+    );
+    assert_eq!(executer_avec_consume(&source(5)), vec!["fin", "drop 1"]);
+}
+
+#[test]
+fn deplacement_dans_un_try_interrompu_par_une_exception() {
+    let source = |b: &str| {
+        format!(
+            r#"
+fn boom(b: bool) {{
+    if b {{
+        raise 7
+    }}
+}}
+
+fn main() -> i32 {{
+    let r = Res {{ id: 1 }}
+    try {{
+        boom({b})
+        consume(r)
+    }}
+    except {{
+        print("attrapé")
+    }}
+    print("fin")
+    return 0
+}}
+"#
+        )
+    };
+    assert_eq!(
+        executer_avec_consume(&source("true")),
+        vec!["attrapé", "fin", "drop 1"]
+    );
+    assert_eq!(
+        executer_avec_consume(&source("false")),
+        vec!["consume 1", "drop 1", "fin"]
+    );
+}
