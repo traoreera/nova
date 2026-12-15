@@ -585,9 +585,13 @@ impl<'a> FnCtx<'a> {
     /// masquerait le constructeur dans le corps du bras) et le
     /// dispatch enum le traiterait en fourre-tout.
     fn variant_pattern(&self, pattern: &Pattern, sty: Option<&crate::types::Ty>) -> Pattern {
-        let Some(sty) = sty else {
+        let Some(mut sty) = sty else {
             return pattern.clone();
         };
+        // filtrage à travers une référence : le motif vise le type référencé
+        while let crate::types::Ty::Ref { inner, .. } = sty {
+            sty = inner;
+        }
         let is_variant =
             |n: &str| crate::types::enum_variant_fields(sty, n, self.program).is_some();
         let bare = |name: &str, span: Span| Pattern::TupleVariant {
@@ -622,6 +626,34 @@ impl<'a> FnCtx<'a> {
                         .iter()
                         .enumerate()
                         .map(|(i, a)| self.variant_pattern(a, fields.get(i)))
+                        .collect(),
+                }
+            }
+            Pattern::Struct {
+                path,
+                fields,
+                rest,
+                span,
+            } => {
+                let name = path.segments.last().map(|s| s.name.as_str()).unwrap_or("");
+                let declared =
+                    crate::types::struct_fields(sty, name, self.program).unwrap_or_default();
+                Pattern::Struct {
+                    path: path.clone(),
+                    rest: *rest,
+                    span: *span,
+                    fields: fields
+                        .iter()
+                        .map(|f| crate::ast::FieldPattern {
+                            name: f.name.clone(),
+                            pattern: self.variant_pattern(
+                                &f.pattern,
+                                declared
+                                    .iter()
+                                    .find(|(n, _)| *n == f.name.name)
+                                    .map(|(_, t)| t),
+                            ),
+                        })
                         .collect(),
                 }
             }
@@ -1313,10 +1345,19 @@ impl<'a> FnCtx<'a> {
             .iter()
             .map(|arm| self.variant_pattern(&arm.pattern, sty.as_ref()))
             .collect();
-        if patterns.iter().any(is_nested_pattern) {
-            // motifs imbriqués (nova.md §23.8) : chaque bras est testé à son
-            // tour, champ par champ à travers des références ; un échec passe
-            // au bras suivant. Rien n'est déplacé avant que le bras soit choisi.
+        let cascade = arms.iter().any(|arm| arm.guard.is_some())
+            || patterns.iter().any(|p| {
+                is_nested_pattern(p)
+                    || matches!(p, Pattern::Struct { .. })
+                    || sty.as_ref().is_some_and(|t| {
+                        crate::types::filter_through_ref(p, t, self.program).is_some()
+                    })
+            });
+        if cascade {
+            // motifs imbriqués, de structure ou gardés (nova.md §23.8) :
+            // chaque bras est testé à son tour, champ par champ à travers des
+            // références, puis sa garde ; un échec passe au bras suivant. Rien
+            // n'est déplacé avant que le bras soit choisi.
             let tests: Vec<usize> = (0..arms.len()).map(|_| self.new_block()).collect();
             self.seal(Terminator::Goto(
                 tests.first().copied().unwrap_or(otherwise),
@@ -1324,14 +1365,24 @@ impl<'a> FnCtx<'a> {
             for (i, pattern) in patterns.iter().enumerate() {
                 self.current = tests[i];
                 let fail = tests.get(i + 1).copied().unwrap_or(otherwise);
+                let guard_block = arms[i].guard.as_ref().map(|_| self.new_block());
                 let test = PatternTest {
                     subject: &subject,
                     sty: sty.as_ref(),
                     subject_is_ref: by_ref,
-                    success: targets[i],
+                    success: guard_block.unwrap_or(targets[i]),
                     fail,
                 };
                 self.lower_pattern_test(pattern, &test);
+                if let (Some(block), Some(guard)) = (guard_block, &arms[i].guard) {
+                    self.current = block;
+                    self.lower_guard(pattern, guard, &subject, sty.as_ref(), by_ref);
+                    self.seal(Terminator::Branch {
+                        condition: guard.clone(),
+                        then_block: targets[i],
+                        else_block: fail,
+                    });
+                }
             }
         } else {
             let switch_arms: Vec<(Pattern, usize)> = patterns
@@ -1353,7 +1404,12 @@ impl<'a> FnCtx<'a> {
             // chaque bras part de l'état d'entrée : ce qu'un autre bras a
             // déplacé ne le concerne pas
             self.scopes = entry.clone();
-            let (pre, owned) = self.arm_bindings(pattern, &subject, sty.as_ref(), by_ref);
+            let (pre, owned, consumed) = self.arm_bindings(pattern, &subject, sty.as_ref(), by_ref);
+            if consumed {
+                // tous les champs possédés de la structure filtrée sont
+                // passés aux liaisons du bras : le sujet n'a plus rien à détruire
+                self.forget_owned(&subject);
+            }
             let diverged = match &arm.body {
                 HirArmBody::Block(block) => self.lower_block_with_pre(block, join, pre, owned),
                 HirArmBody::Expr(expr) => {
@@ -1385,46 +1441,75 @@ impl<'a> FnCtx<'a> {
     }
 
     /// Teste `pattern` contre `test.subject` : branche vers `test.success`
-    /// s'il correspond, vers `test.fail` sinon. Le niveau courant est un
-    /// `Switch` sur l'étiquette (ou le littéral) ; les champs portant un
-    /// motif imbriqué sont ensuite atteints par référence (`LetVariantRef`)
-    /// et testés à leur tour. Aucune valeur n'est déplacée.
+    /// s'il correspond, vers `test.fail` sinon. Une variante ou un littéral
+    /// est testé par un `Switch` ; une structure ne teste rien elle-même.
+    /// Les champs portant un motif à tester sont ensuite atteints par
+    /// référence (`LetVariantRef`, `&base.champ`) et testés à leur tour. Une
+    /// référence est traversée quand le motif inspecte la valeur pointée.
+    /// Aucune valeur n'est déplacée.
     fn lower_pattern_test(&mut self, pattern: &Pattern, test: &PatternTest<'_>) {
-        let nested: Vec<(usize, &Pattern)> = match pattern {
-            Pattern::TupleVariant { args, .. } => args
-                .iter()
-                .enumerate()
-                .filter(|(_, a)| !is_irrefutable_leaf(a))
-                .collect(),
-            _ => Vec::new(),
-        };
-        let next = if nested.is_empty() {
+        let span = pattern.span();
+        if let Some((inner, _)) = test
+            .sty
+            .and_then(|t| crate::types::filter_through_ref(pattern, t, self.program))
+        {
+            let target = if test.subject_is_ref {
+                let target = self.fresh("mderef");
+                self.emit(MirStatement::Let {
+                    name: target.clone(),
+                    value: Box::new(deref_expr(test.subject, span)),
+                });
+                target
+            } else {
+                test.subject.to_string()
+            };
+            let inner_test = PatternTest {
+                subject: &target,
+                sty: Some(&inner),
+                subject_is_ref: true,
+                success: test.success,
+                fail: test.fail,
+            };
+            return self.lower_pattern_test(pattern, &inner_test);
+        }
+        if let Pattern::Literal { .. } = pattern {
+            let value = if test.subject_is_ref {
+                let value = self.fresh("mlit");
+                self.emit(MirStatement::Let {
+                    name: value.clone(),
+                    value: Box::new(deref_expr(test.subject, span)),
+                });
+                value
+            } else {
+                test.subject.to_string()
+            };
+            self.seal(Terminator::Switch {
+                subject: value,
+                arms: vec![(pattern.clone(), test.success)],
+                otherwise: test.fail,
+            });
+            return;
+        }
+        let children = self.refutable_children(pattern, test.sty);
+        let next = if children.is_empty() {
             test.success
         } else {
             self.new_block()
         };
-        self.seal(Terminator::Switch {
-            subject: test.subject.to_string(),
-            arms: vec![(flat_pattern(pattern), next)],
-            otherwise: test.fail,
-        });
-        if nested.is_empty() {
+        if matches!(pattern, Pattern::Struct { .. }) {
+            // une structure n'a qu'une forme : seuls ses champs sont testés
+            self.seal(Terminator::Goto(next));
+        } else {
+            self.seal(Terminator::Switch {
+                subject: test.subject.to_string(),
+                arms: vec![(flat_pattern(pattern), next)],
+                otherwise: test.fail,
+            });
+        }
+        if children.is_empty() {
             return;
         }
         self.current = next;
-        let Pattern::TupleVariant { path, span, .. } = pattern else {
-            return;
-        };
-        let span = *span;
-        let variant = path
-            .segments
-            .last()
-            .map(|s| s.name.clone())
-            .unwrap_or_default();
-        let fields = test
-            .sty
-            .and_then(|t| self.variant_payload_tys(t, &variant))
-            .unwrap_or_default();
         // référence vers le sujet (un sujet emprunté en est déjà une)
         let base = if test.subject_is_ref {
             test.subject.to_string()
@@ -1432,80 +1517,172 @@ impl<'a> FnCtx<'a> {
             let base = self.fresh("mtest");
             self.emit(MirStatement::Let {
                 name: base.clone(),
-                value: Box::new(Expr {
-                    span,
-                    kind: ExprKind::Borrow {
-                        mutable: false,
-                        expr: Box::new(path_expr(test.subject, span)),
-                        amp_span: span,
-                    },
-                }),
+                value: Box::new(borrow_expr(path_expr(test.subject, span), span)),
             });
             base
         };
-        let count = nested.len();
-        for (k, (index, sub)) in nested.into_iter().enumerate() {
+        let count = children.len();
+        for (k, child) in children.into_iter().enumerate() {
             let field = self.fresh("mfield");
-            self.emit(MirStatement::LetVariantRef {
-                name: field.clone(),
-                subject: base.clone(),
-                variant: variant.clone(),
-                field: index,
-            });
+            self.emit(self.field_ref_stmt(&field, &base, &child.access, span));
             let cont = if k + 1 == count {
                 test.success
             } else {
                 self.new_block()
             };
-            match sub {
-                Pattern::Literal { span, .. } => {
-                    // champ scalaire ou texte : sa valeur est lue puis comparée
-                    let value = self.fresh("mlit");
-                    self.emit(MirStatement::Let {
-                        name: value.clone(),
-                        value: Box::new(Expr {
-                            span: *span,
-                            kind: ExprKind::Unary {
-                                op: crate::ast::UnaryOp::Deref,
-                                op_span: *span,
-                                expr: Box::new(path_expr(&field, *span)),
-                            },
-                        }),
-                    });
-                    self.seal(Terminator::Switch {
-                        subject: value,
-                        arms: vec![(sub.clone(), cont)],
-                        otherwise: test.fail,
-                    });
-                }
-                _ => {
-                    let inner = PatternTest {
-                        subject: &field,
-                        sty: fields.get(index),
-                        subject_is_ref: true,
-                        success: cont,
-                        fail: test.fail,
-                    };
-                    self.lower_pattern_test(sub, &inner);
-                }
-            }
+            let inner = PatternTest {
+                subject: &field,
+                sty: child.ty.as_ref(),
+                subject_is_ref: true,
+                success: cont,
+                fail: test.fail,
+            };
+            self.lower_pattern_test(&child.pattern, &inner);
             if k + 1 < count {
                 self.current = cont;
             }
         }
     }
 
-    /// Types (instanciés par le sujet) des champs payload de `variant`.
-    fn variant_payload_tys(
+    /// Champs d'une variante ou d'une structure dont le motif n'accepte pas
+    /// toute valeur, avec leur type.
+    fn refutable_children(
         &self,
-        sty: &crate::types::Ty,
-        variant: &str,
-    ) -> Option<Vec<crate::types::Ty>> {
-        crate::types::enum_variant_fields(sty, variant, self.program)
+        pattern: &Pattern,
+        sty: Option<&crate::types::Ty>,
+    ) -> Vec<ChildPattern> {
+        match pattern {
+            Pattern::TupleVariant { path, args, .. } => {
+                let variant = last_segment(path);
+                let fields = sty
+                    .and_then(|t| crate::types::enum_variant_fields(t, &variant, self.program))
+                    .unwrap_or_default();
+                args.iter()
+                    .enumerate()
+                    .filter(|(_, a)| !is_irrefutable_leaf(a))
+                    .map(|(i, a)| ChildPattern {
+                        access: FieldAccessKind::Variant(variant.clone(), i),
+                        pattern: a.clone(),
+                        ty: fields.get(i).cloned(),
+                    })
+                    .collect()
+            }
+            Pattern::Struct { path, fields, .. } => {
+                let declared = sty
+                    .and_then(|t| crate::types::struct_fields(t, &last_segment(path), self.program))
+                    .unwrap_or_default();
+                fields
+                    .iter()
+                    .filter(|f| !is_irrefutable_leaf(&f.pattern))
+                    .map(|f| ChildPattern {
+                        access: FieldAccessKind::Field(f.name.name.clone()),
+                        pattern: f.pattern.clone(),
+                        ty: declared
+                            .iter()
+                            .find(|(n, _)| *n == f.name.name)
+                            .map(|(_, t)| t.clone()),
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
     }
 
-    /// Liaisons d'un motif de bras : les instructions à émettre, et les noms
-    /// qui possèdent désormais une valeur à détruire en sortie de bras.
+    /// `name = &(*base).champ` : référence vers un champ de variante ou de
+    /// structure, `base` étant une référence vers la valeur.
+    fn field_ref_stmt(
+        &self,
+        name: &str,
+        base: &str,
+        access: &FieldAccessKind,
+        span: Span,
+    ) -> MirStatement {
+        match access {
+            FieldAccessKind::Variant(variant, index) => MirStatement::LetVariantRef {
+                name: name.to_string(),
+                subject: base.to_string(),
+                variant: variant.clone(),
+                field: *index,
+            },
+            FieldAccessKind::Field(field) => MirStatement::Let {
+                name: name.to_string(),
+                value: Box::new(borrow_expr(field_expr(base, field, span), span)),
+            },
+        }
+    }
+
+    /// Liaisons visibles par la garde d'un bras : sur un sujet emprunté, les
+    /// mêmes références que dans le corps ; sinon des copies bit à bit lues
+    /// dans une copie du sujet, qui ne possèdent rien. Le corps du bras fera
+    /// ensuite les vrais déplacements.
+    fn lower_guard(
+        &mut self,
+        pattern: &Pattern,
+        guard: &Expr,
+        subject: &str,
+        sty: Option<&crate::types::Ty>,
+        by_ref: bool,
+    ) {
+        let span = guard.span;
+        let mut pre = Vec::new();
+        if by_ref {
+            match pattern {
+                Pattern::Binding { name } => pre.push(MirStatement::Let {
+                    name: name.name.clone(),
+                    value: Box::new(path_expr(subject, name.span)),
+                }),
+                _ => self.borrowed_lets(pattern, subject, sty, &mut pre),
+            }
+        } else {
+            let peek = self.fresh("mpeek");
+            self.emit(MirStatement::Let {
+                name: peek.clone(),
+                value: Box::new(Expr {
+                    span,
+                    kind: ExprKind::Unary {
+                        op: crate::ast::UnaryOp::Deref,
+                        op_span: span,
+                        expr: Box::new(borrow_expr(path_expr(subject, span), span)),
+                    },
+                }),
+            });
+            let mut ignored = Vec::new();
+            match pattern {
+                Pattern::Binding { name } => pre.push(MirStatement::Let {
+                    name: name.name.clone(),
+                    value: Box::new(deref_expr_of(
+                        borrow_expr(path_expr(&peek, span), span),
+                        span,
+                    )),
+                }),
+                _ => {
+                    self.owned_lets(pattern, &peek, sty, &mut pre, &mut ignored);
+                }
+            }
+        }
+        for stmt in pre {
+            self.emit(stmt);
+        }
+    }
+
+    /// Retire `name` des valeurs à détruire, comme un déplacement.
+    fn forget_owned(&mut self, name: &str) {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(pos) = scope.iter().position(|n| n == name) {
+                scope.remove(pos);
+                self.moved_log.push(name.to_string());
+                self.emit(MirStatement::SetDropFlag {
+                    name: name.to_string(),
+                    value: false,
+                });
+                return;
+            }
+        }
+    }
+
+    /// Liaisons d'un motif de bras : les instructions à émettre, les noms
+    /// qui possèdent désormais une valeur à détruire en sortie de bras, et si
+    /// le sujet a cédé tout son contenu (structure décomposée par valeur).
     ///
     /// Un champ non copiable d'une variante (`Some(v)`, `Pair(a, _)`) est
     /// DÉPLACÉ hors du sujet : soit vers la variable du motif, soit — pour
@@ -1521,9 +1698,10 @@ impl<'a> FnCtx<'a> {
         subject: &str,
         sty: Option<&crate::types::Ty>,
         by_ref: bool,
-    ) -> (Vec<MirStatement>, Vec<String>) {
+    ) -> (Vec<MirStatement>, Vec<String>, bool) {
         let mut pre = Vec::new();
         let mut owned = Vec::new();
+        let mut consumed = false;
         match pattern {
             Pattern::Binding { name } => pre.push(MirStatement::Let {
                 name: name.name.clone(),
@@ -1531,111 +1709,195 @@ impl<'a> FnCtx<'a> {
             }),
             // sujet emprunté : les liaisons sont des références vers les
             // champs, rien n'est déplacé hors du sujet ni détruit en sortie
-            Pattern::TupleVariant { .. } if by_ref => {
-                self.borrowed_variant_lets(pattern, subject, &mut pre);
-            }
-            Pattern::TupleVariant { .. } => {
-                self.owned_variant_lets(pattern, subject, sty, &mut pre, &mut owned);
-            }
-            _ => {}
+            _ if by_ref => self.borrowed_lets(pattern, subject, sty, &mut pre),
+            _ => consumed = self.owned_lets(pattern, subject, sty, &mut pre, &mut owned),
         }
-        (pre, owned)
+        (pre, owned, consumed)
     }
 
-    fn owned_variant_lets(
+    /// Décompose `subject`, possédé, selon `pattern`. Rend vrai si `subject`
+    /// (une structure) a cédé tous ses champs non copiables et ne doit plus
+    /// être détruit.
+    fn owned_lets(
         &mut self,
         pattern: &Pattern,
         subject: &str,
         sty: Option<&crate::types::Ty>,
         pre: &mut Vec<MirStatement>,
         owned: &mut Vec<String>,
-    ) {
-        let Pattern::TupleVariant { path, args, .. } = pattern else {
-            return;
+    ) -> bool {
+        // le sujet est une référence que le motif traverse : liaisons par
+        // référence vers la valeur pointée
+        if let Some((inner, _)) =
+            sty.and_then(|t| crate::types::filter_through_ref(pattern, t, self.program))
+        {
+            self.borrowed_lets(pattern, subject, Some(&inner), pre);
+            return false;
+        }
+        let span = pattern.span();
+        let (children, is_struct): (Vec<OwnedChild>, bool) = match pattern {
+            Pattern::TupleVariant { path, args, .. } => {
+                let variant = last_segment(path);
+                let fields =
+                    sty.and_then(|t| crate::types::enum_variant_fields(t, &variant, self.program));
+                (
+                    args.iter()
+                        .enumerate()
+                        .map(|(i, a)| {
+                            (
+                                FieldAccessKind::Variant(variant.clone(), i),
+                                Some(a.clone()),
+                                fields.as_ref().and_then(|f| f.get(i).cloned()),
+                            )
+                        })
+                        .collect(),
+                    false,
+                )
+            }
+            Pattern::Struct { path, fields, .. } => {
+                let declared = sty
+                    .and_then(|t| crate::types::struct_fields(t, &last_segment(path), self.program))
+                    .unwrap_or_default();
+                (
+                    declared
+                        .into_iter()
+                        .map(|(fname, fty)| {
+                            let cited = fields
+                                .iter()
+                                .find(|f| f.name.name == fname)
+                                .map(|f| f.pattern.clone());
+                            (FieldAccessKind::Field(fname), cited, Some(fty))
+                        })
+                        .collect(),
+                    true,
+                )
+            }
+            _ => return false,
         };
-        let variant = path
-            .segments
-            .last()
-            .map(|s| s.name.clone())
-            .unwrap_or_default();
-        let fields = sty.and_then(|t| self.variant_payload_tys(t, &variant));
         let mut moved = false;
-        for (index, arg) in args.iter().enumerate() {
-            let field_ty = fields.as_ref().and_then(|f| f.get(index));
+        for (access, sub, field_ty) in children {
             // type inconnu : rien n'est réputé possédé (comportement historique)
-            let owns = field_ty.is_some_and(|t| !t.is_copyable());
-            let take = |name: String, pre: &mut Vec<MirStatement>| {
-                pre.push(MirStatement::LetVariant {
-                    name,
+            let owns = field_ty.as_ref().is_some_and(|t| !t.is_copyable());
+            let take = |name: &str| match &access {
+                FieldAccessKind::Variant(variant, index) => MirStatement::LetVariant {
+                    name: name.to_string(),
                     subject: subject.to_string(),
                     variant: variant.clone(),
-                    field: index,
-                });
+                    field: *index,
+                },
+                FieldAccessKind::Field(field) => MirStatement::Let {
+                    name: name.to_string(),
+                    value: Box::new(field_expr(subject, field, span)),
+                },
             };
-            match arg {
-                Pattern::Binding { name } => {
-                    take(name.name.clone(), pre);
+            match &sub {
+                Some(Pattern::Binding { name }) => {
+                    pre.push(take(&name.name));
                     if owns {
                         owned.push(name.name.clone());
                     }
                 }
-                Pattern::TupleVariant { .. } => {
+                Some(inner @ (Pattern::TupleVariant { .. } | Pattern::Struct { .. })) => {
                     let hidden = self.fresh("moved");
-                    take(hidden.clone(), pre);
+                    pre.push(take(&hidden));
                     if owns {
                         owned.push(hidden.clone());
                     }
-                    self.owned_variant_lets(arg, &hidden, field_ty, pre, owned);
+                    if self.owned_lets(inner, &hidden, field_ty.as_ref(), pre, owned) {
+                        owned.retain(|n| *n != hidden);
+                    }
                 }
                 _ => {
                     if !owns {
                         continue;
                     }
                     let hidden = self.fresh("moved");
-                    take(hidden.clone(), pre);
+                    pre.push(take(&hidden));
                     owned.push(hidden);
                 }
             }
             moved |= owns;
+        }
+        if is_struct {
+            return moved;
         }
         if moved {
             pre.push(MirStatement::ForgetVariant {
                 subject: subject.to_string(),
             });
         }
+        false
     }
 
     /// Liaisons d'un motif sur un sujet emprunté (`subject` est une
-    /// référence) : chaque champ lié reçoit l'adresse du champ
-    /// (`LetVariantRef`), à toute profondeur.
-    fn borrowed_variant_lets(
+    /// référence vers une valeur de type `sty`) : chaque variable reçoit
+    /// l'adresse de son champ, à toute profondeur ; une référence rencontrée
+    /// en chemin est suivie.
+    fn borrowed_lets(
         &mut self,
         pattern: &Pattern,
         subject: &str,
+        sty: Option<&crate::types::Ty>,
         pre: &mut Vec<MirStatement>,
     ) {
-        let Pattern::TupleVariant { path, args, .. } = pattern else {
+        let span = pattern.span();
+        if let Some((inner, _)) =
+            sty.and_then(|t| crate::types::filter_through_ref(pattern, t, self.program))
+        {
+            let target = self.fresh("mderef");
+            pre.push(MirStatement::Let {
+                name: target.clone(),
+                value: Box::new(deref_expr(subject, span)),
+            });
+            self.borrowed_lets(pattern, &target, Some(&inner), pre);
             return;
+        }
+        let children: Vec<(FieldAccessKind, Pattern, Option<crate::types::Ty>)> = match pattern {
+            Pattern::TupleVariant { path, args, .. } => {
+                let variant = last_segment(path);
+                let fields = sty
+                    .and_then(|t| crate::types::enum_variant_fields(t, &variant, self.program))
+                    .unwrap_or_default();
+                args.iter()
+                    .enumerate()
+                    .map(|(i, a)| {
+                        (
+                            FieldAccessKind::Variant(variant.clone(), i),
+                            a.clone(),
+                            fields.get(i).cloned(),
+                        )
+                    })
+                    .collect()
+            }
+            Pattern::Struct { path, fields, .. } => {
+                let declared = sty
+                    .and_then(|t| crate::types::struct_fields(t, &last_segment(path), self.program))
+                    .unwrap_or_default();
+                fields
+                    .iter()
+                    .map(|f| {
+                        (
+                            FieldAccessKind::Field(f.name.name.clone()),
+                            f.pattern.clone(),
+                            declared
+                                .iter()
+                                .find(|(n, _)| *n == f.name.name)
+                                .map(|(_, t)| t.clone()),
+                        )
+                    })
+                    .collect()
+            }
+            _ => return,
         };
-        let variant = path
-            .segments
-            .last()
-            .map(|s| s.name.clone())
-            .unwrap_or_default();
-        for (index, arg) in args.iter().enumerate() {
-            let name = match arg {
+        for (access, sub, field_ty) in children {
+            let name = match &sub {
                 Pattern::Binding { name } => name.name.clone(),
-                Pattern::TupleVariant { args: sub, .. } if !sub.is_empty() => self.fresh("mref"),
+                Pattern::TupleVariant { .. } | Pattern::Struct { .. } => self.fresh("mref"),
                 _ => continue,
             };
-            pre.push(MirStatement::LetVariantRef {
-                name: name.clone(),
-                subject: subject.to_string(),
-                variant: variant.clone(),
-                field: index,
-            });
-            if matches!(arg, Pattern::TupleVariant { .. }) {
-                self.borrowed_variant_lets(arg, &name, pre);
+            pre.push(self.field_ref_stmt(&name, subject, &access, span));
+            if !matches!(sub, Pattern::Binding { .. }) {
+                self.borrowed_lets(&sub, &name, field_ty.as_ref(), pre);
             }
         }
     }
@@ -1726,6 +1988,71 @@ impl<'a> FnCtx<'a> {
     }
 }
 
+/// Accès à un champ : `variante[indice]` d'un enum ou champ nommé d'une
+/// structure.
+#[derive(Clone, Debug)]
+enum FieldAccessKind {
+    Variant(String, usize),
+    Field(String),
+}
+
+/// Champ d'une décomposition possédée : accès, motif cité (aucun pour un
+/// champ omis par `..`), type.
+type OwnedChild = (FieldAccessKind, Option<Pattern>, Option<crate::types::Ty>);
+
+/// Champ à tester dans `lower_pattern_test`.
+struct ChildPattern {
+    access: FieldAccessKind,
+    pattern: Pattern,
+    ty: Option<crate::types::Ty>,
+}
+
+fn last_segment(path: &Path) -> String {
+    path.segments
+        .last()
+        .map(|s| s.name.clone())
+        .unwrap_or_default()
+}
+
+fn borrow_expr(expr: Expr, span: Span) -> Expr {
+    Expr {
+        span,
+        kind: ExprKind::Borrow {
+            mutable: false,
+            expr: Box::new(expr),
+            amp_span: span,
+        },
+    }
+}
+
+fn deref_expr_of(expr: Expr, span: Span) -> Expr {
+    Expr {
+        span,
+        kind: ExprKind::Unary {
+            op: crate::ast::UnaryOp::Deref,
+            op_span: span,
+            expr: Box::new(expr),
+        },
+    }
+}
+
+fn deref_expr(name: &str, span: Span) -> Expr {
+    deref_expr_of(path_expr(name, span), span)
+}
+
+fn field_expr(base: &str, field: &str, span: Span) -> Expr {
+    Expr {
+        span,
+        kind: ExprKind::FieldAccess {
+            base: Box::new(path_expr(base, span)),
+            field: crate::ast::Identifier {
+                name: field.to_string(),
+                span,
+            },
+        },
+    }
+}
+
 /// Destination d'un test de motif (voir `lower_pattern_test`).
 struct PatternTest<'a> {
     subject: &'a str,
@@ -1743,7 +2070,11 @@ fn is_irrefutable_leaf(pattern: &Pattern) -> bool {
 
 /// Variante dont un champ porte lui-même un motif à tester.
 fn is_nested_pattern(pattern: &Pattern) -> bool {
-    matches!(pattern, Pattern::TupleVariant { args, .. } if !args.iter().all(is_irrefutable_leaf))
+    match pattern {
+        Pattern::TupleVariant { args, .. } => !args.iter().all(is_irrefutable_leaf),
+        Pattern::Struct { .. } => true,
+        _ => false,
+    }
 }
 
 /// Le niveau supérieur d'un motif, ses champs imbriqués remplacés par `_` :

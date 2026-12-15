@@ -2205,9 +2205,12 @@ impl<'a> Analyzer<'a> {
                 .dies_after
                 .get(&match_stmt)
                 .is_some_and(|uids| uids.contains(&uid));
-            let cited_in_arms = arms.iter().any(|arm| match &arm.body {
-                MatchArmBody::Block(block) => block_mentions(block, name),
-                MatchArmBody::Expr(expr) => expr_mentions(expr, name),
+            let cited_in_arms = arms.iter().any(|arm| {
+                arm.guard.as_ref().is_some_and(|g| expr_mentions(g, name))
+                    || match &arm.body {
+                        MatchArmBody::Block(block) => block_mentions(block, name),
+                        MatchArmBody::Expr(expr) => expr_mentions(expr, name),
+                    }
             });
             if last_use_here && !cited_in_arms {
                 self.dead_carriers.insert(uid);
@@ -2555,6 +2558,9 @@ impl<'a> Analyzer<'a> {
                         }
                     }
                 }
+                if let Some(guard) = &arm.guard {
+                    this.analyze_guard(env, guard);
+                }
                 match &arm.body {
                     MatchArmBody::Block(block) => this.analyze_block(env, block),
                     MatchArmBody::Expr(expr) => {
@@ -2568,6 +2574,37 @@ impl<'a> Analyzer<'a> {
         env.scopes = entry.clone();
         exits.push(entry);
         self.merge_states(env, &exits);
+    }
+
+    /// Garde d'un bras (nova.md §23.8) : évaluée comme une condition, ses
+    /// emprunts temporaires finissent avec elle. Elle ne peut rien déplacer :
+    /// si elle est fausse, le bras suivant doit retrouver les valeurs intactes.
+    fn analyze_guard(&mut self, env: &mut Env, guard: &Expr) {
+        let before: Vec<(String, BindState)> = env
+            .scopes
+            .iter()
+            .flat_map(|scope| scope.iter().map(|(n, b)| (n.clone(), b.state)))
+            .collect();
+        self.eval_value(env, guard);
+        self.clear_temp_borrows(env);
+        for (name, state) in before {
+            if state != BindState::Init {
+                continue;
+            }
+            let moved = env
+                .lookup(&name)
+                .is_some_and(|b| matches!(b.state, BindState::Moved | BindState::MaybeMoved));
+            if moved {
+                self.diagnostic(
+                    guard.span,
+                    format!("la garde d'un bras ne peut pas déplacer '{name}'"),
+                    Some("une garde ne fait que lire : emprunter la valeur (`&x`) ou la tester dans le corps du bras"),
+                );
+                if let Some(binding) = env.lookup_mut(&name) {
+                    binding.state = BindState::Init;
+                }
+            }
+        }
     }
 
     /// `try`/`except` : chaque gestionnaire part de l'état d'entrée du `try`.
@@ -3125,6 +3162,9 @@ fn statement_mentions(statement: &Statement, name: &str) -> bool {
         }
         StatementKind::Match { scrutinee, arms } => {
             expr_mentions(scrutinee, name)
+                || arms
+                    .iter()
+                    .any(|arm| arm.guard.as_ref().is_some_and(|g| expr_mentions(g, name)))
                 || arms.iter().any(|arm| match &arm.body {
                     MatchArmBody::Block(block) => block_mentions(block, name),
                     MatchArmBody::Expr(expr) => expr_mentions(expr, name),
@@ -3160,6 +3200,11 @@ fn pattern_bindings(pattern: &Pattern) -> Vec<Identifier> {
         Pattern::TupleVariant { args, .. } => {
             for arg in args {
                 out.extend(pattern_bindings(arg));
+            }
+        }
+        Pattern::Struct { fields, .. } => {
+            for field in fields {
+                out.extend(pattern_bindings(&field.pattern));
             }
         }
         _ => {}
@@ -3352,6 +3397,9 @@ impl LastUse {
                     self.scopes.push(HashMap::new());
                     for pattern in pattern_bindings(&arm.pattern) {
                         self.declare(&pattern.name);
+                    }
+                    if let Some(guard) = &arm.guard {
+                        self.expr(guard);
                     }
                     match &arm.body {
                         MatchArmBody::Block(block) => self.block(block),

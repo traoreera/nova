@@ -240,7 +240,7 @@ pub(super) fn place_ptr(expr: &Expr, gen: &mut FnGen) -> Result<(LTy, String, Ty
                     message: format!("emplacement '{}' inconnu", name),
                 });
             };
-            let mut sem = gen.binding_ty(name).unwrap_or(Ty::Error);
+            let mut sem = gen.sem_ty(name).unwrap_or(Ty::Error);
             let mut cur_lty = lty;
             let mut cur_ptr = alloca;
             for seg in path.segments.iter().skip(1) {

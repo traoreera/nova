@@ -266,6 +266,8 @@ pub struct ExceptClause {
 pub struct MatchArm {
     pub span: Span,
     pub pattern: Pattern,
+    /// garde `motif if condition =>` (nova.md §23.8)
+    pub guard: Option<Expr>,
     pub body: MatchArmBody,
 }
 
@@ -293,6 +295,21 @@ pub enum Pattern {
         args: Vec<Pattern>,
         span: Span,
     },
+    /// `Nom { a, b: motif, .. }` : champs nommés d'une structure ; `rest`
+    /// vaut vrai si `..` ignore les champs non cités.
+    Struct {
+        path: Path,
+        fields: Vec<FieldPattern>,
+        rest: bool,
+        span: Span,
+    },
+}
+
+/// Champ d'un motif de structure : `a` (abrégé de `a: a`) ou `a: motif`.
+#[derive(Clone, Debug)]
+pub struct FieldPattern {
+    pub name: Identifier,
+    pub pattern: Pattern,
 }
 
 impl Pattern {
@@ -303,6 +320,7 @@ impl Pattern {
             Self::Binding { name } => name.span,
             Self::Path(path) => path.span,
             Self::TupleVariant { span, .. } => *span,
+            Self::Struct { span, .. } => *span,
         }
     }
 }

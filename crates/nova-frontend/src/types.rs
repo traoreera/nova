@@ -4287,6 +4287,19 @@ impl<'a> FnChecker<'a> {
         for arm in arms {
             self.with_scope(|this| {
                 this.pattern_scope(&arm.pattern, sty, by_ref, false);
+                if let Some(guard) = &arm.guard {
+                    let gty = this.infer(guard, Some(&Ty::Bool));
+                    if gty != Ty::Bool && !gty.is_error() {
+                        this.diagnostic(
+                            guard.span,
+                            format!(
+                                "la garde d'un bras doit être un bool, pas '{}'",
+                                gty.display()
+                            ),
+                            None,
+                        );
+                    }
+                }
                 match &arm.body {
                     MatchArmBody::Block(b) => this.block(b),
                     MatchArmBody::Expr(e) => {
@@ -4297,8 +4310,10 @@ impl<'a> FnChecker<'a> {
         }
         // exhaustivité (motifs imbriqués compris) : la valeur quelconque
         // `_` est-elle encore utile après tous les bras ?
+        // un bras gardé ne couvre rien : sa garde peut être fausse
         let rows: Vec<Vec<SimplePattern>> = arms
             .iter()
+            .filter(|arm| arm.guard.is_none())
             .map(|arm| vec![simplify_pattern(&arm.pattern, sty, self.program)])
             .collect();
         let Some(witness) = missing_pattern(&rows, std::slice::from_ref(sty), self.program) else {
@@ -4306,7 +4321,10 @@ impl<'a> FnChecker<'a> {
         };
         let witness = witness.join(", ");
         match sty {
-            Ty::Adt { name, .. } if self.program.enums.contains_key(name) => {
+            Ty::Adt { name, .. }
+                if self.program.enums.contains_key(name)
+                    || self.program.structs.contains_key(name) =>
+            {
                 self.diagnostic(
                     span,
                     format!("match non exhaustif sur '{}'", name),
@@ -4339,6 +4357,14 @@ impl<'a> FnChecker<'a> {
     /// `nested` : motif placé dans un champ de variante (`Ok(Some(x))`,
     /// nova.md §23.8), dont la forme est vérifiée ici.
     fn pattern_scope(&mut self, pattern: &Pattern, sty: &Ty, by_ref: Option<bool>, nested: bool) {
+        // filtrage à travers une référence : un motif de variante, de
+        // structure ou un littéral appliqué à un champ `&T` filtre `T`, et
+        // ses liaisons deviennent des références (`&mut` seulement si tout
+        // le chemin l'est)
+        if let Some((inner, mutable)) = filter_through_ref(pattern, sty, self.program) {
+            let by_ref = Some(by_ref.map_or(mutable, |outer| outer && mutable));
+            return self.pattern_scope(pattern, &inner, by_ref, nested);
+        }
         match pattern {
             Pattern::Binding { name } => {
                 // un identifiant peut nommer une variante sans payload
@@ -4387,6 +4413,7 @@ impl<'a> FnChecker<'a> {
                     self.pattern_scope(arg, &cty, by_ref, true);
                 }
             }
+            Pattern::Struct { .. } => self.struct_pattern_scope(pattern, sty, by_ref),
             Pattern::Path(path) if nested => {
                 let vname = path.segments.last().map(|s| s.name.as_str()).unwrap_or("");
                 if !sty.is_error() && enum_variant_fields(sty, vname, self.program).is_none() {
@@ -4417,6 +4444,109 @@ impl<'a> FnChecker<'a> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// `Nom { a, b: motif, .. }` : la structure doit être le type filtré ;
+    /// chaque champ cité existe et n'est cité qu'une fois ; sans `..`, tous
+    /// les champs sont cités.
+    fn struct_pattern_scope(&mut self, pattern: &Pattern, sty: &Ty, by_ref: Option<bool>) {
+        let Pattern::Struct {
+            path,
+            fields,
+            rest,
+            span,
+        } = pattern
+        else {
+            return;
+        };
+        let name = path
+            .segments
+            .last()
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
+        let declared = struct_fields(sty, &name, self.program);
+        let Some(declared) = declared else {
+            if !sty.is_error() {
+                self.diagnostic(
+                    *span,
+                    format!(
+                        "motif de structure '{}' sur une valeur de type '{}'",
+                        name,
+                        sty.display()
+                    ),
+                    None,
+                );
+            }
+            for field in fields {
+                self.pattern_scope(&field.pattern, &Ty::Error, by_ref, true);
+            }
+            return;
+        };
+        let mut seen: HashSet<String> = HashSet::new();
+        for field in fields {
+            let fty = declared
+                .iter()
+                .find(|(n, _)| *n == field.name.name)
+                .map(|(_, t)| t.clone());
+            if fty.is_none() {
+                self.diagnostic(
+                    field.name.span,
+                    format!(
+                        "la structure '{}' n'a pas de champ '{}'",
+                        name, field.name.name
+                    ),
+                    None,
+                );
+            }
+            if !seen.insert(field.name.name.clone()) {
+                self.diagnostic(
+                    field.name.span,
+                    format!("champ '{}' cité deux fois dans le motif", field.name.name),
+                    None,
+                );
+            }
+            self.pattern_scope(&field.pattern, &fty.unwrap_or(Ty::Error), by_ref, true);
+        }
+        if !rest {
+            let missing: Vec<&str> = declared
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .filter(|n| !seen.contains(*n))
+                .collect();
+            if !missing.is_empty() {
+                self.diagnostic(
+                    *span,
+                    format!(
+                        "motif de '{}' sans les champs {}",
+                        name,
+                        missing
+                            .iter()
+                            .map(|n| format!("'{n}'"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    Some("citer chaque champ ou terminer le motif par `..`"),
+                );
+            }
+        }
+        // décomposer par valeur déplace les champs non copiables : interdit
+        // si la structure a un destructeur, qui ne pourrait plus s'exécuter
+        if by_ref.is_none()
+            && self
+                .program
+                .methods
+                .contains_key(&(name.clone(), "drop".to_string()))
+            && declared.iter().any(|(_, t)| !t.is_copyable())
+        {
+            self.diagnostic(
+                *span,
+                format!(
+                    "impossible de décomposer par valeur '{}', qui a un destructeur",
+                    name
+                ),
+                Some("filtrer une référence : `match &valeur { … }`"),
+            );
         }
     }
 
@@ -4755,7 +4885,7 @@ pub(crate) fn is_text_ty(ty: &Ty) -> bool {
 
 pub(crate) fn borrowed_subject(sty: &Ty, program: &Program) -> (Ty, Option<bool>) {
     match sty {
-        Ty::Ref { mutable, inner } if matches!(&**inner, Ty::Adt { name, .. } if program.enums.contains_key(name)) => {
+        Ty::Ref { mutable, inner } if matches!(&**inner, Ty::Adt { name, .. } if program.enums.contains_key(name) || program.structs.contains_key(name)) => {
             ((**inner).clone(), Some(*mutable))
         }
         _ => (sty.clone(), None),
@@ -5091,6 +5221,52 @@ pub(crate) fn enum_variant_fields(ty: &Ty, variant: &str, program: &Program) -> 
     )
 }
 
+/// Champs (nom, type instancié) de la structure `name` si `ty` est elle.
+pub(crate) fn struct_fields(ty: &Ty, name: &str, program: &Program) -> Option<Vec<(String, Ty)>> {
+    let Ty::Adt { name: tname, args } = ty else {
+        return None;
+    };
+    if tname != name {
+        return None;
+    }
+    let info = program.structs.get(tname)?;
+    Some(
+        info.fields
+            .iter()
+            .map(|(n, t)| (n.clone(), instantiate(t, &info.type_params, args)))
+            .collect(),
+    )
+}
+
+/// Motif qui inspecte la valeur (variante, structure, littéral) appliqué à
+/// une référence `&T` vers un enum, une structure ou un scalaire : rend `T`
+/// et la mutabilité de la référence. Un littéral texte sur `&str` compare le
+/// texte lui-même et n'est pas concerné.
+pub(crate) fn filter_through_ref(
+    pattern: &Pattern,
+    ty: &Ty,
+    program: &Program,
+) -> Option<(Ty, bool)> {
+    let Ty::Ref { mutable, inner } = ty else {
+        return None;
+    };
+    let inspects = match pattern {
+        Pattern::TupleVariant { .. } | Pattern::Struct { .. } | Pattern::Path(_) => true,
+        Pattern::Binding { name } => enum_variant_fields(inner, &name.name, program).is_some(),
+        Pattern::Literal { literal, .. } => {
+            !matches!(literal, Literal::String { .. }) && inner.is_scalar()
+        }
+        Pattern::Wildcard { .. } => false,
+    };
+    let filterable = match &**inner {
+        Ty::Adt { name, .. } => {
+            program.enums.contains_key(name) || program.structs.contains_key(name)
+        }
+        other => other.is_scalar() || matches!(other, Ty::Ref { .. }),
+    };
+    (inspects && filterable).then(|| ((**inner).clone(), *mutable))
+}
+
 /// Motif réduit à ce qui compte pour l'exhaustivité : quelconque, ou un
 /// constructeur (variante, `true`/`false`, littéral) et ses sous-motifs.
 #[derive(Clone, Debug)]
@@ -5100,7 +5276,30 @@ enum SimplePattern {
 }
 
 fn simplify_pattern(pattern: &Pattern, ty: &Ty, program: &Program) -> SimplePattern {
+    if let Some((inner, _)) = filter_through_ref(pattern, ty, program) {
+        return simplify_pattern(pattern, &inner, program);
+    }
     match pattern {
+        Pattern::Struct { path, fields, .. } => {
+            let name = path
+                .segments
+                .last()
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            let declared = struct_fields(ty, &name, program).unwrap_or_default();
+            let args = declared
+                .iter()
+                .map(|(fname, fty)| {
+                    fields
+                        .iter()
+                        .find(|f| f.name.name == *fname)
+                        .map_or(SimplePattern::Any, |f| {
+                            simplify_pattern(&f.pattern, fty, program)
+                        })
+                })
+                .collect();
+            SimplePattern::Ctor(name, args)
+        }
         Pattern::Wildcard { .. } => SimplePattern::Any,
         Pattern::Binding { name } => {
             if enum_variant_fields(ty, &name.name, program).is_some() {
@@ -5142,6 +5341,15 @@ fn simplify_pattern(pattern: &Pattern, ty: &Ty, program: &Program) -> SimplePatt
 /// leurs champs ; `None` pour les autres types.
 fn finite_constructors(ty: &Ty, program: &Program) -> Option<Vec<(String, Vec<Ty>)>> {
     match ty {
+        Ty::Ref { inner, .. } => finite_constructors(inner, program),
+        Ty::Adt { name, .. } if program.structs.contains_key(name) => Some(vec![(
+            name.clone(),
+            struct_fields(ty, name, program)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect(),
+        )]),
         Ty::Bool => Some(vec![
             ("true".to_string(), Vec::new()),
             ("false".to_string(), Vec::new()),
@@ -5169,9 +5377,12 @@ fn missing_pattern(
     tys: &[Ty],
     program: &Program,
 ) -> Option<Vec<String>> {
-    let Some((head_ty, rest_tys)) = tys.split_first() else {
-        return rows.is_empty().then(Vec::new);
-    };
+    // aucun bras : n'importe quelle valeur manque (sans déplier les types,
+    // qui peuvent être récursifs à travers une référence)
+    if rows.is_empty() {
+        return Some(vec!["_".to_string(); tys.len()]);
+    }
+    let (head_ty, rest_tys) = tys.split_first()?;
     // une ligne entièrement quelconque couvre tout (et évite de déplier
     // inutilement les types des champs)
     if rows
@@ -5216,7 +5427,18 @@ fn missing_pattern(
         sub_tys.extend(rest_tys.iter().cloned());
         if let Some(witness) = missing_pattern(&specialized, &sub_tys, program) {
             let (field_w, rest_w) = witness.split_at(arity);
-            let head = if arity == 0 {
+            let struct_names = match head_ty {
+                Ty::Ref { inner, .. } => struct_fields(inner, &ctor, program),
+                other => struct_fields(other, &ctor, program),
+            };
+            let head = if let Some(names) = struct_names {
+                let parts: Vec<String> = names
+                    .iter()
+                    .zip(field_w)
+                    .map(|((n, _), w)| format!("{n}: {w}"))
+                    .collect();
+                format!("{ctor} {{ {} }}", parts.join(", "))
+            } else if arity == 0 {
                 ctor
             } else {
                 format!("{ctor}({})", field_w.join(", "))

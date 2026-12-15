@@ -149,8 +149,10 @@ la modifier est refusé tant que la référence est utilisée.
   ce n'est pas une preuve de sûreté mémoire complète — ne pas utiliser
   le compilateur comme telle.
 - `match` est une instruction (pas une expression). Les motifs s'imbriquent
-  dans les champs de variante (`Ok(Some(x))`, `Some(0)`) et un sujet `&Enum`
-  lie ses champs par référence ; pas de motifs de structure ni de gardes.
+  dans les champs de variante (`Ok(Some(x))`, `Some(0)`), filtrent les
+  structures (`Point { x, .. }`) et traversent les références ; un sujet
+  `&Enum` lie ses champs par référence ; les bras acceptent une garde
+  (`Some(x) if x > 0 =>`).
   Les types récursifs par valeur sont rejetés.
 - Les génériques utilisateur (`struct Box<T>`, `impl<T>`, `f<T>`) sont
   monomorphisés. Un paramètre de type n'a de méthodes que par ses bornes

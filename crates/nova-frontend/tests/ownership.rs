@@ -1863,3 +1863,48 @@ fn main() {
         "déplacer `s` pendant que la vue vit doit être refusé : {errs:?}"
     );
 }
+
+#[test]
+fn garde_de_match_ne_peut_pas_deplacer() {
+    let errs = check_typed(
+        r#"
+fn consume(s: string) -> bool {
+    return true
+}
+
+fn f(o: Option<string>) {
+    match o {
+        Some(s) if consume(s) => print(1)
+        _ => print(0)
+    }
+}
+"#,
+    );
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("la garde d'un bras ne peut pas déplacer 's'")),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn garde_qui_lit_puis_corps_qui_deplace_est_accepte() {
+    let errs = check_typed(
+        r#"
+fn consume(s: string) -> bool {
+    return true
+}
+
+fn f(o: Option<string>) {
+    match o {
+        Some(s) if s == "x" => {
+            consume(s)
+        }
+        Some(s) => print(s)
+        None => print(0)
+    }
+}
+"#,
+    );
+    assert!(errs.is_empty(), "{errs:?}");
+}

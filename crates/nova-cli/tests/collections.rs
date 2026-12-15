@@ -2306,3 +2306,108 @@ fn main() -> i32 {
         ]
     );
 }
+
+// Motifs de structure, gardes et filtrage à travers une référence : les
+// champs possédés passent une fois aux liaisons, la garde ne déplace rien.
+#[test]
+fn motifs_de_structure_gardes_et_references() {
+    let run = compiler_et_executer(
+        r#"
+struct Point { x: i64, y: i64 }
+struct Res { id: i64 }
+impl Res {
+    fn drop(&mut self) {
+        print("drop", self.id)
+    }
+}
+struct Paquet { r: Res, etiquette: string, n: i64 }
+enum Forme { Cercle(Point, i64), Rien }
+
+fn quadrant(p: Point) -> i64 {
+    match p {
+        Point { x: 0, y: 0 } => {
+            return 0
+        }
+        Point { x, y } if x > 0 && y > 0 => {
+            return 1
+        }
+        Point { .. } => {
+            return 2
+        }
+    }
+}
+
+fn paquet(p: Paquet) {
+    match p {
+        Paquet { r, etiquette, n } if n > 1 => print("gros", r.id, etiquette)
+        Paquet { r, .. } => print("petit", r.id)
+    }
+    print("apres")
+}
+
+fn forme(f: &Forme) {
+    match f {
+        Cercle(Point { x, y }, r) if *r > 5 => print("grand", *x, *y)
+        Cercle(Point { x, .. }, _) => print("cercle", *x)
+        Rien => print("rien")
+    }
+}
+
+fn texte(o: Option<string>) {
+    match o {
+        Some(s) if s == "secret" => print("chut")
+        Some(s) => print("dit", s)
+        None => print("muet")
+    }
+}
+
+fn reference(o: Option<&Option<i64>>) {
+    match o {
+        Some(Some(7)) => print("sept")
+        Some(Some(n)) => print("n", *n)
+        Some(None) => print("vide")
+        None => print("rien")
+    }
+}
+
+fn main() -> i32 {
+    print(quadrant(Point { x: 0, y: 0 }), quadrant(Point { x: 2, y: 3 }), quadrant(Point { x: -1, y: 3 }))
+    paquet(Paquet { r: Res { id: 1 }, etiquette: String.from("e1"), n: 2 })
+    paquet(Paquet { r: Res { id: 2 }, etiquette: String.from("e2"), n: 1 })
+    let f1 = Cercle(Point { x: 1, y: 2 }, 9)
+    let f2 = Cercle(Point { x: 3, y: 4 }, 1)
+    forme(&f1)
+    forme(&f2)
+    texte(Some(String.from("secret")))
+    texte(Some(String.from("bonjour")))
+    let a: Option<i64> = Some(7)
+    let b: Option<i64> = Some(3)
+    let c: Option<i64> = None
+    reference(Some(&a))
+    reference(Some(&b))
+    reference(Some(&c))
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(
+        run.lignes(),
+        vec![
+            "0 1 2",
+            "gros 1 e1",
+            "drop 1",
+            "apres",
+            "petit 2",
+            "drop 2",
+            "apres",
+            "grand 1 2",
+            "cercle 3",
+            "chut",
+            "dit bonjour",
+            "sept",
+            "n 3",
+            "vide"
+        ]
+    );
+}

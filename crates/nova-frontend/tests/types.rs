@@ -1893,6 +1893,135 @@ fn f(o: Option<i64>) {
     );
 }
 
+#[test]
+fn motif_de_structure_cite_tous_les_champs_ou_finit_par_points() {
+    let errors = check(
+        r#"
+struct Point { x: i64, y: i64 }
+fn f(p: Point) {
+    match p {
+        Point { x } => print(x)
+        Point { x, z, .. } => print(x)
+    }
+}
+fn g(p: Point) -> i64 {
+    match p {
+        Point { x: 0, y } => {
+            return y
+        }
+        Point { x, .. } => {
+            return x
+        }
+    }
+}
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("motif de 'Point' sans les champs 'y'")),
+        "{errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("la structure 'Point' n'a pas de champ 'z'")),
+        "{errors:?}"
+    );
+    assert_eq!(errors.len(), 2, "{errors:?}");
+}
+
+#[test]
+fn bras_garde_ne_compte_pas_pour_l_exhaustivite() {
+    let errors = check(
+        r#"
+fn f(o: Option<i64>) {
+    match o {
+        Some(x) if x > 0 => print(x)
+        None => print(0)
+    }
+}
+fn g(o: Option<i64>) {
+    match o {
+        Some(x) if x => print(x)
+        _ => print(0)
+    }
+}
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("match non exhaustif sur 'Option'")),
+        "{errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("la garde d'un bras doit être un bool, pas 'i64'")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn decomposer_par_valeur_une_structure_avec_destructeur_est_refuse() {
+    let errors = check(
+        r#"
+struct Res { id: i64, nom: string }
+impl Res {
+    fn drop(&mut self) {
+        print(self.id)
+    }
+}
+fn f(r: Res) {
+    match r {
+        Res { id, nom } => print(id, nom)
+    }
+}
+fn g(r: &Res) {
+    match r {
+        Res { id: 3, nom } => print(*nom)
+        Res { .. } => print(0)
+    }
+}
+"#,
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].contains("impossible de décomposer par valeur 'Res'"),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn motif_traverse_un_champ_reference() {
+    let errors = check(
+        r#"
+struct Point { x: i64, y: i64 }
+fn f(o: Option<&Option<i64>>, p: Option<&Point>) -> i64 {
+    match o {
+        Some(Some(7)) => print(7)
+        Some(Some(n)) => print(*n)
+        Some(None) => print(0)
+        None => print(0)
+    }
+    match p {
+        Some(Point { x: 0, y }) => {
+            return *y
+        }
+        Some(Point { x, .. }) => {
+            return *x
+        }
+        None => {
+            return 0
+        }
+    }
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
 fn check_full(source: &str) -> Vec<nova_frontend::diagnostic::Diagnostic> {
     let file = SourceFile::new("test.nx", source.to_string());
     let output = parse(&file);

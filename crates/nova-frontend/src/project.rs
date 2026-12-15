@@ -823,6 +823,9 @@ fn normalize_statement(
             normalize_expr(scrutinee, current, aliases, catalog);
             for arm in arms {
                 normalize_pattern(&mut arm.pattern, current, aliases, catalog);
+                if let Some(guard) = &mut arm.guard {
+                    normalize_expr(guard, current, aliases, catalog);
+                }
                 match &mut arm.body {
                     MatchArmBody::Block(block) => normalize_block(block, current, aliases, catalog),
                     MatchArmBody::Expr(expr) => normalize_expr(expr, current, aliases, catalog),
@@ -987,6 +990,16 @@ fn normalize_pattern(
             normalize_variant_path(path, current, aliases, catalog);
             for arg in args {
                 normalize_pattern(arg, current, aliases, catalog);
+            }
+        }
+        Pattern::Struct { path, fields, .. } => {
+            if let Some((resolved, SymbolKind::Type)) =
+                resolve_reference(path, current, aliases, catalog)
+            {
+                replace_path(path, &[resolved]);
+            }
+            for field in fields {
+                normalize_pattern(&mut field.pattern, current, aliases, catalog);
             }
         }
         Pattern::Wildcard { .. } | Pattern::Literal { .. } | Pattern::Binding { .. } => {}

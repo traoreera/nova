@@ -1,9 +1,9 @@
 use crate::ast::{
     AssignmentOp, AstFile, Attribute, AttributeArg, BinaryOp, Block, ElseBranch, EnumDecl,
-    EnumVariant, ExceptClause, Expr, ExprKind, FunctionDecl, Identifier, ImplDecl, InterfaceDecl,
-    Lifetime, Literal, MatchArm, MatchArmBody, ModDecl, Param, ParamKind, Path, PathSegment,
-    Pattern, Receiver, ReceiverKind, Statement, StatementKind, StructDecl, StructField,
-    StructLiteralField, TopLevelItem, Type, TypeArg, TypeParam, UnaryOp, UseDecl,
+    EnumVariant, ExceptClause, Expr, ExprKind, FieldPattern, FunctionDecl, Identifier, ImplDecl,
+    InterfaceDecl, Lifetime, Literal, MatchArm, MatchArmBody, ModDecl, Param, ParamKind, Path,
+    PathSegment, Pattern, Receiver, ReceiverKind, Statement, StatementKind, StructDecl,
+    StructField, StructLiteralField, TopLevelItem, Type, TypeArg, TypeParam, UnaryOp, UseDecl,
 };
 use crate::diagnostic::{Diagnostic, DiagnosticPhase};
 use crate::lexer::{lex, Keyword, Punctuation, Token, TokenKind};
@@ -1365,6 +1365,12 @@ impl<'a> Parser<'a> {
     fn parse_match_arm(&mut self) -> Result<MatchArm, ()> {
         let start = self.cur().span.start;
         let pattern = self.parse_pattern()?;
+        let guard = if self.at_kw(Keyword::If) {
+            self.bump();
+            Some(self.parse_expression(0, false)?)
+        } else {
+            None
+        };
         self.expect_punct(Punctuation::FatArrow, "'=>'")?;
         let body = if self.at_punct(Punctuation::LeftBrace) {
             MatchArmBody::Block(self.parse_block()?)
@@ -1374,7 +1380,47 @@ impl<'a> Parser<'a> {
         Ok(MatchArm {
             span: self.node_span(start),
             pattern,
+            guard,
             body,
+        })
+    }
+
+    /// `{ a, b: motif, .. }` après le chemin d'un motif de structure.
+    fn parse_struct_pattern(&mut self, path: Path) -> Result<Pattern, ()> {
+        let start = path.span.start;
+        self.expect_punct(Punctuation::LeftBrace, "'{'")?;
+        self.skip_newlines();
+        let mut fields = Vec::new();
+        let mut rest = false;
+        while !self.at_punct(Punctuation::RightBrace) && !self.at_kind(TokenKind::Eof) {
+            if self.at_punct(Punctuation::DotDot) {
+                self.bump();
+                rest = true;
+                self.skip_newlines();
+                break;
+            }
+            let name = self.expect_identifier("nom de champ")?;
+            let pattern = if self.at_punct(Punctuation::Colon) {
+                self.bump();
+                self.parse_pattern()?
+            } else {
+                Pattern::Binding { name: name.clone() }
+            };
+            fields.push(FieldPattern { name, pattern });
+            self.skip_newlines();
+            if self.at_punct(Punctuation::Comma) {
+                self.bump();
+                self.skip_newlines();
+                continue;
+            }
+            break;
+        }
+        self.expect_punct(Punctuation::RightBrace, "'}'")?;
+        Ok(Pattern::Struct {
+            span: self.node_span(start),
+            path,
+            fields,
+            rest,
         })
     }
 
@@ -1408,6 +1454,9 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Identifier => {
                 let path = self.parse_path()?;
+                if self.at_punct(Punctuation::LeftBrace) {
+                    return self.parse_struct_pattern(path);
+                }
                 if self.at_punct(Punctuation::LeftParen) {
                     self.bump();
                     let mut args = Vec::new();
