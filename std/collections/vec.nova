@@ -1,0 +1,441 @@
+// Vecteur dynamique `Vec<T>` : tampon contigu alloué par `mem.*`, qui
+// grandit par doublement.
+//
+// Usage :
+//   use std::collections::vec::Vec;
+//   let mut v: Vec<i64> = Vec::new()
+//   v.push(1)
+//
+// Le type attendu (`let v: Vec<i64>`, type de retour, argument…) fixe `T`
+// quand rien d'autre ne le détermine (`Vec::new()`).
+//
+// Propriété : le `Vec` possède ses éléments. `pop` les déplace hors du
+// tampon ; `set`, `clear` et `drop` exécutent le destructeur de chaque
+// élément détruit, exactement une fois. `get`/`get_mut`/`set` vérifient
+// l'indice et appellent `panic` hors bornes.
+//
+// Limites v0.2 : pas d'itérateurs ni de closures (parcours par indice).
+//
+// Références : `get`/`get_mut` empruntent le vecteur (insérer ou supprimer
+// est refusé tant qu'elles servent), et un `Vec<&T>` retient ses référents :
+// `v.push(&x)` interdit à `x` de mourir ou d'être modifié avant `v`.
+
+use std::cmp::Ord;
+
+struct Vec<T> {
+    ptr: *mut T,
+    len: usize,
+    cap: usize,
+}
+
+// Taille en octets d'un tampon de `count` éléments de `element_size`
+// octets, d'au moins 1 : `realloc(p, 0)` libère et renvoie NULL, ce que
+// `mem.realloc` refuse. Un type de taille nulle (`struct Marker { }`) a une
+// taille d'élément 0 ; ses lectures et écritures sont sans effet.
+fn buffer_bytes(count: usize, element_size: usize) -> usize {
+    let bytes: usize = count * element_size
+    if bytes == 0 {
+        return 1
+    }
+    return bytes
+}
+
+impl<T> Vec<T> {
+    // Vecteur vide, sans allocation d'éléments. Un octet est réservé
+    // pour que `ptr` reste un pointeur valide à libérer (`malloc(0)`
+    // peut renvoyer NULL selon la libc, ce que `mem.alloc` refuse).
+    fn new() -> Vec<T> {
+        unsafe {
+            let p: *mut T = mem.cast<T>(mem.alloc(1))
+            return Vec { ptr: p, len: 0, cap: 0 }
+        }
+    }
+
+    // Vecteur vide pouvant recevoir `capacity` éléments sans réallocation.
+    fn with_capacity(capacity: usize) -> Vec<T> {
+        let mut v: Vec<T> = Vec::new()
+        v.reserve(capacity)
+        return v
+    }
+
+    fn len(&self) -> usize {
+        return self.len
+    }
+
+    fn capacity(&self) -> usize {
+        return self.cap
+    }
+
+    fn is_empty(&self) -> bool {
+        return self.len == 0
+    }
+
+    // Garantit une capacité d'au moins `capacity` éléments.
+    fn reserve(&mut self, capacity: usize) {
+        if capacity <= self.cap {
+            return
+        }
+        unsafe {
+            let raw = mem.realloc(mem.cast<u8>(self.ptr), buffer_bytes(capacity, mem.size_of<T>()))
+            self.ptr = mem.cast<T>(raw)
+            self.cap = capacity
+        }
+    }
+
+    // Ajoute `value` en fin de vecteur (le vecteur en prend possession).
+    fn push(&mut self, value: T) {
+        if self.len == self.cap {
+            let mut grown: usize = 4
+            if self.cap != 0 {
+                grown = self.cap * 2
+            }
+            self.reserve(grown)
+        }
+        unsafe {
+            mem.write(self.ptr, self.len, value)
+        }
+        self.len += 1
+    }
+
+    // Retire et rend le dernier élément, ou `None` si le vecteur est vide.
+    fn pop(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None
+        }
+        self.len -= 1
+        unsafe {
+            return Some(mem.read<T>(self.ptr, self.len))
+        }
+    }
+
+    // Référence vers l'élément `index` ; `panic` si hors bornes.
+    fn get(&self, index: usize) -> &T {
+        if index >= self.len {
+            panic("Vec::get : indice hors bornes")
+        }
+        unsafe {
+            return &*mem.addr<T>(self.ptr, index)
+        }
+    }
+
+    // Référence mutable vers l'élément `index` ; `panic` si hors bornes.
+    fn get_mut(&mut self, index: usize) -> &mut T {
+        if index >= self.len {
+            panic("Vec::get_mut : indice hors bornes")
+        }
+        unsafe {
+            return &mut *mem.addr<T>(self.ptr, index)
+        }
+    }
+
+    // Remplace l'élément `index` par `value` ; l'ancien est détruit.
+    // `panic` si hors bornes.
+    fn set(&mut self, index: usize, value: T) {
+        if index >= self.len {
+            panic("Vec::set : indice hors bornes")
+        }
+        unsafe {
+            mem.drop_in_place<T>(self.ptr, index)
+            mem.write(self.ptr, index, value)
+        }
+    }
+
+    // Détruit tous les éléments ; la capacité est conservée.
+    fn clear(&mut self) {
+        unsafe {
+            let mut i: usize = 0
+            while i < self.len {
+                mem.drop_in_place<T>(self.ptr, i)
+                i += 1
+            }
+        }
+        self.len = 0
+    }
+
+    // ----- parcours et transformations : pointeurs de fonction sans capture -----
+
+    // Appelle `f(&élément)` pour chaque élément, dans l'ordre.
+    fn for_each(&self, f: fn(&T)) {
+        let mut i: usize = 0
+        while i < self.len {
+            unsafe {
+                f(&*mem.addr<T>(self.ptr, i))
+            }
+            i += 1
+        }
+    }
+
+    // Nouveau vecteur des `f(&élément)`, dans l'ordre.
+    fn map<U>(&self, f: fn(&T) -> U) -> Vec<U> {
+        let mut out: Vec<U> = Vec::with_capacity(self.len)
+        let mut i: usize = 0
+        while i < self.len {
+            unsafe {
+                out.push(f(&*mem.addr<T>(self.ptr, i)))
+            }
+            i += 1
+        }
+        return out
+    }
+
+    // Réduit le vecteur : `acc = f(acc, &élément)` de gauche à droite.
+    fn fold<A>(&self, init: A, f: fn(A, &T) -> A) -> A {
+        let mut acc: A = init
+        let mut i: usize = 0
+        while i < self.len {
+            unsafe {
+                acc = f(acc, &*mem.addr<T>(self.ptr, i))
+            }
+            i += 1
+        }
+        return acc
+    }
+
+    // Vrai si `pred` est vrai pour au moins un élément.
+    fn any(&self, pred: fn(&T) -> bool) -> bool {
+        let mut i: usize = 0
+        while i < self.len {
+            unsafe {
+                if pred(&*mem.addr<T>(self.ptr, i)) {
+                    return true
+                }
+            }
+            i += 1
+        }
+        return false
+    }
+
+    // Vrai si `pred` est vrai pour tous les éléments (vrai si vide).
+    fn all(&self, pred: fn(&T) -> bool) -> bool {
+        let mut i: usize = 0
+        while i < self.len {
+            unsafe {
+                if !pred(&*mem.addr<T>(self.ptr, i)) {
+                    return false
+                }
+            }
+            i += 1
+        }
+        return true
+    }
+
+    // Indice du premier élément qui vérifie `pred`, ou `None`.
+    fn position(&self, pred: fn(&T) -> bool) -> Option<usize> {
+        let mut i: usize = 0
+        while i < self.len {
+            unsafe {
+                if pred(&*mem.addr<T>(self.ptr, i)) {
+                    return Some(i)
+                }
+            }
+            i += 1
+        }
+        return None
+    }
+
+    // Garde les éléments qui vérifient `keep` (ordre conservé) ; les autres
+    // sont détruits, exactement une fois.
+    fn retain(&mut self, keep: fn(&T) -> bool) {
+        let mut read: usize = 0
+        let mut write: usize = 0
+        while read < self.len {
+            unsafe {
+                if keep(&*mem.addr<T>(self.ptr, read)) {
+                    if read != write {
+                        let moved: T = mem.read<T>(self.ptr, read)
+                        mem.write<T>(self.ptr, write, moved)
+                    }
+                    write += 1
+                } else {
+                    mem.drop_in_place<T>(self.ptr, read)
+                }
+            }
+            read += 1
+        }
+        self.len = write
+    }
+
+    // Tri fusion STABLE en O(n log n) : `less(a, b)` dit si `a` doit précéder
+    // strictement `b`. Si `less` lève une exception, le vecteur garde son
+    // contenu d'avant la passe en cours (rien n'est dupliqué ni détruit).
+    fn sort_by(&mut self, less: fn(&T, &T) -> bool) {
+        let n: usize = self.len
+        if n < 2 {
+            return
+        }
+        unsafe {
+            let tmp: *mut T = mem.cast<T>(mem.alloc(buffer_bytes(n, mem.size_of<T>())))
+            let mut width: usize = 1
+            while width < n {
+                let mut lo: usize = 0
+                while lo < n {
+                    let mut mid: usize = lo + width
+                    if mid > n {
+                        mid = n
+                    }
+                    let mut hi: usize = lo + width * 2
+                    if hi > n {
+                        hi = n
+                    }
+                    let mut a: usize = lo
+                    let mut b: usize = mid
+                    let mut k: usize = lo
+                    while a < mid && b < hi {
+                        // on prend à droite seulement si strictement plus petit
+                        if less(&*mem.addr<T>(self.ptr, b), &*mem.addr<T>(self.ptr, a)) {
+                            let v: T = mem.read<T>(self.ptr, b)
+                            mem.write<T>(tmp, k, v)
+                            b += 1
+                        } else {
+                            let v: T = mem.read<T>(self.ptr, a)
+                            mem.write<T>(tmp, k, v)
+                            a += 1
+                        }
+                        k += 1
+                    }
+                    while a < mid {
+                        let v: T = mem.read<T>(self.ptr, a)
+                        mem.write<T>(tmp, k, v)
+                        a += 1
+                        k += 1
+                    }
+                    while b < hi {
+                        let v: T = mem.read<T>(self.ptr, b)
+                        mem.write<T>(tmp, k, v)
+                        b += 1
+                        k += 1
+                    }
+                    lo += width * 2
+                }
+                // la passe est terminée : ranger le résultat dans le tampon
+                let mut c: usize = 0
+                while c < n {
+                    let v: T = mem.read<T>(tmp, c)
+                    mem.write<T>(self.ptr, c, v)
+                    c += 1
+                }
+                width = width * 2
+            }
+            mem.free(tmp)
+        }
+    }
+
+    // Détruit les éléments puis libère le tampon.
+    fn drop(&mut self) {
+        unsafe {
+            let mut i: usize = 0
+            while i < self.len {
+                mem.drop_in_place<T>(self.ptr, i)
+                i += 1
+            }
+            mem.free(mem.cast<u8>(self.ptr))
+        }
+    }
+}
+
+// Méthodes réservées aux éléments ordonnés (`T: Ord`, voir `std::cmp`).
+impl<T: Ord> Vec<T> {
+    // Tri fusion STABLE en O(n log n) selon `T::less`. Même algorithme que
+    // `sort_by` (qui prend un pointeur de fonction) : une fonction générique
+    // ne peut pas servir de valeur, donc la comparaison est appelée ici par la
+    // méthode de l'interface.
+    fn sort(&mut self) {
+        let n: usize = self.len
+        if n < 2 {
+            return
+        }
+        unsafe {
+            let tmp: *mut T = mem.cast<T>(mem.alloc(buffer_bytes(n, mem.size_of<T>())))
+            let mut width: usize = 1
+            while width < n {
+                let mut lo: usize = 0
+                while lo < n {
+                    let mut mid: usize = lo + width
+                    if mid > n {
+                        mid = n
+                    }
+                    let mut hi: usize = lo + width * 2
+                    if hi > n {
+                        hi = n
+                    }
+                    let mut a: usize = lo
+                    let mut b: usize = mid
+                    let mut k: usize = lo
+                    while a < mid && b < hi {
+                        // on prend à droite seulement si strictement plus petit
+                        if (&*mem.addr<T>(self.ptr, b)).less(&*mem.addr<T>(self.ptr, a)) {
+                            let v: T = mem.read<T>(self.ptr, b)
+                            mem.write<T>(tmp, k, v)
+                            b += 1
+                        } else {
+                            let v: T = mem.read<T>(self.ptr, a)
+                            mem.write<T>(tmp, k, v)
+                            a += 1
+                        }
+                        k += 1
+                    }
+                    while a < mid {
+                        let v: T = mem.read<T>(self.ptr, a)
+                        mem.write<T>(tmp, k, v)
+                        a += 1
+                        k += 1
+                    }
+                    while b < hi {
+                        let v: T = mem.read<T>(self.ptr, b)
+                        mem.write<T>(tmp, k, v)
+                        b += 1
+                        k += 1
+                    }
+                    lo += width * 2
+                }
+                let mut c: usize = 0
+                while c < n {
+                    let v: T = mem.read<T>(tmp, c)
+                    mem.write<T>(self.ptr, c, v)
+                    c += 1
+                }
+                width = width * 2
+            }
+            mem.free(tmp)
+        }
+    }
+
+    // Plus petit élément (référence), ou `None` si le vecteur est vide.
+    fn min(&self) -> Option<&T> {
+        if self.len == 0 {
+            return None
+        }
+        unsafe {
+            let mut best: &T = &*mem.addr<T>(self.ptr, 0)
+            let mut i: usize = 1
+            while i < self.len {
+                let candidate: &T = &*mem.addr<T>(self.ptr, i)
+                if candidate.less(best) {
+                    best = candidate
+                }
+                i += 1
+            }
+            return Some(best)
+        }
+    }
+
+    // Plus grand élément (référence), ou `None` si le vecteur est vide ; à
+    // égalité, le premier rencontré.
+    fn max(&self) -> Option<&T> {
+        if self.len == 0 {
+            return None
+        }
+        unsafe {
+            let mut best: &T = &*mem.addr<T>(self.ptr, 0)
+            let mut i: usize = 1
+            while i < self.len {
+                let candidate: &T = &*mem.addr<T>(self.ptr, i)
+                if best.less(candidate) {
+                    best = candidate
+                }
+                i += 1
+            }
+            return Some(best)
+        }
+    }
+}

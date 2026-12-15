@@ -1,0 +1,38 @@
+// unsafe, @extern et @export (spec §interop)
+// - @extern("C") : import C sans corps, appel sous unsafe {}
+// - @export("C") : export NOVA avec ABI C
+// - unsafe fn : corps considéré unsafe, appels réservés à unsafe {}
+// - déréférencement de pointeur brut et &T -> *const T : unsafe requis
+
+@extern("C")
+fn abs(x: i32) -> i32
+
+@export("C")
+fn nova_triple(x: i64) -> i64 {
+    return x * 3
+}
+
+// lit la première case d'un tableau via pointeur brut
+unsafe fn first(p: *const i64) -> i64 {
+    return *p
+}
+
+fn main() -> i32 {
+    let mut a: i32 = 0
+    unsafe {
+        a = abs(-11)
+    }
+    print(a) // 11
+
+    print(nova_triple(14)) // 42
+
+    let t = [7i64, 8, 9]
+    let mut r: i64 = 0
+    unsafe {
+        // adresse du premier élément -> pointeur brut (§1689 : unsafe requis)
+        let p: *const i64 = &t[0]
+        r = first(p)
+    }
+    print(r) // 7
+    return 0
+}

@@ -1,0 +1,390 @@
+// Table de hachage `HashMap<K, V>` : adressage ouvert, sondage linéaire,
+// pierres tombales pour les suppressions, capacité en puissance de deux.
+//
+// Usage :
+//   use std::collections::hash_map::HashMap;
+//   let mut m: HashMap<i64, string> = HashMap::new()
+//   m.insert(1, String.from("un"))
+//   let found = m.get(&1)
+//
+// Clés : le langage n'a ni traits ni bornes, donc le hachage et l'égalité
+// sont structurels et fournis par le compilateur (`mem.hash<K>`,
+// `mem.equal<K>`). Types admis : entiers (≤ 64 bits), bool, char, chaînes
+// (`string`, `&str`, comparées par contenu) et structs / enums / tableaux
+// de ces types. Les flottants, références et pointeurs sont refusés (erreur
+// à la compilation du programme qui instancie la table).
+//
+// Propriété : la table possède ses clés et ses valeurs ; `insert` sur une
+// clé existante détruit l'ancienne clé et rend l'ancienne valeur, `remove`
+// rend la valeur et détruit la clé, `clear` et `drop` détruisent chaque
+// entrée exactement une fois.
+//
+// Pas d'itérateurs (pas de closures) : parcourir les cases avec `slots`,
+// `occupied`, `key_at`, `value_at`. L'ordre est celui des cases, pas celui
+// des insertions, et change quand la table grandit.
+//
+// Les références rendues par `get`/`get_mut`/`get_or_insert`/`key_at`/
+// `value_at` empruntent la table : le compilateur refuse toute insertion ou
+// suppression tant qu'elles sont utilisées (le tampon peut être réalloué).
+// L'emprunt se termine au dernier usage de la référence ; dans
+// `match m.get_mut(&k) { Some(c) => .., None => m.insert(..) }` seul le bras
+// qui lie `c` garde la table empruntée. Pour « incrémenter ou créer »,
+// `get_or_insert` évite le `match`.
+//
+// Une table de références (`HashMap<K, &V>`) retient ses référents :
+// `m.insert(k, &x)` interdit à `x` de mourir ou d'être modifié avant `m`.
+
+// Taille en octets d'un tampon de `count` éléments de `element_size` octets,
+// d'au moins 1 (`mem.alloc(0)` peut renvoyer NULL ; un type de taille nulle a
+// une taille d'élément 0).
+fn buffer_bytes(count: usize, element_size: usize) -> usize {
+    let bytes: usize = count * element_size
+    if bytes == 0 {
+        return 1
+    }
+    return bytes
+}
+
+struct HashMap<K, V> {
+    // 0 = vide, 1 = occupée, 2 = pierre tombale
+    states: *mut u8,
+    keys: *mut K,
+    values: *mut V,
+    // entrées occupées
+    len: usize,
+    // occupées + pierres tombales (pilote le facteur de charge)
+    used: usize,
+    // nombre de cases : 0 ou une puissance de deux
+    cap: usize,
+}
+
+impl<K, V> HashMap<K, V> {
+    // Table vide, sans case. Trois octets sont réservés pour que les
+    // pointeurs restent valides à libérer (`malloc(0)` peut renvoyer NULL).
+    fn new() -> HashMap<K, V> {
+        unsafe {
+            let s: *mut u8 = mem.alloc(1)
+            let k: *mut K = mem.cast<K>(mem.alloc(1))
+            let v: *mut V = mem.cast<V>(mem.alloc(1))
+            return HashMap { states: s, keys: k, values: v, len: 0, used: 0, cap: 0 }
+        }
+    }
+
+    // Table pouvant recevoir `capacity` entrées sans redimensionnement.
+    fn with_capacity(capacity: usize) -> HashMap<K, V> {
+        let mut m: HashMap<K, V> = HashMap::new()
+        let mut cells: usize = 8
+        while cells * 3 < capacity * 4 {
+            cells = cells * 2
+        }
+        if capacity > 0 {
+            m.rehash(cells)
+        }
+        return m
+    }
+
+    fn len(&self) -> usize {
+        return self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        return self.len == 0
+    }
+
+    // Nombre d'entrées que la table accepte avant de grandir.
+    fn capacity(&self) -> usize {
+        return self.cap * 3 / 4
+    }
+
+    // Case de `key` si elle est présente, sinon case où l'insérer (la
+    // première pierre tombale rencontrée, à défaut la case vide qui
+    // termine le sondage). Exige `cap > 0`. Termine toujours : le facteur
+    // de charge (pierres tombales comprises) reste ≤ 3/4, il existe donc
+    // une case vide.
+    fn locate(&self, key: &K) -> usize {
+        let mask: usize = self.cap - 1
+        let mut i: usize = (mem.hash<K>(key) as usize) & mask
+        let mut free: usize = 0
+        let mut have_free: bool = false
+        while true {
+            unsafe {
+                let state: u8 = mem.read<u8>(self.states, i)
+                if state == 0 {
+                    if have_free {
+                        return free
+                    }
+                    return i
+                }
+                if state == 2 {
+                    if !have_free {
+                        free = i
+                        have_free = true
+                    }
+                } else {
+                    if mem.equal<K>(&*mem.addr<K>(self.keys, i), key) {
+                        return i
+                    }
+                }
+            }
+            i = (i + 1) & mask
+        }
+        panic("HashMap::locate : table pleine")
+    }
+
+    // Reconstruit la table avec `new_cap` cases (puissance de deux) : les
+    // entrées vivantes sont déplacées, les pierres tombales disparaissent.
+    fn rehash(&mut self, new_cap: usize) {
+        unsafe {
+            let new_states: *mut u8 = mem.alloc(new_cap)
+            let new_keys: *mut K = mem.cast<K>(mem.alloc(buffer_bytes(new_cap, mem.size_of<K>())))
+            let new_values: *mut V = mem.cast<V>(mem.alloc(buffer_bytes(new_cap, mem.size_of<V>())))
+            let mut z: usize = 0
+            while z < new_cap {
+                mem.write<u8>(new_states, z, 0)
+                z += 1
+            }
+            let mask: usize = new_cap - 1
+            let mut i: usize = 0
+            while i < self.cap {
+                if mem.read<u8>(self.states, i) == 1 {
+                    let key: K = mem.read<K>(self.keys, i)
+                    let value: V = mem.read<V>(self.values, i)
+                    let mut j: usize = (mem.hash<K>(&key) as usize) & mask
+                    while mem.read<u8>(new_states, j) != 0 {
+                        j = (j + 1) & mask
+                    }
+                    mem.write<u8>(new_states, j, 1)
+                    mem.write<K>(new_keys, j, key)
+                    mem.write<V>(new_values, j, value)
+                }
+                i += 1
+            }
+            mem.free(self.states)
+            mem.free(self.keys)
+            mem.free(self.values)
+            self.states = new_states
+            self.keys = new_keys
+            self.values = new_values
+            self.cap = new_cap
+            self.used = self.len
+        }
+    }
+
+    // Prépare l'insertion d'une entrée de plus : grandit (ou, si la table
+    // est surtout faite de pierres tombales, reconstruit à taille égale).
+    fn make_room(&mut self) {
+        if (self.used + 1) * 4 > self.cap * 3 {
+            let mut next: usize = self.cap
+            if next == 0 {
+                next = 8
+            } else {
+                if (self.len + 1) * 2 > self.cap {
+                    next = self.cap * 2
+                }
+            }
+            self.rehash(next)
+        }
+    }
+
+    // Associe `value` à `key`. Si la clé existait, l'ancienne clé est
+    // détruite (remplacée par la nouvelle, égale) et l'ancienne valeur
+    // est rendue ; sinon rend `None`.
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
+        self.make_room()
+        let i: usize = self.locate(&key)
+        unsafe {
+            let state: u8 = mem.read<u8>(self.states, i)
+            if state == 1 {
+                mem.drop_in_place<K>(self.keys, i)
+                mem.write<K>(self.keys, i, key)
+                let old: V = mem.read<V>(self.values, i)
+                mem.write<V>(self.values, i, value)
+                return Some(old)
+            } else {
+                if state == 0 {
+                    self.used += 1
+                }
+                mem.write<u8>(self.states, i, 1)
+                mem.write<K>(self.keys, i, key)
+                mem.write<V>(self.values, i, value)
+                self.len += 1
+                return None
+            }
+        }
+    }
+
+    // Référence mutable vers la valeur de `key`, qu'elle soit déjà là ou
+    // qu'on l'insère avec `default` : l'idiome du compteur
+    //   let slot = m.get_or_insert(word, 0)
+    //   *slot += 1
+    // Si la clé existe, `key` et `default` sont simplement détruits.
+    fn get_or_insert(&mut self, key: K, default: V) -> &mut V {
+        self.make_room()
+        let i: usize = self.locate(&key)
+        unsafe {
+            if mem.read<u8>(self.states, i) == 1 {
+                return &mut *mem.addr<V>(self.values, i)
+            } else {
+                if mem.read<u8>(self.states, i) == 0 {
+                    self.used += 1
+                }
+                mem.write<u8>(self.states, i, 1)
+                mem.write<K>(self.keys, i, key)
+                mem.write<V>(self.values, i, default)
+                self.len += 1
+                return &mut *mem.addr<V>(self.values, i)
+            }
+        }
+    }
+
+    fn contains_key(&self, key: &K) -> bool {
+        if self.cap == 0 {
+            return false
+        }
+        let i: usize = self.locate(key)
+        unsafe {
+            return mem.read<u8>(self.states, i) == 1
+        }
+    }
+
+    // Référence vers la valeur de `key`, ou `None`.
+    fn get(&self, key: &K) -> Option<&V> {
+        if self.cap == 0 {
+            return None
+        }
+        let i: usize = self.locate(key)
+        unsafe {
+            if mem.read<u8>(self.states, i) == 1 {
+                return Some(&*mem.addr<V>(self.values, i))
+            }
+        }
+        return None
+    }
+
+    // Référence mutable vers la valeur de `key`, ou `None`.
+    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        if self.cap == 0 {
+            return None
+        }
+        let i: usize = self.locate(key)
+        unsafe {
+            if mem.read<u8>(self.states, i) == 1 {
+                return Some(&mut *mem.addr<V>(self.values, i))
+            }
+        }
+        return None
+    }
+
+    // Retire `key` : détruit la clé stockée et rend la valeur, ou `None`.
+    fn remove(&mut self, key: &K) -> Option<V> {
+        if self.cap == 0 {
+            return None
+        }
+        let i: usize = self.locate(key)
+        unsafe {
+            if mem.read<u8>(self.states, i) == 1 {
+                mem.drop_in_place<K>(self.keys, i)
+                let old: V = mem.read<V>(self.values, i)
+                mem.write<u8>(self.states, i, 2)
+                self.len -= 1
+                return Some(old)
+            }
+        }
+        return None
+    }
+
+    // Détruit toutes les entrées ; la capacité est conservée.
+    fn clear(&mut self) {
+        unsafe {
+            let mut i: usize = 0
+            while i < self.cap {
+                if mem.read<u8>(self.states, i) == 1 {
+                    mem.drop_in_place<K>(self.keys, i)
+                    mem.drop_in_place<V>(self.values, i)
+                }
+                mem.write<u8>(self.states, i, 0)
+                i += 1
+            }
+        }
+        self.len = 0
+        self.used = 0
+    }
+
+    // Appelle `f(&clé, &valeur)` pour chaque entrée, dans l'ordre des cases
+    // (celui-ci change quand la table grandit).
+    fn for_each(&self, f: fn(&K, &V)) {
+        let mut i: usize = 0
+        while i < self.cap {
+            unsafe {
+                if mem.read<u8>(self.states, i) == 1 {
+                    f(&*mem.addr<K>(self.keys, i), &*mem.addr<V>(self.values, i))
+                }
+            }
+            i += 1
+        }
+    }
+
+    // ----- parcours par cases (en attendant les itérateurs) -----
+
+    // Nombre de cases à parcourir : `0..slots()`.
+    fn slots(&self) -> usize {
+        return self.cap
+    }
+
+    // `true` si la case `slot` contient une entrée.
+    fn occupied(&self, slot: usize) -> bool {
+        if slot >= self.cap {
+            return false
+        }
+        unsafe {
+            return mem.read<u8>(self.states, slot) == 1
+        }
+    }
+
+    // Clé de la case `slot` ; `panic` si elle n'est pas occupée.
+    fn key_at(&self, slot: usize) -> &K {
+        if !self.occupied(slot) {
+            panic("HashMap::key_at : case non occupée")
+        }
+        unsafe {
+            return &*mem.addr<K>(self.keys, slot)
+        }
+    }
+
+    // Valeur de la case `slot` ; `panic` si elle n'est pas occupée.
+    fn value_at(&self, slot: usize) -> &V {
+        if !self.occupied(slot) {
+            panic("HashMap::value_at : case non occupée")
+        }
+        unsafe {
+            return &*mem.addr<V>(self.values, slot)
+        }
+    }
+
+    // Valeur mutable de la case `slot` ; `panic` si elle n'est pas occupée.
+    fn value_at_mut(&mut self, slot: usize) -> &mut V {
+        if !self.occupied(slot) {
+            panic("HashMap::value_at_mut : case non occupée")
+        }
+        unsafe {
+            return &mut *mem.addr<V>(self.values, slot)
+        }
+    }
+
+    // Détruit les entrées puis libère les trois tampons.
+    fn drop(&mut self) {
+        unsafe {
+            let mut i: usize = 0
+            while i < self.cap {
+                if mem.read<u8>(self.states, i) == 1 {
+                    mem.drop_in_place<K>(self.keys, i)
+                    mem.drop_in_place<V>(self.values, i)
+                }
+                i += 1
+            }
+            mem.free(self.states)
+            mem.free(self.keys)
+            mem.free(self.values)
+        }
+    }
+}

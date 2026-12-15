@@ -1,0 +1,82 @@
+// Fonctions mathématiques sur `f64`, implémentées en NOVA pur.
+//
+// Pas d'appel libm en v0.1 : `sqrt` utilise la méthode de Newton,
+// `powi` l'exponentiation rapide. Pour `f32`, convertir avec `as`
+// (`x as f64`, résultat `as f32`) — les conversions flottantes
+// triviaux sont autorisées par `as`.
+//
+// Usage : `use std::math::sqrt;` puis `sqrt(2.0)`.
+
+// Valeur absolue.
+fn abs(x: f64) -> f64 {
+    if x < 0.0 {
+        return 0.0 - x
+    }
+    return x
+}
+
+// Minimum de deux valeurs.
+fn min(a: f64, b: f64) -> f64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+// Maximum de deux valeurs.
+fn max(a: f64, b: f64) -> f64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+// borne `x` dans `[lo, hi]` ; si `lo > hi` le résultat est non spécifié.
+fn clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+// Racine carrée par itérations de Newton : g ← (g + x/g) / 2.
+// 60 itérations suffisent pour la précision f64 sur toute la plage
+// normale. `x < 0` retourne `0.0` (pas de NaN en v0.1).
+fn sqrt(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    let mut g = x
+    let mut i = 0
+    while i < 60 {
+        g = (g + x / g) / 2.0
+        i = i + 1
+    }
+    return g
+}
+
+// `x` puissance `n` (exposant entier, négatif autorisé) par
+// exponentiation rapide.
+fn powi(x: f64, n: i64) -> f64 {
+    if n == 0 {
+        return 1.0
+    }
+    let mut base = x
+    let mut exp: i64 = n
+    if exp < 0 {
+        exp = 0i64 - exp
+        base = 1.0 / x
+    }
+    let mut result = 1.0
+    while exp > 0i64 {
+        if exp % 2i64 == 1i64 {
+            result = result * base
+        }
+        base = base * base
+        exp = exp / 2i64
+    }
+    return result
+}

@@ -1,0 +1,25 @@
+// Noyau de la bibliothèque standard : types et utilitaires fondamentaux.
+//
+// Les `impl` de ces modules sont enregistrés globalement — les méthodes
+// de `Option`/`Result` sont utilisables sans `use` (effet prélude).
+// Les fonctions libres s'importent par `use std::core::<module>` ou
+// chemin qualifié `std::core::<module>::nom`.
+
+mod option;
+mod result;
+mod prelude;
+
+// Assertions — `panic` sur échec. Usage :
+//   use std::core::assert;
+//   use std::core::assert_msg;
+fn assert(cond: bool) {
+    if !cond {
+        panic("assertion failed")
+    }
+}
+
+fn assert_msg(cond: bool, msg: &str) {
+    if !cond {
+        panic(msg)
+    }
+}

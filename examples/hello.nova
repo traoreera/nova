@@ -1,0 +1,9 @@
+fn main() -> void {
+    print("Hello", "NOVA")
+    print("Worker:", 42)
+    let x = 3.5
+    let b = true
+    print("x =", x, "b =", b, 'c')
+    print(7i64 + 35i64, 1u8, 2.5f32)
+    print()
+}

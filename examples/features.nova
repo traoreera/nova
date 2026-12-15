@@ -1,0 +1,21 @@
+struct Point { x: i64, y: i64 }
+
+fn main() -> void {
+    let p = Point { x: 3, y: 4 }
+    print("point:", p.x, p.y)
+
+    let n = p.x * p.x + p.y * p.y
+    print("norm² =", n)
+
+    let mut total = 0
+    let mut i = 0
+    while i < 10 {
+        total += i
+        i += 1
+    }
+    print("sum 0..10 =", total)
+
+    for j in 0..5 {
+        print("j =", j)
+    }
+}

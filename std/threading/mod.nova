@@ -1,0 +1,8 @@
+// Parallélisme — coquille v0.1.
+//
+// `spawn(Future<T>) -> Future<T>` et `block_on(Future<T>) -> T` sont
+// des builtins du compilateur (fibres + ordonnancement), pas du code
+// NOVA : il n'y a rien à encapsuler ici pour l'instant.
+//
+// REPORTÉ : `Mutex`, `Channel`, `Thread` déterrministes exigerait des
+// primitives de synchronisation absentes du modèle mémoire v0.1.

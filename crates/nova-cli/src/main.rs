@@ -1,0 +1,878 @@
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{ExitCode, Stdio};
+
+use nova_frontend::ast::{
+    AstFile, AttributeArg, FunctionDecl, ParamKind, ReceiverKind, TopLevelItem, Type,
+};
+use nova_frontend::codegen;
+use nova_frontend::diagnostic::{Diagnostic, DiagnosticPhase};
+use nova_frontend::hir;
+use nova_frontend::mir;
+use nova_frontend::ownership;
+use nova_frontend::project::{self, LocatedDiagnostic};
+use nova_frontend::resolve;
+use nova_frontend::source::{Position, SourceFile, Span};
+use nova_frontend::types;
+
+const ASYNC_RUNTIME: &str = include_str!("../runtime/async.c");
+
+fn main() -> ExitCode {
+    let args: Vec<OsString> = env::args_os().collect();
+    let command = args.get(1).and_then(|arg| arg.to_str()).unwrap_or("--help");
+    let Some(path) = args.get(2) else {
+        usage();
+        return ExitCode::from(2);
+    };
+    let path = Path::new(path);
+    match command {
+        "check" => check(path),
+        "build" => build(
+            path,
+            output_arg(&args),
+            &link_inputs(&args),
+            target_arg(&args),
+            cc_arg(&args),
+        ),
+        "header" => header(path, output_arg(&args)),
+        _ => {
+            usage();
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn usage() {
+    eprintln!("usage: nova <check|build|header> <fichier.nova> [-o sortie]");
+    eprintln!("  check  vérifie le programme (lexique → syntaxe → sémantique)");
+    eprintln!("  build  vérifie puis émet le LLVM IR (.ll)");
+    eprintln!("         --target <triple>  cible LLVM/liaison 64 bits (défaut: hôte)");
+    eprintln!("         --cc <commande>    compilateur C/linker (défaut: cc)");
+    eprintln!("         pour un exécutable, --link accepte des sources C, objets ou archives");
+    eprintln!("  header génère les déclarations C des fonctions exportées");
+}
+
+fn analyze_project(
+    path: &Path,
+) -> Result<(project::LoadedProject, resolve::Program, types::TypeEnv), Vec<LocatedDiagnostic>> {
+    let mut project = project::load(path).map_err(|message| {
+        let source = SourceFile::new(path.to_path_buf(), "");
+        let span = Span {
+            start: 0,
+            end: 0,
+            start_position: Position { line: 1, column: 1 },
+            end_position: Position { line: 1, column: 1 },
+        };
+        vec![LocatedDiagnostic {
+            source,
+            diagnostic: Diagnostic::new(DiagnosticPhase::Semantic, span, message),
+        }]
+    })?;
+    if !project.diagnostics.is_empty() {
+        return Err(project.diagnostics);
+    }
+
+    let import_diagnostics = project::resolve_imports(&mut project);
+    if !import_diagnostics.is_empty() {
+        return Err(import_diagnostics);
+    }
+
+    let mut program = resolve::Program::default();
+    let mut resolve_diagnostics = Vec::new();
+    for file in &project.files {
+        let (module_program, diagnostics) = resolve::collect(&file.ast);
+        resolve_diagnostics.extend(diagnostics.into_iter().map(|diagnostic| LocatedDiagnostic {
+            source: file.source.clone(),
+            diagnostic,
+        }));
+        resolve_diagnostics.extend(program.merge_file(module_program).into_iter().map(
+            |diagnostic| LocatedDiagnostic {
+                source: file.source.clone(),
+                diagnostic,
+            },
+        ));
+    }
+    if !resolve_diagnostics.is_empty() {
+        return Err(resolve_diagnostics);
+    }
+
+    let mut env = types::TypeEnv::new();
+    let mut type_diagnostics = Vec::new();
+    for file in &project.files {
+        let (diagnostics, module_env) = types::check_typed(&file.ast, &program);
+        type_diagnostics.extend(diagnostics.into_iter().map(|diagnostic| LocatedDiagnostic {
+            source: file.source.clone(),
+            diagnostic,
+        }));
+        env.extend(module_env);
+    }
+    if !type_diagnostics.is_empty() {
+        return Err(type_diagnostics);
+    }
+
+    let mut ownership_diagnostics = Vec::new();
+    for file in &project.files {
+        let report = ownership::analyze(&file.source, &file.ast, Some(&env), Some(&program));
+        ownership_diagnostics.extend(report.diagnostics.into_iter().map(|diagnostic| {
+            LocatedDiagnostic {
+                source: file.source.clone(),
+                diagnostic,
+            }
+        }));
+    }
+    if !ownership_diagnostics.is_empty() {
+        return Err(ownership_diagnostics);
+    }
+
+    Ok((project, program, env))
+}
+
+/// Pipeline de 22.8 : chargement des modules → lexique → syntaxe → noms →
+/// types → ownership. Retourne l'IR uniquement si tout le projet est valide.
+fn frontend_ir(
+    path: &Path,
+    emit_ir: bool,
+    target: Option<&str>,
+) -> Result<String, Vec<LocatedDiagnostic>> {
+    let (project, program, env) = analyze_project(path)?;
+    if !emit_ir {
+        return Ok(String::new());
+    }
+
+    let mut hir_file = hir::HirFile {
+        functions: Vec::new(),
+    };
+    for file in &project.files {
+        hir_file.functions.extend(hir::lower(&file.ast).functions);
+    }
+    let module = mir::lower(&hir_file, &env, &program);
+    let options = codegen::CodegenOptions {
+        target_triple: target.map(ToOwned::to_owned),
+        data_layout: target.and_then(default_data_layout).map(ToOwned::to_owned),
+    };
+    match codegen::generate_with_options(&module, &program, &env, &options) {
+        Ok(ir) => Ok(ir),
+        Err(error) => {
+            let source = project.files[0].source.clone();
+            let span = Span {
+                start: 0,
+                end: 0,
+                start_position: Position { line: 1, column: 1 },
+                end_position: Position { line: 1, column: 1 },
+            };
+            Err(vec![LocatedDiagnostic {
+                source,
+                diagnostic: Diagnostic::new(DiagnosticPhase::Semantic, span, error.message),
+            }])
+        }
+    }
+}
+
+fn check(path: &Path) -> ExitCode {
+    match frontend_ir(path, false, None) {
+        Ok(_) => {
+            println!("{} : ok", path.display());
+            ExitCode::SUCCESS
+        }
+        Err(diagnostics) => {
+            for located in &diagnostics {
+                eprintln!("{}", located.diagnostic.render(&located.source));
+            }
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn header(path: &Path, output_arg: Option<&OsStr>) -> ExitCode {
+    let (project, program, _) = match analyze_project(path) {
+        Ok(analysis) => analysis,
+        Err(diagnostics) => {
+            for located in &diagnostics {
+                eprintln!("{}", located.diagnostic.render(&located.source));
+            }
+            return ExitCode::from(1);
+        }
+    };
+    let file = AstFile {
+        span: project.files[0].ast.span,
+        items: project
+            .files
+            .iter()
+            .flat_map(|file| file.ast.items.iter().cloned())
+            .collect(),
+        visible_interfaces: None,
+    };
+    let declarations = match generate_c_header(&file, &program) {
+        Ok(declarations) => declarations,
+        Err(error) => {
+            eprintln!("erreur d’en-tête C : {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let output_path = output_arg
+        .map(PathBuf::from)
+        .unwrap_or_else(|| path.with_extension("h"));
+    match fs::write(&output_path, declarations) {
+        Ok(()) => {
+            println!("déclarations C → {}", output_path.display());
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("erreur d’écriture {} : {error}", output_path.display());
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn generate_c_header(file: &AstFile, program: &resolve::Program) -> Result<String, String> {
+    let mut output = String::from(
+        "#ifndef NOVA_GENERATED_H\n#define NOVA_GENERATED_H\n\n#include <stdbool.h>\n#include <stdint.h>\n\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n",
+    );
+    let c_structs = c_struct_order(file)?;
+    let mut exported_struct_names = std::collections::HashSet::new();
+    for structure in &c_structs {
+        let name = c_name(&structure.name.name);
+        if !exported_struct_names.insert(name) {
+            return Err(format!(
+                "plusieurs structures @repr(C) ont le même nom C '{name}'"
+            ));
+        }
+        output.push_str(&format!("struct {name};\n"));
+    }
+    if !c_structs.is_empty() {
+        output.push('\n');
+    }
+    for structure in c_structs {
+        emit_c_struct(structure, file, program, &mut output)?;
+    }
+    let mut exported_function_names = std::collections::HashSet::new();
+    for item in &file.items {
+        match item {
+            TopLevelItem::Function(function) if is_c_export(function) => {
+                let name = c_name(&function.name.name).to_string();
+                if !exported_function_names.insert(name.clone()) {
+                    return Err(format!("plusieurs exports ont le même nom C '{name}'"));
+                }
+                emit_c_declaration(function, None, None, &name, file, &mut output)?;
+            }
+            TopLevelItem::Impl(implementation) => {
+                for method in &implementation.methods {
+                    if is_c_export(method) {
+                        let owner = impl_owner_name(&implementation.ty)?;
+                        let name = format!("{}_{}", c_name(owner), c_name(&method.name.name));
+                        if !exported_function_names.insert(name.clone()) {
+                            return Err(format!("plusieurs exports ont le même nom C '{name}'"));
+                        }
+                        emit_c_declaration(
+                            method,
+                            Some(owner),
+                            Some(&implementation.ty),
+                            &name,
+                            file,
+                            &mut output,
+                        )?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    output.push_str("\n#ifdef __cplusplus\n}\n#endif\n\n#endif /* NOVA_GENERATED_H */\n");
+    Ok(output)
+}
+
+fn is_c_export(function: &FunctionDecl) -> bool {
+    function.attributes.iter().any(|attribute| {
+        attribute.name.name == "export"
+            && matches!(
+                attribute.args.as_slice(),
+                [AttributeArg::StringLiteral(nova_frontend::ast::Literal::String { text, .. })]
+                    if text == "C"
+            )
+    })
+}
+
+fn is_c_repr_struct(structure: &nova_frontend::ast::StructDecl) -> bool {
+    structure.attributes.iter().any(|attribute| {
+        attribute.name.name == "repr"
+            && matches!(
+                attribute.args.as_slice(),
+                [AttributeArg::Identifier(identifier)] if identifier.name == "C"
+            )
+    })
+}
+
+fn c_struct_order(file: &AstFile) -> Result<Vec<&nova_frontend::ast::StructDecl>, String> {
+    use std::collections::{HashMap, HashSet};
+
+    fn visit<'a>(
+        name: &str,
+        structures: &HashMap<&'a str, &'a nova_frontend::ast::StructDecl>,
+        visiting: &mut HashSet<String>,
+        visited: &mut HashSet<String>,
+        ordered: &mut Vec<&'a nova_frontend::ast::StructDecl>,
+    ) -> Result<(), String> {
+        if visited.contains(name) {
+            return Ok(());
+        }
+        if !visiting.insert(name.to_string()) {
+            return Err(format!(
+                "la structure C '{}' contient une dépendance récursive par valeur",
+                name
+            ));
+        }
+        let structure = structures[name];
+        for field in &structure.fields {
+            if let Type::Path { path, type_args } = &field.ty {
+                if type_args.is_empty() {
+                    if let Some(dependency) =
+                        path.segments.last().map(|segment| segment.name.as_str())
+                    {
+                        if structures.contains_key(dependency) {
+                            visit(dependency, structures, visiting, visited, ordered)?;
+                        }
+                    }
+                }
+            }
+        }
+        visiting.remove(name);
+        visited.insert(name.to_string());
+        ordered.push(structure);
+        Ok(())
+    }
+
+    let structures: HashMap<_, _> = file
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            TopLevelItem::Struct(structure) if is_c_repr_struct(structure) => {
+                Some((structure.name.name.as_str(), structure))
+            }
+            _ => None,
+        })
+        .collect();
+    let names_in_source_order: Vec<_> = file
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            TopLevelItem::Struct(structure) if is_c_repr_struct(structure) => {
+                Some(structure.name.name.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let mut ordered = Vec::with_capacity(structures.len());
+    let mut visiting = HashSet::new();
+    let mut visited = HashSet::new();
+    for name in names_in_source_order {
+        visit(name, &structures, &mut visiting, &mut visited, &mut ordered)?;
+    }
+    Ok(ordered)
+}
+
+fn emit_c_struct(
+    structure: &nova_frontend::ast::StructDecl,
+    file: &AstFile,
+    program: &resolve::Program,
+    output: &mut String,
+) -> Result<(), String> {
+    if !structure.type_params.is_empty() {
+        return Err(format!(
+            "la structure générique '{}' ne peut pas être exportée en C",
+            structure.name.name
+        ));
+    }
+    output.push_str(&format!("struct {} {{\n", c_name(&structure.name.name)));
+    for field in &structure.fields {
+        output.push_str(&format!(
+            "    {} {};\n",
+            c_type(&field.ty, file)?,
+            field.name.name
+        ));
+    }
+    let align = program
+        .structs
+        .get(&structure.name.name)
+        .and_then(|info| info.align);
+    if let Some(align) = align {
+        output.push_str(&format!("}} __attribute__((aligned({align})));\n\n"));
+    } else {
+        output.push_str("};\n\n");
+    }
+    Ok(())
+}
+
+fn impl_owner_name(ty: &Type) -> Result<&str, String> {
+    let Type::Path { path, type_args } = ty else {
+        return Err("le receveur d’une méthode exportée doit être un type nommé".to_string());
+    };
+    if !type_args.is_empty() {
+        return Err("le receveur générique d’une méthode n’est pas exportable en C".to_string());
+    }
+    path.segments
+        .last()
+        .map(|segment| c_name(&segment.name))
+        .ok_or_else(|| "chemin de receveur vide".to_string())
+}
+
+fn c_receiver_type(
+    owner_ty: &Type,
+    receiver: &nova_frontend::ast::Receiver,
+    file: &AstFile,
+) -> Result<String, String> {
+    let base = c_type(owner_ty, file)?;
+    Ok(match receiver.kind {
+        ReceiverKind::Value => base,
+        ReceiverKind::Ref { mutable } => {
+            if mutable {
+                format!("{base} *")
+            } else {
+                format!("const {base} *")
+            }
+        }
+    })
+}
+
+fn emit_c_declaration(
+    function: &FunctionDecl,
+    owner: Option<&str>,
+    owner_ty: Option<&Type>,
+    exported_name: &str,
+    file: &AstFile,
+    output: &mut String,
+) -> Result<(), String> {
+    if !function.type_params.is_empty() {
+        return Err(format!(
+            "l’export générique '{}' n’est pas représentable dans un en-tête C",
+            function.name.name
+        ));
+    }
+    let return_type = function
+        .return_type
+        .as_ref()
+        .map(|ty| c_type(ty, file))
+        .transpose()?
+        .unwrap_or_else(|| "void".to_string());
+    let mut params = Vec::with_capacity(function.params.len());
+    for param in &function.params {
+        match &param.kind {
+            ParamKind::Named { name, ty } => {
+                params.push(format!("{} {}", c_type(ty, file)?, name.name));
+            }
+            ParamKind::Receiver(receiver) => {
+                let (Some(_owner), Some(owner_ty)) = (owner, owner_ty) else {
+                    return Err(format!(
+                        "l’export '{}' contient un receveur de méthode",
+                        function.name.name
+                    ));
+                };
+                params.push(format!(
+                    "{} self",
+                    c_receiver_type(owner_ty, receiver, file)?
+                ));
+            }
+        }
+    }
+    if params.is_empty() {
+        params.push("void".to_string());
+    }
+    output.push_str(&format!(
+        "{return_type} {}({});\n",
+        exported_name,
+        params.join(", ")
+    ));
+    Ok(())
+}
+
+fn c_type(ty: &Type, file: &AstFile) -> Result<String, String> {
+    match ty {
+        Type::Void { .. } => Ok("void".to_string()),
+        Type::Bool { .. } => Ok("bool".to_string()),
+        Type::Int { name, .. } => match name.as_str() {
+            "i8" => Ok("int8_t".to_string()),
+            "i16" => Ok("int16_t".to_string()),
+            "i32" => Ok("int32_t".to_string()),
+            "i64" => Ok("int64_t".to_string()),
+            "u8" => Ok("uint8_t".to_string()),
+            "u16" => Ok("uint16_t".to_string()),
+            "u32" => Ok("uint32_t".to_string()),
+            "u64" => Ok("uint64_t".to_string()),
+            "isize" => Ok("intptr_t".to_string()),
+            "usize" => Ok("uintptr_t".to_string()),
+            _ => Err(format!(
+                "le type entier '{name}' n’a pas d’équivalent C standard"
+            )),
+        },
+        Type::Float { name, .. } => match name.as_str() {
+            "f32" => Ok("float".to_string()),
+            "f64" => Ok("double".to_string()),
+            _ => Err(format!("le type flottant '{name}' n’a pas d’équivalent C")),
+        },
+        Type::RawPtr { mutable, inner, .. } => {
+            let pointee = c_type(inner, file)?;
+            let qualifier = if *mutable { "" } else { "const " };
+            Ok(format!("{qualifier}{pointee} *"))
+        }
+        Type::Path { path, type_args } => {
+            if !type_args.is_empty() {
+                return Err("les types C génériques ne sont pas représentables".to_string());
+            }
+            let Some(path_name) = path.segments.last().map(|segment| segment.name.as_str()) else {
+                return Err("chemin de type vide dans la signature C".to_string());
+            };
+            let name = path_name.rsplit("::").next().unwrap_or(path_name);
+            let c_alias = match name {
+                "c_void" => Some("void"),
+                "c_char" | "c_schar" => Some("int8_t"),
+                "c_uchar" | "c_u8" => Some("uint8_t"),
+                "c_short" => Some("int16_t"),
+                "c_ushort" => Some("uint16_t"),
+                "c_int" => Some("int32_t"),
+                "c_uint" => Some("uint32_t"),
+                "c_long" | "c_longlong" => Some("int64_t"),
+                "c_ulong" | "c_ulonglong" | "c_size" => Some("uint64_t"),
+                "c_float" => Some("float"),
+                "c_double" => Some("double"),
+                _ => None,
+            };
+            if let Some(c_alias) = c_alias {
+                Ok(c_alias.to_string())
+            } else if file.items.iter().any(|item| {
+                matches!(item, TopLevelItem::Struct(structure)
+                    if c_name(&structure.name.name) == name && is_c_repr_struct(structure))
+            }) {
+                Ok(format!("struct {name}"))
+            } else {
+                Err(format!(
+                    "le type '{}' n’est pas une structure @repr(C) connue",
+                    path.segments
+                        .iter()
+                        .map(|segment| segment.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join("::")
+                ))
+            }
+        }
+        _ => Err(format!(
+            "le type '{}' n’est pas encore représentable dans un en-tête C",
+            types::ty_of(ty).display()
+        )),
+    }
+}
+
+fn c_name(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
+}
+
+/// Extrait la valeur de `-o <fichier>` s'il est présent.
+fn output_arg(args: &[OsString]) -> Option<&OsStr> {
+    args.iter()
+        .position(|a| a == OsStr::new("-o"))
+        .and_then(|i| args.get(i + 1))
+        .map(OsStr::new)
+}
+
+fn link_inputs(args: &[OsString]) -> Vec<PathBuf> {
+    args.windows(2)
+        .filter(|pair| pair[0] == OsStr::new("--link"))
+        .map(|pair| PathBuf::from(&pair[1]))
+        .collect()
+}
+
+fn target_arg(args: &[OsString]) -> Option<String> {
+    args.iter()
+        .position(|a| a == OsStr::new("--target"))
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.to_str())
+        .map(ToOwned::to_owned)
+}
+
+fn cc_arg(args: &[OsString]) -> String {
+    args.iter()
+        .position(|a| a == OsStr::new("--cc"))
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.to_str())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| "cc".to_string())
+}
+
+/// Architectures 64 bits reconnues pour `--target`. En v0.1,
+/// `usize`/`isize`, les longueurs de `string`/`&str` et les tags
+/// d'enum sont codés sur 64 bits : les cibles 32 bits (et les cibles
+/// inconnues, par prudence) sont rejetées explicitement.
+const TARGET_ARCH64: &[&str] = &[
+    "x86_64",
+    "amd64",
+    "aarch64",
+    "arm64",
+    "riscv64",
+    "wasm64",
+    "ppc64",
+    "s390x",
+    "mips64",
+    "sparc64",
+    "sparcv9",
+    "loongarch64",
+    "alpha",
+    "nvptx64",
+];
+
+fn validate_target(target: &str) -> Result<(), String> {
+    let arch = target.split('-').next().unwrap_or(target);
+    if TARGET_ARCH64.iter().any(|a| arch.starts_with(a)) {
+        Ok(())
+    } else {
+        Err(format!(
+            "cible '{target}' non supportée : seules les architectures 64 bits sont \
+             disponibles en v0.1 (usize/isize et les longueurs sont codés sur 64 bits)"
+        ))
+    }
+}
+
+/// `--target` n'est compris que par clang ; gcc et les autres
+/// compilateurs utilisent le préfixe de l'outilchaîne
+/// (`aarch64-linux-gnu-gcc`) pour choisir leur cible.
+fn cc_accepts_target_flag(cc: &str) -> bool {
+    let Ok(output) = std::process::Command::new(cc).arg("--version").output() else {
+        return false;
+    };
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    text.to_lowercase().contains("clang")
+}
+
+fn build(
+    path: &Path,
+    output_arg: Option<&OsStr>,
+    link_inputs: &[PathBuf],
+    target: Option<String>,
+    cc: String,
+) -> ExitCode {
+    if let Some(target) = &target {
+        if let Err(message) = validate_target(target) {
+            eprintln!("nova: {message}");
+            return ExitCode::from(2);
+        }
+    }
+    match frontend_ir(path, true, target.as_deref()) {
+        Ok(ir) => {
+            let out_path: PathBuf = output_arg.map(PathBuf::from).unwrap_or_else(|| {
+                if path.extension() == Some(OsStr::new("nova")) {
+                    path.with_extension("ll")
+                } else {
+                    let mut output = path.as_os_str().to_os_string();
+                    output.push(".ll");
+                    PathBuf::from(output)
+                }
+            });
+            if out_path.extension().is_some_and(|e| e == "ll") {
+                return write_ir(&out_path, &ir);
+            }
+            // sortie binaire : .ll → .bc → .o → exécutable via cc
+            link_binary(path, &ir, &out_path, link_inputs, target.as_deref(), &cc)
+        }
+        Err(diagnostics) => {
+            for located in &diagnostics {
+                eprintln!("{}", located.diagnostic.render(&located.source));
+            }
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn write_ir(out_path: &Path, ir: &str) -> ExitCode {
+    match fs::write(out_path, ir) {
+        Ok(()) => {
+            println!("IR → {}", out_path.display());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("erreur d'écriture {} : {e}", out_path.display());
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Assemble et lie via `llvm-as` → `llc -filetype=obj` → `cc`.
+fn default_data_layout(target: &str) -> Option<&'static str> {
+    // v0.1 : cibles 64 bits courantes. Le data layout guide llc/ABI.
+    let t = target;
+    if t.starts_with("x86_64-unknown-linux") || t.starts_with("x86_64-pc-linux") {
+        return Some(
+            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+        );
+    }
+    if t.starts_with("aarch64-") || t.starts_with("arm64-") {
+        return Some("e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128");
+    }
+    if t.starts_with("riscv64") {
+        return Some("e-m:e-p:64:64-i64:64-i128:128-n32:64-S128");
+    }
+    if t.starts_with("wasm64") {
+        return Some("e-m:e-p:64:64-i64:64-i128:128-n32:64-S128");
+    }
+    None
+}
+
+fn link_binary(
+    path: &Path,
+    ir: &str,
+    out_path: &Path,
+    link_inputs: &[PathBuf],
+    target: Option<&str>,
+    cc: &str,
+) -> ExitCode {
+    let tmp = env::temp_dir().join(format!(
+        "nova_{}_{}",
+        std::process::id(),
+        out_path.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    let ll = tmp.with_extension("ll");
+    let bc = tmp.with_extension("bc");
+    let obj = tmp.with_extension("o");
+    let fiber_obj = tmp.with_extension("fiber.o");
+    let c_objects: Vec<PathBuf> = (0..link_inputs.len())
+        .map(|index| tmp.with_extension(format!("link{index}.o")))
+        .collect();
+
+    let run = |cmd: &str, args: &[&OsStr]| -> Result<(), String> {
+        let status = std::process::Command::new(cmd)
+            .args(args)
+            .status()
+            .map_err(|e| format!("{cmd} introuvable : {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("{cmd} a échoué ({status})"))
+        }
+    };
+
+    // `--target` n'est passé à cc que pour clang ; sinon l'outilchaîne
+    // (préfixe gcc croisé, ex. aarch64-linux-gnu-gcc) fait foi.
+    let cc_target = target.filter(|_| cc_accepts_target_flag(cc));
+    let result = (|| -> Result<(), String> {
+        fs::write(&ll, ir).map_err(|e| format!("écriture {} : {e}", ll.display()))?;
+        run(
+            "llvm-as",
+            &[ll.as_os_str(), OsStr::new("-o"), bc.as_os_str()],
+        )?;
+        let mut llc_args: Vec<OsString> = Vec::new();
+        if let Some(target) = target {
+            llc_args.push(OsString::from("-mtriple"));
+            llc_args.push(OsString::from(target));
+        }
+        llc_args.extend([
+            OsString::from("-relocation-model=pic"),
+            OsString::from("-filetype=obj"),
+            bc.as_os_str().to_os_string(),
+            OsString::from("-o"),
+            obj.as_os_str().to_os_string(),
+        ]);
+        let llc_arg_refs: Vec<&OsStr> = llc_args.iter().map(OsString::as_os_str).collect();
+        run("llc", &llc_arg_refs)?;
+        let mut compiler = std::process::Command::new(cc)
+            .args({
+                let mut a: Vec<OsString> = vec![OsString::from("-pthread")];
+                if let Some(target) = cc_target {
+                    a.push(OsString::from("--target"));
+                    a.push(OsString::from(target));
+                }
+                a.extend([
+                    OsString::from("-x"),
+                    OsString::from("c"),
+                    OsString::from("-c"),
+                    OsString::from("-o"),
+                    fiber_obj.as_os_str().to_os_string(),
+                    OsString::from("-"),
+                ]);
+                a
+            })
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("{cc} introuvable : {e}"))?;
+        {
+            let mut stdin = compiler
+                .stdin
+                .take()
+                .ok_or_else(|| "entrée du compilateur C indisponible".to_string())?;
+            stdin
+                .write_all(ASYNC_RUNTIME.as_bytes())
+                .map_err(|e| format!("transmission du runtime async à cc : {e}"))?;
+        }
+        let status = compiler
+            .wait()
+            .map_err(|e| format!("attente de cc : {e}"))?;
+        if !status.success() {
+            return Err(format!("compilation du runtime async échouée ({status})"));
+        }
+        for (input, c_object) in link_inputs.iter().zip(&c_objects) {
+            if input.extension() == Some(OsStr::new("c")) {
+                let mut args: Vec<OsString> = vec![OsString::from("-pthread")];
+                if let Some(target) = cc_target {
+                    args.push(OsString::from("--target"));
+                    args.push(OsString::from(target));
+                }
+                args.extend([
+                    OsString::from("-c"),
+                    input.as_os_str().to_os_string(),
+                    OsString::from("-o"),
+                    c_object.as_os_str().to_os_string(),
+                ]);
+                let refs: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
+                run(cc, &refs)?;
+            }
+        }
+        let mut link_args: Vec<OsString> = vec![OsString::from("-pthread")];
+        if let Some(target) = cc_target {
+            link_args.push(OsString::from("--target"));
+            link_args.push(OsString::from(target));
+        }
+        link_args.push(obj.as_os_str().to_os_string());
+        link_args.push(fiber_obj.as_os_str().to_os_string());
+        for (input, c_object) in link_inputs.iter().zip(&c_objects) {
+            if input.extension() == Some(OsStr::new("c")) {
+                link_args.push(c_object.as_os_str().to_os_string());
+            } else {
+                link_args.push(input.as_os_str().to_os_string());
+            }
+        }
+        link_args.extend([OsString::from("-o"), out_path.as_os_str().to_os_string()]);
+        let refs: Vec<&OsStr> = link_args.iter().map(OsString::as_os_str).collect();
+        run(cc, &refs)
+    })();
+
+    let _ = fs::remove_file(&ll);
+    let _ = fs::remove_file(&bc);
+    let _ = fs::remove_file(&obj);
+    let _ = fs::remove_file(&fiber_obj);
+    for c_object in &c_objects {
+        let _ = fs::remove_file(c_object);
+    }
+
+    match result {
+        Ok(()) => {
+            println!("{} → {}", path.display(), out_path.display());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            let fallback = out_path.with_extension("ll");
+            eprintln!(
+                "liaison impossible ({e}) — IR émis dans {}",
+                fallback.display()
+            );
+            match fs::write(&fallback, ir) {
+                Ok(()) => ExitCode::from(1),
+                Err(e2) => {
+                    eprintln!("écriture du .ll de repli impossible : {e2}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+    }
+}

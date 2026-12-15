@@ -1,0 +1,60 @@
+// Génériques utilisateur : monomorphisation par combinaison de types.
+// `identity` est instanciée une fois par type d'appel ; `Box<T>` et
+// `impl<T>` lient les paramètres de l'impl au type du receveur.
+
+fn identity<T>(v: T) -> T {
+    return v
+}
+
+fn choose<A, B>(cond: bool, a: A, b: B) -> A {
+    if cond {
+        return a
+    } else {
+        return identity(a)
+    }
+}
+
+struct Box<T> {
+    v: T
+}
+
+impl<T> Box<T> {
+    fn new(v: T) -> Box<T> {
+        return Box { v: v }
+    }
+
+    fn get(&self) -> &T {
+        return &self.v
+    }
+
+    fn replace(&mut self, v: T) {
+        self.v = v
+    }
+}
+
+fn main() -> i64 {
+    // instanciation explicite et inférée
+    print(identity<i64>(21))
+    print(identity(7i32))
+    print(choose<i64, i32>(true, 1i64, 2i32))
+
+    // struct et impl génériques : une instance par type concret
+    let mut b = Box::new(5i64)
+    b.replace(10i64)
+    print(*b.get())
+
+    let s = Box::new(String.from("hello"))
+    print(*s.get())
+
+    // Option<T> à travers une fonction générique
+    let o = identity(Some(42i64))
+    match o {
+        Some(v) => {
+            print(v)
+        }
+        None => {
+            print(0i64)
+        }
+    }
+    return 0
+}

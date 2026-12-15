@@ -1,0 +1,113 @@
+// Comparaison ordonnée : l'interface `Ord` (V2.7).
+//
+// Usage :
+//   use std::cmp::Ord;
+//   fn plus_grand<T: Ord>(a: &T, b: &T) -> bool { return a.greater(b) }
+//
+// Il suffit d'implémenter `less` ; `greater`, `less_eq`, `greater_eq`, `min` et
+// `max` sont des méthodes par défaut, dérivées de `less`. L'ordre doit être
+// total et strict (`less(a, a)` faux). Pour `f32`/`f64`, `NaN` n'est ordonné
+// avec rien : `less` est faux dans les deux sens, donc `less_eq` et `greater_eq`
+// (définies par négation) y sont vraies — éviter de trier des `NaN`.
+//
+// Implémentée pour les entiers (`usize`/`isize` sont `u64`/`i64`), les
+// flottants et `char`. `Vec<T: Ord>::sort` (std::collections::vec) s'appuie dessus.
+
+interface Ord {
+    // `self` est strictement avant `other`.
+    fn less(&self, other: &Self) -> bool
+
+    fn greater(&self, other: &Self) -> bool {
+        return other.less(self)
+    }
+
+    fn less_eq(&self, other: &Self) -> bool {
+        return !other.less(self)
+    }
+
+    fn greater_eq(&self, other: &Self) -> bool {
+        return !self.less(other)
+    }
+
+    // Le plus petit des deux ; à égalité, `self`.
+    fn min(self, other: Self) -> Self {
+        if other.less(&self) {
+            return other
+        }
+        return self
+    }
+
+    // Le plus grand des deux ; à égalité, `self`.
+    fn max(self, other: Self) -> Self {
+        if self.less(&other) {
+            return other
+        }
+        return self
+    }
+}
+
+impl Ord for i8 {
+    fn less(&self, other: &i8) -> bool {
+        return *self < *other
+    }
+}
+
+impl Ord for i16 {
+    fn less(&self, other: &i16) -> bool {
+        return *self < *other
+    }
+}
+
+impl Ord for i32 {
+    fn less(&self, other: &i32) -> bool {
+        return *self < *other
+    }
+}
+
+impl Ord for i64 {
+    fn less(&self, other: &i64) -> bool {
+        return *self < *other
+    }
+}
+
+impl Ord for u8 {
+    fn less(&self, other: &u8) -> bool {
+        return *self < *other
+    }
+}
+
+impl Ord for u16 {
+    fn less(&self, other: &u16) -> bool {
+        return *self < *other
+    }
+}
+
+impl Ord for u32 {
+    fn less(&self, other: &u32) -> bool {
+        return *self < *other
+    }
+}
+
+impl Ord for u64 {
+    fn less(&self, other: &u64) -> bool {
+        return *self < *other
+    }
+}
+
+impl Ord for f32 {
+    fn less(&self, other: &f32) -> bool {
+        return *self < *other
+    }
+}
+
+impl Ord for f64 {
+    fn less(&self, other: &f64) -> bool {
+        return *self < *other
+    }
+}
+
+impl Ord for char {
+    fn less(&self, other: &char) -> bool {
+        return *self < *other
+    }
+}

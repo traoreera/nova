@@ -1,0 +1,58 @@
+// File à double entrée `VecDeque<T>` (std::collections::vec_deque) : un
+// parcours en largeur (BFS) sur une grille, avec une `HashMap` de distances
+// dont les clés sont des structures.
+//
+//   S . . #
+//   . # . .
+//   . # # .
+//   . . . E
+//
+// `#` est un mur ; on cherche le plus court chemin de S (0,0) à E (3,3).
+
+use std::collections::vec_deque::VecDeque;
+use std::collections::hash_map::HashMap;
+
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+fn is_wall(x: i64, y: i64) -> bool {
+    return (x == 3 && y == 0) || (x == 1 && y == 1) || (x == 1 && y == 2) || (x == 2 && y == 2)
+}
+
+fn main() -> i32 {
+    let mut queue: VecDeque<Point> = VecDeque::new()
+    let mut dist: HashMap<Point, i64> = HashMap::new()
+    queue.push_back(Point { x: 0, y: 0 })
+    dist.insert(Point { x: 0, y: 0 }, 0)
+
+    // les quatre voisins : (dx, dy)
+    let dxs = [1i64, -1, 0, 0]
+    let dys = [0i64, 0, 1, -1]
+
+    while !queue.is_empty() {
+        let current = queue.pop_front().unwrap_or(Point { x: -1, y: -1 })
+        let here = Point { x: current.x, y: current.y }
+        let d: i64 = *dist.get(&here).unwrap_or(&0)
+        let mut k: usize = 0
+        while k < 4 {
+            let nx = current.x + dxs[k]
+            let ny = current.y + dys[k]
+            let inside = nx >= 0 && nx < 4 && ny >= 0 && ny < 4
+            if inside && !is_wall(nx, ny) {
+                let next = Point { x: nx, y: ny }
+                if !dist.contains_key(&next) {
+                    dist.insert(Point { x: nx, y: ny }, d + 1)
+                    queue.push_back(next)
+                }
+            }
+            k += 1
+        }
+    }
+
+    let goal = Point { x: 3, y: 3 }
+    print("cases atteintes :", dist.len())
+    print("distance de S à E :", *dist.get(&goal).unwrap_or(&-1))
+    return 0
+}

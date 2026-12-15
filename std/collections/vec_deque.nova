@@ -1,0 +1,277 @@
+// File à double entrée `VecDeque<T>` : tampon circulaire dont la capacité est
+// une puissance de deux, ajout et retrait en O(1) amorti aux deux extrémités.
+//
+// Usage :
+//   use std::collections::vec_deque::VecDeque;
+//   let mut q: VecDeque<i64> = VecDeque::new()
+//   q.push_back(1)
+//   q.push_front(0)
+//   let first = q.pop_front()
+//
+// Les éléments sont numérotés de 0 (le plus ancien côté `front`) à `len - 1`
+// (côté `back`) ; `get(i)` désigne le i-ème dans cet ordre, quel que soit
+// l'endroit où le tampon « boucle ».
+//
+// Propriété : la file possède ses éléments. `pop_front`/`pop_back` les
+// déplacent vers l'appelant ; `set`, `clear` et `drop` détruisent chaque
+// élément exactement une fois (`clear` et `drop` de `front` vers `back`).
+// `get`/`get_mut`/`set` font `panic` hors bornes.
+//
+// Références : `get`, `get_mut`, `front`, `back`, `front_mut`, `back_mut`
+// empruntent la file (ajouter ou retirer est refusé tant qu'elles servent :
+// le tampon peut être réalloué). Une `VecDeque<&T>` retient ses référents.
+//
+// Limites v0.2 : pas d'itérateurs ni de closures (parcours par indice).
+
+// Taille en octets d'un tampon de `count` éléments de `element_size` octets,
+// d'au moins 1 (`realloc`/`alloc` de 0 octet est refusé par `mem.*` ; un type
+// de taille nulle a une taille d'élément 0).
+fn buffer_bytes(count: usize, element_size: usize) -> usize {
+    let bytes: usize = count * element_size
+    if bytes == 0 {
+        return 1
+    }
+    return bytes
+}
+
+struct VecDeque<T> {
+    ptr: *mut T,
+    // case physique du premier élément (`front`)
+    head: usize,
+    len: usize,
+    // nombre de cases : 0 ou une puissance de deux
+    cap: usize,
+}
+
+impl<T> VecDeque<T> {
+    // File vide, sans case. Un octet est réservé pour que `ptr` reste un
+    // pointeur valide à libérer.
+    fn new() -> VecDeque<T> {
+        unsafe {
+            let p: *mut T = mem.cast<T>(mem.alloc(1))
+            return VecDeque { ptr: p, head: 0, len: 0, cap: 0 }
+        }
+    }
+
+    // File pouvant recevoir `capacity` éléments sans réallocation.
+    fn with_capacity(capacity: usize) -> VecDeque<T> {
+        let mut q: VecDeque<T> = VecDeque::new()
+        if capacity > 0 {
+            let mut cells: usize = 4
+            while cells < capacity {
+                cells = cells * 2
+            }
+            q.relocate(cells)
+        }
+        return q
+    }
+
+    fn len(&self) -> usize {
+        return self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        return self.len == 0
+    }
+
+    fn capacity(&self) -> usize {
+        return self.cap
+    }
+
+    // Case physique de l'élément logique `index` (exige `cap > 0`).
+    fn slot(&self, index: usize) -> usize {
+        return (self.head + index) & (self.cap - 1)
+    }
+
+    // Copie les éléments, dans l'ordre logique, au début d'un nouveau tampon
+    // de `new_cap` cases (puissance de deux, ≥ `len`) : `head` redevient 0.
+    fn relocate(&mut self, new_cap: usize) {
+        unsafe {
+            let fresh: *mut T = mem.cast<T>(mem.alloc(buffer_bytes(new_cap, mem.size_of<T>())))
+            let mut i: usize = 0
+            while i < self.len {
+                let value: T = mem.read<T>(self.ptr, self.slot(i))
+                mem.write<T>(fresh, i, value)
+                i += 1
+            }
+            mem.free(self.ptr)
+            self.ptr = fresh
+        }
+        self.head = 0
+        self.cap = new_cap
+    }
+
+    // Garantit une case libre pour le prochain ajout.
+    fn make_room(&mut self) {
+        if self.len == self.cap {
+            let mut next: usize = 4
+            if self.cap != 0 {
+                next = self.cap * 2
+            }
+            self.relocate(next)
+        }
+    }
+
+    // Ajoute `value` côté `back`.
+    fn push_back(&mut self, value: T) {
+        self.make_room()
+        let at: usize = self.slot(self.len)
+        unsafe {
+            mem.write<T>(self.ptr, at, value)
+        }
+        self.len += 1
+    }
+
+    // Ajoute `value` côté `front`.
+    fn push_front(&mut self, value: T) {
+        self.make_room()
+        // recule d'une case, en bouclant : `cap` est une puissance de deux
+        self.head = (self.head + self.cap - 1) & (self.cap - 1)
+        unsafe {
+            mem.write<T>(self.ptr, self.head, value)
+        }
+        self.len += 1
+    }
+
+    // Retire et rend l'élément `front`, ou `None` si la file est vide.
+    fn pop_front(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None
+        }
+        let at: usize = self.head
+        self.head = (self.head + 1) & (self.cap - 1)
+        self.len -= 1
+        unsafe {
+            return Some(mem.read<T>(self.ptr, at))
+        }
+    }
+
+    // Retire et rend l'élément `back`, ou `None` si la file est vide.
+    fn pop_back(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None
+        }
+        self.len -= 1
+        let at: usize = self.slot(self.len)
+        unsafe {
+            return Some(mem.read<T>(self.ptr, at))
+        }
+    }
+
+    // Référence vers l'élément `index` (0 = `front`) ; `panic` hors bornes.
+    fn get(&self, index: usize) -> &T {
+        if index >= self.len {
+            panic("VecDeque::get : indice hors bornes")
+        }
+        let at: usize = self.slot(index)
+        unsafe {
+            return &*mem.addr<T>(self.ptr, at)
+        }
+    }
+
+    // Référence mutable vers l'élément `index` ; `panic` hors bornes.
+    fn get_mut(&mut self, index: usize) -> &mut T {
+        if index >= self.len {
+            panic("VecDeque::get_mut : indice hors bornes")
+        }
+        let at: usize = self.slot(index)
+        unsafe {
+            return &mut *mem.addr<T>(self.ptr, at)
+        }
+    }
+
+    // Remplace l'élément `index` par `value` ; l'ancien est détruit.
+    fn set(&mut self, index: usize, value: T) {
+        if index >= self.len {
+            panic("VecDeque::set : indice hors bornes")
+        }
+        let at: usize = self.slot(index)
+        unsafe {
+            mem.drop_in_place<T>(self.ptr, at)
+            mem.write<T>(self.ptr, at, value)
+        }
+    }
+
+    // Référence vers l'élément `front`, ou `None` si la file est vide.
+    fn front(&self) -> Option<&T> {
+        if self.len == 0 {
+            return None
+        }
+        unsafe {
+            return Some(&*mem.addr<T>(self.ptr, self.head))
+        }
+    }
+
+    // Référence vers l'élément `back`, ou `None` si la file est vide.
+    fn back(&self) -> Option<&T> {
+        if self.len == 0 {
+            return None
+        }
+        let at: usize = self.slot(self.len - 1)
+        unsafe {
+            return Some(&*mem.addr<T>(self.ptr, at))
+        }
+    }
+
+    // Référence mutable vers l'élément `front`, ou `None`.
+    fn front_mut(&mut self) -> Option<&mut T> {
+        if self.len == 0 {
+            return None
+        }
+        unsafe {
+            return Some(&mut *mem.addr<T>(self.ptr, self.head))
+        }
+    }
+
+    // Référence mutable vers l'élément `back`, ou `None`.
+    fn back_mut(&mut self) -> Option<&mut T> {
+        if self.len == 0 {
+            return None
+        }
+        let at: usize = self.slot(self.len - 1)
+        unsafe {
+            return Some(&mut *mem.addr<T>(self.ptr, at))
+        }
+    }
+
+    // Appelle `f(&élément)` de `front` vers `back`.
+    fn for_each(&self, f: fn(&T)) {
+        let mut i: usize = 0
+        while i < self.len {
+            let at: usize = self.slot(i)
+            unsafe {
+                f(&*mem.addr<T>(self.ptr, at))
+            }
+            i += 1
+        }
+    }
+
+    // Détruit tous les éléments de `front` vers `back` ; la capacité reste.
+    fn clear(&mut self) {
+        let mut i: usize = 0
+        while i < self.len {
+            let at: usize = self.slot(i)
+            unsafe {
+                mem.drop_in_place<T>(self.ptr, at)
+            }
+            i += 1
+        }
+        self.len = 0
+        self.head = 0
+    }
+
+    // Détruit les éléments puis libère le tampon.
+    fn drop(&mut self) {
+        let mut i: usize = 0
+        while i < self.len {
+            let at: usize = self.slot(i)
+            unsafe {
+                mem.drop_in_place<T>(self.ptr, at)
+            }
+            i += 1
+        }
+        unsafe {
+            mem.free(self.ptr)
+        }
+    }
+}

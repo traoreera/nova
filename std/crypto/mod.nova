@@ -1,0 +1,5 @@
+// Cryptographie — REPORTÉ (hors périmètre v0.1).
+//
+// Aucune primitive crypto en v0.1. Une implémentation future pourrait
+// être du NOVA pur (SHA-256, etc.) ou des déclarations `extern` vers
+// une bibliothèque — non tranché.

@@ -1,0 +1,37 @@
+fn make() -> string {
+    let s = String.from("fabriqué")
+    return s
+}
+
+fn main() -> void {
+    let a = String.from("alpha")
+    let b = a
+    print(b)
+    let c = make()
+    print(c)
+    moves()
+}
+
+fn take(s: string) -> string {
+    return s
+}
+
+fn moves() -> void {
+    let a = String.from("alpha")
+    let b = a
+    print(b)
+    let mut c = String.from("old")
+    c = String.from("new")
+    print(c)
+    print(take(String.from("passed")))
+    print(classify("chat"))
+    print(classify("dragon"))
+}
+
+fn classify(s: &str) -> i64 {
+    match s {
+        "chat" => { return 1 },
+        "chien" => { return 2 },
+        _ => { return 0 },
+    }
+}

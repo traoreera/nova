@@ -1,0 +1,33 @@
+// Texte extensible `StringBuilder` (std::text).
+//
+// `string` et `&str` ont une taille fixe ; `StringBuilder` construit une
+// chaîne octet par octet (UTF-8) puis l'expose :
+//   - `as_str()`   : vue `&str` sans copie (invalide après la prochaine mutation)
+//   - `to_string()`: copie possédée
+
+use std::text::StringBuilder;
+
+fn main() -> i32 {
+    let mut b = StringBuilder::new()
+    b.push_str("bonjour")
+    b.push_str(", ")
+    b.push_str("monde")
+    b.push_code_point(33)
+    print(b.as_str())
+    print("octets :", b.len())
+
+    let copy = b.to_string()
+    b.clear()
+    b.push_str("réinitialisé")
+    print(b.as_str())
+    print(copy)
+
+    // UTF-8 : 1, 2, 3 puis 4 octets
+    let mut u = StringBuilder::new()
+    u.push_code_point(65)
+    u.push_code_point(233)
+    u.push_code_point(8364)
+    u.push_code_point(128512)
+    print(u.as_str(), "=", u.len(), "octets")
+    return 0
+}

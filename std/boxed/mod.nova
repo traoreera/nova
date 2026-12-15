@@ -1,0 +1,64 @@
+// Boîte `Box<T>` : une valeur possédée sur le tas.
+//
+// Usage :
+//   use std::boxed::Box;
+//   let b: Box<i64> = Box::new(5)
+//   let r: &i64 = b.as_ref()
+//
+// `Box<T>` possède sa valeur : elle est détruite (destructeur de `T`, puis
+// libération de la mémoire) quand la boîte est détruite.
+//
+// Objets-interface : un `Box<T>` où `T` implémente une interface `I` se
+// convertit en `Box<dyn I>` (coercion à l'endroit où le type `Box<dyn I>` est
+// attendu : `let b: Box<dyn Shape> = Box::new(Circle { … })`). Les méthodes de
+// l'interface s'appellent alors directement sur la boîte (`b.area()`) : le
+// receveur de `Box<X>` est déréférencé automatiquement quand `Box` n'a pas de
+// méthode de ce nom. Un `Vec<Box<dyn I>>` range des valeurs de types différents.
+//
+// Limites v0.2 : pas de `*b` ni de déplacement hors de la boîte.
+
+// Taille en octets d'une boîte de `element_size` octets, d'au moins 1 :
+// `mem.alloc(0)` est refusé, et un type de taille nulle a une taille 0.
+fn box_bytes(element_size: usize) -> usize {
+    if element_size == 0 {
+        return 1
+    }
+    return element_size
+}
+
+struct Box<T> {
+    ptr: *mut T,
+}
+
+impl<T> Box<T> {
+    // Boîte contenant `value` (déplacée sur le tas).
+    fn new(value: T) -> Box<T> {
+        unsafe {
+            let p: *mut T = mem.cast<T>(mem.alloc(box_bytes(mem.size_of<T>())))
+            mem.write<T>(p, 0, value)
+            return Box { ptr: p }
+        }
+    }
+
+    // Référence vers la valeur contenue.
+    fn as_ref(&self) -> &T {
+        unsafe {
+            return &*mem.addr<T>(self.ptr, 0)
+        }
+    }
+
+    // Référence mutable vers la valeur contenue.
+    fn as_mut(&mut self) -> &mut T {
+        unsafe {
+            return &mut *mem.addr<T>(self.ptr, 0)
+        }
+    }
+
+    // Détruit la valeur puis libère la mémoire.
+    fn drop(&mut self) {
+        unsafe {
+            mem.drop_in_place<T>(self.ptr, 0)
+            mem.free(mem.cast<u8>(self.ptr))
+        }
+    }
+}

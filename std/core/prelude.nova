@@ -1,0 +1,18 @@
+// Prélude standard — chargée automatiquement avec `std::core`.
+//
+// En v0.1, le « prélude » est effectif au niveau des méthodes : tous les
+// `impl` de la bibliothèque standard sont enregistrés globalement, donc les
+// méthodes de `std::core::option` et `std::core::result` (is_some,
+// unwrap_or, is_ok…) sont disponibles sur `Option`/`Result` sans aucun
+// `use`.
+//
+// Les fonctions et types libres de la std s'importent explicitement :
+//   use std::core::option;
+//   use std::core::option::une_fonction
+// ou par chemin qualifié : std::core::option::une_fonction(...)
+//
+// `String.from`, `print`, `spawn`, `block_on` et `try_as` restent des
+// opérations intégrées du compilateur (prélude machine), pas du code NOVA.
+
+use std::core::option;
+use std::core::result;

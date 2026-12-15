@@ -1,0 +1,72 @@
+// Objets-interface (`dyn`) : `make demo-dyn`.
+//
+// `&dyn Shape` / `Box<dyn Shape>` désignent « n'importe quelle valeur qui
+// implémente Shape » : la méthode appelée est choisie à l'exécution (vtable),
+// contrairement à `fn f<T: Shape>(x: &T)` qui est compilée une fois par type.
+use std::boxed::Box;
+use std::collections::vec::Vec;
+
+interface Shape {
+    fn area(&self) -> f64
+    fn scale(&mut self, k: f64)
+
+    // méthode par défaut : disponible aussi à travers un `dyn Shape`
+    fn doubled(&self) -> f64 { return self.area() * 2.0 }
+}
+
+struct Circle { r: f64 }
+struct Square { s: f64 }
+
+impl Circle {
+    fn drop(&mut self) { print("détruit cercle", self.r) }
+}
+
+impl Shape for Circle {
+    fn area(&self) -> f64 { return self.r * self.r * 3.0 }
+    fn scale(&mut self, k: f64) { self.r = self.r * k }
+}
+
+impl Shape for Square {
+    fn area(&self) -> f64 { return self.s * self.s }
+    fn scale(&mut self, k: f64) { self.s = self.s * k }
+}
+
+// une seule fonction pour tous les types : l'argument est un objet-interface
+fn print_area(s: &dyn Shape) {
+    print("aire :", s.area())
+}
+
+fn grow(s: &mut dyn Shape) {
+    s.scale(2.0)
+}
+
+fn make(circle: bool) -> Box<dyn Shape> {
+    if circle {
+        return Box::new(Circle { r: 1.0 })
+    }
+    return Box::new(Square { s: 2.0 })
+}
+
+fn main() -> i32 {
+    // références : `&c` devient `&dyn Shape` là où le type est attendu
+    let mut c = Circle { r: 1.0 }
+    let sq = Square { s: 3.0 }
+    print_area(&c)
+    print_area(&sq)
+    grow(&mut c)
+    print_area(&c)
+
+    // des types différents dans le même vecteur
+    let mut shapes: Vec<Box<dyn Shape>> = Vec::new()
+    shapes.push(make(true))
+    shapes.push(make(false))
+    shapes.push(Box::new(Square { s: 1.0 }))
+    let mut total: f64 = 0.0
+    let mut i: usize = 0
+    while i < shapes.len() {
+        total = total + shapes.get(i).doubled()
+        i += 1
+    }
+    print("somme des doubles :", total)
+    return 0
+}

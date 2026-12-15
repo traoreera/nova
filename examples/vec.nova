@@ -1,0 +1,55 @@
+// Vecteur dynamique `Vec<T>` (std::collections::vec).
+//
+// - `Vec::new()` infère `T` depuis le type attendu (`let v: Vec<i64>`)
+// - le vecteur possède ses éléments : `set`, `clear`, `pop` et la fin de
+//   portée exécutent chaque destructeur exactement une fois
+// - `get`/`get_mut`/`set` vérifient l'indice et font `panic` hors bornes
+
+use std::collections::vec::Vec;
+
+struct Ticket {
+    id: i64,
+}
+
+impl Ticket {
+    fn drop(&mut self) {
+        print("  ticket détruit", self.id)
+    }
+}
+
+fn squares(count: i64) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::with_capacity(4)
+    let mut i: i64 = 0
+    while i < count {
+        out.push(i * i)
+        i += 1
+    }
+    return out
+}
+
+fn main() -> i32 {
+    let s = squares(10)
+    print("carrés :", s.len(), "éléments, capacité", s.capacity())
+    print("s[9] =", *s.get(9))
+
+    let mut v: Vec<i64> = Vec::new()
+    v.push(10)
+    v.push(20)
+    v.push(30)
+    v.set(1, 99)
+    let last = v.pop()
+    print("pop =", last.unwrap_or(-1), "reste", v.len())
+
+    print("--- éléments à destructeur")
+    let mut tickets: Vec<Ticket> = Vec::new()
+    tickets.push(Ticket { id: 1 })
+    tickets.push(Ticket { id: 2 })
+    tickets.push(Ticket { id: 3 })
+    print("set(0) détruit l'ancien :")
+    tickets.set(0, Ticket { id: 100 })
+    print("clear :")
+    tickets.clear()
+    tickets.push(Ticket { id: 7 })
+    print("fin de main :")
+    return 0
+}

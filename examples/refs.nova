@@ -1,0 +1,49 @@
+// Références &T / &mut T, déréférencement et méthodes &self/&mut self.
+// Rappel : les emprunts sont lexicaux — une liaison `let r = &x`
+// emprunte x jusqu'à la fin du bloc (un seul &mut à la fois).
+struct Compte {
+    solde: i64,
+    nom: string,
+}
+
+impl Compte {
+    fn crediter(&mut self, montant: i64) {
+        self.solde = self.solde + montant
+    }
+    fn double(&self) -> i64 {
+        return self.solde * 2
+    }
+}
+
+fn bump(p: &mut i64) -> i64 {
+    *p = *p + 1
+    return *p
+}
+
+fn main() -> i64 {
+    // scalaire : emprunts temporaires (morts en fin d'instruction)
+    let mut x = 10i64
+    bump(&mut x)
+    bump(&mut x)
+    print("x =", bump(&mut x))
+
+    // liaison &mut : un seul emprunt, terminée par un déplacement
+    let mut y = 1i64
+    let m = &mut y
+    *m = *m + 100
+    print("y =", bump(m))
+
+    // struct : affectation de champ et méthodes self
+    let mut c = Compte { solde: 100, nom: String.from("alice") }
+    c.solde = 200
+    c.crediter(50)
+    print("solde:", c.solde, "double:", c.double(), "nom:", c.nom)
+
+    // index de tableau à travers une référence
+    let mut a = [1i64, 2, 3]
+    let pa = &mut a[1]
+    *pa = 20
+    print("a[1]:", *pa)
+
+    return 0i64
+}

@@ -1,0 +1,1822 @@
+use nova_frontend::parser::parse;
+use nova_frontend::resolve;
+use nova_frontend::source::SourceFile;
+use nova_frontend::types;
+
+fn check(source: &str) -> Vec<String> {
+    let file = SourceFile::new("test.nova", source.to_string());
+    let output = parse(&file);
+    assert!(
+        output.diagnostics.is_empty(),
+        "syntaxe : {:?}",
+        output.diagnostics
+    );
+    let (program, resolve_diags) = resolve::collect(&output.file);
+    assert!(resolve_diags.is_empty(), "resolve : {resolve_diags:?}");
+    types::check(&output.file, &program)
+        .iter()
+        .map(|d| d.cause.clone())
+        .collect()
+}
+
+#[test]
+fn programme_simple_accepte() {
+    let errors = check(
+        r#"
+fn add(a: i32, b: i32) -> i32 {
+    return a + b
+}
+fn main() {
+    let x = add(1, 2)
+    let y: i64 = x as i64
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn type_incompatible_est_une_erreur() {
+    let errors = check(
+        r#"
+fn f() {
+    let x: i32 = "texte"
+}
+"#,
+    );
+    assert!(!errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn condition_non_bool_est_une_erreur() {
+    let errors = check(
+        r#"
+fn f() {
+    if 42 {
+    }
+}
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("booléen") || e.contains("condition")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn return_manquant_est_une_erreur() {
+    let errors = check(
+        r#"
+fn f() -> i32 {
+    let x = 1
+}
+"#,
+    );
+    assert!(errors.iter().any(|e| e.contains("retourner")), "{errors:?}");
+}
+
+#[test]
+fn arithmetique_types_melanges_est_une_erreur() {
+    let errors = check(
+        r#"
+fn f() -> i32 {
+    return 1 + 2.5
+}
+"#,
+    );
+    assert!(!errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn struct_litteral_verifie_champs() {
+    let errors = check(
+        r#"
+struct Point { x: i32, y: i32 }
+fn f() {
+    let p = Point { x: 1, y: 2 }
+    let q = Point { x: 1 }
+}
+"#,
+    );
+    assert!(errors.iter().any(|e| e.contains("manquant")), "{errors:?}");
+}
+
+#[test]
+fn appel_mauvais_nombre_arguments() {
+    let errors = check(
+        r#"
+fn add(a: i32, b: i32) -> i32 { return a + b }
+fn f() {
+    let x = add(1)
+}
+"#,
+    );
+    assert!(errors.iter().any(|e| e.contains("argument")), "{errors:?}");
+}
+
+#[test]
+fn match_non_exhaustif_est_une_erreur() {
+    let errors = check(
+        r#"
+enum Choice { First, Second(i64) }
+fn f(c: Choice) {
+    match c {
+        Choice::First => {},
+    }
+}
+"#,
+    );
+    assert!(errors.iter().any(|e| e.contains("exhaustif")), "{errors:?}");
+}
+
+#[test]
+fn match_exhaustif_accepte() {
+    let errors = check(
+        r#"
+enum Choice { First, Second(i64) }
+fn f(c: Choice) {
+    match c {
+        Choice::First => {},
+        Choice::Second(x) => { let y = x },
+    }
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn await_hors_async_est_une_erreur() {
+    let errors = check(
+        r#"
+fn f() {
+    let x = await g()
+}
+async fn g() -> i32 { return 1 }
+"#,
+    );
+    assert!(errors.iter().any(|e| e.contains("await")), "{errors:?}");
+}
+
+#[test]
+fn block_on_accepte_une_future_et_retourne_son_type() {
+    let errors = check(
+        r#"
+async fn value() -> i32 { return 1 }
+fn main() -> i32 { return block_on(value()) }
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn block_on_rejette_une_valeur_qui_n_est_pas_une_future() {
+    let errors = check(
+        r#"
+fn main() -> i32 { return block_on(1) }
+"#,
+    );
+    assert!(errors.iter().any(|e| e.contains("Future<T>")), "{errors:?}");
+}
+
+#[test]
+fn async_rejette_les_references_capturees_par_la_future() {
+    let errors = check(
+        r#"
+async fn read(value: &i32) -> i32 { return *value }
+fn main() -> i32 { return 0 }
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("valeurs non transférables")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn async_verifie_le_type_de_retour_du_corps() {
+    let errors = check(
+        r#"
+async fn wrong() -> i32 { return true }
+fn main() {}
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("type inattendu")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn appel_extern_hors_unsafe_est_une_erreur() {
+    let errors = check(
+        r#"
+@extern("C")
+fn puts(text: *const u8) -> i32
+fn f() {
+    let r = puts(c"x")
+}
+"#,
+    );
+    assert!(errors.iter().any(|e| e.contains("unsafe")), "{errors:?}");
+}
+
+#[test]
+fn methode_resolue_sur_type() {
+    let errors = check(
+        r#"
+struct Counter { n: i32 }
+impl Counter {
+    fn bump(&mut self) -> i32 {
+        self.n = self.n + 1
+        return self.n
+    }
+}
+fn f() {
+    let mut c = Counter { n: 0 }
+    let v = c.bump()
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn conversion_perdante_interdite() {
+    let errors = check(
+        r#"
+fn f() -> i64 {
+    let x: i64 = 300i16 as i64
+    return x
+}
+"#,
+    );
+    // i16→i64 est un élargissement : accepté
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn deref_assign_sur_reference_partage_est_une_erreur() {
+    let errors = check(
+        r#"
+fn f(p: &i64) -> i64 {
+    *p = 1
+    return 0
+}
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("non mutable")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn affectation_champ_sur_reference_partage_est_une_erreur() {
+    let errors = check(
+        r#"
+struct S { x: i64 }
+fn f(p: &S) -> i64 {
+    p.x = 1
+    return 0
+}
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("non mutable")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn affectation_champ_sur_reference_mutable_est_acceptee() {
+    let errors = check(
+        r#"
+struct S { x: i64 }
+fn f(p: &mut S) -> i64 {
+    p.x = 1
+    return p.x
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn appel_unsafe_fn_hors_unsafe_est_une_erreur() {
+    let errors = check(
+        r#"
+unsafe fn danger() -> i64 { return 0 }
+fn main() -> i64 {
+    return danger()
+}
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("hors bloc unsafe")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn dereferencement_pointeur_brut_hors_unsafe_est_une_erreur() {
+    // déréférencement refusé hors unsafe
+    let errors = check(
+        r#"
+fn main() -> i32 {
+    let p = c"x"
+    let b = *p
+    return 0
+}
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("pointeur brut")),
+        "{errors:?}"
+    );
+    // autorisé dans une unsafe fn (corps unsafe) et un bloc unsafe
+    let errors = check(
+        r#"
+unsafe fn first(p: *const u8) -> u8 {
+    return *p
+}
+fn main() -> i32 {
+    let p = c"x"
+    unsafe {
+        let b = *p
+        let c = first(p)
+    }
+    return 0
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn conversion_adresse_pointeur_brut_hors_unsafe_est_une_erreur() {
+    // &T -> *const T : « conversion depuis une adresse » (§1689), unsafe requis
+    let errors = check(
+        r#"
+fn main() -> i64 {
+    let v = 1i64
+    let p: *const i64 = &v
+    return 0
+}
+"#,
+    );
+    assert!(errors.iter().any(|e| e.contains("adresse")), "{errors:?}");
+    let errors = check(
+        r#"
+fn main() -> i64 {
+    let v = 1i64
+    unsafe {
+        let p: *const i64 = &v
+    }
+    return 0
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    // &T -> *mut T refusé : référence partagée vers pointeur mutable
+    let errors = check(
+        r#"
+fn main() -> i64 {
+    let v = 1i64
+    unsafe {
+        let p: *mut i64 = &v
+    }
+    return 0
+}
+"#,
+    );
+    assert!(!errors.is_empty(), "{errors:?}");
+    // les conversions de pointeurs avec `as` sont interdites (§1659)
+    let errors = check(
+        r#"
+fn main() -> i64 {
+    let v = 1i64
+    let p = (&v) as *const i64
+    return 0
+}
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("non définie")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn extern_signature_non_abi_est_une_erreur() {
+    let errors = check(
+        r#"
+@extern("C")
+fn bad(s: string) -> i32
+fn main() -> i32 { return 0 }
+"#,
+    );
+    assert!(errors.iter().any(|e| e.contains("ABI C")), "{errors:?}");
+}
+
+#[test]
+fn abi_c_rejette_char_unicode_et_references() {
+    let errors = check(
+        r#"
+@extern("C")
+fn takes_char(value: char)
+@export("C")
+fn takes_reference(value: &i32) {}
+fn main() -> i32 { return 0 }
+"#,
+    );
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|error| error.contains("ABI C"))
+            .count(),
+        2,
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn abi_c_accepte_les_structures_repr_c_par_pointeur_et_core_ffi() {
+    let errors = check(
+        r#"
+use core::ffi as ffi;
+@repr(C)
+struct Packet { code: ffi::c_int }
+@extern("C")
+unsafe fn consume(packet: *const Packet) -> ffi::c_int
+fn main() -> i32 { return 0 }
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn repr_c_rejette_les_champs_non_compatibles_avec_c() {
+    let errors = check(
+        r#"
+@repr(C)
+struct InvalidPacket { name: string }
+fn main() -> i32 { return 0 }
+"#,
+    );
+    assert!(
+        errors.iter().any(|error| error.contains("layout C")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn align_doit_etre_une_puissance_de_deux() {
+    let file = SourceFile::new(
+        "test.nova",
+        "@align(3)\nstruct Packet { code: i32 }\n".to_string(),
+    );
+    let output = parse(&file);
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    let (_program, diagnostics) = resolve::collect(&output.file);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.cause.contains("puissance de deux")),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn attributs_invalides_sont_rejetes() {
+    let file = SourceFile::new(
+        "test.nova",
+        r#"
+@foo("C")
+fn a() -> i32 { return 1 }
+@extern("Rust")
+fn b(x: i32) -> i32
+@export("C")
+@export("C")
+fn c() -> i32 { return 2 }
+"#
+        .to_string(),
+    );
+    let output = parse(&file);
+    let (_program, diags) = resolve::collect(&output.file);
+    let causes: Vec<String> = diags.iter().map(|d| d.cause.clone()).collect();
+    assert!(causes.iter().any(|c| c.contains("inconnu")), "{causes:?}");
+    assert!(causes.iter().any(|c| c.contains("argument")), "{causes:?}");
+    assert!(causes.iter().any(|c| c.contains("dupliqué")), "{causes:?}");
+}
+
+#[test]
+fn async_capture_pointeur_brut_est_rejetee() {
+    let errors = check(
+        r#"
+async fn use_pointer(pointer: *const i32) -> i32 {
+    return 0
+}
+fn main() -> i32 { return 0 }
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("transférable")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn async_capture_structurelle_pointeur_brut_est_rejetee() {
+    let errors = check(
+        r#"
+struct PointerBox { pointer: *const i32 }
+async fn use_box(value: PointerBox) -> i32 { return 0 }
+fn main() -> i32 { return 0 }
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("transférable")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn spawn_rejette_un_argument_non_future() {
+    let errors = check(
+        r#"
+fn main() -> i32 { return block_on(spawn(42)) }
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("spawn exige Future<T>")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn async_emprunt_local_ne_franchit_pas_la_frontiere_du_pool() {
+    let errors = check(
+        r#"
+async fn answer() -> i32 {
+    let value = 42
+    let reference = &value
+    return value
+}
+fn main() -> i32 { return 0 }
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn try_as_exige_un_type_explicite_et_un_argument_numerique() {
+    let errors = check(
+        r#"
+fn f() -> i64 {
+    let x: i64 = 300
+    let r = try_as<u8>(x)
+    let s = try_as(x)
+    return 0
+}
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("exige un argument de type explicite")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn try_as_accepte_float_vers_i128() {
+    let errors = check(
+        r#"
+fn f() -> i64 {
+    let x: f64 = 1.0
+    let y = try_as<i128>(x)
+    return 0
+}
+"#,
+    );
+    assert!(
+        !errors
+            .iter()
+            .any(|e| e.contains("try_as conversion numérique non supportée")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn parametre_de_type_non_infere_est_une_erreur() {
+    let errors = check(
+        r#"
+fn make<T>() -> T {
+    return make<T>()
+}
+fn main() -> i64 {
+    let x = make()
+    return 0
+}
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("paramètre de type") || e.contains("non inféré")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn generique_inference_et_explicite_acceptes() {
+    let errors = check(
+        r#"
+struct Box<T> {
+    v: T
+}
+impl<T> Box<T> {
+    fn new(v: T) -> Box<T> {
+        return Box { v: v }
+    }
+    fn get(&self) -> &T {
+        return &self.v
+    }
+}
+fn identity<T>(v: T) -> T {
+    return v
+}
+fn main() -> i64 {
+    let b = Box::new(5i64)
+    let g = Box { v: String.from("x") }
+    let i = identity<i64>(3)
+    let j = identity(4i32)
+    print(*b.get())
+    print(*g.get())
+    print(j)
+    return i
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn generique_argument_de_type_incompatible_est_une_erreur() {
+    let errors = check(
+        r#"
+fn identity<T>(v: T) -> T {
+    return v
+}
+fn takes_i64(x: i64) -> i64 {
+    return x
+}
+fn main() -> i64 {
+    let s = String.from("x")
+    return takes_i64(identity(s))
+}
+"#,
+    );
+    assert!(!errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn type_récursif_par_valeur_rejeté() {
+    let errors = check(
+        r#"
+enum Tree {
+    Leaf(i64),
+    Node(Tree, i64, Tree)
+}
+fn main() -> i64 { return 0 }
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("récursif par valeur")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn récursion_mutuelle_par_valeur_rejetée() {
+    let errors = check(
+        r#"
+struct A { b: B }
+struct B { a: A }
+fn main() -> i64 { return 0 }
+"#,
+    );
+    assert_eq!(errors.len(), 2, "{errors:?}");
+}
+
+#[test]
+fn récursion_par_indirection_acceptée() {
+    let errors = check(
+        r#"
+struct A { b: *const B }
+struct B { a: *const A }
+enum L {
+    End,
+    Cons(i64, *const L)
+}
+fn main() -> i64 { return 0 }
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn self_dans_signature_de_methode_est_resolu() {
+    let errors = check(
+        r#"
+struct Point {
+    x: i64,
+    y: i64
+}
+impl Point {
+    fn new(x: i64, y: i64) -> Self {
+        return Point { x: x, y: y }
+    }
+    fn dup(&self) -> Self {
+        return Point { x: self.x, y: self.y }
+    }
+    fn translate(self, dx: i64) -> Self {
+        return Point { x: self.x + dx, y: self.y }
+    }
+}
+fn main() -> i64 {
+    let p = Point::new(1, 2)
+    let q = p.dup()
+    let r = q.translate(10)
+    return r.x
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn self_dans_type_de_retour_reference_est_resolu() {
+    let errors = check(
+        r#"
+struct Box2 {
+    v: i64
+}
+impl Box2 {
+    fn get(&self) -> &i64 {
+        return &self.v
+    }
+    fn other(&self) -> &Self {
+        return self
+    }
+}
+fn main() -> i64 {
+    let b = Box2 { v: 3 }
+    return *b.get()
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn impl_sur_type_genérique_imbriqué() {
+    // `impl<T, E> Option<Result<T, E>>` : les paramètres de l'impl
+    // sont liés dans les arguments internes du type `self`
+    // (`self_form`), pas positionnellement sur les arguments externes.
+    let errors = check(
+        r#"
+impl<T, E> Option<Result<T, E>> {
+    fn transpose(self) -> Result<Option<T>, E> {
+        match self {
+            Some(r) => {
+                match r {
+                    Ok(v) => { return Ok(Some(v)) },
+                    Err(e) => { return Err(e) },
+                }
+            },
+            None => { return Ok(None) },
+        }
+    }
+}
+fn main() -> i64 {
+    let inner: Result<i64, i64> = Ok(3i64)
+    let x: Option<Result<i64, i64>> = Some(inner)
+    let t = x.transpose()
+    match t {
+        Ok(v) => { return 0 },
+        Err(e) => { return 1 },
+    }
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn panic_est_divergent() {
+    // `panic(...)` compte comme un chemin qui ne revient pas :
+    // une fonction peut se terminer par panic sans `return`
+    let errors = check(
+        r#"
+fn f() -> i64 {
+    panic("stop")
+}
+fn main() -> i64 {
+    return f()
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn panic_refuse_les_types_non_textuels() {
+    let errors = check(
+        r#"
+fn f() -> i64 {
+    panic(42i64)
+    return 0
+}
+"#,
+    );
+    assert!(errors.iter().any(|e| e.contains("panic")), "{errors:?}");
+}
+
+// ----- V2.2 : inférence par type attendu, littéraux génériques, unsafe -----
+
+/// Conteneur générique minimal : `new()` n'a aucun argument, donc `T` ne
+/// peut venir que du type attendu par le contexte d'appel.
+const BUF: &str = r#"
+struct Buf<T> {
+    ptr: *mut T,
+    len: usize,
+}
+
+impl<T> Buf<T> {
+    fn new() -> Buf<T> {
+        unsafe {
+            let p: *mut T = mem.cast<T>(mem.alloc(1))
+            return Buf { ptr: p, len: 0 }
+        }
+    }
+
+    fn with_len(len: usize) -> Buf<T> {
+        let mut b: Buf<T> = Buf::new()
+        b.len = len
+        return b
+    }
+}
+"#;
+
+fn check_with_buf(body: &str) -> Vec<String> {
+    check(&format!("{BUF}\n{body}"))
+}
+
+#[test]
+fn type_attendu_d_une_annotation_infere_le_parametre_d_un_appel_sans_argument() {
+    let errors = check_with_buf(
+        r#"
+fn main() {
+    let b: Buf<i64> = Buf::new()
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn type_de_retour_infere_le_parametre_d_un_appel_sans_argument() {
+    let errors = check_with_buf(
+        r#"
+fn make() -> Buf<u8> {
+    return Buf::new()
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn type_d_un_champ_infere_le_parametre_d_un_appel_sans_argument() {
+    let errors = check_with_buf(
+        r#"
+struct Holder {
+    inner: Buf<i32>,
+}
+
+fn make() -> Holder {
+    return Holder { inner: Buf::new() }
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn type_d_un_argument_infere_le_parametre_d_un_appel_sans_argument() {
+    let errors = check_with_buf(
+        r#"
+fn consume(b: Buf<f64>) {
+}
+
+fn main() {
+    consume(Buf::new())
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn appel_sans_argument_ni_type_attendu_reste_une_erreur() {
+    let errors = check_with_buf(
+        r#"
+fn main() {
+    let b = Buf::new()
+}
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("non inféré")),
+        "attendu une erreur d'inférence : {errors:?}"
+    );
+}
+
+#[test]
+fn type_attendu_n_efface_pas_une_incompatibilite() {
+    let errors = check_with_buf(
+        r#"
+fn main() {
+    let a: Buf<i64> = Buf::new()
+    let b: Buf<i32> = a
+}
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("type inattendu")),
+        "Buf<i64> ne doit pas s'affecter à Buf<i32> : {errors:?}"
+    );
+}
+
+#[test]
+fn les_arguments_priment_sur_le_type_attendu() {
+    // `T` est lié par l'argument (`i64`) : l'annotation `Buf<i32>` doit
+    // alors être refusée, pas silencieusement adoptée.
+    let errors = check(
+        r#"
+struct Cell<T> {
+    value: T,
+}
+
+impl<T> Cell<T> {
+    fn of(value: T) -> Cell<T> {
+        return Cell { value: value }
+    }
+}
+
+fn main() {
+    let c: Cell<i32> = Cell::of(5i64)
+}
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("type inattendu")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn litteral_de_struct_generique_infere_t_a_travers_un_pointeur_brut() {
+    // `ptr: *mut i64` lie `T`, et `len: 0` adopte `usize` (champ concret)
+    let errors = check_with_buf(
+        r#"
+fn main() {
+    unsafe {
+        let p: *mut i64 = mem.cast<i64>(mem.alloc(8))
+        let b = Buf { ptr: p, len: 0 }
+    }
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn litteral_entier_adopte_le_type_d_un_parametre_concret_d_une_fonction_generique() {
+    // `with_len(len: usize)` : `2` doit être `usize`, pas `i32`
+    let errors = check_with_buf(
+        r#"
+fn main() {
+    let b: Buf<i64> = Buf::with_len(2)
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn return_dans_un_bloc_unsafe_garantit_le_retour() {
+    let errors = check(
+        r#"
+fn one() -> i32 {
+    unsafe {
+        return 1
+    }
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn bloc_unsafe_sans_return_ne_garantit_pas_le_retour() {
+    let errors = check(
+        r#"
+fn one() -> i32 {
+    unsafe {
+        let x = 1
+    }
+}
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("sans retourner")),
+        "{errors:?}"
+    );
+}
+
+// ----- builtins mem.str_* : ponts octets <-> chaînes -----
+
+#[test]
+fn mem_str_len_et_str_ptr_sont_utilisables_hors_unsafe() {
+    let errors = check(
+        r#"
+fn size(text: &str) -> usize {
+    let p: *const u8 = mem.str_ptr(text)
+    return mem.str_len(text)
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn mem_str_from_raw_exige_unsafe() {
+    let errors = check(
+        r#"
+fn view(p: *const u8, n: usize) -> &str {
+    return mem.str_from_raw(p, n)
+}
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("mémoire brute")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn mem_str_len_refuse_un_non_texte() {
+    let errors = check(
+        r#"
+fn size(n: i64) -> usize {
+    return mem.str_len(n)
+}
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("attend une chaîne")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn mem_string_from_raw_retourne_une_string_possedee() {
+    let errors = check(
+        r#"
+fn copy(p: *const u8, n: usize) -> string {
+    unsafe {
+        return mem.string_from_raw(p, n)
+    }
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+// ----- appels de méthode sur un champ, un indice ou un résultat d'appel -----
+
+const COUNTER: &str = r#"
+struct Counter {
+    n: i64,
+}
+
+impl Counter {
+    fn bump(&mut self) {
+        self.n += 1
+    }
+
+    fn get(&self) -> i64 {
+        return self.n
+    }
+
+    fn into_n(self) -> i64 {
+        return self.n
+    }
+}
+
+struct Holder {
+    c: Counter,
+}
+
+struct Outer {
+    h: Holder,
+}
+
+fn make() -> Counter {
+    return Counter { n: 0 }
+}
+"#;
+
+fn check_with_counter(body: &str) -> Vec<String> {
+    check(&format!("{COUNTER}\n{body}"))
+}
+
+#[test]
+fn methode_sur_un_champ_est_typee() {
+    let errors = check_with_counter(
+        r#"
+fn f(h: &mut Holder) -> i64 {
+    h.c.bump()
+    return h.c.get()
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn methode_sur_un_chemin_de_champs_profond_est_typee() {
+    let errors = check_with_counter(
+        r#"
+fn f(o: &mut Outer) -> i64 {
+    o.h.c.bump()
+    return o.h.c.get()
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn methode_a_self_par_valeur_sur_un_resultat_d_appel_est_typee() {
+    let errors = check_with_counter(
+        r#"
+fn f() -> i64 {
+    return make().into_n()
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn methode_par_reference_sur_une_valeur_temporaire_est_refusee() {
+    // la référence prise sur le temporaire pendrait dès la fin du statement
+    let errors = check_with_counter(
+        r#"
+fn f() -> i64 {
+    return make().get()
+}
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("valeur temporaire")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn methode_inconnue_sur_un_champ_est_une_erreur() {
+    let errors = check_with_counter(
+        r#"
+fn f(h: &mut Holder) {
+    h.c.missing()
+}
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("introuvable")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn erreur_du_receveur_ne_masque_pas_celles_des_arguments() {
+    let errors = check_with_counter(
+        r#"
+fn f(h: &mut Holder) {
+    h.nothing.bump(undefined_name)
+}
+"#,
+    );
+    assert!(
+        errors.len() >= 2,
+        "le champ inconnu ET l'argument inconnu doivent être signalés : {errors:?}"
+    );
+}
+
+#[test]
+fn le_type_attendu_fixe_le_payload_d_une_variante() {
+    // `Some(42)` dans `-> Option<i64>` : le littéral prend `i64`, pas `i32`
+    let errors = check(
+        r#"
+fn f() -> Option<i64> {
+    return Some(42)
+}
+
+fn g() -> Result<u8, i64> {
+    return Ok(7)
+}
+
+fn h() {
+    let x: Option<i64> = Some(5)
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn le_type_attendu_d_une_variante_refuse_un_payload_incompatible() {
+    let errors = check(
+        r#"
+fn f() -> Option<i64> {
+    return Some(1.5)
+}
+"#,
+    );
+    assert!(!errors.is_empty(), "Some(1.5) n'est pas un Option<i64>");
+}
+
+// ----- mem.hash / mem.equal : hachage et égalité structurels -----
+
+#[test]
+fn mem_hash_et_equal_acceptent_les_cles_usuelles() {
+    let errors = check(
+        r#"
+struct Point {
+    x: i32,
+    y: i32,
+    tag: &str,
+}
+
+enum Shape {
+    Dot,
+    Circle(i64),
+}
+
+fn probe(a: &i64, s: &string, p: &Point, e: &Shape, v: & &str, t: &[i32; 3]) -> bool {
+    let h1: u64 = mem.hash<i64>(a)
+    let h2: u64 = mem.hash<string>(s)
+    let h3: u64 = mem.hash<Point>(p)
+    let h4: u64 = mem.hash<Shape>(e)
+    let h5: u64 = mem.hash<&str>(v)
+    let h6: u64 = mem.hash<[i32; 3]>(t)
+    return mem.equal<i64>(a, a)
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn mem_hash_refuse_un_flottant_et_nomme_le_type() {
+    let errors = check(
+        r#"
+fn probe(x: &f64) -> u64 {
+    return mem.hash<f64>(x)
+}
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("n'est pas hachable") && e.contains("f64")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn mem_hash_refuse_un_agregat_qui_contient_un_flottant() {
+    let errors = check(
+        r#"
+struct Sample {
+    id: i64,
+    weight: f64,
+}
+
+fn probe(s: &Sample) -> u64 {
+    return mem.hash<Sample>(s)
+}
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("n'est pas hachable") && e.contains("f64")),
+        "le champ f64 doit être désigné : {errors:?}"
+    );
+}
+
+#[test]
+fn mem_hash_refuse_les_references_et_les_pointeurs() {
+    let errors = check(
+        r#"
+fn by_ref(r: & &i64) -> u64 {
+    return mem.hash<&i64>(r)
+}
+
+fn by_ptr(p: &*mut i64) -> u64 {
+    return mem.hash<*mut i64>(p)
+}
+"#,
+    );
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|e| e.contains("n'est pas hachable"))
+            .count(),
+        2,
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn mem_hash_exige_un_argument_de_type_et_une_reference() {
+    let errors = check(
+        r#"
+fn probe(a: i64) -> u64 {
+    return mem.hash(a)
+}
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("argument de type")),
+        "{errors:?}"
+    );
+    let errors = check(
+        r#"
+fn probe(a: i64) -> u64 {
+    return mem.hash<i64>(a)
+}
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("type inattendu")),
+        "la clé se passe par référence : {errors:?}"
+    );
+}
+
+#[test]
+fn mem_hash_dans_un_corps_generique_est_verifie_a_l_instanciation() {
+    // `K` est opaque dans le gabarit : le vérificateur ne peut pas juger
+    let errors = check(
+        r#"
+fn digest<K>(key: &K) -> u64 {
+    return mem.hash<K>(key)
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+// ----- emprunt d'une valeur temporaire -----
+
+#[test]
+fn emprunt_d_un_litteral_prend_le_type_attendu() {
+    let errors = check(
+        r#"
+fn peek(x: &i64) -> i64 {
+    return *x
+}
+
+fn main() {
+    let a = peek(&5)
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn emprunt_d_un_temporaire_non_copiable_est_refuse() {
+    let errors = check(
+        r#"
+fn touch(s: &string) -> i64 {
+    return 1
+}
+
+fn main() {
+    let a = touch(&String.from("abc"))
+}
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("valeur temporaire non copiable")),
+        "{errors:?}"
+    );
+}
+
+// ----- syntaxe `&&`, arithmétique littérale, noms de liaisons uniques -----
+
+#[test]
+fn double_reference_se_lit_comme_deux_references() {
+    let errors = check(
+        r#"
+fn deref(r: &&i64) -> i64 {
+    return **r
+}
+
+fn main() {
+    let n: i64 = 5
+    let once: &i64 = &n
+    let twice: &&i64 = &&n
+    let a = deref(&once)
+    let b = deref(twice)
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn arithmetique_litterale_prend_le_type_attendu() {
+    let errors = check(
+        r#"
+fn peek(x: &i64) -> i64 {
+    return *x
+}
+
+fn main() {
+    let big: i64 = 3000000000 * 2
+    let shifted: u64 = 1 << 40
+    let masked: u8 = 255 & 15
+    let viewed = peek(&(4 * 7919))
+    let ratio: f64 = 1.5 * 2.0
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn arithmetique_litterale_n_ecrase_pas_une_incompatibilite() {
+    // le type attendu ne sert qu'aux littéraux : une variable `i32` reste `i32`
+    let errors = check(
+        r#"
+fn main() {
+    let a: i32 = 1
+    let b: i64 = a + 2
+}
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("type inattendu")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn liaisons_de_meme_nom_et_de_types_differents_se_distinguent() {
+    // avant : le TypeEnv plat gardait la dernière déclaration pour tout `x`
+    let errors = check(
+        r#"
+fn main() {
+    let x = 1
+    let y: i32 = x
+    if y == 1 {
+        let x = String.from("inner")
+        let t: string = x
+    }
+    let x = 2.5
+    let z: f64 = x
+    match Some(3) {
+        Some(x) => { let w: i32 = x },
+        None => { },
+    }
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn nom_renomme_n_apparait_pas_dans_les_diagnostics() {
+    // la seconde déclaration est renommée `x·2` en interne ; le message
+    // montre le nom écrit par l'utilisateur
+    let errors = check(
+        r#"
+fn main() {
+    let x = 1
+    let x = String.from("b")
+    let y: i64 = x
+}
+"#,
+    );
+    assert!(
+        errors.iter().all(|e| !e.contains('·')),
+        "marque interne visible : {errors:?}"
+    );
+    assert!(!errors.is_empty(), "string n'est pas i64");
+}
+
+// ----- V2.5 : pointeurs de fonction `fn(A) -> R` -----
+
+const FNS: &str = r#"
+fn double(x: i64) -> i64 {
+    return x * 2
+}
+
+fn is_big(x: i64) -> bool {
+    return x > 5
+}
+
+fn greet(name: &str) {
+    print(name)
+}
+"#;
+
+fn check_fns(body: &str) -> Vec<String> {
+    check(&format!("{FNS}\n{body}"))
+}
+
+#[test]
+fn fonction_nommee_a_le_type_pointeur_de_fonction() {
+    let errors = check_fns(
+        r#"
+fn apply(f: fn(i64) -> i64, x: i64) -> i64 {
+    return f(x)
+}
+
+fn main() {
+    let f: fn(i64) -> i64 = double
+    let g = is_big
+    let h: fn(&str) = greet
+    let a = apply(double, 3)
+    let b: bool = g(a)
+    h("x")
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn pointeur_de_fonction_dans_struct_tableau_et_retour() {
+    let errors = check_fns(
+        r#"
+struct Op {
+    run: fn(i64) -> i64,
+}
+
+fn pick(flag: bool) -> fn(i64) -> i64 {
+    return double
+}
+
+fn main() {
+    let op = Op { run: double }
+    let a = (op.run)(1)
+    let table = [double, double]
+    let b = table[0](2)
+    let c = pick(true)(3)
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn signature_incompatible_est_refusee() {
+    let errors = check_fns(
+        r#"
+fn main() {
+    let f: fn(i32) -> i32 = double
+    let g: fn(i64) -> bool = double
+    let h: fn(i64, i64) -> i64 = double
+}
+"#,
+    );
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|e| e.contains("type inattendu pour initialisation"))
+            .count(),
+        3,
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn appel_indirect_verifie_arite_et_types() {
+    let errors = check_fns(
+        r#"
+fn main() {
+    let f: fn(i64) -> i64 = double
+    let a = f(1, 2)
+    let b = f("x")
+    let c = f()
+}
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("attend 1 argument(s), 2 fourni(s)")),
+        "{errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("attend 1 argument(s), 0 fourni(s)")),
+        "{errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("type inattendu pour argument")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn liaison_locale_de_type_fn_masque_une_fonction_de_meme_nom() {
+    let errors = check_fns(
+        r#"
+fn run(x: i64) -> i64 {
+    return x + 100
+}
+
+fn main() {
+    let run: fn(i64) -> i64 = double
+    let r: i64 = run(1)
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn les_types_generiques_se_deduisent_des_pointeurs_de_fonction() {
+    let errors = check_fns(
+        r#"
+fn compose<A, B, C>(f: fn(A) -> B, g: fn(B) -> C, x: A) -> C {
+    return g(f(x))
+}
+
+fn fold<A, T>(init: A, items: T, f: fn(A, T) -> A) -> A {
+    return init
+}
+
+fn add(a: i64, b: i64) -> i64 {
+    return a + b
+}
+
+fn main() {
+    let c: bool = compose(double, is_big, 4)
+    let total: i64 = fold(0, 5, add)
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn litteral_sans_suffixe_ne_lie_pas_un_parametre_generique_avant_un_pointeur_de_fonction() {
+    // `fold(0, …)` : `A` vient de `add: fn(i64, i64) -> i64`, pas du `0` (i32)
+    let errors = check(
+        r#"
+fn add(a: i64, b: i64) -> i64 {
+    return a + b
+}
+
+fn fold<A>(init: A, f: fn(A, i64) -> A) -> A {
+    return f(init, 1)
+}
+
+fn main() {
+    let total: i64 = fold(0, add)
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn generique_extern_async_unsafe_et_sans_corps_ne_sont_pas_des_valeurs() {
+    for (decl, name) in [
+        ("fn ident<T>(x: T) -> T {\n    return x\n}", "ident"),
+        ("async fn job() -> i32 {\n    return 1\n}", "job"),
+        ("unsafe fn raw() -> i32 {\n    return 1\n}", "raw"),
+    ] {
+        let errors = check(&format!("{decl}\nfn main() {{\n    let f = {name}\n}}\n"));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("ne peut pas être utilisée comme valeur")),
+            "{name} : {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn pointeurs_de_fonction_ne_se_comparent_ni_ne_se_hachent() {
+    let errors = check_fns(
+        r#"
+fn main() {
+    let f = double
+    let g = double
+    let same = f == g
+}
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("opérandes scalaires")),
+        "{errors:?}"
+    );
+    let errors = check_fns(
+        r#"
+fn probe(f: &fn(i64) -> i64) -> u64 {
+    return mem.hash<fn(i64) -> i64>(f)
+}
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("n'est pas hachable")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn types_fn_s_affichent_lisiblement() {
+    let errors = check_fns(
+        r#"
+fn main() {
+    let f: fn(i64, bool) -> i64 = double
+}
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("au lieu de 'fn(i64, bool) -> i64'")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn raise_refuse_un_type_non_scalaire() {
+    let errors = check(
+        r#"
+fn f() {
+    raise "boom"
+}
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("raise exige un type scalaire")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn motif_imbrique_dans_une_variante_est_refuse_avant_codegen() {
+    let errors = check(
+        r#"
+enum Inner { A, B(i64) }
+enum Outer { Wrap(Inner) }
+fn f(o: Outer) {
+    match o {
+        Wrap(B(x)) => {}
+        _ => {}
+    }
+}
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("motif imbriqué dans une variante")),
+        "{errors:?}"
+    );
+}

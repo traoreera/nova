@@ -1,0 +1,138 @@
+// Texte : `StringBuilder`, chaîne UTF-8 extensible.
+//
+// `string` et `&str` sont des paires `{ptr, len}` de taille fixe, sans
+// opération de construction : `StringBuilder` comble ce manque. Il stocke
+// ses octets (sans NUL final) dans un `Vec<u8>` et les expose par deux
+// ponts du compilateur : `as_str` (vue `&str`, sans copie) et `to_string`
+// (copie possédée NUL-terminée).
+//
+// Usage :
+//   use std::text::StringBuilder;
+//   let mut b = StringBuilder::new()
+//   b.push_str("bonjour")
+//   b.push_code_point(33)  // '!'
+//   print(b.as_str())
+//
+// Le `Vec<u8>` sous-jacent est libéré automatiquement avec le builder.
+// `as_str` emprunte `&self` : un `push_str` ultérieur peut réallouer le
+// tampon, donc ne pas conserver la vue au-delà de la prochaine mutation
+// (le suivi des emprunts ne voit pas à travers le pointeur brut).
+
+use std::collections::vec::Vec;
+
+struct StringBuilder {
+    bytes: Vec<u8>,
+}
+
+// Octet de poids faible d'un `u32` (les appelants garantissent `value` < 256).
+fn low_byte(value: u32) -> u8 {
+    let converted = try_as<u8>(value)
+    return converted.unwrap()
+}
+
+impl StringBuilder {
+    fn new() -> StringBuilder {
+        return StringBuilder { bytes: Vec::new() }
+    }
+
+    // Builder pouvant contenir `capacity` octets sans réallocation.
+    fn with_capacity(capacity: usize) -> StringBuilder {
+        return StringBuilder { bytes: Vec::with_capacity(capacity) }
+    }
+
+    // Builder initialisé avec une copie de `text`.
+    fn from(text: &str) -> StringBuilder {
+        let mut b = StringBuilder::new()
+        b.push_str(text)
+        return b
+    }
+
+    // Longueur en octets (pas en caractères).
+    fn len(&self) -> usize {
+        let bytes = &self.bytes
+        return bytes.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        let bytes = &self.bytes
+        return bytes.is_empty()
+    }
+
+    // Ajoute les octets de `text` à la fin.
+    fn push_str(&mut self, text: &str) {
+        let count: usize = mem.str_len(text)
+        let bytes = &mut self.bytes
+        let wanted: usize = bytes.len() + count
+        bytes.reserve(wanted)
+        unsafe {
+            let source: *const u8 = mem.str_ptr(text)
+            let mut i: usize = 0
+            while i < count {
+                bytes.push(mem.read<u8>(source, i))
+                i += 1
+            }
+        }
+    }
+
+    // Ajoute un point de code Unicode (`code` ≤ 0x10FFFF), encodé en UTF-8
+    // sur 1 à 4 octets. `panic` si `code` n'est pas un scalaire Unicode
+    // (au-delà de 0x10FFFF ou substitut 0xD800..=0xDFFF).
+    //
+    // Prend un `u32` et non un `char` : le langage n'offre encore aucune
+    // conversion `char` → entier.
+    fn push_code_point(&mut self, code: u32) {
+        if code > 1114111 {
+            panic("StringBuilder::push_code_point : point de code invalide")
+        }
+        if code >= 55296 && code <= 57343 {
+            panic("StringBuilder::push_code_point : substitut UTF-16 invalide")
+        }
+        let bytes = &mut self.bytes
+        if code < 128 {
+            bytes.push(low_byte(code))
+        } else if code < 2048 {
+            let lead: u32 = (code >> 6) | 192
+            let tail: u32 = (code & 63) | 128
+            bytes.push(low_byte(lead))
+            bytes.push(low_byte(tail))
+        } else if code < 65536 {
+            let lead: u32 = (code >> 12) | 224
+            let mid: u32 = ((code >> 6) & 63) | 128
+            let tail: u32 = (code & 63) | 128
+            bytes.push(low_byte(lead))
+            bytes.push(low_byte(mid))
+            bytes.push(low_byte(tail))
+        } else {
+            let lead: u32 = (code >> 18) | 240
+            let upper: u32 = ((code >> 12) & 63) | 128
+            let lower: u32 = ((code >> 6) & 63) | 128
+            let tail: u32 = (code & 63) | 128
+            bytes.push(low_byte(lead))
+            bytes.push(low_byte(upper))
+            bytes.push(low_byte(lower))
+            bytes.push(low_byte(tail))
+        }
+    }
+
+    // Vide le contenu ; la capacité est conservée.
+    fn clear(&mut self) {
+        let bytes = &mut self.bytes
+        bytes.clear()
+    }
+
+    // Vue `&str` sur le contenu courant, sans copie.
+    fn as_str(&self) -> &str {
+        let bytes = &self.bytes
+        unsafe {
+            return mem.str_from_raw(bytes.ptr, bytes.len)
+        }
+    }
+
+    // Copie possédée (NUL-terminée) du contenu courant.
+    fn to_string(&self) -> string {
+        let bytes = &self.bytes
+        unsafe {
+            return mem.string_from_raw(bytes.ptr, bytes.len)
+        }
+    }
+}

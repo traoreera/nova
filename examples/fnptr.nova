@@ -1,0 +1,86 @@
+// Pointeurs de fonction `fn(A) -> R` : fonctions utilisées comme valeurs,
+// sans capture d'environnement.
+//
+// - une fonction nommée est une valeur : `let f: fn(i64) -> i64 = double`
+// - on l'appelle comme une fonction (`f(3)`) ou, si c'est un champ ou une
+//   case de tableau, entre parenthèses : `(op.run)(3)`, `table[1](3)`
+// - `Option`/`Result` offrent `map`, `and_then`, `filter`, `unwrap_or_else`…
+// - `Vec` offre `for_each`, `map`, `fold`, `any`, `all`, `position`, `retain`
+//   et un tri fusion stable, `sort_by`
+// - pas de fonctions génériques, async, extern ni unsafe comme valeurs, et
+//   pas de callbacks vers C (décision v0.2)
+
+use std::collections::vec::Vec;
+
+struct Op {
+    name: &str,
+    run: fn(i64) -> i64,
+}
+
+fn double(x: i64) -> i64 {
+    return x * 2
+}
+
+fn negate(x: i64) -> i64 {
+    return 0 - x
+}
+
+fn halve(x: i64) -> Option<i64> {
+    if x % 2 == 0 {
+        return Some(x / 2)
+    }
+    return None
+}
+
+fn is_even(x: &i64) -> bool {
+    return *x % 2 == 0
+}
+
+fn add(acc: i64, x: &i64) -> i64 {
+    return acc + *x
+}
+
+fn descending(a: &i64, b: &i64) -> bool {
+    return *a > *b
+}
+
+fn show(x: &i64) {
+    print("  ", *x)
+}
+
+fn compose<A, B, C>(f: fn(A) -> B, g: fn(B) -> C, x: A) -> C {
+    return g(f(x))
+}
+
+fn main() -> i32 {
+    // des opérations rangées dans une table
+    let ops = [Op { name: "double", run: double }, Op { name: "negate", run: negate }]
+    let mut i: usize = 0
+    while i < 2 {
+        print(ops[i].name, (ops[i].run)(21))
+        i += 1
+    }
+    print("compose", compose(double, negate, 5))
+
+    // combinateurs d'Option
+    let a: Option<i64> = Some(8)
+    print("8 -> double -> halve :", a.map(double).and_then(halve).unwrap_or(-1))
+    let b: Option<i64> = Some(7)
+    print("7 -> halve :", b.and_then(halve).unwrap_or(-1))
+
+    // opérations de Vec
+    let mut v: Vec<i64> = Vec::new()
+    let mut k: i64 = 1
+    while k <= 8 {
+        v.push(k * 7 % 10)
+        k += 1
+    }
+    print("valeurs :")
+    v.for_each(show)
+    print("somme", v.fold(0, add), "pairs ?", v.any(is_even), v.all(is_even))
+    v.retain(is_even)
+    v.sort_by(descending)
+    print("pairs triés (décroissant) :")
+    v.for_each(show)
+    return 0
+}

@@ -1,0 +1,8 @@
+[package]
+name = "nova-frontend"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "nova_frontend"
+path = "src/lib.rs"

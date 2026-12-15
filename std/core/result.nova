@@ -1,0 +1,128 @@
+// Méthodes utilitaires sur `Result<T, E>`.
+//
+// Toutes consomment `self` : en v0.1, `match` ne peut pas inspecter une
+// valeur derrière `&` (pas de motifs empruntés), donc interroger un résultat
+// non copiable le déplace. Préférez `unwrap_or` ou l'opérateur `?` quand c'est
+// possible. Il n'existe pas de `unwrap`/`expect` : le mécanisme de panic est
+// reporté (§22.9).
+
+impl<T, E> Result<T, E> {
+    // Vrai si la valeur est `Ok`. Consomme le résultat.
+    fn is_ok(self) -> bool {
+        match self {
+            Ok(v) => { return true },
+            Err(e) => { return false },
+        }
+    }
+
+    // Vrai si la valeur est `Err`. Consomme le résultat.
+    fn is_err(self) -> bool {
+        match self {
+            Ok(v) => { return false },
+            Err(e) => { return true },
+        }
+    }
+
+    // Retourne le contenu de `Ok`, ou `default` pour `Err` (la valeur
+    // d'erreur est détruite).
+    fn unwrap_or(self, default: T) -> T {
+        match self {
+            Ok(v) => { return v },
+            Err(e) => { return default },
+        }
+    }
+
+    // Retourne `self` si `Ok`, sinon `other`. Consomme les deux résultats.
+    fn or(self, other: Result<T, E>) -> Result<T, E> {
+        match self {
+            Ok(v) => { return Ok(v) },
+            Err(e) => { return other },
+        }
+    }
+
+    // `Ok(v)` devient `Some(v)` ; `Err(e)` devient `None` (la valeur
+    // d'erreur est détruite).
+    fn ok(self) -> Option<T> {
+        match self {
+            Ok(v) => { return Some(v) },
+            Err(e) => { return None },
+        }
+    }
+
+    // `Err(e)` devient `Some(e)` ; `Ok(v)` devient `None` (la valeur
+    // de succès est détruite).
+    fn err(self) -> Option<E> {
+        match self {
+            Ok(v) => { return None },
+            Err(e) => { return Some(e) },
+        }
+    }
+
+    // Contenu de `Ok` ; `panic` sur `Err` (la valeur d'erreur est
+    // détruite — pas de formatage du payload en v0.2).
+    fn unwrap(self) -> T {
+        match self {
+            Ok(v) => { return v },
+            Err(e) => { panic("called `Result::unwrap()` on an `Err` value") },
+        }
+    }
+
+    // Contenu de `Ok` ; `panic(msg)` sur `Err`.
+    fn expect(self, msg: &str) -> T {
+        match self {
+            Ok(v) => { return v },
+            Err(e) => { panic(msg) },
+        }
+    }
+
+    // ----- combinateurs : `f` est un pointeur de fonction (sans capture) -----
+
+    // `Ok(v)` devient `Ok(f(v))` ; `Err(e)` reste `Err(e)`.
+    fn map<U>(self, f: fn(T) -> U) -> Result<U, E> {
+        match self {
+            Ok(v) => { return Ok(f(v)) },
+            Err(e) => { return Err(e) },
+        }
+    }
+
+    // `Err(e)` devient `Err(f(e))` ; `Ok(v)` reste `Ok(v)`.
+    fn map_err<F>(self, f: fn(E) -> F) -> Result<T, F> {
+        match self {
+            Ok(v) => { return Ok(v) },
+            Err(e) => { return Err(f(e)) },
+        }
+    }
+
+    // `Ok(v)` devient `f(v)` (déjà un résultat) ; `Err(e)` reste `Err(e)`.
+    fn and_then<U>(self, f: fn(T) -> Result<U, E>) -> Result<U, E> {
+        match self {
+            Ok(v) => { return f(v) },
+            Err(e) => { return Err(e) },
+        }
+    }
+
+    // Contenu de `Ok`, ou `f(e)` pour `Err(e)`.
+    fn unwrap_or_else(self, f: fn(E) -> T) -> T {
+        match self {
+            Ok(v) => { return v },
+            Err(e) => { return f(e) },
+        }
+    }
+}
+
+// `Result<Option<T>, E>` devient `Option<Result<T, E>>` :
+// `Ok(Some(v))` → `Some(Ok(v))`, `Ok(None)` → `None`,
+// `Err(e)` → `Some(Err(e))`.
+impl<T, E> Result<Option<T>, E> {
+    fn transpose(self) -> Option<Result<T, E>> {
+        match self {
+            Ok(o) => {
+                match o {
+                    Some(v) => { return Some(Ok(v)) },
+                    None => { return None },
+                }
+            },
+            Err(e) => { return Some(Err(e)) },
+        }
+    }
+}

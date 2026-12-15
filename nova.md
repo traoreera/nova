@@ -1,0 +1,1720 @@
+# **NOVA — Spécification technique fondatrice**
+
+Architecture validée
+
+Draft v0.1
+
+Langage compilé natif
+
+**NOVA — Native Optimized Versatile Architecture**
+
+L'objectif est de définir un langage de programmation généraliste, capable de rivaliser avec C++ en performances, tout en étant plus simple à apprendre, à maintenir et à générer avec les LLM.
+
+Les quatre décisions architecturales sont désormais fixées.
+
+| Décision          | Spécification                  |
+| ----------------- | ------------------------------ |
+| Gestion mémoire   | Hybride : ownership + manuel   |
+| Typage            | Statique strict avec inférence |
+| Backend           | LLVM                           |
+| Cible             | Universelle                    |
+| Garbage collector | Aucun                          |
+| Runtime           | Minimal et optionnel           |
+| Compilation       | Native AOT                     |
+| Paradigme         | Multi-paradigme                |
+
+**Principe directeur :** le développeur doit pouvoir écrire du code de haut niveau sans sacrifier le contrôle de bas niveau.
+
+NOVA ne sera ni un Python compilé, ni une copie de Rust avec une syntaxe différente. Il doit avoir son propre modèle de programmation.
+
+## **1. Objectifs et exigences non négociables**
+
+Le langage doit satisfaire les exigences suivantes :
+
+1. Produire du code machine natif.
+2. Ne jamais imposer de garbage collector.
+3. Garantir une gestion déterministe des ressources.
+4. Permettre l'accès direct à la mémoire.
+5. Autoriser les optimisations sans coût abstrait.
+6. Supporter la programmation système et applicative.
+7. Être portable entre architectures matérielles.
+8. Avoir une grammaire simple, régulière et prévisible.
+9. Être facilement analysable et générable par les LLM.
+10. Disposer d'un compilateur capable de détecter les erreurs mémoire à la compilation lorsque c'est possible.
+
+### **Cibles matérielles et logicielles**
+
+- x86-64
+- ARM64 / AArch64
+- RISC-V
+- Linux
+- Windows
+- macOS
+- systèmes embarqués
+- bare-metal
+- WebAssembly en cible secondaire
+
+La disponibilité réelle de chaque cible dépendra des capacités de LLVM, de la plateforme et des bibliothèques système.
+
+## **2. Principes de conception du langage**
+
+NOVA adopte les conventions suivantes :
+
+| Élément             | Convention          |
+| ------------------- | ------------------- |
+| Déclaration         | `let`               |
+| Variable mutable    | `let mut`           |
+| Fonction            | `fn` / `async fn`   |
+| Structure           | `struct`            |
+| Interface           | `interface`         |
+| Implémentation      | `impl`              |
+| Module              | `mod`               |
+| Import              | `use`               |
+| Condition           | `if / else`         |
+| Boucle              | `for / while`       |
+| Gestion des erreurs | `Result / Option / try / except` |
+| Référence           | `&T`                |
+| Référence mutable   | `&mut T`            |
+| Pointeur brut       | `*const T / *mut T` |
+| Bloc dangereux      | `unsafe`            |
+
+Règles syntaxiques :
+
+- Les accolades délimitent les blocs.
+- Les parenthèses délimitent les paramètres.
+- Les types sont déclarés après `:`.
+- Les virgules séparent les éléments.
+- Les instructions ne nécessitent pas de point-virgule.
+- Les annotations commencent par `@`.
+- Les conversions sont explicites.
+- Une seule syntaxe est privilégiée pour chaque opération.
+
+### **2.1 Syntaxe de base**
+
+Le fichier fourni au compilateur est la racine du programme. Les sous-modules sont déclarés par `mod nom;` ; `use chemin;` importe un module ou un autre élément. Les blocs sont délimités par `{` et `}` ; une instruction simple se termine par un retour à la ligne, jamais par un point-virgule. Les annotations de type suivent `:`, et le type de retour d'une fonction suit `->`.
+
+```nova
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+fn sum(point: Point) -> i32 {
+    return point.x + point.y
+}
+
+fn main() {
+    let origin = Point { x: 0, y: 0 }
+    let mut total = sum(origin)
+
+    if total == 0 {
+        total = 1
+    } else {
+        total += 1
+    }
+
+    for index in 0..total {
+        let doubled = index * 2
+    }
+}
+```
+
+Dans cet exemple, `let` déclare une variable immuable et `let mut` une variable réassignable. Les paramètres et champs déclarent leur type ; le type d'une variable locale peut être inféré depuis son initialiseur. Les formes de `while`, `match`, `enum`, `try/except`, `async fn` et `await` sont illustrées dans leurs sections respectives et définies précisément par la grammaire de la section 22.3.
+
+## **3. Système de typage**
+
+Le typage est statique, strict et avec inférence.
+
+Le compilateur connaît le type de chaque expression avant la génération du code machine.
+
+### **3.1 Types primitifs**
+
+| Famille            | Types                             |
+| ------------------ | --------------------------------- |
+| Booléen            | `bool`                            |
+| Entiers signés     | `i8`, `i16`, `i32`, `i64`, `i128` |
+| Entiers non signés | `u8`, `u16`, `u32`, `u64`, `u128` |
+| Flottants          | `f32`, `f64`                      |
+| Taille mémoire     | `usize`, `isize`                  |
+| Caractère          | `char`                            |
+| Vide               | `void`                            |
+
+Types composés :
+
+```
+let name: string = String.from("NOVA")
+
+let values: [i32; 4] = [10, 20, 30, 40]
+
+let scores: List<f64> = [12.5, 14.0, 18.5]
+
+let user: Option<User> = None
+```
+
+Distinction importante :
+
+- `[T; N]` : tableau de taille fixe.
+- `List<T>` : collection dynamique.
+- `string` : chaîne propriétaire.
+- `str` : vue empruntée sur une chaîne.
+
+### **3.2 Conversions**
+
+Aucune conversion numérique implicite entre types de tailles différentes.
+
+```
+let a: i32 = 100
+let b: i64 = a as i64
+```
+
+Une conversion susceptible de perdre des données doit être vérifiable :
+
+```
+let result: Result<u8, Error> = value.try_as<u8>()
+```
+
+### **3.3 Génériques**
+
+```
+fn identity<T>(value: T) -> T {
+    return value
+}
+```
+
+Les génériques sont monomorphisés par défaut : le compilateur produit des versions spécialisées selon les types utilisés.
+
+Cela permet d'éviter un coût de dispatch dynamique systématique.
+
+## **4. Modèle mémoire hybride**
+
+C'est le cœur technique de NOVA.
+
+Le modèle comporte quatre niveaux.
+
+**Niveau 1 — Valeurs automatiques**
+
+Sécurisé
+
+Variables locales, structures et ressources avec destruction déterministe.
+
+**Niveau 2 — Ownership et Borrowing**
+
+Sécurisé
+
+Transfert de propriété, références partagées et références mutables.
+
+**Niveau 3 — Allocateurs**
+
+Contrôle avancé
+
+Heap, Arena, Pool, StackAllocator et allocateurs personnalisés.
+
+**Niveau 4 — Pointeurs bruts**
+
+Unsafe
+
+Manipulation directe des adresses, mémoire matérielle, drivers et FFI.
+
+### **4.1 Ownership**
+
+Chaque valeur propriétaire possède une ressource.
+
+```
+fn main() {
+    let data = Buffer.new(1024)
+
+    process(data)
+
+    // data ne peut plus être utilisé ici.
+}
+```
+
+Les types simples comme `i32`, `bool` et les petits types copiables peuvent implémenter `Copy`.
+
+Les autres types sont déplacés par défaut.
+
+### **4.2 Borrowing**
+
+```
+fn calculate(data: &Buffer) -> usize {
+    return data.length()
+}
+
+fn modify(data: &mut Buffer) {
+    data.clear()
+}
+```
+
+Règles fondamentales :
+
+- Plusieurs références immuables simultanées sont autorisées.
+- Une référence mutable est exclusive.
+- Une référence ne peut pas survivre à son propriétaire.
+- Les références invalides sont interdites en mode sûr.
+- Les durées de vie sont inférées lorsque possible.
+
+Les annotations de durée de vie explicites seront disponibles lorsque l'inférence ne suffit pas.
+
+### **4.3 Destruction déterministe**
+
+```
+struct File {
+    handle: FileHandle
+}
+
+impl File {
+    fn drop(&mut self) {
+        system.close(self.handle)
+    }
+}
+```
+
+`drop` est appelé automatiquement à la fin de vie de la valeur propriétaire.
+
+L'ordre de destruction est inverse à l'ordre de construction des ressources locales.
+
+### **4.4 Allocation manuelle**
+
+```
+unsafe fn raw_example() {
+    let ptr: *mut u8 = mem.alloc(1024)
+
+    mem.write(ptr, 0, 42)
+
+    mem.free(ptr)
+}
+```
+
+L'API mémoire devra également supporter :
+
+```
+mem.alloc(size)
+mem.alloc_aligned(size, alignment)
+mem.realloc(ptr, new_size)
+mem.free(ptr)
+```
+
+L'utilisation d'un pointeur brut est toujours soumise aux règles de validité, d'alignement et de durée de vie.
+
+Le compilateur ne prétendra pas garantir la sécurité mémoire à l'intérieur d'un bloc `unsafe`.
+
+### **4.5 Allocateurs personnalisés**
+
+```
+fn main() {
+    let arena = Arena.new(1024 * 1024)
+
+    let users = arena.alloc<User>(1000)
+
+    // Utilisation des données
+
+    arena.reset()
+}
+```
+
+Les allocateurs doivent pouvoir être spécialisés pour :
+
+- les applications embarquées ;
+- les moteurs de jeux ;
+- les serveurs à forte charge ;
+- les systèmes temps réel ;
+- les traitements scientifiques.
+
+**Exigence :** aucun mécanisme d'allocation implicite ne doit être caché derrière une opération présentée comme gratuite.
+
+## **5. Structures, interfaces et méthodes**
+
+NOVA adopte une programmation orientée données avec méthodes et interfaces.
+
+```
+struct User {
+    id: u64
+    name: string
+    age: u32
+}
+
+impl User {
+
+    fn new(name: string, age: u32) -> User {
+        return User {
+            id: 0,
+            name: name,
+            age: age
+        }
+    }
+
+    fn is_adult(&self) -> bool {
+        return self.age >= 18
+    }
+
+    fn set_age(&mut self, age: u32) {
+        self.age = age
+    }
+}
+```
+
+### **Interfaces**
+
+```
+interface Comparable {
+    fn compare(&self, other: &Self) -> i32
+}
+```
+
+Implémentation :
+
+```
+impl Comparable for User {
+
+    fn compare(&self, other: &User) -> i32 {
+        return self.age as i32 - other.age as i32
+    }
+}
+```
+
+Décisions :
+
+- Pas d'héritage multiple de classes.
+- Composition privilégiée.
+- Interfaces pour les comportements.
+- Génériques pour la spécialisation statique.
+- Dispatch dynamique explicite lorsque nécessaire.
+
+## **6. Fonctions et contrôle du programme**
+
+### **Fonctions**
+
+```
+fn add(a: i32, b: i32) -> i32 {
+    return a + b
+}
+```
+
+### **Conditions**
+
+```
+if temperature > 40 {
+    print("High temperature")
+} else {
+    print("Normal temperature")
+}
+```
+
+### **Boucles**
+
+```
+for index in 0..100 {
+    process(index)
+}
+
+while running {
+    update()
+}
+```
+
+### **Match**
+
+```
+match result {
+    Ok(value) => process(value),
+    Err(error) => log(error)
+}
+```
+
+### **Gestion des erreurs**
+
+NOVA privilégie `Result` et `Option` pour les erreurs attendues et composables :
+
+```
+enum Result<T, E> {
+    Ok(T),
+    Err(E)
+}
+
+enum Option<T> {
+    Some(T),
+    None
+}
+```
+
+Propagation :
+
+```
+fn load_config() -> Result<Config, Error> {
+    let file = File.open("config.json")?
+    let data = file.read_all()?
+    let config = Json.parse<Config>(data)?
+
+    return Ok(config)
+}
+```
+
+L'opérateur `?` retourne immédiatement l'erreur compatible avec le type de retour de la fonction. Pour les erreurs exceptionnelles, NOVA fournit aussi `raise` et `try/except` ; ces exceptions ne traversent jamais une frontière FFI. Les exceptions étrangères doivent être converties en résultat ou traitées dans un adaptateur C.
+
+```nova
+enum ReadError {
+    Missing
+}
+
+fn load() -> string {
+    try {
+        raise ReadError::Missing
+    }
+    except ReadError as error {
+        log(error)
+        return String.from("fallback")
+    }
+}
+```
+
+## **7. Programmation concurrente**
+
+La concurrence doit être native au langage.
+
+```
+fn worker(id: u32) {
+    print("Worker:", id)
+}
+
+fn main() {
+    let first = spawn worker(1)
+    let second = spawn worker(2)
+
+    first.join()
+    second.join()
+}
+```
+
+Primitives nécessaires :
+
+| Primitive       | Fonction               |
+| --------------- | ---------------------- |
+| `Thread`        | Threads système        |
+| `Mutex<T>`      | Exclusion mutuelle     |
+| `RwLock<T>`     | Lecture/écriture       |
+| `Atomic<T>`     | Opérations atomiques   |
+| `Channel<T>`    | Communication          |
+| `spawn`         | Création de tâche      |
+| `join`          | Synchronisation        |
+| `async / await` | Fonctions et appels asynchrones |
+
+Une fonction `async fn` retourne une future ; `await` suspend son exécution jusqu'à la disponibilité de son résultat. Un exécuteur de la bibliothèque standard permet de démarrer ces futures depuis une fonction synchrone.
+
+```nova
+async fn fetch_value() -> i32 {
+    return 42
+}
+
+async fn compute() -> i32 {
+    return await fetch_value()
+}
+
+fn main() {
+    let value = block_on(compute())
+}
+```
+
+Le système de types devra introduire deux propriétés :
+
+- `Send` : une valeur peut être transférée entre threads.
+- `Sync` : une valeur peut être partagée entre threads.
+
+Les transferts de propriété devront être vérifiés par le compilateur.
+
+## **8. Programmation bas niveau**
+
+NOVA doit permettre la création de systèmes d'exploitation, de pilotes et de logiciels embarqués.
+
+### **Accès matériel**
+
+```
+unsafe fn write_register(address: usize, value: u32) {
+    let register = ptr.from_address<volatile u32>(address)
+
+    *register = value
+}
+```
+
+### **Alignement**
+
+```
+@align(64)
+struct CacheLine {
+    data: [u8; 64]
+}
+```
+
+### **Représentation mémoire**
+
+```
+@repr(C)
+struct Packet {
+    id: u32
+    size: u16
+    flags: u16
+}
+```
+
+### **SIMD**
+
+```
+let a: f32x4 = [1.0, 2.0, 3.0, 4.0]
+let b: f32x4 = [5.0, 6.0, 7.0, 8.0]
+
+let result = a + b
+```
+
+Le compilateur doit pouvoir exploiter les instructions vectorielles disponibles sur la cible.
+
+## **9. Architecture du compilateur**
+
+Le compilateur NOVA sera un projet indépendant du langage lui-même.
+
+Nom provisoire : `novac`.
+
+### **Pipeline de compilation**
+
+**01**
+
+**Source Manager**
+
+Fichiers, imports, diagnostics
+
+**02**
+
+**Lexer**
+
+Tokenisation
+
+**03**
+
+**Parser**
+
+Construction de l'AST
+
+**04**
+
+**Semantic Analyzer**
+
+Types, symboles, interfaces
+
+**05**
+
+**Ownership Analyzer**
+
+Moves, borrows, lifetimes
+
+**06**
+
+**HIR**
+
+Représentation de haut niveau
+
+**07**
+
+**MIR**
+
+Représentation intermédiaire contrôlée
+
+**08**
+
+**Optimizer**
+
+Optimisations indépendantes de la cible
+
+**09**
+
+**LLVM Backend**
+
+IR LLVM, optimisation et codegen
+
+**10**
+
+**Linker**
+
+Exécutable ou bibliothèque native
+
+### **9.1 Lexer et Parser**
+
+Le langage doit posséder une grammaire formelle et déterministe.
+
+Je recommande une grammaire EBNF documentée, sans dépendance à des heuristiques d'interprétation.
+
+Le parser doit produire des diagnostics avec :
+
+- fichier ;
+- ligne ;
+- colonne ;
+- expression concernée ;
+- cause ;
+- correction suggérée.
+
+### **9.2 AST**
+
+L'AST conserve la structure et les informations de localisation du code source.
+
+Il ne doit pas être directement utilisé comme représentation d'optimisation.
+
+### **9.3 HIR**
+
+HIR normalise les constructions syntaxiques.
+
+Il résout notamment :
+
+- les noms ;
+- les imports ;
+- les types ;
+- les méthodes ;
+- les génériques ;
+- les interfaces.
+
+### **9.4 MIR**
+
+MIR est la représentation intermédiaire propriétaire de NOVA.
+
+Elle doit rendre explicites :
+
+- les allocations ;
+- les déplacements de valeurs ;
+- les emprunts ;
+- les destructions ;
+- les appels ;
+- les branches ;
+- les opérations mémoire ;
+- les effets secondaires.
+
+C'est le composant central pour la vérification mémoire et l'optimisation.
+
+### **9.5 Backend LLVM**
+
+Le backend transforme MIR en LLVM IR.
+
+LLVM gère notamment l'optimisation machine, la sélection d'instructions et les particularités des architectures. NOVA reste responsable de sa sémantique mémoire et de son système de types.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://llvm.org\&sz=32)
+
+LLVM+1
+
+
+
+Le backend doit utiliser :
+
+- LLVM IR ;
+- Target Triple ;
+- Data Layout ;
+- LTO ;
+- optimisation selon le niveau demandé ;
+- génération de code natif.
+
+Le compilateur ne doit pas dépendre des détails internes de LLVM dans sa sémantique publique.
+
+## **10. Architecture des outils**
+
+La distribution NOVA doit fournir plusieurs exécutables.
+
+| Commande    | Responsabilité            |
+| ----------- | ------------------------- |
+| `novac`     | Compilateur               |
+| `nova`      | CLI et gestion de projets |
+| `novafmt`   | Formateur                 |
+| `novalsp`   | Language Server           |
+| `novadoc`   | Documentation             |
+| `novapkg`   | Gestionnaire de packages  |
+| `novatest`  | Tests                     |
+| `novadebug` | Interface de débogage     |
+
+Exemples :
+
+```
+nova new my_project
+nova build
+nova run
+nova test
+nova check
+nova fmt
+nova doc
+```
+
+Compilation directe :
+
+```
+novac main.nova -o app
+```
+
+Compilation optimisée :
+
+```
+novac main.nova -O3 -o app
+```
+
+Compilation croisée :
+
+```
+novac main.nova --target aarch64-unknown-linux-gnu
+```
+
+## **11. Gestion des modules et packages**
+
+Le fichier passé à la CLI est la racine du programme, et son dossier est la racine de recherche des modules. Les sous-modules sont déclarés explicitement dans le fichier parent ; les chemins de `use` suivent les noms des modules et des éléments, séparés par `::`.
+
+```
+my_project/
+└── src/
+    ├── main.nova
+    ├── geometry.nova
+    ├── services.nova
+    └── services/
+        └── database.nova
+```
+
+`src/main.nova` déclare les modules enfants ; `services.nova` peut à son tour déclarer `database` :
+
+```nova
+mod geometry;
+mod services;
+
+use services::database::query as query_db;
+```
+
+`mod foo;` charge `foo.nova` ou `foo/mod.nova` depuis le dossier du module parent. Si les deux existent, le compilateur signale une ambiguïté. Les enfants d'un module sont cherchés dans le dossier portant son nom. L'import `use chemin [as alias]` résout exactement un module, type, enum, fonction ou autre élément déclaré ; son nom final, ou l'alias, entre dans la portée.
+
+Les manifestes, dépendances de packages et leur gestionnaire restent reportés ; le contrat minimal de compilation v0.1 n'exige pas `nova.toml`.
+
+## **12. Profil de compilation**
+
+NOVA doit fournir des profils clairement définis.
+
+| Profil         | Utilisation                         |
+| -------------- | ----------------------------------- |
+| `debug`        | Débogage et diagnostics             |
+| `release`      | Optimisation de production          |
+| `release-fast` | Compilation rapide et optimisation  |
+| `release-size` | Réduction de la taille              |
+| `freestanding` | Bare-metal et environnement sans OS |
+
+Les niveaux LLVM usuels pourront être exposés derrière ces profils.
+
+Il faudra également contrôler :
+
+- les vérifications runtime activées ;
+- les assertions ;
+- les symboles de débogage ;
+- les sanitizers ;
+- le LTO ;
+- les options CPU.
+
+## **13. Compatibilité C et interopérabilité**
+
+NOVA doit préserver la possibilité de réutiliser du code C existant : appeler des bibliothèques C, être appelé depuis C et lier des unités de traduction C dans le même programme. Cette compatibilité repose sur l'ABI C de la cible et ne signifie pas que le compilateur NOVA traduit la syntaxe C.
+
+Exemple :
+
+```
+@extern("C")
+fn puts(text: *const u8) -> core.ffi.c_int
+
+fn main() {
+    unsafe {
+        puts(c"Hello from NOVA")
+    }
+}
+```
+
+Le système FFI doit prendre en charge :
+
+- C ABI ;
+- structures compatibles C ;
+- pointeurs ;
+- callbacks au moyen de shims C (les pointeurs de fonction directs sont différés après v0.1) ;
+- fonctions étrangères ;
+- bibliothèques statiques et dynamiques.
+
+La compatibilité C++ pourra être apportée progressivement à travers des bindings C et des interfaces dédiées.
+
+## **14. Conception orientée LLM**
+
+Cette caractéristique doit être intégrée dès la première version.
+
+NOVA doit être facile à analyser mécaniquement.
+
+Je propose cinq règles.
+
+**Règle 1 — Une déclaration, une intention.**
+
+Éviter les constructions syntaxiques qui ont plusieurs significations selon le contexte.
+
+**Règle 2 — Les types sont explicites aux frontières.**
+
+Les paramètres, les retours et les structures publiques doivent toujours déclarer leurs types.
+
+**Règle 3 — Les effets sont identifiables.**
+
+Les annotations `@effects` permettent de documenter les allocations, les accès réseau, les fichiers et les opérations système.
+
+**Règle 4 — Le code doit être normalisable.**
+
+Le formateur produit une représentation canonique, stable et reproductible.
+
+**Règle 5 — Le compilateur doit exposer ses diagnostics en JSON.**
+
+Exemple de diagnostic :
+
+```
+{
+  "code": "NOVA-E2001",
+  "severity": "error",
+  "category": "ownership",
+  "message": "Value used after move",
+  "file": "src/main.nova",
+  "line": 12,
+  "column": 5,
+  "suggestion": "Borrow the value instead"
+}
+```
+
+Je recommande également de fournir un export AST/HIR/MIR en JSON, afin que les outils IA puissent analyser le programme sans avoir à reconstruire eux-mêmes toute sa structure.
+
+## **15. Organisation du projet compilateur**
+
+Je recommande d'écrire le compilateur en Rust.
+
+Pas parce que NOVA doit dépendre de Rust, mais parce que Rust offre de bonnes garanties pour construire un compilateur complexe avec une gestion mémoire sûre.
+
+Structure proposée :
+
+```
+nova/
+│
+├── compiler/
+│   ├── driver/
+│   ├── source/
+│   ├── lexer/
+│   ├── parser/
+│   ├── ast/
+│   ├── semantic/
+│   ├── types/
+│   ├── ownership/
+│   ├── hir/
+│   ├── mir/
+│   ├── optimizer/
+│   └── llvm_backend/
+│
+├── runtime/
+│   ├── memory/
+│   ├── allocator/
+│   ├── collections/
+│   ├── io/
+│   ├── concurrency/
+│   └── panic/
+│
+├── std/
+│   ├── core/
+│   ├── collections/
+│   ├── filesystem/
+│   ├── networking/
+│   ├── threading/
+│   ├── crypto/
+│   └── math/
+│
+├── tools/
+│   ├── formatter/
+│   ├── lsp/
+│   ├── package_manager/
+│   └── documentation/
+│
+├── tests/
+├── examples/
+└── docs/
+```
+
+## **16. Feuille de route de développement**
+
+Je déconseille de développer simultanément toutes les fonctionnalités. Le modèle mémoire et le système de types doivent être stabilisés avant de construire la bibliothèque standard.
+
+1. **Phase 1 — NOVA Core**
+
+   Priorité absolue
+   - Grammaire EBNF.
+   - Lexer et parser.
+   - AST.
+   - Variables et types primitifs.
+   - Fonctions.
+   - Structures.
+   - Conditions et boucles.
+   - Génération LLVM élémentaire.
+
+   Résultat : compiler et exécuter les premiers programmes.
+2. **Phase 2 — Type System**
+   - Inférence de types.
+   - Génériques.
+   - Interfaces.
+   - Enums.
+   - Option et Result.
+   - Résolution des symboles.
+
+   Résultat : langage statiquement typé exploitable.
+3. **Phase 3 — Memory Engine**
+
+   Phase critique
+   - Ownership.
+   - Move semantics.
+   - Borrow checker.
+   - Lifetimes.
+   - RAII.
+   - Allocateurs.
+   - Pointeurs bruts.
+   - Unsafe.
+
+   Résultat : modèle mémoire complet.
+4. **Phase 4 — Runtime et concurrence**
+   - Threads.
+   - Atomiques.
+   - Mutex.
+   - Channels.
+   - SIMD.
+   - Runtime minimal.
+
+   Résultat : applications concurrentes et système.
+5. **Phase 5 — Toolchain**
+   - Gestionnaire de packages.
+   - LSP.
+   - Formatter.
+   - Debugger.
+   - Documentation.
+   - FFI C.
+
+   Résultat : environnement de développement complet.
+6. **Phase 6 — Universal Targets**
+   - Linux.
+   - Windows.
+   - macOS.
+   - ARM64.
+   - RISC-V.
+   - Bare-metal.
+   - WebAssembly.
+
+   Résultat : première version stable et portable.
+
+## **17. Critères d'acceptation technique**
+
+NOVA ne doit pas être déclaré performant ou sûr simplement parce qu'il utilise LLVM ou un système d'ownership.
+
+Il faut des tests mesurables.
+
+| Domaine     | Critère                                       |
+| ----------- | --------------------------------------------- |
+| Compilation | Compilation déterministe                      |
+| Mémoire     | Aucun GC                                      |
+| Ownership   | Erreurs de move détectées                     |
+| Borrowing   | Références invalides rejetées                 |
+| Runtime     | Allocation déterministe                       |
+| Performance | Benchmarks comparatifs                        |
+| FFI         | Compatibilité C ABI                           |
+| Portabilité | Tests sur chaque cible supportée              |
+| Concurrence | Tests de course et synchronisation            |
+| LLM         | AST/MIR exportables et diagnostics structurés |
+
+Pour les performances, les comparaisons devront inclure C++, Rust et Zig, avec des benchmarks identiques, les mêmes options d'optimisation et des mesures de temps, mémoire et taille binaire.
+
+**Objectif :** atteindre des performances comparables au C++ sur les charges de travail pertinentes. Ce n'est pas une garantie que chaque programme NOVA sera aussi rapide.
+
+## **18. Ce qui ne doit PAS être intégré dans NOVA v1**
+
+Pour éviter un compilateur trop ambitieux dès le départ :
+
+- Pas de garbage collector.
+- Pas de réflexion dynamique générale.
+- Pas de métaprogrammation arbitraire à l'exécution.
+- Pas d'héritage multiple.
+- Pas de conversions implicites dangereuses.
+- Pas de runtime obligatoire.
+- Pas de langage de script intégré.
+- Pas de macros complexes avant la stabilisation du parser.
+- Pas de système d'exceptions natif comme mécanisme principal.
+
+Ces fonctionnalités pourront être réévaluées ultérieurement.
+
+# **19. Décisions techniques supplémentaires que je recommande de figer**
+
+Il reste cinq décisions importantes qui ne doivent pas être laissées à l'improvisation pendant le développement.
+
+| Sujet               | Proposition                             |
+| ------------------- | --------------------------------------- |
+| Gestion des chaînes | `String` propriétaire et `str` emprunté |
+| Génériques          | Monomorphisation par défaut             |
+| Destruction         | RAII déterministe                       |
+| Mémoire partagée    | Types explicites et atomiques           |
+| Métaprogrammation   | Const evaluation puis macros contrôlées |
+
+Je recommande aussi de séparer strictement trois composants :
+
+1. **NOVA Language** : grammaire et sémantique.
+2. **NOVA Compiler** : analyse, vérification et compilation.
+3. **NOVA Runtime** : services minimaux facultatifs.
+
+Cette séparation évitera que le langage soit prisonnier de son compilateur ou de son runtime.
+
+## **20. Les références techniques fondatrices**
+
+Quelques références importantes pour concevoir correctement le système :
+
+- LLVM — [LLVM Language Reference](https://llvm.org/docs/LangRef.html?utm_source=chatgpt.com).
+- Rust — [References and Borrowing](https://doc.rust-lang.org/stable/book/ch04-02-references-and-borrowing.html?utm_source=chatgpt.com).
+- [LLVM Opaque Pointers](https://llvm.org/docs/OpaquePointers.html?utm_source=chatgpt.com) — modèle des pointeurs dans LLVM.
+
+Ces références servent de fondations techniques, pas de modèles à recopier intégralement.
+
+# **21. Vision finale**
+
+# **NOVA**
+
+Write simple. Control everything. Run native.
+
+[Hoe werkt een compiler? Bouw je eigen simpele compiler in C#](https://images.openai.com/static-rsc-4/hjFcfsKny3fndlITXPROc-qS2xTo6AR90KQwffhRAiMRr3n8idq-qZdOJ4K2wyFa5q_cmTwQ0p-x8rDH2O9-rdphfLRkhv03Vp30uhiPdpXyVQ3Cn04sg1H45b9mrPpFqIoZqIvYD0DNrwbRQ4iChKlsLOFs9lO4o5m1Lj1kyN4?purpose=inline)
+
+[hybrit.nl](https://hybrit.nl/blogs/writing-a-simple-compiler/?utm_source=chatgpt.com)
+
+**Simplicité**
+
+Code lisible et prévisible.
+
+**Performance**
+
+Compilation native et optimisation.
+
+**Contrôle**
+
+Mémoire, ressources et matériel.
+
+**Intelligence**
+
+Code conçu pour les humains et les LLM.
+
+### **Ma recommandation stratégique**
+
+Je vois trois caractéristiques qui pourraient rendre NOVA réellement intéressant :
+
+1. **Un langage unique pour tous les niveaux** : du développement applicatif jusqu'au noyau système, sans devoir changer de langage.
+2. **Un modèle mémoire hybride** : sécurité automatique dans le code courant, contrôle manuel lorsqu'il est nécessaire.
+3. **Une représentation intermédiaire exploitable par l'IA** : le LLM pourrait comprendre les dépendances, les types, les effets et les opérations mémoire sans devoir deviner les intentions du programmeur.
+
+Le troisième point pourrait devenir une vraie différenciation.
+
+La spécification formelle v0.1 et la syntaxe de base étant posées, la prochaine étape recommandée est de valider la grammaire avec des exemples acceptés et rejetés, puis de concevoir le parseur avant de commencer le compilateur.
+
+## **22. Spécification normative de NOVA v0.1**
+
+Cette section transforme les décisions précédentes en règles vérifiables par un compilateur. Les mots **doit**, **ne doit pas** et **peut** sont normatifs. Les exemples des sections précédentes illustrent l'intention ; en cas de divergence, les règles de cette section prévalent.
+
+### **22.1 Périmètre de la version**
+
+NOVA v0.1 spécifie :
+
+- les fichiers source UTF-8, modules et imports ;
+- les fonctions, méthodes, structures, enums et paramètres de types ;
+- les types primitifs, références, pointeurs bruts et tableaux de taille fixe ;
+- les variables locales, appels, expressions, conditions, boucles et `match` ;
+- `Option`, `Result`, l'opérateur `?` et les conversions explicites ;
+- le déplacement, l'emprunt, la destruction déterministe, les blocs `unsafe` et les exceptions `raise`/`try/except` ;
+- les fonctions asynchrones `async fn`, les futures et l'opérateur `await` ;
+- une compilation AOT native, avec LLVM comme backend de référence.
+
+Les interfaces et leur dispatch dynamique, les closures, les macros, `List`, SIMD, les allocateurs personnalisés, la réflexion, les packages et la syntaxe de fonctions de type ne font pas partie de la sémantique v0.1. Les modules source déclarés par `mod` et les imports explicites `use` en font partie ; les manifestes et la résolution de dépendances de packages restent hors périmètre. `Option<T>`, `Result<T, E>` et `Future<T>` sont des types génériques intégrés ; les paramètres de types utilisateur sont permis, mais aucun système de contraintes de type ou d'interfaces n'est spécifié en v0.1.
+
+Un compilateur v0.1 doit rejeter toute construction hors périmètre avec un diagnostic, plutôt que de lui attribuer une sémantique implicite.
+
+### **22.2 Conventions lexicales**
+
+- Un fichier est du texte UTF-8. `LF` et `CRLF` représentent le même séparateur de ligne.
+- Les identifiants sont ASCII : `[A-Za-z][A-Za-z0-9_]*` ou `_[A-Za-z0-9_]+`. Ils sont sensibles à la casse. Le token `_` seul est réservé au motif joker et ne peut pas être un nom de variable ; `_nom` reste un identifiant ordinaire.
+- Les commentaires commencent par `//` et vont jusqu'à la fin de la ligne. Les commentaires de bloc ne sont pas définis en v0.1.
+- Les espaces et tabulations séparent les tokens. Le retour à la ligne est un séparateur de déclarations et d'instructions, sauf à l'intérieur de `(...)` et `[...]`, où il est un espace.
+- Une instruction simple occupe une seule ligne logique. Les accolades délimitent les corps ; les champs de structure et les bras de `match` peuvent être séparés par des virgules ou des retours à la ligne.
+- Le point-virgule n'est pas un terminateur d'instruction en v0.1. Il n'est admis que dans les formes grammaticales qui le déclarent, notamment `[T; N]`, `mod foo;` et `use foo::bar;` ; ailleurs, il doit être rejeté.
+- Le début de commentaire `//` est reconnu avant les tokens `/` et `/=` ; le préfixe `c"` est reconnu comme chaîne C avant un identifiant `c` suivi d'une chaîne. Lorsqu'un préfixe est également un token de ponctuation complet, le lexer reconnaît le plus long token valide (`::`, `..`, `->`, `=>`, `==`, `!=`, `<=`, `>=`, `<<`, `>>`, `&&`, `||`, `+=`, `-=`, `*=`, `/=`, `%=`) avant ses préfixes.
+- Les entiers décimaux acceptent `_` comme séparateur visuel et un suffixe de type entier. Les flottants décimaux acceptent un point et/ou un exposant, ainsi qu'un suffixe `f32` ou `f64`.
+- Les chaînes sont délimitées par `"`, les chaînes C par `c"`, et les caractères par `'`. Les échappements reconnus sont `\\`, `\"`, `\'`, `\n`, `\r`, `\t` et `\0`. Un caractère contient exactement un scalaire Unicode.
+- Un littéral de caractère complet (`'x'`) est distingué d'une durée de vie (`'a`) par la présence de l'apostrophe fermante. Le préfixe `c"` est reconnu comme chaîne C uniquement sans espace entre `c` et `"`.
+- Les mots-clés réservés comprennent : `as`, `async`, `await`, `bool`, `break`, `char`, `const`, `continue`, `else`, `enum`, `except`, `false`, `fn`, `for`, `if`, `impl`, `in`, `let`, `match`, `mod`, `mut`, `raise`, `return`, `self`, `Self`, `static`, `struct`, `true`, `try`, `type`, `unsafe`, `use`, `void` et `while`.
+
+### **22.3 Grammaire EBNF**
+
+La grammaire ci-dessous décrit les tokens après l'analyse lexicale. Les terminaux entre guillemets sont littéraux ; `{ X }` signifie zéro ou plusieurs répétitions, `X+` une ou plusieurs répétitions, `[ X ]` une partie facultative et `|` une alternative. `NL` désigne un retour à la ligne significatif. Les productions de liste autorisent une virgule finale lorsqu'elle est indiquée.
+
+```ebnf
+identifier          = letter, { identifier_continue }
+                    | "_", identifier_continue, { identifier_continue } ;
+identifier_continue = letter | decimal_digit | "_" ;
+letter              = "A" | "B" | "C" | "D" | "E" | "F" | "G" | "H"
+                    | "I" | "J" | "K" | "L" | "M" | "N" | "O" | "P"
+                    | "Q" | "R" | "S" | "T" | "U" | "V" | "W" | "X"
+                    | "Y" | "Z" | "a" | "b" | "c" | "d" | "e" | "f"
+                    | "g" | "h" | "i" | "j" | "k" | "l" | "m" | "n"
+                    | "o" | "p" | "q" | "r" | "s" | "t" | "u" | "v"
+                    | "w" | "x" | "y" | "z" ;
+decimal_digit       = "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" ;
+decimal_digits      = decimal_digit, { [ "_" ], decimal_digit } ;
+integer_literal     = decimal_digits, [ integer_suffix ] ;
+integer_suffix      = "i8" | "i16" | "i32" | "i64" | "i128"
+                    | "u8" | "u16" | "u32" | "u64" | "u128"
+                    | "isize" | "usize" ;
+float_literal       = decimal_digits, ".", decimal_digits, [ exponent ], [ float_suffix ]
+                    | decimal_digits, exponent, [ float_suffix ]
+                    | decimal_digits, float_suffix ;
+exponent            = ( "e" | "E" ), [ "+" | "-" ], decimal_digits ;
+float_suffix        = "f32" | "f64" ;
+string_literal      = DQUOTE, { string_char | escape_sequence }, DQUOTE ;
+c_string_literal    = "c", string_literal ;
+char_literal        = SQUOTE, ( char_content | escape_sequence ), SQUOTE ;
+escape_sequence     = BACKSLASH, escape_code ;
+escape_code         = DQUOTE | SQUOTE | BACKSLASH | "n" | "r" | "t" | "0" ;
+
+source_file       = { NL }, [ top_level_item, { NL+, top_level_item } ],
+                    { NL }, EOF ;
+
+top_level_item    = mod_decl | use_decl | struct_decl | enum_decl | function_decl | impl_decl ;
+mod_decl          = "mod", identifier, ";" ;
+use_decl          = "use", path, [ "as", identifier ], ";" ;
+path              = identifier, { "::", identifier } ;
+
+struct_decl       = [ attribute_block ], "struct", identifier, [ type_params ], "{", { NL },
+                    [ field, { member_sep, field }, [ { NL }, "," ] ],
+                    { NL }, "}" ;
+field             = identifier, ":", type ;
+enum_decl         = "enum", identifier, [ type_params ], "{", { NL },
+                    [ variant, { member_sep, variant }, [ { NL }, "," ] ],
+                    { NL }, "}" ;
+variant           = identifier, [ "(", [ type_list ], ")" ] ;
+member_sep        = { NL }, ",", { NL } | NL+ ;
+
+impl_decl         = "impl", [ type_params ], type, "{", { NL },
+                    [ method_decl, { NL+, method_decl } ], { NL }, "}" ;
+method_decl       = [ attribute_block ], [ "async" ], [ "unsafe" ], "fn", identifier,
+                    [ type_params ], "(", [ parameter_list ], ")",
+                    [ return_type ], block ;
+function_decl    = [ attribute_block ], [ "async" ], [ "unsafe" ], "fn", identifier,
+                    [ type_params ], "(", [ parameter_list ], ")",
+                    [ return_type ], [ block ] ;
+attribute_block  = attribute, { NL+, attribute }, NL+ ;
+attribute         = "@", identifier, [ "(", [ attribute_args ], ")" ] ;
+attribute_args    = attribute_arg, { ",", attribute_arg }, [ "," ] ;
+attribute_arg     = identifier | integer_literal | string_literal ;
+parameter_list    = parameter, { ",", parameter }, [ "," ] ;
+parameter         = receiver | identifier, ":", type ;
+receiver          = "self" | "&", [ lifetime ], [ "mut" ], "self" ;
+return_type       = "->", type ;
+type_params       = "<", type_param, { ",", type_param }, [ "," ], ">" ;
+type_param        = lifetime | identifier ;
+type_list         = type, { ",", type }, [ "," ] ;
+type_arg_list     = type_arg, { ",", type_arg }, [ "," ] ;
+type_arg          = lifetime | type ;
+type_args         = "<", type_arg_list, ">" ;
+
+block             = "{", { NL }, [ statement, { NL+, statement } ],
+                    { NL }, "}" ;
+statement         = let_stmt | assignment | return_stmt | if_stmt
+                  | while_stmt | for_stmt | match_stmt | "break"
+                  | "continue" | unsafe_block | try_stmt | raise_stmt | expression ;
+let_stmt          = "let", [ "mut" ], identifier, [ ":", type ], "=", expression ;
+assignment        = place, assignment_op, expression ;
+assignment_op     = "=" | "+=" | "-=" | "*=" | "/=" | "%=" ;
+return_stmt       = "return", [ expression ] ;
+if_stmt           = "if", expression, block, [ "else", ( block | if_stmt ) ] ;
+while_stmt        = "while", expression, block ;
+for_stmt          = "for", identifier, "in", expression, "..", expression, block ;
+unsafe_block      = "unsafe", block ;
+try_stmt          = "try", block, NL+, except_clause, { NL+, except_clause } ;
+except_clause     = "except", type, [ "as", identifier ], block
+                  | "except", block ;
+raise_stmt        = "raise", expression ;
+match_stmt        = "match", expression, "{", { NL },
+                    [ match_arm, { member_sep, match_arm }, [ { NL }, "," ] ],
+                    { NL }, "}" ;
+match_arm         = pattern, "=>", ( block | expression ) ;
+pattern           = "_" | literal | identifier
+                  | path, "(", [ pattern_list ], ")" ;
+pattern_list      = pattern, { ",", pattern }, [ "," ] ;
+
+type              = "void" | "bool" | "char" | integer_type | float_type
+                  | "string" | "str" | "Self" | path, [ type_args ]
+                  | "&", [ lifetime ], [ "mut" ], type
+                  | "*", ( "const" | "mut" ), type
+                  | "[", type, ";", decimal_digits, "]" ;
+lifetime          = "'", identifier | "'static" ;
+integer_type      = "i8" | "i16" | "i32" | "i64" | "i128"
+                  | "u8" | "u16" | "u32" | "u64" | "u128"
+                  | "isize" | "usize" ;
+float_type        = "f32" | "f64" ;
+
+expression        = logical_or ;
+logical_or        = logical_and, { "||", logical_and } ;
+logical_and       = comparison, { "&&", comparison } ;
+comparison        = bit_or, [ compare_op, bit_or ] ;
+compare_op        = "==" | "!=" | "<" | "<=" | ">" | ">=" ;
+bit_or            = bit_xor, { "|", bit_xor } ;
+bit_xor           = bit_and, { "^", bit_and } ;
+bit_and           = shift, { "&", shift } ;
+shift             = additive, { ( "<<" | ">>" ), additive } ;
+additive          = multiplicative, { ( "+" | "-" ), multiplicative } ;
+multiplicative    = unary, { ( "*" | "/" | "%" ), unary } ;
+unary             = ( "!" | "-" | "~" | "*" | "&", [ "mut" ] ), unary
+                  | "await", unary
+                  | postfix ;
+postfix           = primary, { call_suffix | field_suffix | index_suffix
+                              | "?" | "as", type } ;
+call_suffix       = [ type_args ], "(", [ argument_list ], ")" ;
+argument_list     = expression, { ",", expression }, [ "," ] ;
+field_suffix      = ".", identifier ;
+index_suffix      = "[", expression, "]" ;
+primary           = literal | path, [ struct_literal ] | "(", expression, ")"
+                  | array_literal ;
+struct_literal    = "{", { NL }, [ struct_field, { member_sep, struct_field },
+                                    [ { NL }, "," ] ], { NL }, "}" ;
+struct_field      = identifier, ":", expression ;
+array_literal     = "[", [ argument_list ], "]" ;
+place             = ( identifier, { field_suffix | index_suffix } )
+                  | "*", place ;
+
+literal           = "true" | "false" | integer_literal | float_literal
+                  | char_literal | string_literal | c_string_literal ;
+```
+
+Les terminaux `DQUOTE`, `SQUOTE` et `BACKSLASH` désignent respectivement les caractères `"`, `'` et `\`. `string_char` et `char_content` représentent un scalaire Unicode quelconque sauf le délimiteur correspondant, `BACKSLASH`, `LF` et `CR`. Le lexer émet un `NL` final si le fichier n'en contient pas déjà un ; les mots-clés sont reconnus après maximalisation d'un identifiant. Les lexèmes `identifier`, `integer_literal`, `float_literal`, `char_literal`, `string_literal` et `c_string_literal` sont donc définis par les productions et conventions ci-dessus. Les listes de paramètres et d'arguments peuvent contenir des retours à la ligne après une virgule. Dans un appel, `<...>` est interprété comme des arguments de types uniquement s'il est suivi directement dans le flux de tokens par `(` ; sinon `<` est un opérateur de comparaison. Dans le contexte d'analyse des arguments de type, un token `>>` peut fournir deux fermetures `>` adjacentes ; dans une expression, il reste l'opérateur de décalage. Les opérateurs binaires d'une même production sont associatifs à gauche ; les opérateurs unaires sont associatifs à droite. `else` appartient au `if` précédent et doit suivre son `}` fermant sur la même ligne. Chaque clause `except` suit le bloc précédent sur une nouvelle ligne ; les clauses d'un `try` appartiennent à ce `try`. Dans l'en-tête de `if`, `while`, `for` et `match`, l'accolade suivant l'expression ouvre toujours le corps ou la liste de bras ; un littéral de structure employé dans cette expression doit donc être parenthésé. Hors de ces en-têtes, `{` après un nom de type ouvre un littéral de structure.
+
+### **22.3.1 Corpus de conformité syntaxique**
+
+Les exemples ci-dessous évaluent l'analyse syntaxique selon les productions précédentes. « Accepté » signifie que l'analyse syntaxique doit réussir ; les exemples rejetés précisent si l'erreur relève du lexer ou du parseur. Les erreurs de typage ou de sémantique sont isolées : leur syntaxe est valide, mais le compilateur doit les rejeter à une étape ultérieure.
+
+#### Exemples acceptés
+
+**C01 — déclarations, blocs et précédence : accepté.** L'expression de `result` se groupe comme `1 + (2 * 3)` selon les niveaux de précédence EBNF.
+
+```nova
+fn calculate() -> i32 {
+    let result = 1 + 2 * 3
+    return result
+}
+```
+
+**C02 — paramètres génériques, appel générique et comparaison : accepté.** `<i32>` est un argument de type puisque le `(` de l'appel suit la séquence de tokens `>`. L'expression `left < right` est une comparaison.
+
+```nova
+fn identity<T>(value: T) -> T {
+    return value
+}
+
+fn compare(left: i32, right: i32) -> bool {
+    let same = identity<i32>(left)
+    return same < right
+}
+```
+
+**C03 — types génériques imbriqués et décalage à droite : accepté syntaxiquement.** Les deux fermetures de `Outer<Inner>` appartiennent aux arguments de type ; `>>` dans `shift` reste un opérateur d'expression.
+
+```nova
+fn nested<T>(value: T) -> T {
+    return make<Outer<Inner>>(value)
+}
+
+fn shift(value: u32) -> u32 {
+    return value >> 1
+}
+```
+
+**C04 — retours à la ligne dans les listes : accepté.** Les retours après les virgules ne terminent pas la liste de paramètres ni celle d'arguments ; les champs de structure peuvent être séparés par des retours à la ligne.
+
+```nova
+struct Point {
+    x: i32
+    y: i32
+}
+
+fn sum(
+    left: i32,
+    right: i32,
+) -> i32 {
+    return left + right
+}
+
+fn make_point() -> Point {
+    return Point { x: sum(1, 2), y: 3 }
+}
+```
+
+**C05 — littéral de structure dans un en-tête : accepté avec parenthèses.** Les parenthèses font de l'initialiseur de `Point` une sous-expression avant l'accolade du corps du `if`.
+
+```nova
+fn check() -> bool {
+    if (Point { x: 0, y: 0 }).x == 0 {
+        return true
+    } else {
+        return false
+    }
+}
+```
+
+**C06 — rattachement des clauses `else` et `except` : accepté.** `else` suit le `}` du `if` sur la même ligne ; chaque clause `except` commence sur une ligne ultérieure au bloc auquel elle appartient.
+
+```nova
+struct Error {
+    code: i32,
+}
+
+fn fail() {
+    raise Error { code: 1 }
+}
+
+fn handle() {
+    if true {
+        fail()
+    } else {
+        return
+    }
+
+    try {
+        fail()
+    }
+    except Error as error {
+        let code = error.code
+    }
+    except {
+        return
+    }
+}
+```
+
+**C07 — imports, attributs, méthodes, tableaux fixes, contrôles et tâches asynchrones : accepté syntaxiquement.** Cet exemple exerce notamment les productions `use_decl`, `attribute_block`, `enum_decl`, `impl_decl`, boucles, motifs de variantes, `array_literal`, `unsafe_block`, `async fn`/`await` et déclaration FFI. La résolution de `ready` et la vérification des types relèvent des étapes ultérieures.
+
+```nova
+use core::ffi as ffi;
+
+@repr(C)
+struct CPoint {
+    x: i32,
+}
+
+@extern("C")
+unsafe fn c_abs(value: i32) -> i32
+
+enum Choice {
+    First,
+    Second(i32),
+}
+
+struct Buffer<T> {
+    values: [T; 4],
+}
+
+impl<T> Buffer<T> {
+    fn first(&self) -> &T {
+        return &self.values[0]
+    }
+}
+
+async fn load() -> i32 {
+    return await ready(1)
+}
+
+fn control(value: bool) {
+    let values = [1, 2, 3]
+    let mut index = 0
+    while index < 3 {
+        if value {
+            continue
+        }
+        index += 1
+    }
+    for item in 0..3 {
+        if item == 2 {
+            break
+        }
+        match item {
+            0 => { let selected = true }
+            1 => item
+            _ => { return }
+        }
+    }
+    match Choice::Second(1) {
+        Choice::Second(payload) => { let selected = payload }
+        Choice::First => { return }
+    }
+    unsafe {}
+}
+```
+
+**C08 — déclaration de module et import d'un élément avec alias : accepté syntaxiquement.** Le parseur reconnaît les déclarations de sous-modules terminées par `;`, les chemins `::` et les imports explicites terminés par `;`.
+
+```nova
+mod math;
+use math::add as sum;
+
+fn calculate() -> i32 {
+    return sum(20, 22)
+}
+```
+
+#### Exemples rejetés par le lexer ou le parseur
+
+**R01 — séquence d'échappement inconnue : erreur lexicale.** `\q` n'appartient pas aux échappements reconnus ; le lexer doit signaler l'emplacement dans le littéral.
+
+```nova
+fn invalid_escape() {
+    let text = "\q"
+}
+```
+
+**R02 — point-virgule : erreur syntaxique.** Un point-virgule ne termine pas une instruction en v0.1.
+
+```nova
+fn semicolon() {
+    let value = 1;
+}
+```
+
+**R03 — expression simple coupée par un retour de ligne : erreur syntaxique.** Une instruction simple est limitée à une ligne logique ; le `NL` termine l'initialisation avant `2`.
+
+```nova
+fn split_expression() {
+    let value = 1 +
+        2
+}
+```
+
+**R04 — comparaisons chaînées : erreur syntaxique.** `comparison` autorise au plus un opérateur de comparaison.
+
+```nova
+fn chained(left: i32, middle: i32, right: i32) -> bool {
+    return left < middle < right
+}
+```
+
+**R05 — littéral de structure non parenthésé dans un en-tête : erreur syntaxique.** L'accolade qui suit l'expression d'en-tête ouvre le corps du `if`, et non un littéral de structure.
+
+```nova
+fn unparenthesized() -> bool {
+    if Point { x: 0, y: 0 }.x == 0 {
+        return true
+    }
+    return false
+}
+```
+
+**R06 — `else` séparé du `if` : erreur syntaxique.** Le retour à la ligne après l'accolade fermante empêche l'attachement de la clause.
+
+```nova
+fn detached_else(value: bool) {
+    if value {
+        return
+    }
+    else {
+        return
+    }
+}
+```
+
+**R07 — clause `except` sur la même ligne que le bloc : erreur syntaxique.** `try_stmt` exige au moins un `NL` entre le bloc protégé et sa première clause.
+
+```nova
+fn detached_except() {
+    try { fail() } except Error { return }
+}
+```
+
+**R08 — `_` comme nom de variable : erreur syntaxique.** Le lexer réserve le token `_` aux motifs ; la production `let_stmt` exige un `identifier` différent.
+
+```nova
+fn wildcard_binding() {
+    let _ = 1
+}
+```
+
+**R09 — ancienne déclaration `module path` : erreur syntaxique.** Les noms de modules proviennent désormais des déclarations `mod nom;` faites par leur parent.
+
+```nova
+module legacy
+```
+
+**R10 — séparateur de chemin à point : erreur syntaxique.** Les chemins qualifiés utilisent `::` ; le point reste réservé à l'accès aux champs et méthodes.
+
+```nova
+use core.ffi as ffi;
+```
+
+**R11 — point-virgule manquant après `use` : erreur syntaxique.** Une déclaration d'import suit le terminateur requis par le modèle Rust-like.
+
+```nova
+use core::ffi as ffi
+```
+
+#### Syntaxe valide rejetée à une étape sémantique
+
+**S01 — opérandes de types incompatibles : erreur de typage, pas de syntaxe.** La production `additive` accepte l'expression ; l'opérateur `+` ne permet pas de combiner `bool` et entier.
+
+```nova
+fn invalid_addition() {
+    let value = true + 1
+}
+```
+
+**S02 — `await` dans une fonction synchrone : erreur sémantique, pas de syntaxe.** La forme `await expression` est grammaticalement admise ; elle n'est valide que dans une fonction `async` et pour une valeur `Future<T>`.
+
+```nova
+fn invalid_await() {
+    let value = await 1
+}
+```
+
+**S03 — champ répété : erreur sémantique, pas de syntaxe.** Le littéral satisfait la production `struct_literal`, mais fournit deux initialisateurs au même champ.
+
+```nova
+struct Point {
+    x: i32,
+}
+
+fn duplicate_field() {
+    let point = Point { x: 1, x: 2 }
+}
+```
+
+### **22.3.2 Audit EBNF et décisions intégrées**
+
+L'audit des conventions lexicales de 22.2, de l'EBNF et du corpus a relevé les points suivants. Les décisions ci-dessous sont intégrées aux conventions lexicales et au contrat d'analyse ; elles ne rajoutent pas de constructions au langage.
+
+**A01 — identifiant joker.** La convention lexicale réserve `_` au motif joker ; l'ancienne production `identifier` autorisait aussi `_` seul, ce qui contredisait `let_stmt`. La définition et l'expression régulière lexicales excluent maintenant `_` seul tout en conservant `_nom` et `__` comme identifiants.
+
+**A02 — point-virgule dans les formes déclaratives.** Le point-virgule est requis dans `[T; N]`, `mod foo;` et `use foo::bar;`, mais ne termine jamais une instruction. La règle lexicale l'admet uniquement dans les formes grammaticales qui le déclarent.
+
+**A03 — maximalisation des opérateurs et délimiteurs.** Sans ordre de reconnaissance, `0..n` pourrait être découpé en deux points de champ, et `::` en deux-points séparés. La règle lexicale impose maintenant la reconnaissance du plus long token de ponctuation valide avant ses préfixes.
+
+**A04 — fermetures génériques et décalage à droite.** Le type imbriqué de `make<Outer<Inner>>(value)` exige deux fermetures `>`, tandis que `>>` est aussi un opérateur lexical de décalage à droite. La règle d'analyse permet maintenant de traiter un token `>>` comme deux fermetures uniquement pendant la lecture de types génériques ; dans une expression, il reste un opérateur. L'appel générique est reconnu si `(` suit immédiatement la liste complète d'arguments de type ; sinon `<` reste une comparaison.
+
+**A05 — accolade d'un littéral de structure dans un en-tête de contrôle.** `primary` autorise `path, [struct_literal]`, tandis que `if_stmt`, `while_stmt`, `for_stmt` et `match_stmt` attendent ensuite un bloc ou les bras de `match`. L'analyse des en-têtes s'arrête maintenant avant l'accolade ouvrant le corps ; un littéral de structure utilisé dans l'expression contrôlée doit être parenthésé.
+
+**A06 — attachement des clauses de contrôle.** Les règles et le corpus confirment deux contraintes distinctes : `else` suit l'accolade fermante du `if` sur la même ligne, alors qu'une clause `except` suit le bloc précédent sur une ligne ultérieure. La comparaison grammaticale comporte au plus un opérateur, donc `a < b < c` est rejeté ; l'appel `f<T>(x)` et la comparaison `a < b` restent distingués par les règles de `postfix` et `comparison`. Ces décisions doivent être préservées par l'analyse syntaxique, notamment lors de la récupération après erreur.
+
+### **22.3.3 Conception du parseur**
+
+#### Flux Lexer, parseur et AST
+
+Le Lexer lit le texte UTF-8 et émet un flux ordonné de tokens : mots-clés, identifiants, littéraux, ponctuation, `NL`, `EOF` et, en cas d'erreur, un token d'erreur associé à son diagnostic. Chaque token porte son lexème brut ou sa valeur décodée et un `Span` source. Un `Span` conserve les offsets d'octets de début (inclus) et de fin (exclu), ainsi que les lignes et colonnes de début et de fin, numérotées à partir de 1 ; une colonne compte un scalaire Unicode, et une tabulation compte une colonne. `CRLF` compte comme un seul séparateur de ligne.
+
+Le Lexer ignore les espaces, tabulations et commentaires `//`, mais préserve les `NL` hors de `(...)` et `[...]` ; dans ces délimiteurs, un retour à la ligne est un espace lexical. Il émet un `NL` final avant `EOF` si la source ne se termine pas déjà par un retour à la ligne. Les tokens d'erreur ne sont pas réinterprétés comme des identifiants ou des littéraux par le parseur.
+
+Le parseur reçoit ce flux sans modifier les lexèmes ni leurs positions. Il construit un AST composé de nœuds de module, déclarations, blocs, instructions, types et expressions ; chaque nœud conserve son `Span`, et les nœuds opérateurs conservent également le span de l'opérateur. L'AST reflète la structure source et précède la résolution des noms, la vérification des types et l'abaissement vers HIR/MIR.
+
+#### Descente récursive des déclarations et instructions
+
+`parse_source_file` consomme les `NL` initiaux, les déclarations de premier niveau séparées par `NL+`, puis `EOF`. `parse_top_level_item` répartit selon le token initial entre `mod`, `use`, `struct`, `enum`, `impl` et `fn` (y compris les attributs, `async` et `unsafe`). Les déclarations `mod` ne sont permises qu'au niveau du fichier et exigent leur point-virgule ; des fonctions dédiées lisent les chemins `::`, signatures, paramètres, types, champs, variantes et listes de types.
+
+`parse_block` consomme `{`, les `NL` initiaux, les instructions séparées par `NL+`, les `NL` finaux et `}`. `parse_statement` choisit la règle correspondant au token initial (`let`, `return`, contrôle, `try`, `raise`, `unsafe`, rupture de boucle ou expression/affectation), puis appelle le parseur d'expressions lorsque nécessaire. Des routines récursives distinctes traitent les blocs, `if`/`else`, boucles, `match` et `try`/`except` ; elles consomment les séparateurs requis sans perdre les `NL` utiles aux constructions qui suivent.
+
+Dans les en-têtes de `if`, `while`, `for` et `match`, l'analyse de l'expression s'arrête sur l'accolade ouvrante de leur corps ou de leurs bras, au niveau courant des délimiteurs. Un littéral de structure dans cette expression doit être parenthésé. Pour `for`, le premier parseur d'expression s'arrête également avant `..`. Le parseur rattache `else` uniquement si ce token suit le `}` de son `if` sans `NL` intermédiaire ; pour `try`, il exige `NL+` avant chaque clause `except` et rattache les clauses au `try` immédiatement précédent.
+
+#### Parseur Pratt des expressions
+
+Le parseur utilise une routine Pratt `parse_expression(min_bp)` pour les expressions. Les opérateurs binaires sont consommés en boucle selon la puissance de liaison ci-dessous, de la plus faible à la plus forte ; les opérateurs d'un même niveau sont associatifs à gauche, sauf les comparaisons, qui ne peuvent pas être chaînées.
+
+| Puissance de liaison | Opérateurs | Règle EBNF |
+| -------------------- | ---------- | ---------- |
+| 10 | `||` | `logical_or` |
+| 20 | `&&` | `logical_and` |
+| 30 | `==`, `!=`, `<`, `<=`, `>`, `>=` (non chaînés) | `comparison` |
+| 40 | `|` | `bit_or` |
+| 50 | `^` | `bit_xor` |
+| 60 | `&` | `bit_and` |
+| 70 | `<<`, `>>` | `shift` |
+| 80 | `+`, `-` | `additive` |
+| 90 | `*`, `/`, `%` | `multiplicative` |
+| 100 | préfixes `!`, `-`, `~`, `*`, `&`, `&mut`, `await` | `unary` |
+| 110 | appel, champ, indice, `?`, `as type` | `postfix` |
+
+Les préfixes appellent récursivement `parse_expression` à leur puissance afin de rester associatifs à droite. Les suffixes postfixés sont analysés en boucle sur l'expression déjà construite ; les expressions primaires (littéraux, chemins, parenthèses et tableaux) constituent les opérandes de départ. Le parseur reconnaît un suffixe générique d'appel uniquement lorsqu'une liste complète `<...>` est immédiatement suivie du token `(` ; sans cette suite, `<` est traité comme opérateur de comparaison. Pendant la lecture d'arguments de type imbriqués, un token `>>` peut être scindé en deux fermetures `>` virtuelles, chacune conservant son sous-span source ; hors de ce contexte, Pratt le consomme comme décalage à droite.
+
+#### Diagnostics et récupération
+
+Chaque diagnostic lexical ou syntaxique respecte le contrat de 9.1 : fichier, ligne, colonne, expression ou construction concernée, cause et correction suggérée. Il porte le span fautif et identifie la phase (`lexicale` ou `syntaxique`) ; le parseur peut préciser le token attendu et le token rencontré. Les erreurs lexicales restent des diagnostics lexicaux et ne sont pas dupliquées comme erreurs de type.
+
+Après une erreur syntaxique, le parseur peut produire un AST partiel pour les outils, mais celui-ci ne peut pas être transmis à la résolution ou à la génération de code. La récupération se synchronise de manière déterministe au prochain séparateur `NL`, `}`, `EOF` ou début d'une déclaration de premier niveau, sans consommer le délimiteur appartenant au contexte appelant. Une erreur de nom, de type, d'ownership ou de sémantique n'est pas produite par le parseur ; elle relève des phases suivantes décrites en 22.8.
+
+### **22.4 Résolution des noms et types**
+
+- Le fichier racine est celui passé au compilateur ; `mod foo;` y déclare un enfant chargé depuis `foo.nova` ou `foo/mod.nova`. Les noms de chemins utilisent `::`. Les déclarations d'un module sont visibles dans ce module ; sans visibilité publique en v0.1, elles peuvent être importées par `use`. Un `use path [as alias];` doit résoudre vers exactement un module, type, enum, fonction, variante ou autre élément ; son nom final, ou l'alias, entre dans la portée. Les déclarations de modules dupliquées ou récursives sont rejetées. Dans une expression, `::` qualifie un chemin de module ou de symbole ; `.` reste réservé aux champs et méthodes d'une valeur. Une résolution ambiguë est une erreur.
+- Un nom de fonction est unique dans son espace de noms ; la surcharge de fonctions est interdite. Les noms de champs sont uniques par structure, et les noms de méthodes uniques par type.
+- Les noms locaux sont visibles à partir de leur déclaration jusqu'à la fin de leur bloc. Une déclaration locale ne peut pas masquer un paramètre ou une autre déclaration locale encore visible dans le même bloc.
+- Les noms de champs, fonctions, types et variantes sont résolus dans des espaces de noms distincts. Un nom non résolu ou ambigu est une erreur de compilation.
+- Chaque expression possède exactement un type statique. Les types des champs de structure et des paramètres doivent être déclarés ; une variable locale peut omettre son type si son initialiseur permet de l'inférer. Le type de retour est celui indiqué après `->`, ou `void` si cette annotation est absente.
+- Un entier sans suffixe prend le type attendu par son contexte, sinon `i32`. Un flottant sans suffixe prend le type attendu, sinon `f64`. Une constante numérique doit être représentable dans son type, sinon le programme est rejeté.
+- `void` n'est permis que comme type de retour. Les fonctions sans flèche retournent `void` et doivent finir sans valeur de retour ; une fonction non-`void` doit retourner une valeur sur chaque chemin d'exécution.
+- Une fonction synchrone déclarée `fn f(...) -> T` retourne `T`. Une fonction déclarée `async fn f(...) -> T` expose le type d'appel `Future<T>` ; son corps retourne logiquement `T` et n'est exécuté qu'au premier poll de la future. Les arguments sont évalués au moment de l'appel et leurs valeurs non copiables sont déplacées dans la future. `Future<T>` est un type intégré opaque, non copiable et que le programme ne peut pas construire directement.
+- `await expr` est valide uniquement dans une fonction `async` et exige que `expr` ait le type `Future<T>` ; il consomme cette future, suspend la tâche courante jusqu'à sa résolution et produit une valeur de type `T`. Une exception levée pendant son exécution est propagée au point `await`. La bibliothèque standard fournit `block_on(Future<T>) -> T` pour démarrer une future depuis du code synchrone. `spawn(Future<T>) -> Future<T>` est une opération intégrée : elle consomme une future, la soumet immédiatement au pool multi-thread et retourne une future de jointure awaitable. Abandonner une future non soumise l'annule et détruit ses valeurs possédées selon les règles normales ; abandonner une future de jointure détache la tâche, qui termine puis détruit son résultat.
+- Pour permettre le transfert structurel sans traits, les paramètres et le résultat de toute fonction `async` doivent être transférables, même si sa future n'est jamais soumise par `spawn`. Sont transférables les booléens, caractères, nombres, `string`, tableaux d'éléments transférables et structures/enums dont tous les champs le sont récursivement. Les références, pointeurs bruts, paramètres génériques non résolus et types opaques non prouvés transférables sont rejetés ; les valeurs d'exception levées dans une fonction `async` doivent également être transférables. Aucun trait utilisateur `Send`/`Sync` ni partage mémoire sûr n'est défini en v0.1.
+- `str` est une vue non possédante et ne peut pas être stockée par valeur. Un littéral `"..."` a le type `&'static str` ; un littéral `c"..."` a le type `*const u8`, inclut un octet nul final et ne peut contenir de zéro intérieur. Le pointeur peut être stocké comme valeur brute ; son déréférencement ou son passage à une fonction `extern` exige `unsafe`. Les littéraux de chaîne ne créent pas implicitement de `string` propriétaire ; le prélude fournit `String.from(&str) -> string` pour demander explicitement cette allocation, qui provoque un trap si l'allocation échoue.
+- `Option<T>` et `Result<T, E>` sont des enums intégrés équivalents à `Some(T) | None` et `Ok(T) | Err(E)`. Les noms de variantes peuvent être employés sans qualification lorsqu'ils sont non ambigus.
+- `raise expr` lève la valeur évaluée de type statique non-`void` de `expr` et quitte immédiatement les blocs actifs jusqu'au premier gestionnaire correspondant ; les appels NOVA propagent cette exception implicitement. `try` est une instruction et exige au moins une clause `except`. `except T as nom` intercepte uniquement une exception dont le type statique est exactement `T` et transfère sa valeur possédée à la liaison `nom`, valide dans le bloc du gestionnaire ; `except T` intercepte le même type sans liaison et détruit sa valeur. Une clause `except` sans type intercepte toute exception et doit être la dernière. Les types ne suivent aucune hiérarchie. Les clauses dupliquées pour un même type et toute clause après une clause générale sont des erreurs. Il n'y a pas de `else` ni de `finally` en v0.1.
+- Un `match` sur un enum ou un booléen doit être exhaustif et ne peut pas avoir deux bras couvrant le même cas. `_` couvre les cas restants ; pour les autres types, `_` est obligatoire. Un identifiant de motif désigne une variante sans payload s'il correspond à une variante du type examiné, sinon il déclare une nouvelle liaison. Un `match` consomme sa valeur examinée si son type n'est pas copiable ; un bras lie ses payloads par déplacement. Les motifs empruntés ne sont pas inclus en v0.1.
+- Un appel générique doit fournir assez d'informations pour inférer chaque paramètre de type depuis les arguments. Si un paramètre ne peut pas être inféré, l'appel doit fournir les arguments de type explicitement, par exemple `identity<i32>(value)`. La monomorphisation produit une instance par combinaison de types effectivement utilisée.
+- Un paramètre de type générique est opaque dans le corps de sa fonction ou de sa structure : il peut être déplacé, emprunté, stocké et passé à une autre fonction générique, mais aucune opération, comparaison ou copie n'est permise sans contrainte de type. Les contraintes génériques ne sont pas définies en v0.1.
+- Dans une signature, chaque durée de vie omise sur un paramètre de référence est anonyme et distincte. Une référence de retour doit nommer explicitement sa durée de vie et celle-ci doit être liée à un paramètre emprunté ; seule une méthode qui retourne une référence issue de `self` peut omettre cette annotation, auquel cas la durée de vie du retour est celle du récepteur.
+- Les conversions numériques implicites sont interdites. `as` n'est permis que lorsqu'il ne peut pas perdre d'information : élargissement entier de même signe, entier non signé vers un entier signé plus large, `f32` vers `f64`, ou conversion vers le même type. Toute autre conversion numérique doit utiliser `try_as<T>()`, qui réussit uniquement si la valeur est représentable exactement dans `T`, et retourne `Result<T, ConversionError>` ; `ConversionError` est un enum intégré contenant `OutOfRange` et `Inexact`.
+- Les opérateurs logiques acceptent uniquement `bool`. `==` et `!=` acceptent deux opérandes du même type scalaire (`bool`, `char`, entier ou flottant) ; `<`, `<=`, `>` et `>=` acceptent deux opérandes du même type entier, flottant ou `char`. Les comparaisons chaînées ne sont pas permises. Les opérateurs `+`, `-`, `*` et `/` exigent deux opérandes du même type numérique ; `%`, `&`, `|`, `^`, `~`, `<<` et `>>` exigent des entiers. `!` exige `bool`, et `-` exige un type numérique signé. Les conversions de pointeurs avec `as` ne sont pas définies en v0.1.
+- Une condition `if` ou `while` doit être de type `bool`. Une boucle `for` v0.1 parcourt une plage entière `début..fin` dont la borne finale est exclue ; les deux bornes doivent avoir le même type entier.
+- Une structure doit être initialisée avec exactement un initialiseur pour chacun de ses champs. L'ordre des champs dans le littéral n'est pas significatif ; les champs manquants ou dupliqués sont des erreurs. Les paramètres de type d'une structure sont inférés depuis le type attendu ou ses champs ; ils ne sont pas écrits directement dans le littéral.
+- Une expression de `match` utilisée comme instruction est évaluée pour ses effets et sa valeur éventuelle est abandonnée ; `match` n'est pas une expression produisant une valeur en v0.1.
+- Une méthode est résolue à partir du type statique du récepteur. `self`, `&self` et `&mut self` signifient respectivement réception par valeur, emprunt partagé et emprunt exclusif. L'appel `x.method()` applique automatiquement l'emprunt correspondant au récepteur ; les appels de fonctions ordinaires n'ajoutent jamais d'emprunt implicite.
+
+### **22.5 Valeurs, conversions et comportement des opérations**
+
+- `bool` a exactement les valeurs `true` et `false`. `char` représente un scalaire Unicode. Les chaînes possédées sont en UTF-8. Un littéral de tableau infère `[T; N]` à partir de ses éléments ; tous ses éléments doivent avoir le même type et le nombre d'éléments est `N`. Un tableau vide exige un type et une taille déduits de son contexte.
+- Les entiers ont une largeur fixe ; `usize` et `isize` ont la largeur d'un pointeur sur la cible. Les entiers utilisent la représentation binaire complément à deux.
+- L'addition, la soustraction, la multiplication et la négation entières sont définies modulo `2^N` pour une largeur de `N` bits. La division signée tronque vers zéro et le reste a le signe du dividende. Les décalages exigent un compte inférieur à la largeur de l'opérande ; une division par zéro, un décalage hors plage ou `MIN / -1` provoque un trap déterministe. Un trap termine immédiatement le programme sans déroulement de pile ni appel des destructeurs ; le compilateur ne peut pas supposer que ces cas ne se produisent pas.
+- Les flottants suivent IEEE 754 pour la cible choisie. `NaN` n'est égal à aucune valeur, y compris lui-même. Les options d'optimisation ne doivent pas remplacer ces règles par des hypothèses de type « fast math » non demandées.
+- L'indexation d'un tableau est vérifiée à l'exécution en mode sûr. Un indice hors limites provoque un trap. Les tableaux ont une taille déterminée à la compilation et ne réalisent pas d'allocation implicite.
+- L'évaluation des opérandes est de gauche à droite. `&&` et `||` court-circuitent leur opérande droit. Les arguments d'une fonction sont évalués de gauche à droite avant l'entrée dans la fonction.
+- Les opérations sur les bits sont définies sur la représentation entière en complément à deux. Le décalage à droite est arithmétique pour les types signés et logique pour les types non signés. Les affectations composées ont le même résultat que l'opération correspondante suivie d'une affectation ; leur place et ses indices sont évalués une seule fois.
+- `?` est défini uniquement pour `Result` et `Option`. Dans une fonction retournant `Result<T, E>`, `expr?` extrait `Ok(v)` ou retourne immédiatement `Err(e)` ; le type d'erreur doit être exactement `E`. Dans une fonction retournant `Option<T>`, il extrait `Some(v)` ou retourne immédiatement `None`. Tout autre emploi est une erreur de typage.
+- Lorsqu'une exception est levée, les variables locales possédées des blocs quittés sont détruites dans l'ordre inverse de leur initialisation avant l'entrée dans le gestionnaire. Une exception levée depuis un gestionnaire se propage vers le gestionnaire extérieur. Un trap défini par la spécification n'est pas une exception et ne peut pas être intercepté par `try/except`.
+
+### **22.6 Ownership, emprunts et destruction**
+
+- Toute variable est immuable par défaut. Seule une variable déclarée `let mut` peut être réassignée ou empruntée par `&mut`.
+- Les valeurs scalaires `bool`, `char`, les types entiers, les flottants, les pointeurs bruts et les références partagées sont copiables. Les références mutables, `string`, les enums et les structures ne sont pas copiables en v0.1 ; les tableaux sont copiables uniquement si leur élément est copiable. Il n'existe pas d'implémentation utilisateur de `Copy` en v0.1.
+- Une valeur non copiable est déplacée lorsqu'elle est initialisée dans une autre variable, passée à un paramètre par valeur, retournée ou insérée dans un autre objet. Après un déplacement, son nom source ne peut plus être lu, déplacé ou emprunté. Un déplacement partiel depuis un champ ou un indice est interdit.
+- Une affectation à une variable propriétaire déjà initialisée évalue d'abord la nouvelle valeur, détruit ensuite l'ancienne, puis place la nouvelle. L'affectation à un champ ou un indice exige que la base soit mutable et que l'accès soit valide.
+- `&x` crée un emprunt partagé ; plusieurs emprunts partagés peuvent coexister. `&mut x` crée un emprunt exclusif et exige que `x` soit mutable. Tant qu'un emprunt est actif, son propriétaire ne peut pas être déplacé ni modifié ; pendant un emprunt exclusif, aucun autre accès (lecture ou écriture) au propriétaire n'est permis.
+- Pour rendre le contrôle v0.1 déterministe, un emprunt local reste actif jusqu'à la fin du bloc lexical de la variable référence, et non seulement jusqu'à sa dernière lecture. Les emprunts temporaires créés pour un appel de méthode ou de fonction expirent à la fin de cet appel, sauf si la valeur retournée porte explicitement la durée de vie empruntée.
+- Une référence ne peut jamais survivre à la valeur qu'elle référence. Une référence vers une variable locale ne peut pas être retournée ni stockée dans une valeur qui sort du bloc propriétaire. Une référence vers un paramètre peut être retournée ou stockée dans un type portant la même durée de vie nommée, à condition que l'analyse prouve qu'elle ne dépasse pas le propriétaire. Toute fonction qui retourne une référence doit déclarer une durée de vie nommée dans sa signature ; cette durée doit être celle d'un paramètre emprunté (ou `'static` pour une donnée statique). Les annotations ne peuvent pas rendre valide une référence qui survivrait à son propriétaire.
+- L'ordre de destruction est déterministe : les variables locales sont détruites dans l'ordre inverse de leur initialisation ; les champs d'une valeur sont détruits dans l'ordre inverse de leur déclaration. Un unique `drop(&mut self)` défini pour un type est appelé exactement une fois avant la destruction de ses champs ; l'appel explicite à `drop` est interdit. Un type qui définit `drop` ne peut pas être déplacé partiellement. Une variable déplacée peut être réinitialisée avant toute nouvelle lecture.
+- Tous les chemins de sortie d'un bloc détruisent les valeurs locales encore possédées par ce bloc. Les temporaires et valeurs d'expression abandonnées sont détruits à la fin de l'instruction logique. `return`, `break` et `continue` déclenchent les destructions des blocs quittés avant le transfert de contrôle.
+- `raise` déroule les blocs NOVA actifs et exécute leurs destructions selon l'ordre défini avant de chercher un gestionnaire. Les destructeurs ne peuvent pas lever une exception ; une tentative provoque un trap. Si aucune clause ne la capture, l'exception non gérée termine le programme avec un diagnostic. Ce déroulement ne s'applique pas aux traps, qui terminent immédiatement sans destruction.
+- Les règles d'ownership s'appliquent aux types sûrs et aux références même si le programme contient du code `unsafe`. Les pointeurs bruts peuvent être copiés, mais leur déréférencement et leur conversion depuis une adresse exigent un bloc `unsafe`. L'arithmétique de pointeurs n'est pas définie par les opérateurs v0.1.
+- À l'intérieur d'un bloc `unsafe`, le programmeur est responsable de la validité, de l'alignement, de l'initialisation, de l'aliasing et de la durée de vie des pointeurs. Une violation peut produire un comportement indéfini ; le compilateur ne promet aucune garantie de sûreté pour ces opérations.
+
+### **22.7 Fonctions, erreurs et ABI**
+
+- Les arguments sont passés par valeur par défaut. Les signatures `&T` et `&mut T` indiquent explicitement les emprunts ; aucun passage par référence caché n'a lieu pour une fonction ordinaire.
+- Les fonctions non `void` doivent retourner une valeur conforme à leur type déclaré sur tous les chemins. Une fonction `main` sans paramètres peut retourner `void` (code de sortie zéro) ou `i32` (code de sortie fourni par le programme).
+- Une fonction `async fn` doit retourner une valeur conforme au type déclaré sur chaque chemin normal ; son appel produit une `Future<T>` et son corps ne commence qu'au poll. `await` est interdit dans une fonction synchrone. Une fonction asynchrone ne peut pas être déclarée `@extern("C")` ou `@export("C")`.
+- Le pool exécute les futures soumises par `spawn` sur des workers concurrents. Le `Future<T>` rendu est un handle awaitable ; `await` y attend le résultat ou propage l'exception de la tâche. Abandonner ce handle détache la tâche, qui continue jusqu'à sa terminaison et détruit son résultat ; l'ordre des effets externes entre tâches distinctes n'est pas garanti. Le runtime conserve la propriété des tâches détachées jusqu'à leur fin.
+- Une fonction marquée `unsafe` ne peut être appelée que depuis un bloc `unsafe`. Dans son corps, les opérations dangereuses sont permises sans bloc supplémentaire ; sa documentation doit préciser les préconditions nécessaires. `break` et `continue` ne sont valides qu'à l'intérieur d'une boucle.
+- `@extern("C")` déclare une fonction C importée sans corps, tandis que `@export("C")` marque une fonction NOVA avec corps dont le symbole et la convention d'appel sont exportés selon l'ABI C de la cible. Un appel à une fonction importée exige un bloc `unsafe`. Le compilateur doit pouvoir produire les déclarations C des fonctions exportées. Les unités de traduction C existantes restent compilées par un compilateur C et peuvent être liées au même programme ; NOVA ne traduit pas le langage C et ne garantit pas la compatibilité source.
+- Les types ABI C permis sont `void` en retour, `bool` correspondant au `_Bool` de la cible, les pointeurs bruts vers des types ABI C, les flottants, les types entiers de `core.ffi` correspondant exactement aux types entiers C de la cible, et les structures sans génériques marquées `@repr(C)` dont chaque champ est ABI-compatible. `core.ffi` fournit au minimum les alias `c_char`, `c_schar`, `c_uchar`, `c_short`, `c_ushort`, `c_int`, `c_uint`, `c_long`, `c_ulong`, `c_longlong`, `c_ulonglong`, `size_t` et `ptrdiff_t`. Le type NOVA `char` (scalaire Unicode), `string`, `str`, les références, les enums et les types génériques ne sont pas ABI-compatibles C. Les fonctions C variadiques et l'analyse automatique des en-têtes ne sont pas spécifiées en v0.1 ; les déclarations FFI sont écrites ou générées explicitement.
+- `@repr(C)` est permis sur une structure sans paramètres de types. Il impose l'ordre des champs et leur disposition selon l'ABI C de la cible. `@align(N)` exige que `N` soit une puissance de deux valide pour la cible. Toute autre annotation est rejetée en v0.1.
+- `@extern("C")` est la seule annotation d'attribut autorisée sur une fonction sans corps ; une fonction sans `@extern` doit avoir un corps. `@export("C")` exige un corps. `@repr(C)` et `@align(N)` ne s'appliquent qu'aux structures ; aucune annotation inconnue ou dupliquée n'est permise. Les attributs précèdent la déclaration sur une ligne séparée. `c"..."` fournit le pointeur nul-terminé requis par les fonctions C qui attendent une chaîne C.
+- Aucune exception NOVA ou étrangère ne peut traverser une frontière C, qu'il s'agisse d'un appel importé, d'une fonction exportée ou d'un callback. Une exception non interceptée qui atteint une telle frontière termine le programme avec un diagnostic ; les exceptions d'une bibliothèque C++ doivent être converties dans un adaptateur compilé selon son ABI.
+
+### **22.8 Règles de compilation et conformité**
+
+1. Le compilateur lit les fichiers comme des unités UTF-8, attribue à chaque token une position source et produit des diagnostics localisés.
+2. Il analyse la grammaire, résout modules et symboles, vérifie les types, puis effectue l'analyse de moves, d'emprunts et de destructions. Une erreur à une étape interdit la génération d'un exécutable.
+3. La génération de code ne commence qu'après validation sémantique. Le compilateur abaisse les destructions et les vérifications de limites vers une représentation intermédiaire avant de produire le LLVM IR.
+4. Une construction sûre acceptée ne doit pas introduire de comportement indéfini mémoire. Les traps définis par cette spécification restent observables dans tous les profils ; les optimisations ne peuvent pas les supprimer ni en changer le sens.
+5. Aucune allocation dynamique ne peut être introduite silencieusement par une conversion, une copie ou une opération qui ne l'annonce pas dans son API. En particulier, convertir `&str` en `string` exige une opération explicite de la bibliothèque standard.
+6. Pour une même version du compilateur, les mêmes sources, options et cible doivent produire le même résultat observable, sauf l'ordre des effets externes émis par des tâches `spawn` distinctes, qui n'est pas garanti ; l'ordre des opérations au sein d'une tâche reste préservé. Les options liées à la cible doivent être explicites et ne peuvent pas modifier la sémantique abstraite définie ci-dessus.
+7. Le compilateur doit diagnostiquer au minimum : erreurs lexicales et syntaxiques, noms inconnus ou ambigus, types incompatibles, conversions interdites, utilisation après déplacement, conflit d'emprunts, référence échappant à son propriétaire, `match` non exhaustif, gestionnaire `except` invalide, `await` hors fonction asynchrone, signature non ABI-compatible et appel `unsafe` hors bloc `unsafe`.
+
+La conformité v0.1 signifie qu'un programme dans le périmètre et accepté par le compilateur respecte ces règles. Elle ne constitue pas une garantie contre les erreurs introduites par des blocs `unsafe`, les fonctions étrangères ou les défauts de l'environnement d'exécution.
+
+### **22.9 Décisions reportées**
+
+Les choix suivants restent hors de cette spécification et doivent être définis avant leur implémentation : contraintes et interfaces génériques, traits `Send`/`Sync`, durée de vie inférée plus précise que les règles conservatrices ci-dessus, closures et mémoire partagée sûre, callbacks C par pointeur de fonction, fonctions C variadiques, collections dynamiques, allocateurs, mécanisme distinct de panic, format des packages et manifestes, système de build complet et garanties de stabilité ABI. Le modèle minimal de modules source (`mod`, chemins `::`, fichiers `.nova`) est défini en sections 11 et 22.2–22.4. Le transfert structurel des futures, `spawn` et l'ordonnancement concurrent sont définis en 22.4, 22.7 et 22.8 ; ils ne supposent aucun trait `Send`/`Sync` utilisateur ni partage mémoire sûr.
+

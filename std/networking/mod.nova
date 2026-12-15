@@ -1,0 +1,4 @@
+// Réseau — REPORTÉ (hors périmètre v0.1).
+//
+// Aucune primitive socket en v0.1. Même chemin que `filesystem` :
+// `extern` libc ou API dédiée, non tranché.

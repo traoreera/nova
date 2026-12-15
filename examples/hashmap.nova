@@ -1,0 +1,51 @@
+// Table de hachage `HashMap<K, V>` (std::collections::hash_map).
+//
+// - clés hachées structurellement par le compilateur : entiers, bool, char,
+//   chaînes (par contenu) et structs/enums/tableaux de ces types
+// - `get` rend `Option<&V>`, `get_mut` `Option<&mut V>`, `get_or_insert`
+//   `&mut V` (l'idiome du compteur)
+// - une référence rendue par la table l'emprunte : insérer ou supprimer est
+//   refusé tant qu'elle est utilisée, car le tampon peut être réalloué
+// - pas d'itérateurs : on parcourt les cases avec `slots`/`occupied`
+
+use std::collections::hash_map::HashMap;
+
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+fn main() -> i32 {
+    // fréquence de mots : clés `&str`
+    let text = ["le", "chat", "et", "le", "chien", "et", "le"]
+    let mut freq: HashMap<&str, i64> = HashMap::new()
+    let mut i: usize = 0
+    while i < 7 {
+        let slot = freq.get_or_insert(text[i], 0)
+        *slot += 1
+        i += 1
+    }
+    print("mots distincts :", freq.len())
+    print("le =", *freq.get(&"le").unwrap_or(&0))
+    print("et =", *freq.get(&"et").unwrap_or(&0))
+    print("oiseau présent ?", freq.contains_key(&"oiseau"))
+
+    // clés structurées
+    let mut grid: HashMap<Point, string> = HashMap::new()
+    grid.insert(Point { x: 0, y: 0 }, String.from("origine"))
+    grid.insert(Point { x: 2, y: 3 }, String.from("tresor"))
+    let probe = Point { x: 2, y: 3 }
+    print("tresor trouvé :", grid.contains_key(&probe))
+
+    // parcours par cases
+    let mut total: i64 = 0
+    let mut s: usize = 0
+    while s < freq.slots() {
+        if freq.occupied(s) {
+            total += *freq.value_at(s)
+        }
+        s += 1
+    }
+    print("total des occurrences :", total)
+    return 0
+}

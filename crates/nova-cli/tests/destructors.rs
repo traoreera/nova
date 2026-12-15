@@ -1,0 +1,397 @@
+//! Régressions de la destruction (`drop`) : chaque valeur à destructeur doit
+//! être détruite exactement une fois, sur tous les chemins — sortie normale,
+//! `return` anticipé, `break`/`continue`, liaisons de motif de `match`,
+//! emprunts passés en argument. Chaque programme est compilé par le vrai
+//! binaire `nova` puis exécuté, et sa sortie est comparée ligne à ligne.
+//!
+//! `print` écrit chaque argument suivi d'un espace puis `\n` ; `lignes`
+//! retire ces espaces finaux pour comparer des lignes lisibles.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static COMPTEUR: AtomicUsize = AtomicUsize::new(0);
+
+struct Execution {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Execution {
+    fn lignes(&self) -> Vec<String> {
+        self.stdout
+            .lines()
+            .map(|l| l.trim_end().to_string())
+            .collect()
+    }
+
+    /// Sortie complète (le message de `panic` va sur stdout ou stderr
+    /// selon le runtime).
+    fn sortie(&self) -> String {
+        format!("{}{}", self.stdout, self.stderr)
+    }
+}
+
+/// Supprime les fichiers temporaires même si le test échoue.
+struct Nettoyage(Vec<PathBuf>);
+
+impl Drop for Nettoyage {
+    fn drop(&mut self) {
+        for chemin in &self.0 {
+            let _ = fs::remove_file(chemin);
+        }
+    }
+}
+
+fn compiler_et_executer(source: &str) -> Execution {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("horloge postérieure à l'epoch")
+        .as_nanos();
+    let numero = COMPTEUR.fetch_add(1, Ordering::SeqCst);
+    let base = std::env::temp_dir().join(format!("nova_coll_{nonce}_{numero}"));
+    let fichier = base.with_extension("nova");
+    let binaire = base.clone();
+    let _nettoyage = Nettoyage(vec![
+        fichier.clone(),
+        binaire.clone(),
+        base.with_extension("ll"),
+    ]);
+
+    fs::write(&fichier, source).expect("écriture de la source de test");
+    let build = Command::new(env!("CARGO_BIN_EXE_nova"))
+        .arg("build")
+        .arg(&fichier)
+        .arg("-o")
+        .arg(&binaire)
+        .output()
+        .expect("lancement de nova build");
+    assert!(
+        build.status.success(),
+        "la compilation devrait réussir\nstdout: {}\nstderr: {}\nsource:\n{source}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr),
+    );
+
+    let run = Command::new(&binaire)
+        .output()
+        .expect("exécution du binaire de test");
+    Execution {
+        code: run.status.code(),
+        stdout: String::from_utf8_lossy(&run.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&run.stderr).into_owned(),
+    }
+}
+
+/// Type à destructeur bavard : `drop N` à chaque destruction.
+const RES: &str = r#"
+struct Res {
+    id: i64,
+}
+
+impl Res {
+    fn drop(&mut self) {
+        print("drop", self.id)
+    }
+}
+"#;
+
+fn executer(corps: &str) -> Execution {
+    let run = compiler_et_executer(&format!("{RES}\n{corps}"));
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    run
+}
+
+#[test]
+fn valeur_empruntee_dans_un_argument_est_detruite_une_fois() {
+    // avant : `size(&r)` retirait `r` des destructions, qui n'avaient jamais lieu
+    let run = executer(
+        r#"
+fn size(r: &Res) -> i64 {
+    return r.id
+}
+
+fn main() -> i32 {
+    let r = Res { id: 1 }
+    let n = size(&r)
+    print("n", n)
+    if size(&r) > 0 {
+        print("positive")
+    }
+    print("end")
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.lignes(), vec!["n 1", "positive", "end", "drop 1"]);
+}
+
+#[test]
+fn return_anticipe_dans_une_branche_n_oublie_pas_les_locaux_du_chemin_suivant() {
+    // avant : le `return` vidait la pile des portées, donc plus rien n'était
+    // détruit sur le chemin qui continue
+    let run = executer(
+        r#"
+fn f(c: bool) -> i64 {
+    let r = Res { id: 1 }
+    if c {
+        return 5
+    }
+    print("continuing")
+    return 7
+}
+
+fn main() -> i32 {
+    print("c=true")
+    let a = f(true)
+    print("c=false")
+    let b = f(false)
+    print("end")
+    return 0
+}
+"#,
+    );
+    assert_eq!(
+        run.lignes(),
+        vec!["c=true", "drop 1", "c=false", "continuing", "drop 1", "end"]
+    );
+}
+
+#[test]
+fn parametre_est_detruit_sur_le_chemin_normal_apres_un_return_conditionnel() {
+    let run = executer(
+        r#"
+fn consume(r: Res, early: bool) {
+    if early {
+        return
+    }
+    print("late")
+}
+
+fn main() -> i32 {
+    consume(Res { id: 1 }, true)
+    print("--")
+    consume(Res { id: 2 }, false)
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.lignes(), vec!["drop 1", "--", "late", "drop 2"]);
+}
+
+#[test]
+fn liaison_de_motif_est_detruite_a_la_sortie_du_bras() {
+    // avant : la valeur liée par `Some(v)` n'était jamais détruite et le
+    // sujet du `match` exécutait `Res::drop` sur un champ mis à zéro
+    let run = executer(
+        r#"
+fn plain(o: Option<Res>) {
+    match o {
+        Some(v) => { print("arm some", v.id) },
+        None => { print("arm none") },
+    }
+    print("after match")
+}
+
+fn early(o: Option<Res>, flag: bool) -> i64 {
+    match o {
+        Some(v) => {
+            if flag {
+                return v.id
+            }
+            print("not early")
+        },
+        None => { print("none") },
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    plain(Some(Res { id: 1 }))
+    plain(None)
+    let a = early(Some(Res { id: 2 }), true)
+    let b = early(Some(Res { id: 3 }), false)
+    print("end")
+    return 0
+}
+"#,
+    );
+    assert_eq!(
+        run.lignes(),
+        vec![
+            "arm some 1",
+            "drop 1",
+            "after match",
+            "arm none",
+            "after match",
+            "drop 2",
+            "not early",
+            "drop 3",
+            "end",
+        ]
+    );
+}
+
+#[test]
+fn valeur_rejetee_par_un_retour_anticipe_est_detruite_et_la_conservee_ne_l_est_pas() {
+    let run = executer(
+        r#"
+fn big(r: &Res) -> bool {
+    return r.id > 10
+}
+
+fn keep(o: Option<Res>) -> Option<Res> {
+    match o {
+        Some(v) => {
+            if big(&v) {
+                return Some(v)
+            }
+            return None
+        },
+        None => { return None },
+    }
+}
+
+fn main() -> i32 {
+    print("small")
+    let a = keep(Some(Res { id: 3 }))
+    print("after small", a.is_some())
+    print("big")
+    let b = keep(Some(Res { id: 30 }))
+    print("after big")
+    return 0
+}
+"#,
+    );
+    // 3 est rejeté : détruit dans `keep` ; 30 est rendu : détruit une fois,
+    // à la fin de `main` (jamais « drop 0 »)
+    let lignes = run.lignes();
+    assert!(!lignes.iter().any(|l| l == "drop 0"), "{lignes:?}");
+    assert_eq!(
+        lignes,
+        vec![
+            "small",
+            "drop 3",
+            "after small false",
+            "big",
+            "after big",
+            "drop 30"
+        ]
+    );
+}
+
+#[test]
+fn motif_a_joker_detruit_aussi_le_champ_non_lie() {
+    let run = executer(
+        r#"
+enum Pair {
+    Two(Res, Res),
+    Empty,
+}
+
+fn first_only(p: Pair) {
+    match p {
+        Two(a, _) => { print("got", a.id) },
+        Empty => { print("empty") },
+    }
+    print("done")
+}
+
+fn main() -> i32 {
+    first_only(Pair::Two(Res { id: 1 }, Res { id: 2 }))
+    first_only(Pair::Empty)
+    return 0
+}
+"#,
+    );
+    let lignes = run.lignes();
+    assert_eq!(lignes[0], "got 1");
+    // `a` (1) et le champ ignoré (2) sont détruits en sortie de bras, une fois
+    let mut drops: Vec<&str> = lignes[1..3].iter().map(String::as_str).collect();
+    drops.sort_unstable();
+    assert_eq!(drops, ["drop 1", "drop 2"], "{lignes:?}");
+    assert_eq!(&lignes[3..], ["done", "empty", "done"]);
+}
+
+#[test]
+fn break_et_continue_detruisent_les_locaux_de_l_iteration() {
+    let run = executer(
+        r#"
+fn main() -> i32 {
+    let mut i: i64 = 0
+    while i < 4 {
+        let r = Res { id: i }
+        i += 1
+        if r.id == 1 {
+            continue
+        }
+        if r.id == 3 {
+            break
+        }
+        print("body", r.id)
+    }
+    print("end")
+    return 0
+}
+"#,
+    );
+    assert_eq!(
+        run.lignes(),
+        vec![
+            "body 0", "drop 0", // itération 0 : fin normale
+            "drop 1", // itération 1 : continue
+            "body 2", "drop 2", // itération 2 : fin normale
+            "drop 3", // itération 3 : break
+            "end",
+        ]
+    );
+}
+
+#[test]
+fn combinateurs_d_option_sur_des_valeurs_a_destructeur() {
+    let run = executer(
+        r#"
+fn consume(r: Res) -> i64 {
+    return r.id * 10
+}
+
+fn main() -> i32 {
+    let a: Option<Res> = Some(Res { id: 4 })
+    let mapped = a.map(consume)
+    print("mapped", mapped.unwrap_or(0))
+    let none: Option<Res> = None
+    print("none", none.map(consume).unwrap_or(-1))
+    return 0
+}
+"#,
+    );
+    // `consume` détruit son paramètre ; aucune destruction en trop
+    assert_eq!(run.lignes(), vec!["drop 4", "mapped 40", "none -1"]);
+}
+
+#[test]
+fn flottants_s_affichent_correctement_apres_un_appel() {
+    // `printf` est variadique : sans signature `(ptr, ...)` à l'appel, `%al`
+    // n'est pas renseigné et un `double` s'affiche au hasard
+    let run = compiler_et_executer(
+        r#"
+fn neg(x: f64) -> f64 {
+    return 0.0 - x
+}
+
+fn main() -> i32 {
+    print(neg(3.5))
+    print("deux", 2.5, neg(0.5), 4.0)
+    let a: f64 = 1.25
+    print(a * 2.0)
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(run.lignes(), vec!["-3.5", "deux 2.5 -0.5 4", "2.5"]);
+}

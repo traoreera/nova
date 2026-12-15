@@ -1,0 +1,6 @@
+// Système de fichiers — REPORTÉ (hors périmètre v0.1).
+//
+// Aucune E/S fichier n'est exposée en v0.1. Une implémentation
+// future passerait par des déclarations `extern` vers libc
+// (open/read/write/close) sous `unsafe`, ou par une API syscall
+// dédiée — décision de design à prendre avant implémentation.

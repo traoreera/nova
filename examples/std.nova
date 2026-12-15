@@ -1,0 +1,66 @@
+// Démonstration de la bibliothèque standard : Option, Result,
+// flatten, transpose, ok/err.
+//
+// Les méthodes std sont disponibles sans `use` (effet prélude) ;
+// les fonctions libres s'importent explicitement.
+
+use std::core::option::flatten;
+
+fn divide(a: i64, b: i64) -> Result<i64, i64> {
+    if b == 0 {
+        return Err(1i64)
+    }
+    return Ok(a / b)
+}
+
+fn main() -> i64 {
+    // Option<i64>
+    let maybe: Option<i64> = Some(21i64)
+    let value = maybe.unwrap_or(0i64)
+    print(value)
+
+    let nothing: Option<i64> = None
+    print(nothing.unwrap_or(99i64))
+
+    // Result<i64, i64> — les méthodes consomment `self`
+    let q = divide(84i64, 2i64)
+    if q.is_ok() {
+        let q2 = divide(84i64, 2i64)
+        print(q2.unwrap_or(0i64))
+    }
+
+    let bad = divide(1i64, 0i64)
+    if bad.is_err() {
+        let bad2 = divide(1i64, 0i64)
+        print(bad2.unwrap_or(0i64))
+    }
+
+    // ok()/err() convertissent entre Option et Result
+    let good = divide(10i64, 2i64)
+    let as_opt = good.ok()
+    print(as_opt.unwrap_or(0i64))
+
+    let zero = divide(1i64, 0i64)
+    let as_err = zero.err()
+    print(as_err.unwrap_or(0i64))
+
+    // Option<Option<T>> -> Option<T>
+    let nested: Option<Option<i64>> = Some(Some(7i64))
+    let flat_opt = flatten(nested)
+    print(flat_opt.unwrap_or(0i64))
+
+    // transpose : Option<Result<T, E>> -> Result<Option<T>, E>
+    let inner_ok: Result<i64, i64> = Ok(5i64)
+    let both: Option<Result<i64, i64>> = Some(inner_ok)
+    let flat_res = both.transpose()
+    match flat_res {
+        Ok(inner) => {
+            print(inner.unwrap_or(0i64))
+        },
+        Err(e) => {
+            print(e)
+        },
+    }
+
+    return 0
+}

@@ -1,0 +1,1302 @@
+//! MIR v0.1 : abaissement du HIR en graphe de contrôle explicite.
+//!
+//! - chaque fonction devient une liste de blocs de base ;
+//! - les sorties de contrôle (`if`/`while`/`for`/`match`/`try`) deviennent
+//!   des terminateurs `Goto`/`Branch`/`Switch`/`SwitchType` ;
+//! - les destructions sont explicites : `Drop { name }` est émis avant
+//!   chaque sortie de portée lexicale (fin de bloc, `return`, `break`,
+//!   `continue`, propagation d'exception), en ordre inverse
+//!   d'initialisation et des portées internes vers les externes ;
+//! - les expressions restent des `ast::Expr` (MIR « léger » : la
+//!   forme trois-adresses viendra avec le typage).
+//!
+//! Copiable/non-copiable : heuristique identique à l'analyse
+//! d'ownership (voir `ownership.rs`) — à affiner avec l'étape 3.
+
+use crate::ast::{
+    AssignmentOp, BinaryOp, Expr, ExprKind, Identifier, Literal, Path, PathSegment, Pattern, Type,
+};
+use crate::hir::{HirArmBody, HirBlock, HirElse, HirFile, HirFunction, HirStmt};
+use crate::resolve::Program;
+use crate::source::Span;
+use std::collections::HashMap;
+
+#[derive(Clone, Debug)]
+pub struct MirModule {
+    pub functions: Vec<MirFunction>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MirFunction {
+    pub name: String,
+    pub params: Vec<String>,
+    pub blocks: Vec<BasicBlock>,
+}
+
+#[derive(Clone, Debug)]
+pub struct BasicBlock {
+    pub statements: Vec<MirStatement>,
+    pub terminator: Terminator,
+    pub terminator_unwind: UnwindContext,
+    pub alive: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct UnwindContext {
+    pub drops: Vec<String>,
+    pub target: Option<(String, usize)>,
+}
+
+#[derive(Clone, Debug)]
+pub enum MirStatement {
+    /// Contexte actif pour propager une exception depuis une expression
+    /// contenue dans l'instruction.
+    UnwindContext(UnwindContext),
+    /// `let name = value`
+    Let { name: String, value: Box<Expr> },
+    /// `target = value` (`op=` déjà désucré en binaire par le HIR)
+    Assign { target: Box<Expr>, value: Box<Expr> },
+    /// expression évaluée pour ses effets
+    Eval(Box<Expr>),
+    /// destruction explicite d'une liaison en fin de portée
+    Drop { name: String },
+    /// liaison de la valeur levée dans un `try` : le codegen
+    /// l'enveloppe dans la paire {tag, payload} des exceptions
+    LetExc { name: String, value: Box<Expr> },
+    /// liaison d'un champ payload d'une variante de `match` :
+    /// `name = sujet.variante[field]` (extraction enum, tag déjà vérifié)
+    LetVariant {
+        name: String,
+        subject: String,
+        variant: String,
+        field: usize,
+    },
+    /// le sujet d'un `match` a remis TOUS ses champs non copiables à des
+    /// liaisons de bras : son étiquette est invalidée pour que sa
+    /// destruction de fin de `match` ne retombe pas sur des champs à zéro
+    ForgetVariant { subject: String },
+}
+
+#[derive(Clone, Debug)]
+pub enum Terminator {
+    Goto(usize),
+    Branch {
+        condition: Expr,
+        then_block: usize,
+        else_block: usize,
+    },
+    Return {
+        value: Option<Expr>,
+    },
+    /// propagation d'exception vers l'appelant
+    Raise {
+        value: Expr,
+    },
+    /// aiguillage `match` : premier motif correspondant gagne
+    Switch {
+        subject: String,
+        arms: Vec<(Pattern, usize)>,
+        otherwise: usize,
+    },
+    /// aiguillage `except` : premier type correspondant gagne,
+    /// `None` = clause fourre-tout
+    SwitchType {
+        subject: String,
+        arms: Vec<(Option<Type>, usize)>,
+        otherwise: usize,
+    },
+    /// `panic(msg)` : abandon du programme via le canal d'exception
+    /// avec le tag réservé `@panic` — jamais intercepté par `except`,
+    /// tous les destructeurs du chemin sont exécutés au préalable.
+    Panic {
+        msg: Option<Expr>,
+    },
+    Unreachable,
+}
+
+pub fn lower<'a>(
+    file: &'a HirFile,
+    env: &'a crate::types::TypeEnv,
+    program: &'a Program,
+) -> MirModule {
+    MirModule {
+        functions: file
+            .functions
+            .iter()
+            .map(|f| lower_function(f, env.get(&f.name), program))
+            .collect(),
+    }
+}
+
+fn lower_function<'a>(
+    function: &'a HirFunction,
+    bindings: Option<&'a HashMap<String, crate::types::Ty>>,
+    program: &'a Program,
+) -> MirFunction {
+    let mut ctx = FnCtx {
+        blocks: vec![BasicBlock {
+            statements: Vec::new(),
+            terminator: Terminator::Unreachable,
+            terminator_unwind: UnwindContext::default(),
+            alive: true,
+        }],
+        current: 0,
+        loops: Vec::new(),
+        exceptions: Vec::new(),
+        scopes: Vec::new(),
+        temp_counter: 0,
+        bindings,
+        program,
+    };
+    if let Some(body) = &function.body {
+        let exit = ctx.new_block();
+        // les paramètres appartiennent à la portée fonction : valeurs
+        // possédées, ils sont détruits en dernier (spec 22.6)
+        ctx.scopes
+            .push(function.params.iter().map(|p| p.name.clone()).collect());
+        ctx.lower_block(body, exit);
+        // chemin de sortie normale : détruire les paramètres dans le
+        // bloc de jointure (les `return` les ont déjà fait inline)
+        if !ctx.scopes.is_empty() {
+            ctx.current = exit;
+            ctx.exit_scopes_to(0);
+        }
+        // fin de fonction sans `return` explicite
+        if matches!(ctx.blocks[exit].terminator, Terminator::Unreachable) {
+            ctx.blocks[exit].terminator = Terminator::Return { value: None };
+        }
+    } else {
+        ctx.seal(Terminator::Return { value: None });
+    }
+    MirFunction {
+        name: function.name.clone(),
+        params: function.params.iter().map(|p| p.name.clone()).collect(),
+        blocks: ctx.blocks,
+    }
+}
+
+struct LoopCtx {
+    break_block: usize,
+    cont_block: usize,
+    /// profondeur de `scopes` à laquelle continue/break ramènent
+    scope_len: usize,
+}
+
+struct ExceptCtx {
+    dispatch: usize,
+    exc_name: String,
+    /// profondeur de `scopes` à laquelle un `raise` sort
+    scope_len: usize,
+}
+
+struct FnCtx<'a> {
+    blocks: Vec<BasicBlock>,
+    current: usize,
+    loops: Vec<LoopCtx>,
+    exceptions: Vec<ExceptCtx>,
+    /// noms des liaisons à détruire par bloc lexical (piles parallèles)
+    scopes: Vec<Vec<String>>,
+    temp_counter: usize,
+    /// types des liaisons de la fonction (TypeEnv) pour la copiable
+    bindings: Option<&'a HashMap<String, crate::types::Ty>>,
+    program: &'a Program,
+}
+
+impl<'a> FnCtx<'a> {
+    fn new_block(&mut self) -> usize {
+        self.blocks.push(BasicBlock {
+            statements: Vec::new(),
+            terminator: Terminator::Unreachable,
+            terminator_unwind: UnwindContext::default(),
+            alive: true,
+        });
+        self.blocks.len() - 1
+    }
+
+    fn fresh(&mut self, prefix: &str) -> String {
+        self.temp_counter += 1;
+        format!("__nova_{prefix}_{}", self.temp_counter)
+    }
+
+    fn alive(&self) -> bool {
+        self.blocks[self.current].alive
+    }
+
+    /// Si le bloc courant est déjà scellé, bascule sur un bloc mort :
+    /// le code inatteignable est ignoré mais les portées restent
+    /// équilibrées.
+    fn ensure_open(&mut self) {
+        if !matches!(
+            self.blocks[self.current].terminator,
+            Terminator::Unreachable
+        ) {
+            let id = self.new_block();
+            self.blocks[id].alive = false;
+            self.current = id;
+        }
+    }
+
+    fn emit(&mut self, stmt: MirStatement) {
+        self.ensure_open();
+        if self.alive() {
+            let unwind_context = self.unwind_context();
+            self.blocks[self.current]
+                .statements
+                .push(MirStatement::UnwindContext(unwind_context));
+            self.blocks[self.current].statements.push(stmt);
+        }
+    }
+
+    fn seal(&mut self, terminator: Terminator) {
+        self.ensure_open();
+        if self.alive() {
+            self.blocks[self.current].terminator_unwind = self.unwind_context();
+            self.blocks[self.current].terminator = terminator;
+        }
+    }
+
+    fn unwind_context(&self) -> UnwindContext {
+        let target = self
+            .exceptions
+            .last()
+            .map(|exception| (exception.exc_name.clone(), exception.dispatch));
+        let scope_start = self
+            .exceptions
+            .last()
+            .map(|exception| exception.scope_len)
+            .unwrap_or(0);
+        let drops = self
+            .scopes
+            .iter()
+            .skip(scope_start)
+            .rev()
+            .flat_map(|scope| scope.iter().rev().cloned())
+            .collect();
+        UnwindContext { drops, target }
+    }
+
+    /// `let` + enregistrement dans la portée courante si non copiable.
+    /// Si la valeur est un déplacement (`let b = a` sur non-copiable),
+    /// la source est retirée des portées : elle ne sera pas détruite.
+    fn emit_let(&mut self, name: String, value: Expr) {
+        let needs_drop = !self.expr_copyable(&value);
+        self.consume_moves_in_expr(&value);
+        self.emit(MirStatement::Let {
+            name: name.clone(),
+            value: Box::new(value),
+        });
+        if needs_drop {
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.push(name);
+            }
+        }
+    }
+
+    /// Copiable d'une expression : littéraux, scalaires, références
+    /// partagées ; `Path` résolu via TypeEnv quand disponible.
+    fn expr_copyable(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Literal(_) => true,
+            ExprKind::Path(path) if path.segments.len() == 1 => {
+                match self.bindings.and_then(|b| b.get(&path.segments[0].name)) {
+                    Some(ty) => ty.is_copyable(),
+                    None => true, // param/liaison sans type : supposé copiable
+                }
+            }
+            ExprKind::Borrow { mutable, .. } => !mutable,
+            ExprKind::Paren(inner) => self.expr_copyable(inner),
+            _ => false,
+        }
+    }
+
+    /// Si `expr` est un `Path` simple vers une liaison non copiable,
+    /// la retire des portées (déplacement : plus de Drop).
+    fn consume_moved_path(&mut self, expr: &Expr) {
+        if let ExprKind::Path(path) = &expr.kind {
+            if path.segments.len() == 1 {
+                let name = &path.segments[0].name;
+                let moved = self
+                    .bindings
+                    .and_then(|b| b.get(name))
+                    .map(|t| !t.is_copyable())
+                    .unwrap_or(false);
+                if moved {
+                    for scope in self.scopes.iter_mut().rev() {
+                        if let Some(pos) = scope.iter().position(|n| n == name) {
+                            scope.remove(pos);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Type approximatif d'une expression pour la désambiguïsation des
+    /// motifs de `match` : suit les liaisons (TypeEnv), les accès
+    /// champs/indices et les retours de fonctions non génériques.
+    /// `None` quand le type ne peut pas être déterminé — le motif
+    /// reste alors un `Binding` (comportement conservateur).
+    fn expr_ty(&self, expr: &Expr) -> Option<crate::types::Ty> {
+        use crate::types::Ty;
+        match &expr.kind {
+            ExprKind::Path(path) => {
+                let mut ty = self
+                    .bindings
+                    .and_then(|b| b.get(&path.segments[0].name))?
+                    .clone();
+                for seg in path.segments.iter().skip(1) {
+                    ty = self.field_ty(&ty, &seg.name)?;
+                }
+                Some(ty)
+            }
+            ExprKind::FieldAccess { base, field } => {
+                let base_ty = self.expr_ty(base)?;
+                self.field_ty(&base_ty, &field.name)
+            }
+            ExprKind::Index { base, .. } => match self.expr_ty(base)? {
+                Ty::Array { elem, .. } => Some(*elem),
+                _ => None,
+            },
+            ExprKind::Paren(inner) => self.expr_ty(inner),
+            ExprKind::Unary {
+                op: crate::ast::UnaryOp::Deref,
+                expr: inner,
+                ..
+            } => match self.expr_ty(inner)? {
+                Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => Some(*inner),
+                _ => None,
+            },
+            ExprKind::Call { callee, .. } => self.call_ret_ty(callee),
+            _ => None,
+        }
+    }
+
+    /// Type d'un champ `ty.nom` à travers structs et références.
+    fn field_ty(&self, ty: &crate::types::Ty, field: &str) -> Option<crate::types::Ty> {
+        use crate::types::Ty;
+        match ty {
+            Ty::Adt { name, args } => {
+                let info = self.program.structs.get(name)?;
+                let (_, fty) = info.fields.iter().find(|(n, _)| n == field)?;
+                Some(crate::types::instantiate(fty, &info.type_params, args))
+            }
+            Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => self.field_ty(inner, field),
+            _ => None,
+        }
+    }
+
+    /// Type de retour d'un appel `f(...)` / `x.m(...)` / `T::f(...)` ;
+    /// `None` pour les signatures génériques (paramètres non résolus).
+    fn call_ret_ty(&self, callee: &Expr) -> Option<crate::types::Ty> {
+        use crate::types::Ty;
+        // appel à travers un pointeur de fonction : `f(x)` (liaison locale) ou
+        // `(s.op)(x)` — le type de retour est celui du type `fn(..) -> R`
+        if let Some(Ty::FnPtr { ret, .. }) = self.expr_ty(callee) {
+            return (!crate::types::contains_type_param(&ret)).then_some(*ret);
+        }
+        let ExprKind::Path(path) = &callee.kind else {
+            return None;
+        };
+        let segs: Vec<&str> = path.segments.iter().map(|s| s.name.as_str()).collect();
+        let ret = match segs.len() {
+            1 => self.program.functions.get(segs[0]).map(|s| s.ret.clone()),
+            2 => {
+                // `x.m()` : type du receveur puis table des méthodes ;
+                // `T::f()` : même table indexée par le nom du type.
+                if let Some(recv_ty) = self.bindings.and_then(|b| b.get(segs[0])) {
+                    let mut ty = recv_ty.clone();
+                    while let Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } = &ty {
+                        ty = (**inner).clone();
+                    }
+                    // struct/enum ou type primitif (`impl Interface for i64`) ;
+                    // pour une méthode d'interface via une borne, la signature
+                    // de l'interface mentionne `Self` : type inconnu ici
+                    self.method_sig_for_call(callee.span, &ty, segs[1])
+                        .filter(|(_, from_interface)| !from_interface)
+                        .map(|(sig, _)| sig.ret.clone())
+                } else {
+                    self.program
+                        .methods
+                        .get(&(segs[0].to_string(), segs[1].to_string()))
+                        .map(|s| s.ret.clone())
+                }
+            }
+            _ => None,
+        }?;
+        if crate::types::contains_type_param(&ret) {
+            None
+        } else {
+            Some(ret)
+        }
+    }
+
+    /// Réécrit un motif dont l'identifiant nomme une variante sans
+    /// payload du type examiné (`None`, `Option::None`…) en
+    /// `TupleVariant` sans arguments — comme le fait le typage. Sans
+    /// cela, `Pattern::Binding` serait abaissé en liaison (ce qui
+    /// masquerait le constructeur dans le corps du bras) et le
+    /// dispatch enum le traiterait en fourre-tout.
+    fn variant_pattern(&self, pattern: &Pattern, sty: Option<&crate::types::Ty>) -> Pattern {
+        use crate::types::Ty;
+        let Some(Ty::Adt { name: ename, .. }) = sty else {
+            return pattern.clone();
+        };
+        let Some(info) = self.program.enums.get(ename) else {
+            return pattern.clone();
+        };
+        let is_variant = |n: &str| info.variants.iter().any(|(v, _)| v == n);
+        match pattern {
+            Pattern::Binding { name } if is_variant(&name.name) => Pattern::TupleVariant {
+                span: name.span,
+                path: Path {
+                    segments: vec![PathSegment {
+                        name: name.name.clone(),
+                        span: name.span,
+                    }],
+                    span: name.span,
+                },
+                args: Vec::new(),
+            },
+            Pattern::Path(path) if path.segments.last().is_some_and(|s| is_variant(&s.name)) => {
+                Pattern::TupleVariant {
+                    span: path.span,
+                    path: path.clone(),
+                    args: Vec::new(),
+                }
+            }
+            _ => pattern.clone(),
+        }
+    }
+
+    /// Signature de la méthode que `recv.plain(..)` appelle, selon le choix du
+    /// vérificateur (`@slot` direct, `@bound` via une borne) ou, à défaut,
+    /// l'unique candidate. Le booléen vaut `true` pour la signature d'une
+    /// *interface* (receveur de type paramètre).
+    fn method_sig_for_call(
+        &self,
+        callee_span: crate::source::Span,
+        recv_ty: &crate::types::Ty,
+        plain: &str,
+    ) -> Option<(&crate::resolve::FnSig, bool)> {
+        let mut ty = recv_ty;
+        while let crate::types::Ty::Ref { inner, .. } | crate::types::Ty::RawPtr { inner, .. } = ty
+        {
+            ty = inner;
+        }
+        let plain = crate::types::split_forced(plain).0;
+        let recorded = self
+            .bindings
+            .and_then(|b| b.get(&crate::types::call_slot_key(callee_span)));
+        if let crate::types::Ty::Dyn { interface, .. } = ty {
+            let info = self.program.interfaces.get(interface)?;
+            return info
+                .methods
+                .iter()
+                .find(|(method, _, _)| method == plain)
+                .map(|(_, sig, _)| (sig, true));
+        }
+        if let crate::types::Ty::TypeParam(_) = ty {
+            let Some(crate::types::Ty::Adt { name, args }) = recorded else {
+                return None;
+            };
+            if name != "@bound" {
+                return None;
+            }
+            let Some(crate::types::Ty::Adt { name: iface, .. }) = args.first() else {
+                return None;
+            };
+            let info = self.program.interfaces.get(iface)?;
+            return info
+                .methods
+                .iter()
+                .find(|(method, _, _)| method == plain)
+                .map(|(_, sig, _)| (sig, true));
+        }
+        let owner = crate::types::method_owner_key(ty);
+        if owner.is_empty() {
+            return None;
+        }
+        if let Some(crate::types::Ty::Adt { name, args }) = recorded {
+            if name == "@slot" {
+                if let Some(crate::types::Ty::Adt { name: slot, .. }) = args.first() {
+                    return self
+                        .program
+                        .methods
+                        .get(&(owner, slot.clone()))
+                        .map(|sig| (sig, false));
+                }
+            }
+        }
+        self.program
+            .lookup_method(&owner, plain)
+            .map(|(_, sig)| (sig, false))
+    }
+
+    /// `x.m()` : si la méthode prend `self` par valeur, le receveur
+    /// est déplacé (ownership transferée au paramètre `self`) ;
+    /// `&self`/`&mut self` n'empruntent que temporairement.
+    fn consume_method_receiver(&mut self, callee: &Expr) {
+        let ExprKind::Path(path) = &callee.kind else {
+            return;
+        };
+        if path.segments.len() < 2 {
+            return;
+        }
+        let recv_name = &path.segments[0].name;
+        let Some(recv_ty) = self.bindings.and_then(|b| b.get(recv_name)) else {
+            return;
+        };
+        let method = &path.segments[1].name;
+        let Some((sig, _)) = self.method_sig_for_call(callee.span, recv_ty, method) else {
+            return;
+        };
+        if sig.self_ref.is_none() {
+            let recv_expr = Expr {
+                span: callee.span,
+                kind: ExprKind::Path(Path {
+                    segments: vec![PathSegment {
+                        name: recv_name.clone(),
+                        span: callee.span,
+                    }],
+                    span: callee.span,
+                }),
+            };
+            self.consume_moved_path(&recv_expr);
+        }
+    }
+
+    /// Marche une expression et consomme les déplacements : tout
+    /// `Path` non copiable passé en argument d'appel est déplacé,
+    /// où qu'il soit imbriqué (`f(g(a))`, `x = f(a) + 1`, …).
+    fn consume_moves_in_expr(&mut self, expr: &Expr) {
+        self.consume_moves(expr, true);
+    }
+
+    /// `panic(...)` builtin : `Some(message)` quand l'expression est un
+    /// appel au builtin `panic` (`None` si l'appel a 0 argument).
+    /// Une fonction utilisateur nommée `panic` prime, comme pour
+    /// `print`/`spawn`.
+    fn panic_call(&self, expr: &Expr) -> Option<Option<Expr>> {
+        let mut e = expr;
+        while let ExprKind::Paren(inner) = &e.kind {
+            e = inner;
+        }
+        let ExprKind::Call { callee, args, .. } = &e.kind else {
+            return None;
+        };
+        let ExprKind::Path(path) = &callee.kind else {
+            return None;
+        };
+        if path.segments.len() != 1 || path.segments[0].name != "panic" {
+            return None;
+        }
+        if self.program.functions.contains_key("panic") {
+            return None;
+        }
+        Some(args.first().cloned())
+    }
+
+    /// `panic(msg)` : le message est seulement lu (copié par le
+    /// codegen), jamais déplacé — la source reste détruite une fois
+    /// par `exit_scopes_to`. Le panic ignore tous les `try` : il ne
+    /// peut pas être intercepté, même par un `except` sans type.
+    fn lower_panic(&mut self, msg: Option<Expr>) {
+        self.drop_scopes_to(0);
+        self.seal(Terminator::Panic { msg });
+    }
+
+    /// `consume_self=false` : l'expression n'est pas elle-même un
+    /// déplacement (argument d'un builtin emprunteur comme `print`).
+    fn consume_moves(&mut self, expr: &Expr, consume_self: bool) {
+        if consume_self {
+            self.consume_moved_path(expr);
+        }
+        match &expr.kind {
+            ExprKind::Call { callee, args, .. } => {
+                self.consume_moves_in_expr(callee);
+                // `print`/`String.from` empruntent leurs arguments :
+                // on parcourt les expressions sans consommer les
+                // `Path` directs (un appel imbriqué consomme toujours).
+                let borrows = is_builtin_borrow_call(callee);
+                for a in args {
+                    self.consume_moves(a, !borrows);
+                }
+                self.consume_method_receiver(callee);
+            }
+            // `s.champ` / `a[i]` est un accès à un emplacement : la
+            // racine n'est jamais déplacée (les moves partiels sont
+            // interdits ; lire un champ copiable ne consomme pas le
+            // propriétaire — sinon sa destruction serait perdue).
+            ExprKind::FieldAccess { base, .. } => self.consume_moves(base, false),
+            ExprKind::Index { base, index } => {
+                self.consume_moves(base, false);
+                self.consume_moves_in_expr(index);
+            }
+            // `&x` / `&mut x` emprunte `x` : il ne le déplace pas. (Avant, la
+            // consommation était transmise à travers l'emprunt : `size(&r)`
+            // retirait `r` de la liste des destructions, qui n'avaient alors
+            // jamais lieu.) Les sous-expressions de `x` sont tout de même
+            // parcourues, un appel imbriqué consommant toujours ses arguments.
+            ExprKind::Borrow { expr, .. } => self.consume_moves(expr, false),
+            ExprKind::Try { expr, .. }
+            | ExprKind::Await { expr, .. }
+            | ExprKind::Unary { expr, .. }
+            | ExprKind::Cast { expr, .. }
+            | ExprKind::Paren(expr) => self.consume_moves(expr, consume_self),
+            ExprKind::Binary { left, right, .. } => {
+                self.consume_moves_in_expr(left);
+                self.consume_moves_in_expr(right);
+            }
+            ExprKind::StructLiteral { fields, .. } => {
+                for f in fields {
+                    self.consume_moves_in_expr(&f.value);
+                }
+            }
+            ExprKind::ArrayLiteral { elements } => {
+                for e in elements {
+                    self.consume_moves_in_expr(e);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Émet les `Drop` des portées au-dessus de `len`, de la plus interne à
+    /// la plus externe, SANS les dépiler : sortie par `return`, `break`,
+    /// `continue`, `raise` ou `panic`. Le code qui suit la branche
+    /// divergente continue de voir ses variables (et les détruit) ; seule
+    /// la fin lexicale d'un bloc dépile (`exit_scopes_to`).
+    fn drop_scopes_to(&mut self, len: usize) {
+        let names: Vec<String> = self
+            .scopes
+            .iter()
+            .skip(len)
+            .rev()
+            .flat_map(|scope| scope.iter().rev().cloned())
+            .collect();
+        for name in names {
+            self.emit(MirStatement::Drop { name });
+        }
+    }
+
+    /// Émet les `Drop` des portées quittées, de la plus interne à la
+    /// plus externe, puis tronque la pile à `len`.
+    fn exit_scopes_to(&mut self, len: usize) {
+        while self.scopes.len() > len {
+            let names = self.scopes.pop().expect("scope");
+            for name in names.iter().rev() {
+                self.emit(MirStatement::Drop { name: name.clone() });
+            }
+        }
+    }
+
+    /// `true` si le bloc courant ne peut pas atteindre la suite : il est mort
+    /// ou déjà scellé (`return`, `raise`, `panic`, `break`, `continue`).
+    fn diverged(&self) -> bool {
+        !self.alive()
+            || !matches!(
+                self.blocks[self.current].terminator,
+                Terminator::Unreachable
+            )
+    }
+
+    /// Abaisse un bloc lexical : saut vers `join` en sortie normale. Rend
+    /// `true` si le bloc diverge (il n'atteint jamais `join`).
+    fn lower_block(&mut self, block: &HirBlock, join: usize) -> bool {
+        self.lower_block_with_pre(block, join, Vec::new(), Vec::new())
+    }
+
+    /// Comme `lower_block` mais émet `pre` dans la portée avant le corps ;
+    /// `owned` liste les liaisons de `pre` qui possèdent une valeur à
+    /// détruire en sortie de portée.
+    fn lower_block_with_pre(
+        &mut self,
+        block: &HirBlock,
+        join: usize,
+        pre: Vec<MirStatement>,
+        owned: Vec<String>,
+    ) -> bool {
+        self.scopes.push(Vec::new());
+        for stmt in pre {
+            self.emit(stmt);
+        }
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.extend(owned);
+        }
+        for stmt in &block.statements {
+            self.lower_stmt(stmt);
+        }
+        let diverged = self.diverged();
+        self.exit_scopes_to(self.scopes.len().saturating_sub(1));
+        self.seal(Terminator::Goto(join));
+        diverged
+    }
+
+    /// Portées après une construction à plusieurs branches : l'état d'entrée,
+    /// moins ce que retirent les branches qui atteignent la suite. Une
+    /// branche divergente (qui se termine par `return`…) n'influence pas le
+    /// code qui suit : ses déplacements ne doivent pas faire oublier de
+    /// détruire la variable sur les autres chemins.
+    fn merge_branch_scopes(
+        entry: &[Vec<String>],
+        reaching: &[Vec<Vec<String>>],
+    ) -> Vec<Vec<String>> {
+        let mut merged: Vec<Vec<String>> = entry.to_vec();
+        for after in reaching {
+            for (index, scope) in merged.iter_mut().enumerate() {
+                if let Some(kept) = after.get(index) {
+                    scope.retain(|name| kept.contains(name));
+                }
+            }
+        }
+        merged
+    }
+
+    fn lower_stmt(&mut self, stmt: &HirStmt) {
+        match stmt {
+            HirStmt::Let { name, value, .. } => {
+                self.emit_let(name.name.clone(), value.clone());
+            }
+            HirStmt::Assign { target, op, value } => {
+                let value = match op {
+                    None => value.clone(),
+                    Some(op) => {
+                        let binop = match op {
+                            AssignmentOp::Add => BinaryOp::Add,
+                            AssignmentOp::Sub => BinaryOp::Sub,
+                            AssignmentOp::Mul => BinaryOp::Mul,
+                            AssignmentOp::Div => BinaryOp::Div,
+                            AssignmentOp::Rem => BinaryOp::Rem,
+                            AssignmentOp::Assign => unreachable!(),
+                        };
+                        Expr {
+                            span: value.span,
+                            kind: ExprKind::Binary {
+                                left: Box::new(target.clone()),
+                                op: binop,
+                                op_span: value.span,
+                                right: Box::new(value.clone()),
+                            },
+                        }
+                    }
+                };
+                self.consume_moves_in_expr(&value);
+                // réaffectation d'une valeur non copiable sur une
+                // variable simple : la liaison doit être détruite en
+                // fin de portée (ré-enregistrée si elle avait été
+                // déplacée)
+                if !self.expr_copyable(&value) {
+                    if let ExprKind::Path(p) = &target.kind {
+                        if p.segments.len() == 1 {
+                            let n = p.segments[0].name.clone();
+                            let present = self.scopes.iter().any(|sc| sc.contains(&n));
+                            if !present {
+                                if let Some(scope) = self.scopes.last_mut() {
+                                    scope.push(n);
+                                }
+                            }
+                        }
+                    }
+                }
+                self.emit(MirStatement::Assign {
+                    target: Box::new(target.clone()),
+                    value: Box::new(value),
+                });
+            }
+            HirStmt::Expr(expr) => {
+                if let Some(msg) = self.panic_call(expr) {
+                    self.lower_panic(msg);
+                } else {
+                    self.consume_moves_in_expr(expr);
+                    self.emit(MirStatement::Eval(Box::new(expr.clone())))
+                }
+            }
+            HirStmt::Return { value } => {
+                if let Some(v) = value {
+                    self.consume_moves_in_expr(v);
+                }
+                self.drop_scopes_to(0);
+                self.seal(Terminator::Return {
+                    value: value.clone(),
+                });
+            }
+            HirStmt::Break => match self.loops.last() {
+                Some(loop_) => {
+                    let (brk, len) = (loop_.break_block, loop_.scope_len);
+                    self.drop_scopes_to(len);
+                    self.seal(Terminator::Goto(brk));
+                }
+                None => {
+                    self.drop_scopes_to(0);
+                    self.seal(Terminator::Unreachable);
+                }
+            },
+            HirStmt::Continue => match self.loops.last() {
+                Some(loop_) => {
+                    let (cont, len) = (loop_.cont_block, loop_.scope_len);
+                    self.drop_scopes_to(len);
+                    self.seal(Terminator::Goto(cont));
+                }
+                None => {
+                    self.drop_scopes_to(0);
+                    self.seal(Terminator::Unreachable);
+                }
+            },
+            HirStmt::Raise { value } => {
+                if let Some(exc) = self.exceptions.last() {
+                    let (dispatch, name, len) = (exc.dispatch, exc.exc_name.clone(), exc.scope_len);
+                    self.emit(MirStatement::LetExc {
+                        name,
+                        value: Box::new(value.clone()),
+                    });
+                    self.drop_scopes_to(len);
+                    self.seal(Terminator::Goto(dispatch));
+                } else {
+                    self.drop_scopes_to(0);
+                    self.seal(Terminator::Raise {
+                        value: value.clone(),
+                    });
+                }
+            }
+            HirStmt::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                self.consume_moves_in_expr(condition);
+                self.lower_if(condition, then_branch, else_branch.as_ref())
+            }
+            HirStmt::While { condition, body } => {
+                self.consume_moves_in_expr(condition);
+                self.lower_while(condition, body)
+            }
+            HirStmt::For {
+                name,
+                iterable,
+                end,
+                body,
+            } => self.lower_for(name, iterable, end, body),
+            HirStmt::Match { scrutinee, arms } => {
+                self.consume_moves_in_expr(scrutinee);
+                self.lower_match(scrutinee, arms)
+            }
+            HirStmt::Try { body, handlers } => self.lower_try(body, handlers),
+            HirStmt::Unsafe(block) => {
+                let join = self.new_block();
+                self.lower_block(block, join);
+                self.current = join;
+            }
+        }
+    }
+
+    fn lower_if(
+        &mut self,
+        condition: &Expr,
+        then_branch: &HirBlock,
+        else_branch: Option<&HirElse>,
+    ) {
+        self.ensure_open();
+        let then_block = self.new_block();
+        let else_block = self.new_block();
+        let join = self.new_block();
+        self.seal(Terminator::Branch {
+            condition: condition.clone(),
+            then_block,
+            else_block,
+        });
+        let entry = self.scopes.clone();
+        let mut reaching: Vec<Vec<Vec<String>>> = Vec::new();
+        self.current = then_block;
+        if !self.lower_block(then_branch, join) {
+            reaching.push(self.scopes.clone());
+        }
+        // la branche `else` part de l'état d'entrée, pas de celui où la
+        // branche `then` a pu déplacer une variable
+        self.scopes = entry.clone();
+        match else_branch {
+            Some(HirElse::Block(block)) => {
+                self.current = else_block;
+                if !self.lower_block(block, join) {
+                    reaching.push(self.scopes.clone());
+                }
+            }
+            Some(HirElse::If(stmt)) => {
+                self.current = else_block;
+                self.lower_stmt(stmt);
+                let diverged = self.diverged();
+                self.seal(Terminator::Goto(join));
+                if !diverged {
+                    reaching.push(self.scopes.clone());
+                }
+            }
+            None => {
+                self.blocks[else_block].terminator = Terminator::Goto(join);
+                reaching.push(entry.clone());
+            }
+        }
+        self.scopes = Self::merge_branch_scopes(&entry, &reaching);
+        self.current = join;
+    }
+
+    fn lower_while(&mut self, condition: &Expr, body: &HirBlock) {
+        self.ensure_open();
+        let header = self.new_block();
+        let body_entry = self.new_block();
+        let exit = self.new_block();
+        self.seal(Terminator::Goto(header));
+        self.current = header;
+        self.seal(Terminator::Branch {
+            condition: condition.clone(),
+            then_block: body_entry,
+            else_block: exit,
+        });
+        self.loops.push(LoopCtx {
+            break_block: exit,
+            cont_block: header,
+            scope_len: self.scopes.len(),
+        });
+        self.current = body_entry;
+        self.lower_block(body, header);
+        self.loops.pop();
+        self.current = exit;
+    }
+
+    fn lower_for(&mut self, name: &Identifier, iterable: &Expr, end: &Expr, body: &HirBlock) {
+        self.ensure_open();
+        // désucrage :
+        //   let __iter = iterable ; let __end = end ; let mut __i = __iter
+        //   while __i < __end { let name = __i ; corps ; __i = __i + 1 }
+        // `continue` saute à l'incrément, `break` à la sortie.
+        let span = name.span;
+        let iter = self.fresh("iter");
+        let end_tmp = self.fresh("end");
+        let i_tmp = self.fresh("i");
+        // les temporaries appartiennent à la portée courante
+        for (tmp, value) in [
+            (iter.clone(), iterable.clone()),
+            (end_tmp.clone(), end.clone()),
+        ] {
+            self.emit_let(tmp, value);
+        }
+        self.emit_let(i_tmp.clone(), path_expr(&iter, span));
+
+        let header = self.new_block();
+        let body_entry = self.new_block();
+        let incr = self.new_block();
+        let exit = self.new_block();
+        self.seal(Terminator::Goto(header));
+        self.current = header;
+        self.seal(Terminator::Branch {
+            condition: Expr {
+                span,
+                kind: ExprKind::Binary {
+                    left: Box::new(path_expr(&i_tmp, span)),
+                    op: BinaryOp::Less,
+                    op_span: span,
+                    right: Box::new(path_expr(&end_tmp, span)),
+                },
+            },
+            then_block: body_entry,
+            else_block: exit,
+        });
+
+        self.loops.push(LoopCtx {
+            break_block: exit,
+            cont_block: incr,
+            scope_len: self.scopes.len(),
+        });
+
+        // corps : `let name = __i` puis le corps, puis saut vers incr
+        self.current = body_entry;
+        self.scopes.push(Vec::new());
+        self.emit_let(name.name.clone(), path_expr(&i_tmp, span));
+        for stmt in &body.statements {
+            self.lower_stmt(stmt);
+        }
+        self.exit_scopes_to(self.scopes.len().saturating_sub(1));
+        self.seal(Terminator::Goto(incr));
+
+        self.current = incr;
+        self.emit(MirStatement::Assign {
+            target: Box::new(path_expr(&i_tmp, span)),
+            value: Box::new(Expr {
+                span,
+                kind: ExprKind::Binary {
+                    left: Box::new(path_expr(&i_tmp, span)),
+                    op: BinaryOp::Add,
+                    op_span: span,
+                    right: Box::new(Expr {
+                        span,
+                        kind: ExprKind::Literal(Literal::Integer {
+                            text: "1".to_string(),
+                            span,
+                        }),
+                    }),
+                },
+            }),
+        });
+        self.seal(Terminator::Goto(header));
+        self.loops.pop();
+        self.current = exit;
+    }
+
+    fn lower_match(&mut self, scrutinee: &Expr, arms: &[crate::hir::HirMatchArm]) {
+        self.ensure_open();
+        let subject = self.fresh("match");
+        self.emit_let(subject.clone(), scrutinee.clone());
+        let join = self.new_block();
+        let otherwise = self.new_block();
+        self.blocks[otherwise].alive = false;
+        let targets: Vec<usize> = (0..arms.len()).map(|_| self.new_block()).collect();
+        // type du sujet pour distinguer variante et liaison dans les
+        // motifs identifiants (le typage fait la même distinction)
+        let sty = self.expr_ty(scrutinee);
+        let patterns: Vec<Pattern> = arms
+            .iter()
+            .map(|arm| self.variant_pattern(&arm.pattern, sty.as_ref()))
+            .collect();
+        let switch_arms: Vec<(Pattern, usize)> = patterns
+            .iter()
+            .cloned()
+            .zip(targets.iter())
+            .map(|(pattern, target)| (pattern, *target))
+            .collect();
+        self.seal(Terminator::Switch {
+            subject: subject.clone(),
+            arms: switch_arms,
+            otherwise,
+        });
+        let entry = self.scopes.clone();
+        let mut reaching: Vec<Vec<Vec<String>>> = Vec::new();
+        for ((arm, target), pattern) in arms.iter().zip(targets.iter()).zip(patterns.iter()) {
+            self.current = *target;
+            // chaque bras part de l'état d'entrée : ce qu'un autre bras a
+            // déplacé ne le concerne pas
+            self.scopes = entry.clone();
+            let (pre, owned) = self.arm_bindings(pattern, &subject, sty.as_ref());
+            let diverged = match &arm.body {
+                HirArmBody::Block(block) => self.lower_block_with_pre(block, join, pre, owned),
+                HirArmBody::Expr(expr) => {
+                    self.scopes.push(owned);
+                    for stmt in pre {
+                        self.emit(stmt);
+                    }
+                    let diverged = if let Some(msg) = self.panic_call(expr) {
+                        self.lower_panic(msg);
+                        true
+                    } else {
+                        self.emit(MirStatement::Eval(Box::new(expr.clone())));
+                        false
+                    };
+                    self.exit_scopes_to(self.scopes.len().saturating_sub(1));
+                    self.seal(Terminator::Goto(join));
+                    diverged
+                }
+            };
+            if !diverged {
+                reaching.push(self.scopes.clone());
+            }
+        }
+        self.scopes = Self::merge_branch_scopes(&entry, &reaching);
+        self.current = join;
+    }
+
+    /// Types (instanciés par le sujet) des champs payload de `variant`.
+    fn variant_payload_tys(
+        &self,
+        sty: &crate::types::Ty,
+        variant: &str,
+    ) -> Option<Vec<crate::types::Ty>> {
+        let crate::types::Ty::Adt { name, args } = sty else {
+            return None;
+        };
+        let info = self.program.enums.get(name)?;
+        let payloads = &info.variants.iter().find(|(v, _)| v == variant)?.1;
+        Some(
+            payloads
+                .iter()
+                .map(|p| crate::types::instantiate(p, &info.type_params, args))
+                .collect(),
+        )
+    }
+
+    /// Liaisons d'un motif de bras : les instructions à émettre, et les noms
+    /// qui possèdent désormais une valeur à détruire en sortie de bras.
+    ///
+    /// Un champ non copiable d'une variante (`Some(v)`, `Pair(a, _)`) est
+    /// DÉPLACÉ hors du sujet : soit vers la variable du motif, soit — pour
+    /// `_` ou un motif non lié — vers une liaison cachée, détruite à la sortie
+    /// du bras. Quand tout a été déplacé, le sujet est vidé
+    /// (`ForgetVariant`) : sa destruction de fin de `match` ne rencontre ni
+    /// champ à zéro (`Res::drop` sur zéro) ni valeur oubliée (fuite).
+    fn arm_bindings(
+        &mut self,
+        pattern: &Pattern,
+        subject: &str,
+        sty: Option<&crate::types::Ty>,
+    ) -> (Vec<MirStatement>, Vec<String>) {
+        let mut pre = pattern_lets(pattern, subject);
+        let mut owned = Vec::new();
+        let (Pattern::TupleVariant { path, args, .. }, Some(sty)) = (pattern, sty) else {
+            return (pre, owned);
+        };
+        let variant = path
+            .segments
+            .last()
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
+        let Some(fields) = self.variant_payload_tys(sty, &variant) else {
+            return (pre, owned);
+        };
+        let mut moved = false;
+        for (index, field_ty) in fields.iter().enumerate() {
+            if field_ty.is_copyable() {
+                continue;
+            }
+            match args.get(index) {
+                Some(Pattern::Binding { name }) => owned.push(name.name.clone()),
+                _ => {
+                    let hidden = self.fresh("moved");
+                    pre.push(MirStatement::LetVariant {
+                        name: hidden.clone(),
+                        subject: subject.to_string(),
+                        variant: variant.clone(),
+                        field: index,
+                    });
+                    owned.push(hidden);
+                }
+            }
+            moved = true;
+        }
+        if moved {
+            pre.push(MirStatement::ForgetVariant {
+                subject: subject.to_string(),
+            });
+        }
+        (pre, owned)
+    }
+
+    fn lower_try(&mut self, body: &HirBlock, handlers: &[crate::hir::HirTryHandler]) {
+        self.ensure_open();
+        let span = body.span;
+        let join = self.new_block();
+        let dispatch = self.new_block();
+        let propagate = self.new_block();
+        let exc = self.fresh("exc");
+        self.exceptions.push(ExceptCtx {
+            dispatch,
+            exc_name: exc.clone(),
+            scope_len: self.scopes.len(),
+        });
+        self.lower_block(body, join);
+        self.exceptions.pop();
+
+        // dispatch : SwitchType sur __exc, gestionnaires dans l'ordre
+        self.current = dispatch;
+        let handler_blocks: Vec<usize> = handlers.iter().map(|_| self.new_block()).collect();
+        let arms: Vec<(Option<Type>, usize)> = handlers
+            .iter()
+            .zip(handler_blocks.iter())
+            .map(|(h, target)| (h.ty.clone(), *target))
+            .collect();
+        self.seal(Terminator::SwitchType {
+            subject: exc.clone(),
+            arms,
+            otherwise: propagate,
+        });
+        // non apparié → propagation vers l'appelant
+        self.current = propagate;
+        if let Some(parent) = self.exceptions.last() {
+            let (dispatch, name, scope_len) =
+                (parent.dispatch, parent.exc_name.clone(), parent.scope_len);
+            self.emit(MirStatement::LetExc {
+                name,
+                value: Box::new(path_expr(&exc, span)),
+            });
+            self.exit_scopes_to(scope_len);
+            self.seal(Terminator::Goto(dispatch));
+        } else {
+            self.seal(Terminator::Raise {
+                value: path_expr(&exc, span),
+            });
+        }
+        for (handler, target) in handlers.iter().zip(handler_blocks.iter()) {
+            self.current = *target;
+            let pre = handler
+                .binding
+                .as_ref()
+                .map(|b| {
+                    vec![MirStatement::Let {
+                        name: b.name.clone(),
+                        value: Box::new(path_expr(&exc, b.span)),
+                    }]
+                })
+                .unwrap_or_default();
+            self.lower_block_with_pre(&handler.body, join, pre, Vec::new());
+        }
+        self.current = join;
+    }
+}
+
+fn pattern_lets(pattern: &Pattern, subject: &str) -> Vec<MirStatement> {
+    let mut out = Vec::new();
+    collect_pattern_bindings(pattern, subject, &mut out);
+    out
+}
+
+fn collect_pattern_bindings(pattern: &Pattern, subject: &str, out: &mut Vec<MirStatement>) {
+    match pattern {
+        Pattern::Binding { name } => out.push(MirStatement::Let {
+            name: name.name.clone(),
+            value: Box::new(path_expr(subject, name.span)),
+        }),
+        Pattern::TupleVariant { path, args, .. } => {
+            // variante : `Var(a, b)` lie chaque argument Binding au
+            // champ payload correspondant ; les motifs imbriqués
+            // (variantes/littéraux dans les champs) sont rejetés
+            // par le codegen
+            let variant = path
+                .segments
+                .last()
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            for (i, arg) in args.iter().enumerate() {
+                match arg {
+                    Pattern::Binding { name } => out.push(MirStatement::LetVariant {
+                        name: name.name.clone(),
+                        subject: subject.to_string(),
+                        variant: variant.clone(),
+                        field: i,
+                    }),
+                    Pattern::Wildcard { .. } => {}
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn path_expr(name: &str, span: Span) -> Expr {
+    Expr {
+        span,
+        kind: ExprKind::Path(Path {
+            segments: vec![PathSegment {
+                name: name.to_string(),
+                span,
+            }],
+            span,
+        }),
+    }
+}
+
+/// `true` si l'appel est un builtin qui emprunte ses arguments
+/// (`print`, `String.from`) : pas de déplacement des `Path` directs.
+fn is_builtin_borrow_call(callee: &Expr) -> bool {
+    let ExprKind::Path(path) = &callee.kind else {
+        return false;
+    };
+    let names: Vec<&str> = path.segments.iter().map(|s| s.name.as_str()).collect();
+    names == ["print"] || names == ["String", "from"]
+}

@@ -1,0 +1,16 @@
+// Collections dynamiques.
+//
+// `vec`       : `Vec<T>`, tampon contigu extensible au-dessus de `mem.*`.
+// `vec_deque` : `VecDeque<T>`, file à double entrée (tampon circulaire).
+// `hash_map`  : `HashMap<K, V>`, adressage ouvert ; clés hachées
+//               structurellement par le compilateur (`mem.hash`, `mem.equal`).
+// Les itérateurs attendent les fonctions comme valeurs (V2.5) ; en attendant,
+// parcourir par indice ou par case.
+//
+// Usage : `use std::collections::vec::Vec;`
+//         `use std::collections::vec_deque::VecDeque;`
+//         `use std::collections::hash_map::HashMap;`
+
+mod vec;
+mod vec_deque;
+mod hash_map;

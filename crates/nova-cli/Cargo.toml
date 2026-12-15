@@ -1,0 +1,11 @@
+[package]
+name = "nova-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "nova"
+path = "src/main.rs"
+
+[dependencies]
+nova-frontend = { path = "../nova-frontend" }

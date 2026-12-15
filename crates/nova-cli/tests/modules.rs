@@ -1,0 +1,236 @@
+use std::fs;
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[test]
+fn builds_and_runs_imports_with_aliases_and_same_named_functions() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is after UNIX epoch")
+        .as_nanos();
+    let project = std::env::temp_dir().join(format!("nova_modules_{nonce}"));
+    fs::create_dir_all(&project).expect("create module project");
+    let root = project.join("main.nova");
+    let left = project.join("left.nova");
+    let right = project.join("right.nova");
+    let binary = project.join("program");
+    fs::write(
+        &root,
+        "mod left;\nmod right;\nuse left as left_ops;\nuse right::compute as compute_right;\n\nfn main() -> i32 {\n    return left_ops::compute() + compute_right()\n}\n",
+    )
+    .expect("write crate root");
+    fs::write(&left, "fn compute() -> i32 {\n    return 19\n}\n").expect("write left module");
+    fs::write(&right, "fn compute() -> i32 {\n    return 23\n}\n").expect("write right module");
+
+    let build = Command::new(env!("CARGO_BIN_EXE_nova"))
+        .arg("build")
+        .arg(&root)
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .expect("run nova build");
+    assert!(
+        build.status.success(),
+        "module project should compile\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let run = Command::new(&binary)
+        .output()
+        .expect("run compiled module project");
+    assert_eq!(run.status.code(), Some(42));
+    fs::remove_dir_all(&project).expect("remove module project");
+}
+
+#[test]
+fn loads_nested_module_and_imports_types_and_variants() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is after UNIX epoch")
+        .as_nanos();
+    let project = std::env::temp_dir().join(format!("nova_nested_modules_{nonce}"));
+    let geometry = project.join("geometry");
+    fs::create_dir_all(&geometry).expect("create nested module directory");
+    let root = project.join("main.nova");
+    let child = geometry.join("mod.nova");
+    let binary = project.join("program");
+    fs::write(
+        &root,
+        "mod geometry;\nuse geometry::Shape;\nuse geometry::Shape::Circle;\n\nfn main() -> i32 {\n    let shape: Shape = Circle(42)\n    match shape {\n        Shape::Circle(value) => { return value }\n        Shape::Square(_) => { return 1 }\n    }\n}\n",
+    )
+    .expect("write crate root");
+    fs::write(&child, "enum Shape { Circle(i32), Square(i32) }\n").expect("write nested module");
+
+    let build = Command::new(env!("CARGO_BIN_EXE_nova"))
+        .arg("build")
+        .arg(&root)
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .expect("run nova build");
+    assert!(
+        build.status.success(),
+        "nested module project should compile\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let run = Command::new(&binary)
+        .output()
+        .expect("run compiled nested module project");
+    assert_eq!(run.status.code(), Some(42));
+    fs::remove_dir_all(&project).expect("remove nested module project");
+}
+
+#[test]
+fn reports_missing_declared_module_at_its_source_location() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is after UNIX epoch")
+        .as_nanos();
+    let project = std::env::temp_dir().join(format!("nova_missing_module_{nonce}"));
+    fs::create_dir_all(&project).expect("create missing module project");
+    let root = project.join("main.nova");
+    fs::write(&root, "mod missing;\nfn main() -> i32 { return 0 }\n").expect("write crate root");
+
+    let check = Command::new(env!("CARGO_BIN_EXE_nova"))
+        .arg("check")
+        .arg(&root)
+        .output()
+        .expect("run nova check");
+    assert!(!check.status.success());
+    let stderr = String::from_utf8_lossy(&check.stderr);
+    assert!(
+        stderr.contains("fichier du module 'missing' introuvable"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("main.nova:1:1"), "{stderr}");
+    fs::remove_dir_all(&project).expect("remove missing module project");
+}
+
+#[test]
+fn rejects_ambiguous_module_file_layouts() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is after UNIX epoch")
+        .as_nanos();
+    let project = std::env::temp_dir().join(format!("nova_ambiguous_module_{nonce}"));
+    let child_dir = project.join("child");
+    fs::create_dir_all(&child_dir).expect("create ambiguous module project");
+    let root = project.join("main.nova");
+    fs::write(&root, "mod child;\nfn main() -> i32 {\n    return 0\n}\n")
+        .expect("write crate root");
+    fs::write(project.join("child.nova"), "fn first() {}\n").expect("write flat module");
+    fs::write(child_dir.join("mod.nova"), "fn second() {}\n").expect("write directory module");
+
+    let check = Command::new(env!("CARGO_BIN_EXE_nova"))
+        .arg("check")
+        .arg(&root)
+        .output()
+        .expect("run nova check");
+    assert!(!check.status.success());
+    let stderr = String::from_utf8_lossy(&check.stderr);
+    assert!(stderr.contains("module 'child' est ambigu"), "{stderr}");
+    fs::remove_dir_all(&project).expect("remove ambiguous module project");
+}
+
+#[test]
+fn header_includes_exports_from_child_modules() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is after UNIX epoch")
+        .as_nanos();
+    let project = std::env::temp_dir().join(format!("nova_module_header_{nonce}"));
+    fs::create_dir_all(&project).expect("create module header project");
+    let root = project.join("main.nova");
+    let child = project.join("api.nova");
+    let header = project.join("api.h");
+    let c_source = project.join("consumer.c");
+    fs::write(&root, "mod api;\n").expect("write crate root");
+    fs::write(
+        &child,
+        "@export(\"C\")\nfn api_value() -> i32 {\n    return 7\n}\n",
+    )
+    .expect("write exported module");
+
+    let generated = Command::new(env!("CARGO_BIN_EXE_nova"))
+        .arg("header")
+        .arg(&root)
+        .arg("-o")
+        .arg(&header)
+        .output()
+        .expect("run nova header");
+    assert!(
+        generated.status.success(),
+        "header generation should include child exports\nstderr: {}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let declarations = fs::read_to_string(&header).expect("read generated header");
+    assert!(
+        declarations.contains("int32_t api_value(void);"),
+        "{declarations}"
+    );
+    fs::write(
+        &c_source,
+        format!(
+            "#include \"{}\"\nint main(void) {{ return api_value(); }}\n",
+            header.display()
+        ),
+    )
+    .expect("write C consumer");
+    let compile = Command::new("cc")
+        .arg("-std=c11")
+        .arg("-fsyntax-only")
+        .arg(&c_source)
+        .output()
+        .expect("compile C header consumer");
+    assert!(
+        compile.status.success(),
+        "generated module header should compile\nstderr: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    fs::remove_dir_all(&project).expect("remove module header project");
+}
+
+#[test]
+fn imports_and_calls_an_associated_function() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is after UNIX epoch")
+        .as_nanos();
+    let project = std::env::temp_dir().join(format!("nova_module_method_{nonce}"));
+    fs::create_dir_all(&project).expect("create module method project");
+    let root = project.join("main.nova");
+    let child = project.join("counters.nova");
+    let binary = project.join("program");
+    fs::write(
+        &root,
+        "mod counters;\nuse counters::Counter::make;\n\nfn main() -> i32 {\n    return make()\n}\n",
+    )
+    .expect("write crate root");
+    fs::write(
+        &child,
+        "struct Counter { value: i32 }\nimpl Counter {\n    fn make() -> i32 {\n        return 42\n    }\n}\n",
+    )
+    .expect("write associated function module");
+
+    let build = Command::new(env!("CARGO_BIN_EXE_nova"))
+        .arg("build")
+        .arg(&root)
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .expect("run nova build");
+    assert!(
+        build.status.success(),
+        "associated function import should compile\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&binary)
+        .output()
+        .expect("run associated function program");
+    assert_eq!(run.status.code(), Some(42));
+    fs::remove_dir_all(&project).expect("remove module method project");
+}

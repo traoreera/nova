@@ -1,0 +1,20 @@
+struct Counter { n: i64 }
+
+impl Counter {
+    fn new() -> Counter {
+        return Counter { n: 0 }
+    }
+    fn inc(self) -> Counter {
+        return Counter { n: self.n + 1 }
+    }
+    fn get(self) -> i64 {
+        return self.n
+    }
+}
+
+fn main() -> void {
+    let c = Counter.new()
+    let d = c.inc()
+    let e = d.inc()
+    print("compteur =", e.get())
+}
