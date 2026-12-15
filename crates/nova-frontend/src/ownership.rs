@@ -3014,7 +3014,7 @@ fn ast_type_mentions_any_type_param(ty: &crate::ast::Type, names: &HashSet<Strin
     }
 }
 
-fn semantic_ty_contains_reference(
+pub(crate) fn semantic_ty_contains_reference(
     ty: &crate::types::Ty,
     program: Option<&Program>,
     visiting: &mut HashSet<String>,

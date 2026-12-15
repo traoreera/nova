@@ -1129,6 +1129,10 @@ impl Counter {
     fn into_n(self) -> i64 {
         return self.n
     }
+
+    fn peek(&self) -> &i64 {
+        return &self.n
+    }
 }
 
 struct Holder {
@@ -1187,12 +1191,13 @@ fn f() -> i64 {
 }
 
 #[test]
-fn methode_par_reference_sur_une_valeur_temporaire_est_refusee() {
-    // la référence prise sur le temporaire pendrait dès la fin du statement
+fn methode_rendant_une_reference_sur_une_valeur_temporaire_est_refusee() {
+    // la référence rendue pendrait vers la temporaire, détruite après l'appel
     let errors = check_with_counter(
         r#"
 fn f() -> i64 {
-    return make().get()
+    let r = make().peek()
+    return *r
 }
 "#,
     );
@@ -1200,6 +1205,20 @@ fn f() -> i64 {
         errors.iter().any(|e| e.contains("valeur temporaire")),
         "{errors:?}"
     );
+}
+
+#[test]
+fn methode_par_reference_sur_une_valeur_temporaire_sans_reference_rendue_est_acceptee() {
+    // `&self`/`&mut self` empruntent la temporaire le temps de l'appel
+    let errors = check_with_counter(
+        r#"
+fn f() -> i64 {
+    make().bump()
+    return make().get()
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[test]

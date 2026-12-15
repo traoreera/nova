@@ -1,18 +1,23 @@
-// Processus (POSIX/Linux en v0.2) : lancer une commande, attendre sa fin,
-// capturer ses sorties, quitter le programme.
+// Processus (POSIX, testé sur Linux) : lancer une commande, attendre sa
+// fin, capturer ses sorties, quitter le programme.
 //
 //   use std::process::Command;
 //   let mut cc = Command::new("cc")
 //   cc.arg("-c")
 //   cc.arg("main.c")
+//   cc.current_dir("build")
+//   cc.env("LANG", "C")
 //   match cc.output() {
 //       Ok(out) => { if !out.success() { print(out.stderr) } },
 //       Err(e) => { print("lancement impossible :", e.message()) },
 //   }
 //
-// Le programme est cherché dans `PATH` ; l'environnement, le répertoire
-// courant et l'entrée standard sont hérités. Sans capture (`status`), les
-// sorties du processus vont directement sur celles du programme.
+// Le programme est cherché dans `PATH` (celui du programme, pas celui
+// modifié par `env`). Le répertoire courant, l'environnement et l'entrée
+// standard sont hérités, sauf `current_dir`/`env`/`env_remove`/`env_clear`.
+// Sans capture (`status`), les sorties du processus vont directement sur
+// celles du programme. Une commande sans effet de bord se lance aussi sans
+// liaison : `Command::new("true").status()`.
 
 use std::collections::vec::Vec;
 use std::io;
@@ -34,9 +39,34 @@ impl Output {
     }
 }
 
-// Commande à lancer : programme puis arguments, gardés en chaînes C.
+// Commande à lancer : programme puis arguments, gardés en chaînes C, avec
+// le répertoire (`""` : celui du programme) et les modifications de
+// l'environnement (`CLÉ=valeur` définit, `CLÉ` seule retire), dans l'ordre.
 struct Command {
     words: Vec<Vec<u8>>,
+    dir: Vec<u8>,
+    env_changes: Vec<Vec<u8>>,
+    env_clear: bool,
+}
+
+// Copie NUL-terminée de `key`, suivie de `=` et `value` si `value` est
+// fournie.
+fn env_entry(key: &str, value: Option<&str>) -> Vec<u8> {
+    let mut entry = io::c_string(key)
+    let nul = entry.pop()
+    match value {
+        Some(text) => {
+            entry.push(61)
+            let tail = io::c_string(text)
+            let mut i: usize = 0
+            while i < tail.len() {
+                entry.push(*tail.get(i))
+                i += 1
+            }
+        },
+        None => { entry.push(0) },
+    }
+    return entry
 }
 
 impl Command {
@@ -44,7 +74,36 @@ impl Command {
     fn new(program: &str) -> Command {
         let mut words: Vec<Vec<u8>> = Vec::new()
         words.push(io::c_string(program))
-        return Command { words: words }
+        return Command {
+            words: words,
+            dir: io::c_string(""),
+            env_changes: Vec::new(),
+            env_clear: false,
+        }
+    }
+
+    // Lance le processus dans le répertoire `dir` (introuvable :
+    // `IoError::NotFound` au lancement).
+    fn current_dir(&mut self, dir: &str) {
+        self.dir = io::c_string(dir)
+    }
+
+    // Définit la variable d'environnement `key` pour le processus.
+    fn env(&mut self, key: &str, value: &str) {
+        let changes = &mut self.env_changes
+        changes.push(env_entry(key, Some(value)))
+    }
+
+    // Retire la variable d'environnement `key` pour le processus.
+    fn env_remove(&mut self, key: &str) {
+        let changes = &mut self.env_changes
+        changes.push(env_entry(key, None))
+    }
+
+    // Part d'un environnement vide au lieu de celui du programme (les
+    // `env` déjà ou ensuite donnés s'appliquent quand même).
+    fn env_clear(&mut self) {
+        self.env_clear = true
     }
 
     // Ajoute un argument (transmis tel quel, sans interprétation par un shell).
@@ -104,10 +163,25 @@ impl Command {
             pointers.push(word.ptr)
             i += 1
         }
+        let changes = &self.env_changes
+        let change_count: usize = changes.len()
+        let mut entries: Vec<*mut u8> = Vec::with_capacity(change_count + 1)
+        let mut j: usize = 0
+        while j < change_count {
+            let change: &Vec<u8> = changes.get(j)
+            entries.push(change.ptr)
+            j += 1
+        }
+        let dir = &self.dir
+        let mut clear: i32 = 0
+        if self.env_clear {
+            clear = 1
+        }
         let mut process: *mut u8 = *pointers.get(0)
         unsafe {
             let argc: i64 = try_as<i64>(count).unwrap()
-            process = sys::nova_rt_process_spawn(pointers.ptr, argc, capture)
+            let envc: i64 = try_as<i64>(change_count).unwrap()
+            process = sys::nova_rt_process_spawn(pointers.ptr, argc, capture, dir.ptr, entries.ptr, envc, clear)
         }
         if mem.is_null(process) {
             return Err(io::last_error())

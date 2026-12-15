@@ -1749,21 +1749,29 @@ Les sujets de type `&str`, comparés à des littéraux de chaîne, gardent la r�
 
 ### **23.2 Arguments du programme et système de fichiers**
 
-Ces services de la bibliothèque standard sont définis pour les cibles POSIX (Linux en v0.2).
+Ces services de la bibliothèque standard sont définis pour les cibles POSIX ; ils sont testés sur Linux.
 
 - Le point d'entrée C généré reçoit `argc` et `argv` et les confie au runtime avant d'appeler `main`. `std::env::args()` rend un `Vec<string>` possédé : l'indice 0 est le nom du programme, tel que transmis par le système, puis chaque argument dans l'ordre. Les octets ne sont pas validés en UTF-8.
 - `std::filesystem` expose des questions qui rendent un `bool` (`exists`, `is_file`, `is_dir`, liens symboliques suivis) et des opérations qui rendent `Result<T, IoError>` : `read_bytes -> Vec<u8>`, `read_to_string -> string`, `write` et `append -> usize` (octets écrits), `read_dir -> Vec<string>` (noms sans `.` ni `..`, triés par octets), `create_dir`, `remove_file`, `remove_dir`, `rename -> Done`. `Done` est une structure vide : NOVA n'a pas de type unité, et une exception ne transporte qu'un scalaire (§22.7), ce qui exclut de lever une erreur structurée.
-- `IoError` et `Done` sont définis dans `std::io`, communs à `std::filesystem` et `std::process`. `IoError` classe l'`errno` de l'appel système : `NotFound`, `PermissionDenied` (`EACCES` ou `EPERM`), `AlreadyExists`, `NotADirectory`, `IsADirectory`, `DirectoryNotEmpty`, sinon `Other(code)`. `code()` rend l'`errno` correspondant, `message()` une description.
+- `IoError` et `Done` sont définis dans `std::io`, communs à `std::filesystem` et `std::process`. `IoError` classe l'`errno` de l'appel système : `NotFound`, `PermissionDenied` (`EACCES` ou `EPERM`), `AlreadyExists`, `NotADirectory`, `IsADirectory`, `DirectoryNotEmpty`, sinon `Other(code)`, d'après les constantes de la plateforme (`ENOENT`…) et non des numéros fixes. `code()` rend l'`errno` reçu pour `Other`, sinon le code représentatif de la classe sur la plateforme ; `message()` rend une description.
 - Le builtin `mem.is_null(p)` rend vrai si le pointeur brut `p` est nul ; c'est une comparaison sans accès mémoire, permise hors `unsafe`. Un pointeur vers un objet `dyn` n'est pas accepté.
 - Une même fonction C peut être déclarée `@extern("C")` par plusieurs modules, la bibliothèque standard comprise ; le programme n'en contient qu'une déclaration. Les signatures doivent concorder ; le compilateur ne le vérifie pas.
 - `print`, `String.from`, `mem.str_ptr` et `mem.str_len` empruntent leurs arguments. Une valeur possédée temporaire qui leur est passée directement par une instruction (`print(f())`) est détruite à la sortie de la portée de cette instruction.
 
 ### **23.3 Processus**
 
-`std::process` lance des programmes sur les cibles POSIX (Linux en v0.2).
+`std::process` lance des programmes sur les cibles POSIX ; il est testé sur Linux.
 
-- `Command::new(programme)` prépare une commande ; `arg(valeur)` ajoute un argument, transmis tel quel au programme, sans interprétation par un shell. Le programme est cherché dans `PATH` ; l'environnement, le répertoire courant et l'entrée standard sont hérités.
+- `Command::new(programme)` prépare une commande ; `arg(valeur)` ajoute un argument, transmis tel quel au programme, sans interprétation par un shell. Le programme est cherché dans le `PATH` du programme appelant. Le répertoire courant, l'environnement et l'entrée standard sont hérités, sauf : `current_dir(chemin)` choisit le répertoire du processus (introuvable : `Err(NotFound)` au lancement) ; `env(clé, valeur)` définit une variable, `env_remove(clé)` la retire, `env_clear()` part d'un environnement vide ; les modifications s'appliquent dans l'ordre où elles ont été données.
 - `status()` lance la commande avec les sorties standard et d'erreur héritées, attend sa fin et rend `Result<i32, IoError>`. `output()` capture les deux sorties et rend `Result<Output, IoError>`, où `Output` porte `code`, `stdout` et `stderr` (octets non validés en UTF-8) ; `success()` est vrai si `code` vaut 0. Les deux flux sont lus en même temps, si bien qu'un processus qui écrit beaucoup sur l'un et l'autre ne bloque pas.
 - Le code rendu est le code de sortie du processus, ou `128 + n` s'il a été tué par le signal `n`. Un programme introuvable donne `Err(NotFound)`.
 - Ce que le programme a écrit avec `print` est vidé avant le lancement : ses sorties précèdent celles du processus lancé.
 - `exit(code)` termine immédiatement le programme avec ce code. Les sorties de `print` sont vidées ; aucun destructeur ne s'exécute.
+
+### **23.4 Méthode par référence sur une valeur temporaire**
+
+Cette section assouplit la règle qui refusait d'appeler une méthode `&self` ou `&mut self` sur une valeur temporaire (le résultat d'un appel, non lié par `let`).
+
+- Un tel appel est accepté si le type de son résultat, une fois instancié, ne peut contenir aucune référence : `Command::new("true").status()` rend `Result<i32, IoError>`, `make().len()` rend un entier. Il reste refusé si le résultat peut contenir une référence (`make().get(0)` rendant `&T`), puisqu'elle désignerait la valeur temporaire.
+- La valeur temporaire est empruntée le temps de l'appel, puis détruite une fois, dès la fin de l'appel, que celui-ci se termine normalement ou par une exception. Une modification faite par `&mut self` est perdue avec elle.
+- Une valeur temporaire passée à `print`, `String.from`, `mem.str_ptr` ou `mem.str_len`, directement ou par un accès de champ (`print(f().champ)`), est détruite tout entière à la sortie de la portée de l'instruction.

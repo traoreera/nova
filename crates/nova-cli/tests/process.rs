@@ -311,3 +311,74 @@ fn main() -> i32 {
     assert_eq!(run.lignes(), vec!["lib true", "faux false true"]);
     assert!(bac.chemin("lib.o").exists());
 }
+
+#[test]
+fn repertoire_et_environnement_du_processus() {
+    let bac = Bac::nouveau();
+    fs::create_dir(bac.chemin("sous")).unwrap();
+    let run = executer(
+        &bac,
+        r#"
+use std::process::Command;
+
+fn main() -> i32 {
+    let mut sh = Command::new("sh")
+    sh.arg("-c")
+    sh.arg("pwd; echo A=$A B=$B HOME=${HOME-absent}")
+    sh.current_dir("{DIR}/sous")
+    sh.env("A", "un")
+    sh.env("B", "x")
+    sh.env("B", "deux")
+    sh.env_remove("HOME")
+    print(sh.output().unwrap().stdout)
+    let mut clean = Command::new("env")
+    clean.env_clear()
+    clean.env("SEUL", "oui")
+    print(clean.output().unwrap().stdout)
+    let mut lost = Command::new("true")
+    lost.current_dir("{DIR}/absent")
+    match lost.status() {
+        Ok(code) => { print("lancé", code) },
+        Err(e) => { print("répertoire", e.code()) },
+    }
+    return 0
+}
+"#,
+        &[],
+    );
+    reussit(&run);
+    let sous = bac.chemin("sous");
+    assert_eq!(
+        run.lignes(),
+        vec![
+            sous.to_str().unwrap().to_string(),
+            "A=un B=deux HOME=absent".to_string(),
+            String::new(),
+            "SEUL=oui".to_string(),
+            String::new(),
+            "répertoire 2".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn commande_lancee_sans_liaison() {
+    // `&self` sur une valeur temporaire : `status` rend un `Result<i32, _>`
+    let bac = Bac::nouveau();
+    let run = executer(
+        &bac,
+        r#"
+use std::process::Command;
+
+fn main() -> i32 {
+    print("true", Command::new("true").status().unwrap())
+    print("false", Command::new("false").status().unwrap())
+    print("sortie", Command::new("pwd").output().unwrap().success())
+    return 0
+}
+"#,
+        &[],
+    );
+    reussit(&run);
+    assert_eq!(run.lignes(), vec!["true 0", "false 1", "sortie true"]);
+}

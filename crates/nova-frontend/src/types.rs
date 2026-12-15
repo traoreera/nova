@@ -3073,9 +3073,10 @@ impl<'a> FnChecker<'a> {
 
     /// Appel de méthode dont le receveur est une expression quelconque.
     /// Un emplacement (champ, indice, déréférencement) est emprunté sur
-    /// place ; une valeur temporaire (résultat d'appel) ne peut être
-    /// consommée que par une méthode à `self` par valeur — l'emprunter le
-    /// temps de l'appel laisserait la référence retournée pendre.
+    /// place. Une valeur temporaire (résultat d'appel) peut être empruntée
+    /// par `&self`/`&mut self` le temps de l'appel, puis est détruite : seul
+    /// un résultat qui pourrait contenir une référence est refusé, puisqu'il
+    /// pendrait vers la temporaire (nova.md §23.4).
     fn receiver_call_ty(
         &mut self,
         base: &Expr,
@@ -3105,19 +3106,27 @@ impl<'a> FnChecker<'a> {
                 .get(&(type_name, method.to_string()))
                 .is_some_and(|sig| sig.self_ref.is_some());
             if by_ref {
-                self.diagnostic(
-                    span,
-                    format!(
-                        "méthode '{method}' (&self/&mut self) appelée sur une valeur temporaire"
-                    ),
-                    Some(
-                        "lier d'abord la valeur avec `let`, puis appeler la méthode sur la liaison",
-                    ),
-                );
-                for arg in args {
-                    self.infer(arg, None);
+                let result = self.method_call_ty(&recv_ty, method, args, type_args, span, expected);
+                let dangling = result.is_error()
+                    || crate::ownership::semantic_ty_contains_reference(
+                        &result,
+                        Some(self.program),
+                        &mut HashSet::new(),
+                    );
+                if dangling && !result.is_error() {
+                    self.diagnostic(
+                        span,
+                        format!(
+                            "méthode '{method}' (&self/&mut self) appelée sur une valeur temporaire rend '{}', qui pourrait la référencer",
+                            result.display()
+                        ),
+                        Some(
+                            "lier d'abord la valeur avec `let`, puis appeler la méthode sur la liaison",
+                        ),
+                    );
+                    return Ty::Error;
                 }
-                return Ty::Error;
+                return result;
             }
         }
         self.method_call_ty(&recv_ty, method, args, type_args, span, expected)

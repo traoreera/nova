@@ -72,6 +72,16 @@ pub const ASYNC_RUNTIME_IMPORTS: &[RuntimeImport] = &[
         params: &[],
     },
     RuntimeImport {
+        name: "nova_rt_errno_kind",
+        ret: "i32",
+        params: &["i32"],
+    },
+    RuntimeImport {
+        name: "nova_rt_errno_of_kind",
+        ret: "i32",
+        params: &["i32"],
+    },
+    RuntimeImport {
         name: "nova_rt_path_kind",
         ret: "i32",
         params: &["ptr"],
@@ -85,7 +95,7 @@ pub const ASYNC_RUNTIME_IMPORTS: &[RuntimeImport] = &[
     RuntimeImport {
         name: "nova_rt_process_spawn",
         ret: "ptr",
-        params: &["ptr", "i64", "i32"],
+        params: &["ptr", "i64", "i32", "ptr", "ptr", "i64", "i32"],
     },
     RuntimeImport {
         name: "nova_rt_process_wait",

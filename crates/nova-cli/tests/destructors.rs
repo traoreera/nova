@@ -688,3 +688,64 @@ fn main() -> i32 {
     );
     assert_eq!(run.lignes(), vec!["abc", "abc"]);
 }
+
+// ---------------------------------------------------------------------------
+// `&self` sur une valeur temporaire : empruntée le temps de l'appel, puis
+// détruite une fois, y compris dans une condition et sur une exception.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn methode_sur_une_valeur_temporaire_la_detruit_apres_l_appel() {
+    let run = executer(
+        r#"
+impl Res {
+    fn get(&self) -> i64 {
+        return self.id
+    }
+    fn bump(&mut self) -> i64 {
+        self.id = self.id + 10
+        return self.id
+    }
+    fn fail(&self) -> i64 {
+        raise 9i64
+        return 0
+    }
+}
+
+fn make(id: i64) -> Res {
+    return Res { id: id }
+}
+
+fn risky() -> i64 {
+    try {
+        return make(7).fail()
+    }
+    except i64 as e {
+        return e
+    }
+}
+
+fn main() -> i32 {
+    let a = make(1).get()
+    print("get", a)
+    let b = make(2).bump()
+    print("bump", b)
+    let mut i: i64 = 0
+    while i < make(2).get() {
+        i += 1
+    }
+    print("tours", i)
+    let r = risky()
+    print("risky", r)
+    return 0
+}
+"#,
+    );
+    assert_eq!(
+        run.lignes(),
+        vec![
+            "drop 1", "get 1", "drop 12", "bump 12", "drop 2", "drop 2", "drop 2", "tours 2",
+            "drop 7", "risky 9"
+        ]
+    );
+}

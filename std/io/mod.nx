@@ -34,40 +34,50 @@ impl IoError {
         }
     }
 
-    // `errno` d'origine (Linux).
+    // `errno` de la plateforme : celui reçu pour `Other`, sinon le code
+    // représentatif de la classe (`ENOENT` pour `NotFound`…).
     fn code(&self) -> i32 {
+        let mut kind: i32 = 0
         match self {
-            NotFound => { return 2 },
-            PermissionDenied => { return 13 },
-            AlreadyExists => { return 17 },
-            NotADirectory => { return 20 },
-            IsADirectory => { return 21 },
-            DirectoryNotEmpty => { return 39 },
+            NotFound => { kind = 1 },
+            PermissionDenied => { kind = 2 },
+            AlreadyExists => { kind = 3 },
+            NotADirectory => { kind = 4 },
+            IsADirectory => { kind = 5 },
+            DirectoryNotEmpty => { kind = 6 },
             Other(code) => { return *code },
         }
+        let mut code: i32 = 0
+        unsafe { code = sys::nova_rt_errno_of_kind(kind) }
+        return code
     }
 }
 
-// Erreur correspondant à l'`errno` courant (valeurs Linux).
+// Erreur correspondant à l'`errno` courant, classé par le runtime avec les
+// constantes de la plateforme.
 fn last_error() -> IoError {
     let mut code: i32 = 0
-    unsafe { code = sys::nova_rt_errno() }
-    if code == 2 {
+    let mut kind: i32 = 0
+    unsafe {
+        code = sys::nova_rt_errno()
+        kind = sys::nova_rt_errno_kind(code)
+    }
+    if kind == 1 {
         return NotFound
     }
-    if code == 1 || code == 13 {
+    if kind == 2 {
         return PermissionDenied
     }
-    if code == 17 {
+    if kind == 3 {
         return AlreadyExists
     }
-    if code == 20 {
+    if kind == 4 {
         return NotADirectory
     }
-    if code == 21 {
+    if kind == 5 {
         return IsADirectory
     }
-    if code == 39 {
+    if kind == 6 {
         return DirectoryNotEmpty
     }
     return Other(code)

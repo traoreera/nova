@@ -6,7 +6,7 @@
 //
 // `collections` (`Vec`) et `text` (`StringBuilder`) sont implémentés au-dessus
 // de `mem.*` ; `io` (erreurs), `filesystem`, `process` et `env` (arguments)
-// passent par la libc et le runtime C via `sys` (interne, POSIX/Linux).
+// passent par la libc et le runtime C via `sys` (interne, POSIX).
 // `networking`, `threading` et `crypto` sont des coquilles vides : leur
 // implémentation exige des facilities hors périmètre (sockets, partage
 // mémoire sûr, primitives cryptographiques) — voir chaque `mod.nx`.

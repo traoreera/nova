@@ -1,4 +1,4 @@
-// Système de fichiers (POSIX/Linux en v0.2).
+// Système de fichiers (POSIX, testé sur Linux).
 //
 // Les questions (`exists`, `is_file`, `is_dir`) rendent un `bool` ; les
 // opérations rendent un `Result<_, IoError>`, à propager avec `?`. Une

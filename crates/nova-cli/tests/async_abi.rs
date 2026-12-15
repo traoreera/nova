@@ -64,13 +64,24 @@ fn param_type(param: &str) -> String {
 
 /// Signature LLVM `(retour, paramètres)` de la fonction C non statique `name`.
 fn c_signature(name: &str) -> (String, Vec<String>) {
-    let line = ASYNC_C
-        .lines()
-        .find(|l| {
+    let lines: Vec<&str> = ASYNC_C.lines().collect();
+    let start = lines
+        .iter()
+        .position(|l| {
             !l.starts_with("static") && !l.starts_with(' ') && l.contains(&format!(" {name}("))
                 || l.contains(&format!("*{name}("))
         })
         .unwrap_or_else(|| panic!("{name} n'est pas défini dans async.c"));
+    // une signature longue continue sur les lignes suivantes jusqu'au `{`
+    let mut line = String::new();
+    for part in &lines[start..] {
+        line.push_str(part.trim_start());
+        line.push(' ');
+        if part.trim_end().ends_with('{') {
+            break;
+        }
+    }
+    let line = line.as_str();
     let open = line.find(&format!("{name}(")).unwrap();
     let ret = &line[..open];
     let after = &line[open + name.len() + 1..];

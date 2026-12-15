@@ -1,4 +1,6 @@
 #define _XOPEN_SOURCE 700
+/* `posix_spawn_file_actions_addchdir_np` (glibc ≥ 2.29, macOS) */
+#define _DEFAULT_SOURCE
 
 #include <dirent.h>
 #include <errno.h>
@@ -389,6 +391,38 @@ int32_t nova_rt_errno(void) {
     return errno;
 }
 
+/* Classement d'un `errno` pour `std::io::IoError`, avec les constantes de
+ * la plateforme : 1 NotFound, 2 PermissionDenied, 3 AlreadyExists,
+ * 4 NotADirectory, 5 IsADirectory, 6 DirectoryNotEmpty, 0 autre. */
+int32_t nova_rt_errno_kind(int32_t code) {
+    switch (code) {
+    case ENOENT:
+        return 1;
+    case EACCES:
+    case EPERM:
+        return 2;
+    case EEXIST:
+        return 3;
+    case ENOTDIR:
+        return 4;
+    case EISDIR:
+        return 5;
+    case ENOTEMPTY:
+        return 6;
+    default:
+        return 0;
+    }
+}
+
+/* `errno` représentatif d'une classe de `nova_rt_errno_kind` (0 si aucune). */
+int32_t nova_rt_errno_of_kind(int32_t kind) {
+    static const int32_t codes[] = {0, ENOENT, EACCES, EEXIST, ENOTDIR, EISDIR, ENOTEMPTY};
+    if (kind < 0 || kind > 6) {
+        return 0;
+    }
+    return codes[kind];
+}
+
 /* Nature d'un chemin, liens suivis : 0 absent, 1 fichier, 2 répertoire,
  * 3 autre (périphérique, tube…). */
 int32_t nova_rt_path_kind(char *path) {
@@ -440,10 +474,54 @@ static void nova_process_close_pipes(int out_pipe[2], int err_pipe[2]) {
     }
 }
 
-/* Lance `argv[0]` avec les `argc` arguments de `argv` ; capture stdout et
- * stderr si `capture` est non nul. Rend un handle, ou NULL avec `errno`
- * positionné (programme introuvable : ENOENT). */
-void *nova_rt_process_spawn(char **argv, int64_t argc, int32_t capture) {
+/* Longueur de la clé d'une entrée d'environnement (`CLÉ=valeur` ou `CLÉ`). */
+static size_t nova_env_key_len(const char *entry) {
+    const char *equal = strchr(entry, '=');
+    return equal == NULL ? strlen(entry) : (size_t)(equal - entry);
+}
+
+/* Environnement du fils : celui du programme (sauf si `clear`), puis chaque
+ * modification dans l'ordre — `CLÉ=valeur` définit, `CLÉ` seule retire. */
+static char **nova_process_environment(char **changes, int64_t count, int32_t clear) {
+    size_t inherited = 0;
+    if (!clear) {
+        while (environ[inherited] != NULL) {
+            inherited += 1;
+        }
+    }
+    char **env = calloc(inherited + (size_t)count + 1, sizeof(char *));
+    if (env == NULL) {
+        return NULL;
+    }
+    size_t len = 0;
+    for (size_t i = 0; i < inherited; ++i) {
+        env[len++] = environ[i];
+    }
+    for (int64_t c = 0; c < count; ++c) {
+        const char *change = changes[c];
+        size_t key = nova_env_key_len(change);
+        size_t kept = 0;
+        for (size_t i = 0; i < len; ++i) {
+            if (!(nova_env_key_len(env[i]) == key && strncmp(env[i], change, key) == 0)) {
+                env[kept++] = env[i];
+            }
+        }
+        len = kept;
+        if (change[key] == '=') {
+            env[len++] = changes[c];
+        }
+    }
+    env[len] = NULL;
+    return env;
+}
+
+/* Lance `argv[0]` avec les `argc` arguments de `argv`, dans le répertoire
+ * `cwd` (chaîne vide : celui du programme) et l'environnement décrit par
+ * `env_changes`/`env_clear` ; capture stdout et stderr si `capture` est non
+ * nul. Rend un handle, ou NULL avec `errno` positionné (programme ou
+ * répertoire introuvable : ENOENT). */
+void *nova_rt_process_spawn(char **argv, int64_t argc, int32_t capture, char *cwd,
+                            char **env_changes, int64_t env_count, int32_t env_clear) {
     if (argc < 1) {
         errno = EINVAL;
         return NULL;
@@ -457,6 +535,13 @@ void *nova_rt_process_spawn(char **argv, int64_t argc, int32_t capture) {
         return NULL;
     }
     memcpy(args, argv, (size_t)argc * sizeof(char *));
+    char **env = nova_process_environment(env_changes, env_count, env_clear);
+    if (env == NULL) {
+        free(args);
+        free(process);
+        errno = ENOMEM;
+        return NULL;
+    }
     /* ce que `print` a mis en tampon sort avant tout ce qu'écrira le fils */
     fflush(NULL);
     int out_pipe[2] = {-1, -1};
@@ -476,11 +561,15 @@ void *nova_rt_process_spawn(char **argv, int64_t argc, int32_t capture) {
             posix_spawn_file_actions_addclose(&actions, err_pipe[1]);
         }
     }
+    if (status == 0 && cwd[0] != '\0') {
+        status = posix_spawn_file_actions_addchdir_np(&actions, cwd);
+    }
     if (status == 0) {
-        status = posix_spawnp(&process->pid, args[0], &actions, NULL, args, environ);
+        status = posix_spawnp(&process->pid, args[0], &actions, NULL, args, env);
     }
     posix_spawn_file_actions_destroy(&actions);
     free(args);
+    free(env);
     if (status != 0) {
         nova_process_close_pipes(out_pipe, err_pipe);
         free(process);

@@ -531,6 +531,11 @@ pub(super) fn emit_method_call(
         ty_llvm(&self_sem, gen.program)?
     };
     let recv_is_ref = matches!(recv_ty, Ty::Ref { .. } | Ty::RawPtr { .. });
+    // `&self` sur une valeur temporaire (`make().len()`) : rangée dans un
+    // emplacement le temps de l'appel, puis détruite (le typage garantit que
+    // le résultat ne la référence pas)
+    let temporary_self = self_by_ref && !recv_is_ref && !types::is_place_expr(recv_expr);
+    let mut temporary: Option<(Ty, LTy, String)> = None;
     let mut arg_strs = Vec::new();
     let all: Vec<&Expr> = std::iter::once(recv_expr).chain(args.iter()).collect();
     for (i, a) in all.iter().enumerate() {
@@ -541,7 +546,14 @@ pub(super) fn emit_method_call(
                 .get(i - 1)
                 .map(|p| types::instantiate(p, &msig.type_params, &inst_args))
         };
-        let r = if i == 0 {
+        let r = if i == 0 && temporary_self {
+            let (vt, value) = eval_expr(a, gen)?;
+            let slot = gen.fresh_var("tmp_self");
+            let _ = writeln!(gen.out, "  {} = alloca {}", slot, vt.llvm());
+            let _ = writeln!(gen.out, "  store {} {}, ptr {}", vt.llvm(), value, slot);
+            temporary = Some((recv_ty.clone(), vt, slot.clone()));
+            Ok((LTy::Ptr, slot))
+        } else if i == 0 {
             eval_method_receiver(a, recv_is_ref, self_by_ref, gen)
         } else {
             eval_expr(a, gen)
@@ -582,6 +594,7 @@ pub(super) fn emit_method_call(
     let tname = gen.fresh_var("call");
     if ret == LTy::Void {
         let _ = writeln!(gen.out, "  call void @{}({})", call_name, call_args);
+        drop_temporary_self(temporary, gen)?;
         if let Some(slot) = exception_out {
             finish_exception_out_call(&slot, gen)?;
         }
@@ -595,10 +608,28 @@ pub(super) fn emit_method_call(
         call_name,
         call_args
     );
+    // détruite avant le test d'exception : libérée sur les deux chemins
+    drop_temporary_self(temporary, gen)?;
     if let Some(slot) = exception_out {
         finish_exception_out_call(&slot, gen)?;
     }
     Ok((ret, tname))
+}
+
+/// Détruit la valeur temporaire empruntée par `&self` une fois l'appel fini.
+fn drop_temporary_self(
+    temporary: Option<(Ty, LTy, String)>,
+    gen: &mut FnGen,
+) -> Result<(), CodegenError> {
+    let Some((sem, lty, slot)) = temporary else {
+        return Ok(());
+    };
+    if sem.is_copyable() {
+        return Ok(());
+    }
+    let value = gen.fresh_var("tmp_self_v");
+    let _ = writeln!(gen.out, "  {} = load {}, ptr {}", value, lty.llvm(), slot);
+    emit_deep_free(&sem, &lty, &value, gen)
 }
 
 /// Évalue le receveur `self` : `&self` reçoit l'adresse du receveur (ou la

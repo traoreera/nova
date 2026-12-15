@@ -364,14 +364,30 @@ impl<'a> FnCtx<'a> {
         if !is_builtin_borrow_call(callee) {
             return expr.clone();
         }
-        let mut new_args = Vec::with_capacity(args.len());
-        for arg in args {
-            let owned_temporary = matches!(arg.kind, ExprKind::Call { .. })
-                && !self.expr_ty(arg).is_some_and(|t| t.is_copyable());
-            if owned_temporary {
+        let new_args = args
+            .iter()
+            .map(|arg| self.hoist_temporary_root(arg))
+            .collect();
+        Expr {
+            kind: ExprKind::Call {
+                callee: callee.clone(),
+                args: new_args,
+                type_args: type_args.clone(),
+            },
+            span: expr.span,
+        }
+    }
+
+    /// Argument d'un builtin emprunteur : un résultat d'appel possédé
+    /// (`f()`), ou la racine d'un accès de champ sur un tel résultat
+    /// (`f().champ.sous`), est lié à une variable cachée ; l'argument devient
+    /// un chemin vers elle. Le reste est rendu tel quel.
+    fn hoist_temporary_root(&mut self, arg: &Expr) -> Expr {
+        match &arg.kind {
+            ExprKind::Call { .. } if !self.expr_ty(arg).is_some_and(|t| t.is_copyable()) => {
                 let name = self.fresh("tmp");
                 self.emit_let(name.clone(), arg.clone());
-                new_args.push(Expr {
+                Expr {
                     kind: ExprKind::Path(crate::ast::Path {
                         segments: vec![PathSegment {
                             name,
@@ -380,18 +396,19 @@ impl<'a> FnCtx<'a> {
                         span: arg.span,
                     }),
                     span: arg.span,
-                });
-            } else {
-                new_args.push(arg.clone());
+                }
             }
-        }
-        Expr {
-            kind: ExprKind::Call {
-                callee: callee.clone(),
-                args: new_args,
-                type_args: type_args.clone(),
-            },
-            span: expr.span,
+            ExprKind::FieldAccess { base, field } => {
+                let base = self.hoist_temporary_root(base);
+                Expr {
+                    kind: ExprKind::FieldAccess {
+                        base: Box::new(base),
+                        field: field.clone(),
+                    },
+                    span: arg.span,
+                }
+            }
+            _ => arg.clone(),
         }
     }
 

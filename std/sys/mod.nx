@@ -1,4 +1,4 @@
-// Déclarations C internes à la std (POSIX/Linux en v0.2, voir V0.2.md V2.4).
+// Déclarations C internes à la std (POSIX, testé sur Linux ; V0.2.md V2.4).
 //
 // Ces fonctions ne sont pas destinées aux programmes : passer par
 // `std::filesystem` et `std::env`, qui encapsulent l'`unsafe`. Les
@@ -21,13 +21,27 @@ fn nova_rt_arg(index: i64) -> *mut u8
 fn nova_rt_errno() -> i32
 
 @extern("C")
+fn nova_rt_errno_kind(code: i32) -> i32
+
+@extern("C")
+fn nova_rt_errno_of_kind(kind: i32) -> i32
+
+@extern("C")
 fn nova_rt_path_kind(path: *mut u8) -> i32
 
 @extern("C")
 fn nova_rt_dirent_name(entry: *mut u8) -> *mut u8
 
 @extern("C")
-fn nova_rt_process_spawn(argv: *mut *mut u8, argc: i64, capture: i32) -> *mut u8
+fn nova_rt_process_spawn(
+    argv: *mut *mut u8,
+    argc: i64,
+    capture: i32,
+    cwd: *mut u8,
+    env_changes: *mut *mut u8,
+    env_count: i64,
+    env_clear: i32,
+) -> *mut u8
 
 @extern("C")
 fn nova_rt_process_wait(process: *mut u8) -> i32

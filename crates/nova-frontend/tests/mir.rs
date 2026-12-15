@@ -487,3 +487,32 @@ fn f() -> usize {
         .iter()
         .any(|s| matches!(s, MirStatement::Drop { name } if name == "s")));
 }
+
+#[test]
+fn champ_d_un_temporaire_passe_a_print_lie_le_temporaire_entier() {
+    let f = lower_fn(
+        r#"
+struct Pair {
+    a: string,
+    b: string,
+}
+fn make() -> Pair { return Pair { a: "", b: "" } }
+fn f() {
+    print(make().a)
+}
+"#,
+        "f",
+    );
+    // la structure entière est liée puis détruite, pas seulement le champ lu
+    let all: Vec<&MirStatement> = f.blocks.iter().flat_map(|b| &b.statements).collect();
+    let hidden = all
+        .iter()
+        .find_map(|s| match s {
+            MirStatement::Let { name, .. } if name.starts_with("__nova_tmp") => Some(name.clone()),
+            _ => None,
+        })
+        .expect("liaison cachée du temporaire");
+    assert!(all
+        .iter()
+        .any(|s| matches!(s, MirStatement::Drop { name } if *name == hidden)));
+}
