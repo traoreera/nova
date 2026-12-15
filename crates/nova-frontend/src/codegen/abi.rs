@@ -127,6 +127,32 @@ pub const ASYNC_RUNTIME_IMPORTS: &[RuntimeImport] = &[
         ret: "void",
         params: &["ptr"],
     },
+    // entrée standard : lue par `std::io`
+    RuntimeImport {
+        name: "nova_rt_stdin_line",
+        ret: "ptr",
+        params: &[],
+    },
+    RuntimeImport {
+        name: "nova_rt_stdin_all",
+        ret: "ptr",
+        params: &[],
+    },
+    RuntimeImport {
+        name: "nova_rt_buffer_data",
+        ret: "ptr",
+        params: &["ptr"],
+    },
+    RuntimeImport {
+        name: "nova_rt_buffer_len",
+        ret: "i64",
+        params: &["ptr"],
+    },
+    RuntimeImport {
+        name: "nova_rt_buffer_free",
+        ret: "void",
+        params: &["ptr"],
+    },
 ];
 
 /// Indice du callback `poll` dans l'en-tête d'une future.

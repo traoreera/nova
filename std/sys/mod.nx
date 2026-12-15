@@ -61,6 +61,21 @@ fn nova_rt_process_stderr_len(process: *mut u8) -> i64
 @extern("C")
 fn nova_rt_process_free(process: *mut u8)
 
+@extern("C")
+fn nova_rt_stdin_line() -> *mut u8
+
+@extern("C")
+fn nova_rt_stdin_all() -> *mut u8
+
+@extern("C")
+fn nova_rt_buffer_data(buffer: *mut u8) -> *mut u8
+
+@extern("C")
+fn nova_rt_buffer_len(buffer: *mut u8) -> i64
+
+@extern("C")
+fn nova_rt_buffer_free(buffer: *mut u8)
+
 // ----- libc -----
 
 @extern("C")

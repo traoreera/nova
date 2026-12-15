@@ -791,6 +791,14 @@ impl<'a> FnCtx<'a> {
             | ExprKind::Unary { expr, .. }
             | ExprKind::Cast { expr, .. }
             | ExprKind::Paren(expr) => self.consume_moves(expr, consume_self),
+            // une comparaison lit ses opérandes (`a == b` sur deux `string`) :
+            // seuls les appels imbriqués consomment
+            ExprKind::Binary {
+                left, right, op, ..
+            } if is_comparison(*op) => {
+                self.consume_moves(left, false);
+                self.consume_moves(right, false);
+            }
             ExprKind::Binary { left, right, .. } => {
                 self.consume_moves_in_expr(left);
                 self.consume_moves_in_expr(right);
@@ -1581,6 +1589,12 @@ fn path_expr(name: &str, span: Span) -> Expr {
             span,
         }),
     }
+}
+
+/// `==`, `!=`, `<`, `<=`, `>`, `>=` : opérandes lus, jamais déplacés.
+pub(crate) fn is_comparison(op: crate::ast::BinaryOp) -> bool {
+    use crate::ast::BinaryOp::*;
+    matches!(op, Eq | NotEq | Less | LessEq | Greater | GreaterEq)
 }
 
 /// `true` si l'appel est un builtin qui emprunte ses arguments

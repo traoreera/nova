@@ -5,13 +5,20 @@ use super::*;
 /// Évalue une expression → (type LLVM, valeur SSA).
 pub(super) fn eval_expr(expr: &Expr, gen: &mut FnGen) -> Result<(LTy, String), CodegenError> {
     let value = eval_expr_inner(expr, gen)?;
-    // coercion `&T → &dyn I` acceptée par le vérificateur sur cette expression
+    // coercion acceptée par le vérificateur sur cette expression (`&T → &dyn I`,
+    // `Box<T> → Box<dyn I>`, `&string → &str`)
     if let Some(Ty::Adt { name, args }) = gen.binding_ty(&types::coerce_key(expr.span)) {
         if name == "@dyn" && args.len() == 2 {
             return coerce_to_dyn(value, &args[0], &args[1], gen);
         }
         if name == "@dynbox" && args.len() == 2 {
             return coerce_box_to_dyn(value, &args[0], &args[1], gen);
+        }
+        // `&string` → `&str` : la paire `{ptr, len}` lue à l'adresse
+        if name == "@strref" && value.0 == LTy::Ptr {
+            let pair = gen.fresh_var("strview");
+            let _ = writeln!(gen.out, "  {pair} = load {{ ptr, i64 }}, ptr {}", value.1);
+            return Ok((str_fat(), pair));
         }
     }
     Ok(value)
@@ -324,6 +331,25 @@ pub(super) fn eval_binary(
             | BinaryOp::GreaterEq
     );
     let is_logic = matches!(op, BinaryOp::Or | BinaryOp::And);
+    if is_cmp {
+        let lsem = expr_ty(left, gen);
+        let rsem = expr_ty(right, gen);
+        if types::is_text_ty(&lsem) && types::is_text_ty(&rsem) {
+            let l = TextOperand {
+                expr: left,
+                sem: lsem,
+                lty,
+                val: lval,
+            };
+            let r = TextOperand {
+                expr: right,
+                sem: rsem,
+                lty: rty,
+                val: rval,
+            };
+            return emit_text_comparison(op, l, r, gen);
+        }
+    }
 
     // type commun : booléen pour logique, sinon type de gauche
     // (le typage a déjà validé la compatibilité)
@@ -353,6 +379,79 @@ pub(super) fn eval_binary(
     } else {
         Ok((common, t))
     }
+}
+
+/// Opérande déjà évalué d'une comparaison de texte.
+struct TextOperand<'a> {
+    expr: &'a Expr,
+    sem: Ty,
+    lty: LTy,
+    val: String,
+}
+
+/// Paire `{ptr, len}` d'un texte : `string`/`&str` tels quels, `&string`
+/// lue à son adresse.
+fn text_pair(operand: &TextOperand, gen: &mut FnGen) -> Result<String, CodegenError> {
+    if is_str_fat(&operand.lty) {
+        return Ok(operand.val.clone());
+    }
+    if operand.lty == LTy::Ptr {
+        let pair = gen.fresh_var("txt");
+        let _ = writeln!(
+            gen.out,
+            "  {pair} = load {{ ptr, i64 }}, ptr {}",
+            operand.val
+        );
+        return Ok(pair);
+    }
+    Err(CodegenError {
+        message: format!(
+            "comparaison de texte sur une représentation inattendue ({})",
+            operand.lty.llvm()
+        ),
+    })
+}
+
+/// `a == b`, `a < b`… sur deux textes : ordre des octets (`@nova_str_cmp`),
+/// le plus court d'abord à préfixe égal. Une `string` temporaire (`f() ==
+/// "x"`) est libérée aussitôt comparée.
+fn emit_text_comparison(
+    op: BinaryOp,
+    left: TextOperand,
+    right: TextOperand,
+    gen: &mut FnGen,
+) -> Result<(LTy, String), CodegenError> {
+    let mut parts = Vec::new();
+    for operand in [&left, &right] {
+        let pair = text_pair(operand, gen)?;
+        let data = gen.fresh_var("txtp");
+        let len = gen.fresh_var("txtl");
+        let _ = writeln!(gen.out, "  {data} = extractvalue {{ ptr, i64 }} {pair}, 0");
+        let _ = writeln!(gen.out, "  {len} = extractvalue {{ ptr, i64 }} {pair}, 1");
+        parts.push((data, len));
+    }
+    let order = gen.fresh_var("txtcmp");
+    let _ = writeln!(
+        gen.out,
+        "  {order} = call i32 @nova_str_cmp(ptr {}, i64 {}, ptr {}, i64 {})",
+        parts[0].0, parts[0].1, parts[1].0, parts[1].1
+    );
+    for operand in [&left, &right] {
+        if matches!(operand.sem, Ty::String) && !types::is_place_expr(operand.expr) {
+            emit_deep_free(&operand.sem, &operand.lty, &operand.val, gen)?;
+        }
+    }
+    let cond = match op {
+        BinaryOp::Eq => "eq",
+        BinaryOp::NotEq => "ne",
+        BinaryOp::Less => "slt",
+        BinaryOp::LessEq => "sle",
+        BinaryOp::Greater => "sgt",
+        _ => "sge",
+    };
+    let t = gen.fresh_var("bin");
+    let _ = writeln!(gen.out, "  {t} = icmp {cond} i32 {order}, 0");
+    Ok((LTy::Bool, t))
 }
 
 /// Opérations dont le résultat a le type des opérandes : le type attendu

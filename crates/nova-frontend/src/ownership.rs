@@ -1309,6 +1309,14 @@ impl<'a> Analyzer<'a> {
                 self.eval_borrow(env, *mutable, inner, *amp_span);
                 !mutable
             }
+            // comparaison : opérandes lus (deux `string` restent utilisables)
+            ExprKind::Binary {
+                left, right, op, ..
+            } if crate::mir::is_comparison(*op) => {
+                self.eval_expr(env, left, false);
+                self.eval_expr(env, right, false);
+                false
+            }
             ExprKind::Binary { left, right, .. } => {
                 self.eval_value(env, left);
                 self.eval_value(env, right);

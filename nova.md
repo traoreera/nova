@@ -1775,3 +1775,22 @@ Cette section assouplit la règle qui refusait d'appeler une méthode `&self` ou
 - Un tel appel est accepté si le type de son résultat, une fois instancié, ne peut contenir aucune référence : `Command::new("true").status()` rend `Result<i32, IoError>`, `make().len()` rend un entier. Il reste refusé si le résultat peut contenir une référence (`make().get(0)` rendant `&T`), puisqu'elle désignerait la valeur temporaire.
 - La valeur temporaire est empruntée le temps de l'appel, puis détruite une fois, dès la fin de l'appel, que celui-ci se termine normalement ou par une exception. Une modification faite par `&mut self` est perdue avec elle.
 - Une valeur temporaire passée à `print`, `String.from`, `mem.str_ptr` ou `mem.str_len`, directement ou par un accès de champ (`print(f().champ)`), est détruite tout entière à la sortie de la portée de l'instruction.
+
+### **23.5 Comparaison de textes et vue `&str` d'une `string`**
+
+- Les opérateurs `==`, `!=`, `<`, `<=`, `>` et `>=` s'appliquent à deux textes : `string`, `&str`, `&string` ou `&mut string`, mélangés librement (`nom == "nova"`, `a < b`). La comparaison porte sur les octets : ordre lexicographique des octets sur le préfixe commun, puis le texte le plus court est le plus petit. Ce n'est pas un ordre linguistique (`"é" > "z"`). Le résultat est un `bool`.
+- Les deux opérandes sont empruntés, jamais déplacés : une `string` comparée reste utilisable. Une valeur temporaire (`f() == "x"`) est détruite juste après la comparaison.
+- Comparer un texte à une valeur d'un autre type est une erreur de typage.
+- Là où un `&str` est attendu (argument, `let` annoté, champ, retour), une référence `&string` ou `&mut string` est acceptée : elle devient une vue sur le contenu de la chaîne, sans copie ni `unsafe`. La vue emprunte la chaîne : celle-ci ne peut être déplacée ni modifiée tant que la vue est utilisée. La conversion inverse (`&str` → `&string`) n'existe pas.
+
+### **23.6 Entrée standard**
+
+- `std::io::read_line()` lit une ligne de l'entrée standard et rend `Result<Option<string>, IoError>` : `Ok(Some(ligne))` sans le `\n` final (ni le `\r` d'un `\r\n`), `Ok(None)` à la fin de l'entrée. Une dernière ligne sans `\n` est rendue telle quelle ; une ligne vide est `Some("")`.
+- `std::io::read_all()` lit tout ce qui reste de l'entrée standard et rend `Result<string, IoError>` (vide à la fin de l'entrée).
+- Les sorties de `print` sont vidées avant chaque lecture, si bien qu'une invite s'affiche avant que le programme attende.
+- Les octets ne sont pas validés en UTF-8.
+
+### **23.7 Portabilité des services système**
+
+- Les services des §23.2, §23.3 et §23.6 utilisent les interfaces POSIX et les constantes `errno` de la plateforme. Ils sont vérifiés avec la glibc et avec la musl (édition de liens statique).
+- Le runtime asynchrone (§22.8) repose sur `ucontext` (`makecontext`/`swapcontext`), absent de la musl : un programme lié à la musl doit fournir ces fonctions (par exemple `libucontext`). Les cibles autres que Linux (macOS…) ne sont pas encore testées.

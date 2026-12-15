@@ -232,6 +232,7 @@ pub fn generate_with_options(
     }
     out.push('\n');
     emit_runtime(&mut out);
+    emit_str_cmp(&mut out);
     // monomorphisation : duplique les fonctions génériques pour
     // chaque combinaison d'arguments de type réellement appelée
     let mut functions = module.functions.clone();

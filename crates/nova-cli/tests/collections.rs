@@ -2185,3 +2185,45 @@ fn main() -> i32 {
         ]
     );
 }
+
+// Comparaison de textes (ordre des octets) et vue `&string` → `&str`.
+#[test]
+fn textes_compares_et_vus_comme_str() {
+    let run = compiler_et_executer(
+        r#"
+use std::text::StringBuilder;
+
+fn make(t: &str) -> string {
+    return String.from(t)
+}
+
+fn count(text: &str) -> usize {
+    return mem.str_len(text)
+}
+
+fn main() -> i32 {
+    let a: string = String.from("abc")
+    let b: string = String.from("abd")
+    print(a == "abc", a != "abc", a == b, a < b, b > a, a <= a)
+    print("ab" < "abc", "" < "a", "b" > "abc", "é" > "z")
+    print(make("x") == "x", make("y") < a)
+    let built = StringBuilder::from("ab").to_string()
+    print(built == "ab", count(&built), count(&a))
+    let view: &str = &a
+    print(view == a, view)
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(
+        run.lignes(),
+        vec![
+            "true false false true true true",
+            "true true true true",
+            "true false",
+            "true 2 3",
+            "true abc"
+        ]
+    );
+}

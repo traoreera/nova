@@ -1986,3 +1986,62 @@ fn f(s: &string) -> usize {
     );
     assert!(errs.is_empty(), "{errs:?}");
 }
+
+// ----- texte : comparaison et vue `&string` → `&str` -----
+
+#[test]
+fn comparaison_de_textes_est_acceptee() {
+    let errors = check(
+        r#"
+fn f(a: string, b: &str, c: &string) -> bool {
+    return a == "x" && a != b && b < "y" && *c >= a && c == b && "a" <= "b"
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn comparaison_d_un_texte_et_d_un_entier_est_refusee() {
+    let errors = check(
+        r#"
+fn f(a: string) -> bool {
+    return a == 1
+}
+"#,
+    );
+    assert!(!errors.is_empty(), "un texte ne se compare pas à un entier");
+}
+
+#[test]
+fn reference_de_string_devient_une_vue_str() {
+    let errors = check(
+        r#"
+fn len(text: &str) -> usize {
+    return mem.str_len(text)
+}
+
+fn f(s: string, m: &mut string) -> usize {
+    let v: &str = &s
+    return len(&s) + len(v) + len(m)
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn vue_str_ne_devient_pas_une_reference_de_string() {
+    let errors = check(
+        r#"
+fn own(text: &string) -> usize {
+    return mem.str_len(text)
+}
+
+fn f(v: &str) -> usize {
+    return own(v)
+}
+"#,
+    );
+    assert!(!errors.is_empty(), "&str n'est pas une &string");
+}

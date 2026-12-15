@@ -4229,11 +4229,17 @@ impl<'a> FnChecker<'a> {
                 self.unify(right.span, &rty, &Ty::Bool, "opérande");
                 Ty::Bool
             }
+            // texte (`string`, `&str`, `&string`) : comparé par octets
+            Eq | NotEq | Less | LessEq | Greater | GreaterEq
+                if is_text_ty(&lty) && is_text_ty(&rty) =>
+            {
+                Ty::Bool
+            }
             Eq | NotEq => {
                 if !(lty.is_error() || lty.is_scalar() && lty == rty) {
                     self.diagnostic(
                         span,
-                        "== et != exigent deux opérandes scalaires du même type",
+                        "== et != exigent deux opérandes scalaires du même type, ou deux textes",
                         None,
                     );
                 }
@@ -4244,7 +4250,7 @@ impl<'a> FnChecker<'a> {
                 if !ok && !lty.is_error() {
                     self.diagnostic(
                         span,
-                        "comparaison exige deux opérandes du même type entier, flottant ou char",
+                        "comparaison exige deux opérandes du même type entier, flottant ou char, ou deux textes",
                         None,
                     );
                 }
@@ -4657,6 +4663,27 @@ impl<'a> FnChecker<'a> {
                 return;
             }
         }
+        // `&string` (ou `&mut string`) → `&str` : vue sur le texte possédé,
+        // sans copie (nova.md §23.5)
+        if let (
+            Ty::Ref { inner: source, .. },
+            Ty::Ref {
+                inner: target,
+                mutable: false,
+            },
+        ) = (actual, expected)
+        {
+            if matches!(**source, Ty::String) && matches!(**target, Ty::Str) {
+                self.recorded.insert(
+                    coerce_key(span),
+                    Ty::Adt {
+                        name: "@strref".to_string(),
+                        args: Vec::new(),
+                    },
+                );
+                return;
+            }
+        }
         // `&T → &dyn I`, `&mut T → &mut dyn I` (ou `&dyn I`) : coercion
         // d'objet-interface
         if self.try_dyn_coercion(span, actual, expected) {
@@ -4731,6 +4758,15 @@ fn impl_pre_bound(sig: &crate::resolve::FnSig, recv_ty: &Ty) -> HashMap<String, 
 /// mutabilité de l'emprunt (les liaisons du motif seront `&Champ` ou
 /// `&mut Champ`). Les autres sujets (`&str` et ses motifs de chaînes
 /// compris) sont filtrés tels quels.
+/// Texte comparable par `==`/`<`… : `string`, `str`, `&str`, `&string`.
+pub(crate) fn is_text_ty(ty: &Ty) -> bool {
+    match ty {
+        Ty::String | Ty::Str => true,
+        Ty::Ref { inner, .. } => matches!(&**inner, Ty::String | Ty::Str),
+        _ => false,
+    }
+}
+
 pub(crate) fn borrowed_subject(sty: &Ty, program: &Program) -> (Ty, Option<bool>) {
     match sty {
         Ty::Ref { mutable, inner } if matches!(&**inner, Ty::Adt { name, .. } if program.enums.contains_key(name)) => {

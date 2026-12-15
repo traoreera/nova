@@ -1,5 +1,25 @@
-// Entrées/sorties : type d'erreur commun à `std::filesystem` et
-// `std::process`, et passage des chaînes NOVA aux fonctions C.
+// Entrées/sorties : lecture de l'entrée standard, type d'erreur commun à
+// `std::filesystem` et `std::process`, passage des chaînes NOVA au C.
+//
+//   use std::io;
+//   let mut done = false
+//   while !done {
+//       match io::read_line() {
+//           Ok(next) => {
+//               match next {
+//                   Some(line) => { print("lu :", line) },
+//                   None => { done = true },
+//               }
+//           },
+//           Err(e) => {
+//               print("erreur :", e.message())
+//               done = true
+//           },
+//       }
+//   }
+//
+// Ce que `print` a écrit est vidé avant chaque lecture : une invite paraît
+// avant l'attente.
 
 use std::collections::vec::Vec;
 use std::sys;
@@ -99,3 +119,42 @@ fn c_string(text: &str) -> Vec<u8> {
     return bytes
 }
 
+// Copie possédée des octets d'un tampon du runtime, qui est libéré.
+fn take_buffer(buffer: *mut u8) -> string {
+    let mut text: string = String.from("")
+    unsafe {
+        let len: i64 = sys::nova_rt_buffer_len(buffer)
+        if len > 0 {
+            text = mem.string_from_raw(sys::nova_rt_buffer_data(buffer), len)
+        }
+        sys::nova_rt_buffer_free(buffer)
+    }
+    return text
+}
+
+// Ligne suivante de l'entrée standard, sans `\n` (ni `\r\n`) final ;
+// `Ok(None)` en fin d'entrée. Les octets ne sont pas validés en UTF-8.
+fn read_line() -> Result<Option<string>, IoError> {
+    unsafe {
+        let buffer: *mut u8 = sys::nova_rt_stdin_line()
+        let code: i32 = sys::nova_rt_errno()
+        if mem.is_null(buffer) {
+            if code == 0 {
+                return Ok(None)
+            }
+            return Err(last_error())
+        }
+        return Ok(Some(take_buffer(buffer)))
+    }
+}
+
+// Tout le reste de l'entrée standard.
+fn read_all() -> Result<string, IoError> {
+    unsafe {
+        let buffer: *mut u8 = sys::nova_rt_stdin_all()
+        if mem.is_null(buffer) {
+            return Err(last_error())
+        }
+        return Ok(take_buffer(buffer))
+    }
+}

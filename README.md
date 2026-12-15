@@ -53,7 +53,7 @@ std/
 ├── math/         abs, min, max, clamp, sqrt (Newton), powi — f64 pur
 ├── collections/  vec (`Vec<T>`), vec_deque (`VecDeque<T>`), hash_map (`HashMap<K, V>`)
 ├── env/          args() — arguments de la ligne de commande
-├── io/           IoError, Done — erreurs d'entrée/sortie
+├── io/           IoError, Done, read_line, read_all — entrée standard et erreurs
 ├── filesystem/   exists, read_to_string, write, append, create_dir, read_dir… (POSIX)
 ├── process/      Command (status, output, current_dir, env), exit — lancer des programmes
 ├── sys/          interne : déclarations libc et runtime pour env/filesystem

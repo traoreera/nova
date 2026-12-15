@@ -1826,3 +1826,40 @@ fn f() -> &i64 {
     );
     assert!(!errors.is_empty(), "{errors:?}");
 }
+
+#[test]
+fn comparer_deux_string_ne_les_deplace_pas() {
+    let errs = check(
+        r#"
+fn main() {
+    let a: string = String.from("a")
+    let b: string = String.from("b")
+    let same = a == b
+    let before = a < b
+    print(a, b, same, before)
+}
+"#,
+    );
+    assert!(errs.is_empty(), "{errs:?}");
+}
+
+#[test]
+fn vue_str_d_une_string_la_garde_empruntee() {
+    let errs = check(
+        r#"
+fn take(s: string) {
+}
+
+fn main() {
+    let s: string = String.from("a")
+    let v: &str = &s
+    take(s)
+    print(v)
+}
+"#,
+    );
+    assert!(
+        errs.iter().any(|e| e.contains("emprunt")),
+        "déplacer `s` pendant que la vue vit doit être refusé : {errs:?}"
+    );
+}

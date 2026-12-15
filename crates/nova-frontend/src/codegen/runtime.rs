@@ -248,6 +248,34 @@ done:
     ));
 }
 
+/// `@nova_str_cmp(a, la, b, lb)` : ordre des octets de deux textes
+/// (`memcmp` sur la partie commune, puis le plus court d'abord) ; rend -1, 0
+/// ou 1 (ou le signe de `memcmp`).
+pub(super) fn emit_str_cmp(out: &mut String) {
+    out.push_str(
+        r#"define internal i32 @nova_str_cmp(ptr %a, i64 %la, ptr %b, i64 %lb) {
+entry:
+  %short = icmp ult i64 %la, %lb
+  %n = select i1 %short, i64 %la, i64 %lb
+  %empty = icmp eq i64 %n, 0
+  br i1 %empty, label %bylen, label %bytes
+bytes:
+  %c = call i32 @memcmp(ptr %a, ptr %b, i64 %n)
+  %differ = icmp ne i32 %c, 0
+  br i1 %differ, label %done, label %bylen
+done:
+  ret i32 %c
+bylen:
+  %gt = icmp ugt i64 %la, %lb
+  %r1 = select i1 %gt, i32 1, i32 0
+  %r = select i1 %short, i32 -1, i32 %r1
+  ret i32 %r
+}
+
+"#,
+    );
+}
+
 /// Wrapper d'entrée C : `i32 @main(argc, argv)` confie les arguments au
 /// runtime (`std::env::args`), appelle `@nova_main` et retourne son code de
 /// sortie (void → 0).

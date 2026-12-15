@@ -204,11 +204,7 @@ use std::filesystem;
 fn main() -> i32 {
     let text = filesystem::read_to_string("{DIR}/gros.txt").unwrap()
     print(mem.str_len(text))
-    let mut copy: usize = 0
-    unsafe {
-        let view: &str = mem.str_from_raw(mem.cast<u8>(mem.str_ptr(text)), mem.str_len(text))
-        copy = filesystem::write("{DIR}/copie.txt", view).unwrap()
-    }
+    let copy = filesystem::write("{DIR}/copie.txt", &text).unwrap()
     print(copy)
     return 0
 }
