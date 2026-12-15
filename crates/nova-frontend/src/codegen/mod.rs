@@ -183,6 +183,18 @@ pub fn generate(
     generate_with_options(module, program, env, &CodegenOptions::default())
 }
 
+/// Noms des fonctions déjà déclarées (`declare … @nom(`) dans `ir`.
+fn declared_symbols(ir: &str) -> HashSet<String> {
+    ir.lines()
+        .filter(|line| line.starts_with("declare "))
+        .filter_map(|line| {
+            let start = line.find('@')? + 1;
+            let end = start + line[start..].find('(')?;
+            Some(line[start..end].to_string())
+        })
+        .collect()
+}
+
 pub fn generate_with_options(
     module: &MirModule,
     program: &Program,
@@ -226,7 +238,10 @@ pub fn generate_with_options(
     let mut env = env.clone();
     let instances = monomorphize(&mut functions, &mut env, program)?;
     let mut globals: Vec<String> = Vec::new();
-    let mut shared = GenShared::default();
+    let mut shared = GenShared {
+        declared: declared_symbols(&out),
+        ..GenShared::default()
+    };
     let mut main_ret: Option<LTy> = None;
     for function in &functions {
         let inst = instances.get(&function.name);

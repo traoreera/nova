@@ -1,11 +1,14 @@
 #define _XOPEN_SOURCE 700
 
+#include <dirent.h>
+#include <errno.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdbool.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <ucontext.h>
 
 typedef struct NovaFiber NovaFiber;
@@ -348,4 +351,55 @@ void nova_rt_shutdown(void) {
         pthread_cond_destroy(&workers[index].ready);
         pthread_mutex_destroy(&workers[index].mutex);
     }
+}
+
+/* ------------------------------------------------------------------------
+ * Système : arguments de la ligne de commande, errno, nature d'un chemin.
+ * Lu par `std::env` et `std::filesystem` (déclarations `@extern("C")`) ;
+ * `nova_rt_set_args` est appelé par le `main` C généré.
+ * ------------------------------------------------------------------------ */
+
+static int32_t process_argc;
+static char **process_argv;
+
+void nova_rt_set_args(int32_t argc, char **argv) {
+    process_argc = argc;
+    process_argv = argv;
+}
+
+int64_t nova_rt_arg_count(void) {
+    return process_argc;
+}
+
+/* Argument `index` (0 = nom du programme), NULL hors bornes. */
+char *nova_rt_arg(int64_t index) {
+    if (index < 0 || index >= process_argc) {
+        return NULL;
+    }
+    return process_argv[index];
+}
+
+int32_t nova_rt_errno(void) {
+    return errno;
+}
+
+/* Nature d'un chemin, liens suivis : 0 absent, 1 fichier, 2 répertoire,
+ * 3 autre (périphérique, tube…). */
+int32_t nova_rt_path_kind(char *path) {
+    struct stat info;
+    if (stat(path, &info) != 0) {
+        return 0;
+    }
+    if (S_ISREG(info.st_mode)) {
+        return 1;
+    }
+    if (S_ISDIR(info.st_mode)) {
+        return 2;
+    }
+    return 3;
+}
+
+/* Nom d'une entrée rendue par `readdir`. */
+char *nova_rt_dirent_name(void *entry) {
+    return ((struct dirent *)entry)->d_name;
 }

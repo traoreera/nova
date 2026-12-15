@@ -1931,3 +1931,39 @@ fn f(o: &Option<i64>) -> i64 {
         "{errors:?}"
     );
 }
+
+#[test]
+fn mem_is_null_est_permis_hors_unsafe_sur_un_pointeur() {
+    let errs = check(
+        r#"
+fn f(p: *mut u8) -> bool {
+    return mem.is_null(p)
+}
+"#,
+    );
+    assert!(errs.is_empty(), "{errs:?}");
+}
+
+#[test]
+fn mem_is_null_refuse_ce_qui_n_est_pas_un_pointeur() {
+    let errs = check(
+        r#"
+fn f(x: i64) -> bool {
+    return mem.is_null(x)
+}
+"#,
+    );
+    assert!(!errs.is_empty(), "un entier n'est pas un pointeur");
+}
+
+#[test]
+fn longueur_d_une_reference_de_string_est_acceptee() {
+    let errs = check(
+        r#"
+fn f(s: &string) -> usize {
+    return mem.str_len(s)
+}
+"#,
+    );
+    assert!(errs.is_empty(), "{errs:?}");
+}

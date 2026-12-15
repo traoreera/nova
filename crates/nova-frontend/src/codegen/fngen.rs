@@ -43,6 +43,10 @@ pub(super) struct GenShared {
     pub(super) exc_tags: HashMap<String, (String, usize)>, // display(Ty) → (@glob, len)
     /// vtables d'objets-interface : `type|interface` → @glob
     pub(super) vtables: HashMap<String, String>,
+    /// symboles déjà déclarés (`declare`) : préambule, runtime, puis chaque
+    /// `@extern` — deux modules (ou la std et l'utilisateur) peuvent importer
+    /// la même fonction C, mais LLVM refuse une seconde déclaration
+    pub(super) declared: HashSet<String>,
 }
 
 impl FnGen<'_> {

@@ -1,0 +1,28 @@
+// Environnement du processus : arguments de la ligne de commande.
+//
+// Usage :
+//   use std::env;
+//   let args = env::args()
+//   print(args.len())   // 1 + nombre d'arguments
+//   print(*args.get(0)) // nom du programme
+
+use std::collections::vec::Vec;
+use std::sys;
+
+// Arguments du programme, nom du programme compris (indice 0), copiés dans
+// des `string` possédées. Les octets ne sont pas validés en UTF-8.
+fn args() -> Vec<string> {
+    let mut out: Vec<string> = Vec::new()
+    let mut count: i64 = 0
+    unsafe { count = sys::nova_rt_arg_count() }
+    let mut i: i64 = 0
+    while i < count {
+        unsafe {
+            let raw: *mut u8 = sys::nova_rt_arg(i)
+            let len: u64 = sys::strlen(raw)
+            out.push(mem.string_from_raw(raw, len))
+        }
+        i += 1
+    }
+    return out
+}

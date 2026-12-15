@@ -3213,13 +3213,17 @@ fn contains_borrow_expr(expr: &Expr) -> bool {
 }
 
 /// `true` si l'appel est un builtin qui emprunte ses arguments
-/// (`print`, `String.from`) : pas de déplacement.
+/// (`print`, `String.from`, `mem.str_ptr`, `mem.str_len`) : pas de
+/// déplacement.
 fn is_builtin_borrow_call(callee: &Expr) -> bool {
     let ExprKind::Path(path) = &callee.kind else {
         return false;
     };
     let names: Vec<&str> = path.segments.iter().map(|s| s.name.as_str()).collect();
-    names == ["print"] || names == ["String", "from"]
+    matches!(
+        names.as_slice(),
+        ["print"] | ["String", "from"] | ["mem", "str_ptr"] | ["mem", "str_len"]
+    )
 }
 
 // ----- dernier usage des liaisons (NLL) -----

@@ -52,7 +52,9 @@ std/
 ├── core/         option, result, prelude — types fondamentaux
 ├── math/         abs, min, max, clamp, sqrt (Newton), powi — f64 pur
 ├── collections/  vec (`Vec<T>`), vec_deque (`VecDeque<T>`), hash_map (`HashMap<K, V>`)
-├── filesystem/   vide — E/S fichier hors v0.1
+├── env/          args() — arguments de la ligne de commande
+├── filesystem/   exists, read_to_string, write, append, create_dir, read_dir… (POSIX/Linux)
+├── sys/          interne : déclarations libc et runtime pour env/filesystem
 ├── networking/   vide — sockets hors v0.1
 ├── threading/    spawn/block_on sont des builtins ; Mutex/Channel hors v0.1
 ├── crypto/       vide — primitives hors v0.1

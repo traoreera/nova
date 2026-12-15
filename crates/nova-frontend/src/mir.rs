@@ -346,6 +346,55 @@ impl<'a> FnCtx<'a> {
         }
     }
 
+    /// Un builtin emprunteur (`print`, `String.from`, `mem.str_ptr`…) ne
+    /// détruit pas ses arguments : une valeur possédée temporaire passée
+    /// directement (`print(f())`, `f` rendant une `string`) serait perdue.
+    /// Elle est d'abord liée à une variable cachée, détruite à la sortie de
+    /// la portée comme toute liaison. Seul l'appel au niveau de l'instruction
+    /// est traité : rien n'est sorti d'une condition ni d'un opérande `&&`.
+    fn hoist_borrowed_temporaries(&mut self, expr: &Expr) -> Expr {
+        let ExprKind::Call {
+            callee,
+            args,
+            type_args,
+        } = &expr.kind
+        else {
+            return expr.clone();
+        };
+        if !is_builtin_borrow_call(callee) {
+            return expr.clone();
+        }
+        let mut new_args = Vec::with_capacity(args.len());
+        for arg in args {
+            let owned_temporary = matches!(arg.kind, ExprKind::Call { .. })
+                && !self.expr_ty(arg).is_some_and(|t| t.is_copyable());
+            if owned_temporary {
+                let name = self.fresh("tmp");
+                self.emit_let(name.clone(), arg.clone());
+                new_args.push(Expr {
+                    kind: ExprKind::Path(crate::ast::Path {
+                        segments: vec![PathSegment {
+                            name,
+                            span: arg.span,
+                        }],
+                        span: arg.span,
+                    }),
+                    span: arg.span,
+                });
+            } else {
+                new_args.push(arg.clone());
+            }
+        }
+        Expr {
+            kind: ExprKind::Call {
+                callee: callee.clone(),
+                args: new_args,
+                type_args: type_args.clone(),
+            },
+            span: expr.span,
+        }
+    }
+
     /// Enregistre `name` dans la portée courante comme valeur possédée.
     fn register_owned(&mut self, name: String) {
         if let Some(depth) = self.scopes.len().checked_sub(1) {
@@ -866,7 +915,8 @@ impl<'a> FnCtx<'a> {
     fn lower_stmt(&mut self, stmt: &HirStmt) {
         match stmt {
             HirStmt::Let { name, value, .. } => {
-                self.emit_let(name.name.clone(), value.clone());
+                let value = self.hoist_borrowed_temporaries(value);
+                self.emit_let(name.name.clone(), value);
             }
             HirStmt::Assign { target, op, value } => {
                 self.lower_assign(target, op, value);
@@ -875,8 +925,9 @@ impl<'a> FnCtx<'a> {
                 if let Some(msg) = self.panic_call(expr) {
                     self.lower_panic(msg);
                 } else {
-                    self.consume_moves_in_expr(expr);
-                    self.emit(MirStatement::Eval(Box::new(expr.clone())))
+                    let expr = self.hoist_borrowed_temporaries(expr);
+                    self.consume_moves_in_expr(&expr);
+                    self.emit(MirStatement::Eval(Box::new(expr)))
                 }
             }
             HirStmt::Return { value } => {
@@ -1516,11 +1567,15 @@ fn path_expr(name: &str, span: Span) -> Expr {
 }
 
 /// `true` si l'appel est un builtin qui emprunte ses arguments
-/// (`print`, `String.from`) : pas de déplacement des `Path` directs.
+/// (`print`, `String.from`, `mem.str_ptr`, `mem.str_len`) : pas de
+/// déplacement des `Path` directs.
 fn is_builtin_borrow_call(callee: &Expr) -> bool {
     let ExprKind::Path(path) = &callee.kind else {
         return false;
     };
     let names: Vec<&str> = path.segments.iter().map(|s| s.name.as_str()).collect();
-    names == ["print"] || names == ["String", "from"]
+    matches!(
+        names.as_slice(),
+        ["print"] | ["String", "from"] | ["mem", "str_ptr"] | ["mem", "str_len"]
+    )
 }

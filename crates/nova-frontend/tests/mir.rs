@@ -424,3 +424,66 @@ fn f(e: &E) {
         .iter()
         .any(|s| matches!(s, MirStatement::Drop { name } if name == "s")));
 }
+
+#[test]
+fn temporaire_passe_a_print_est_lie_puis_detruit() {
+    let f = lower_fn(
+        r#"
+fn make() -> string { return "" }
+fn f() {
+    print(make())
+}
+"#,
+        "f",
+    );
+    let all: Vec<&MirStatement> = f.blocks.iter().flat_map(|b| &b.statements).collect();
+    // `print` emprunte : la `string` temporaire est liée à une variable
+    // cachée, détruite à la sortie de la portée
+    let hidden = all
+        .iter()
+        .find_map(|s| match s {
+            MirStatement::Let { name, .. } if name.starts_with("__nova_tmp") => Some(name.clone()),
+            _ => None,
+        })
+        .expect("liaison cachée du temporaire");
+    assert!(all
+        .iter()
+        .any(|s| matches!(s, MirStatement::Drop { name } if *name == hidden)));
+}
+
+#[test]
+fn temporaire_scalaire_passe_a_print_n_est_pas_lie() {
+    let f = lower_fn(
+        r#"
+fn n() -> i64 { return 1 }
+fn f() {
+    print(n())
+}
+"#,
+        "f",
+    );
+    let all: Vec<&MirStatement> = f.blocks.iter().flat_map(|b| &b.statements).collect();
+    assert!(!all
+        .iter()
+        .any(|s| matches!(s, MirStatement::Let { name, .. } if name.starts_with("__nova_tmp"))));
+}
+
+#[test]
+fn longueur_d_une_chaine_ne_la_deplace_pas() {
+    let f = lower_fn(
+        r#"
+fn make() -> string { return "" }
+fn f() -> usize {
+    let s = make()
+    let n: usize = mem.str_len(s)
+    return n
+}
+"#,
+        "f",
+    );
+    // `mem.str_len` lit la chaîne sans la consommer : elle reste à détruire
+    let all: Vec<&MirStatement> = f.blocks.iter().flat_map(|b| &b.statements).collect();
+    assert!(all
+        .iter()
+        .any(|s| matches!(s, MirStatement::Drop { name } if name == "s")));
+}

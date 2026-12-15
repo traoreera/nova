@@ -1,6 +1,307 @@
-// Système de fichiers — REPORTÉ (hors périmètre v0.1).
+// Système de fichiers (POSIX/Linux en v0.2).
 //
-// Aucune E/S fichier n'est exposée en v0.1. Une implémentation
-// future passerait par des déclarations `extern` vers libc
-// (open/read/write/close) sous `unsafe`, ou par une API syscall
-// dédiée — décision de design à prendre avant implémentation.
+// Les questions (`exists`, `is_file`, `is_dir`) rendent un `bool` ; les
+// opérations rendent un `Result<_, IoError>`, à propager avec `?`. Une
+// opération sans valeur utile rend `Done` (NOVA n'a pas de type unité, et
+// les exceptions ne portent qu'un scalaire) :
+//
+//   use std::filesystem;
+//   let written = filesystem::write("sortie.txt", "bonjour\n")
+//   match filesystem::read_to_string("sortie.txt") {
+//       Ok(text) => { print(text) },
+//       Err(e) => { print("erreur :", e.message()) },
+//   }
+//
+// Les chemins sont des `&str` ; les octets lus ne sont pas validés en UTF-8.
+
+use std::collections::vec::Vec;
+use std::sys;
+
+// Cause d'un échec d'entrée/sortie, d'après `errno`.
+enum IoError {
+    NotFound,
+    PermissionDenied,
+    AlreadyExists,
+    NotADirectory,
+    IsADirectory,
+    DirectoryNotEmpty,
+    // tout autre `errno`
+    Other(i32),
+}
+
+// Succès d'une opération qui ne rend rien.
+struct Done {
+}
+
+impl IoError {
+    // Description courte, en français.
+    fn message(&self) -> &str {
+        match self {
+            NotFound => { return "fichier ou répertoire introuvable" },
+            PermissionDenied => { return "permission refusée" },
+            AlreadyExists => { return "existe déjà" },
+            NotADirectory => { return "n'est pas un répertoire" },
+            IsADirectory => { return "est un répertoire" },
+            DirectoryNotEmpty => { return "répertoire non vide" },
+            Other(code) => { return "erreur système" },
+        }
+    }
+
+    // `errno` d'origine (Linux).
+    fn code(&self) -> i32 {
+        match self {
+            NotFound => { return 2 },
+            PermissionDenied => { return 13 },
+            AlreadyExists => { return 17 },
+            NotADirectory => { return 20 },
+            IsADirectory => { return 21 },
+            DirectoryNotEmpty => { return 39 },
+            Other(code) => { return *code },
+        }
+    }
+}
+
+// Erreur correspondant à l'`errno` courant (valeurs Linux).
+fn last_error() -> IoError {
+    let mut code: i32 = 0
+    unsafe { code = sys::nova_rt_errno() }
+    if code == 2 {
+        return NotFound
+    }
+    if code == 1 || code == 13 {
+        return PermissionDenied
+    }
+    if code == 17 {
+        return AlreadyExists
+    }
+    if code == 20 {
+        return NotADirectory
+    }
+    if code == 21 {
+        return IsADirectory
+    }
+    if code == 39 {
+        return DirectoryNotEmpty
+    }
+    return Other(code)
+}
+
+// Copie NUL-terminée de `text`, à passer à une fonction C.
+fn c_string(text: &str) -> Vec<u8> {
+    let count: usize = mem.str_len(text)
+    let mut bytes: Vec<u8> = Vec::with_capacity(count + 1)
+    unsafe {
+        let source: *const u8 = mem.str_ptr(text)
+        let mut i: usize = 0
+        while i < count {
+            bytes.push(mem.read<u8>(source, i))
+            i += 1
+        }
+    }
+    bytes.push(0)
+    return bytes
+}
+
+// 0 absent, 1 fichier, 2 répertoire, 3 autre (liens suivis).
+fn path_kind(path: &str) -> i32 {
+    let name = c_string(path)
+    let mut kind: i32 = 0
+    unsafe { kind = sys::nova_rt_path_kind(name.ptr) }
+    return kind
+}
+
+// Vrai si `path` désigne quelque chose (fichier, répertoire…).
+fn exists(path: &str) -> bool {
+    return path_kind(path) != 0
+}
+
+// Vrai si `path` est un fichier ordinaire.
+fn is_file(path: &str) -> bool {
+    return path_kind(path) == 1
+}
+
+// Vrai si `path` est un répertoire.
+fn is_dir(path: &str) -> bool {
+    return path_kind(path) == 2
+}
+
+// Ouvre `path` avec le mode `fopen` donné (`"rb"`, `"wb"`, `"ab"`).
+fn open_file(path: &str, mode: &str) -> Result<*mut u8, IoError> {
+    let name = c_string(path)
+    let flags = c_string(mode)
+    let mut file: *mut u8 = name.ptr
+    unsafe { file = sys::fopen(name.ptr, flags.ptr) }
+    if mem.is_null(file) {
+        return Err(last_error())
+    }
+    return Ok(file)
+}
+
+// `Ok(Done)` si l'appel C a rendu 0, sinon l'erreur de `errno`.
+fn status_result(status: i32) -> Result<Done, IoError> {
+    if status != 0 {
+        return Err(last_error())
+    }
+    return Ok(Done { })
+}
+
+// Contenu complet du fichier `path`, en octets.
+fn read_bytes(path: &str) -> Result<Vec<u8>, IoError> {
+    let file = open_file(path, "rb")?
+    let mut bytes: Vec<u8> = Vec::with_capacity(4096)
+    let mut done = false
+    while !done {
+        let len: usize = bytes.len()
+        bytes.reserve(len + 4096)
+        let mut got: u64 = 0
+        unsafe {
+            let free_slot: *mut u8 = mem.addr<u8>(bytes.ptr, len)
+            got = sys::fread(free_slot, 1, 4096, file)
+        }
+        bytes.len = len + got
+        if got < 4096 {
+            done = true
+        }
+    }
+    let mut failed: i32 = 0
+    unsafe {
+        failed = sys::ferror(file)
+        sys::fclose(file)
+    }
+    if failed != 0 {
+        return Err(last_error())
+    }
+    return Ok(bytes)
+}
+
+// Contenu complet du fichier `path`, en texte (octets non validés).
+fn read_to_string(path: &str) -> Result<string, IoError> {
+    let bytes = read_bytes(path)?
+    let mut text: string = String.from("")
+    unsafe { text = mem.string_from_raw(bytes.ptr, bytes.len) }
+    return Ok(text)
+}
+
+// Écrit `contents` dans `path` avec le mode `fopen` donné ; rend le nombre
+// d'octets écrits.
+fn write_with(path: &str, contents: &str, mode: &str) -> Result<usize, IoError> {
+    let file = open_file(path, mode)?
+    let count: u64 = mem.str_len(contents)
+    let mut written: u64 = 0
+    unsafe {
+        let source: *mut u8 = mem.cast<u8>(mem.str_ptr(contents))
+        written = sys::fwrite(source, 1, count, file)
+    }
+    let mut closed: i32 = 0
+    unsafe { closed = sys::fclose(file) }
+    if written != count || closed != 0 {
+        return Err(last_error())
+    }
+    return Ok(written)
+}
+
+// Remplace le contenu de `path` par `contents` (crée le fichier au besoin) ;
+// rend le nombre d'octets écrits.
+fn write(path: &str, contents: &str) -> Result<usize, IoError> {
+    return write_with(path, contents, "wb")
+}
+
+// Ajoute `contents` à la fin de `path` (crée le fichier au besoin) ; rend le
+// nombre d'octets écrits.
+fn append(path: &str, contents: &str) -> Result<usize, IoError> {
+    return write_with(path, contents, "ab")
+}
+
+// Crée le répertoire `path` (droits 0755 avant umask).
+fn create_dir(path: &str) -> Result<Done, IoError> {
+    let name = c_string(path)
+    let mut status: i32 = 0
+    unsafe { status = sys::mkdir(name.ptr, 493) }
+    return status_result(status)
+}
+
+// Supprime le fichier `path`.
+fn remove_file(path: &str) -> Result<Done, IoError> {
+    if is_dir(path) {
+        return Err(IsADirectory)
+    }
+    let name = c_string(path)
+    let mut status: i32 = 0
+    unsafe { status = sys::remove(name.ptr) }
+    return status_result(status)
+}
+
+// Supprime le répertoire vide `path`.
+fn remove_dir(path: &str) -> Result<Done, IoError> {
+    let name = c_string(path)
+    let mut status: i32 = 0
+    unsafe { status = sys::rmdir(name.ptr) }
+    return status_result(status)
+}
+
+// Renomme (ou déplace) `from` en `to`, en remplaçant `to` s'il existe.
+fn rename(from: &str, to: &str) -> Result<Done, IoError> {
+    let source = c_string(from)
+    let target = c_string(to)
+    let mut status: i32 = 0
+    unsafe { status = sys::rename(source.ptr, target.ptr) }
+    return status_result(status)
+}
+
+// Noms des entrées du répertoire `path`, sans `.` ni `..`, triés par octets.
+fn read_dir(path: &str) -> Result<Vec<string>, IoError> {
+    let name = c_string(path)
+    let mut dir: *mut u8 = name.ptr
+    unsafe { dir = sys::opendir(name.ptr) }
+    if mem.is_null(dir) {
+        return Err(last_error())
+    }
+    let mut names: Vec<string> = Vec::new()
+    let mut done = false
+    while !done {
+        let mut entry: *mut u8 = dir
+        unsafe { entry = sys::readdir(dir) }
+        if mem.is_null(entry) {
+            done = true
+        } else {
+            unsafe {
+                let raw: *mut u8 = sys::nova_rt_dirent_name(entry)
+                let len: u64 = sys::strlen(raw)
+                if !is_dot_entry(raw, len) {
+                    names.push(mem.string_from_raw(raw, len))
+                }
+            }
+        }
+    }
+    unsafe { sys::closedir(dir) }
+    names.sort_by(text_before)
+    return Ok(names)
+}
+
+// Vrai pour les entrées `.` et `..` (46 = '.').
+unsafe fn is_dot_entry(raw: *mut u8, len: u64) -> bool {
+    if len == 0 || len > 2 || mem.read<u8>(raw, 0) != 46 {
+        return false
+    }
+    return len == 1 || mem.read<u8>(raw, 1) == 46
+}
+
+// Ordre des octets, pour `read_dir`.
+fn text_before(a: &string, b: &string) -> bool {
+    let left: usize = mem.str_len(a)
+    let right: usize = mem.str_len(b)
+    let mut i: usize = 0
+    unsafe {
+        let pa: *const u8 = mem.str_ptr(a)
+        let pb: *const u8 = mem.str_ptr(b)
+        while i < left && i < right {
+            let ca: u8 = mem.read<u8>(pa, i)
+            let cb: u8 = mem.read<u8>(pb, i)
+            if ca != cb {
+                return ca < cb
+            }
+            i += 1
+        }
+    }
+    return left < right
+}

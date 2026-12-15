@@ -1746,3 +1746,14 @@ fn sum(t: &Tree) -> i64 {
 ```
 
 Les sujets de type `&str`, comparés à des littéraux de chaîne, gardent la règle de §22. Un sujet `*e`, où `e` est une référence vers un enum non copiable, reste un déplacement à travers une référence et est rejeté. Les motifs empruntés sur une structure ou un tuple ne font pas partie de cette version.
+
+### **23.2 Arguments du programme et système de fichiers**
+
+Ces services de la bibliothèque standard sont définis pour les cibles POSIX (Linux en v0.2).
+
+- Le point d'entrée C généré reçoit `argc` et `argv` et les confie au runtime avant d'appeler `main`. `std::env::args()` rend un `Vec<string>` possédé : l'indice 0 est le nom du programme, tel que transmis par le système, puis chaque argument dans l'ordre. Les octets ne sont pas validés en UTF-8.
+- `std::filesystem` expose des questions qui rendent un `bool` (`exists`, `is_file`, `is_dir`, liens symboliques suivis) et des opérations qui rendent `Result<T, IoError>` : `read_bytes -> Vec<u8>`, `read_to_string -> string`, `write` et `append -> usize` (octets écrits), `read_dir -> Vec<string>` (noms sans `.` ni `..`, triés par octets), `create_dir`, `remove_file`, `remove_dir`, `rename -> Done`. `Done` est une structure vide : NOVA n'a pas de type unité, et une exception ne transporte qu'un scalaire (§22.7), ce qui exclut de lever une erreur structurée.
+- `IoError` classe l'`errno` de l'appel système : `NotFound`, `PermissionDenied` (`EACCES` ou `EPERM`), `AlreadyExists`, `NotADirectory`, `IsADirectory`, `DirectoryNotEmpty`, sinon `Other(code)`. `code()` rend l'`errno` correspondant, `message()` une description.
+- Le builtin `mem.is_null(p)` rend vrai si le pointeur brut `p` est nul ; c'est une comparaison sans accès mémoire, permise hors `unsafe`. Un pointeur vers un objet `dyn` n'est pas accepté.
+- Une même fonction C peut être déclarée `@extern("C")` par plusieurs modules, la bibliothèque standard comprise ; le programme n'en contient qu'une déclaration. Les signatures doivent concorder ; le compilateur ne le vérifie pas.
+- `print`, `String.from`, `mem.str_ptr` et `mem.str_len` empruntent leurs arguments. Une valeur possédée temporaire qui leur est passée directement par une instruction (`print(f())`) est détruite à la sortie de la portée de cette instruction.

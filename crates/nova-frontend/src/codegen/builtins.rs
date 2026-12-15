@@ -184,6 +184,17 @@ pub(super) fn emit_mem_call(
             ))
         }
         "hash" | "equal" => emit_mem_hash_equal(name, args, type_args, gen),
+        "is_null" => {
+            let (t, v) = eval_expr(&args[0], gen)?;
+            if !matches!(t, LTy::Ptr) {
+                return Err(CodegenError {
+                    message: "mem.is_null attend un pointeur brut fin (pas un objet dyn)".into(),
+                });
+            }
+            let r = gen.fresh_var("isnull");
+            let _ = writeln!(gen.out, "  {r} = icmp eq ptr {v}, null");
+            Ok((LTy::Bool, r))
+        }
         "str_ptr" | "str_len" => emit_mem_str_part(name, args, gen),
         "str_from_raw" | "string_from_raw" => emit_mem_str_from_raw(name, args, gen),
         "addr" | "read" | "write" | "drop_in_place" => {
@@ -314,10 +325,17 @@ fn emit_mem_str_part(
     args: &[Expr],
     gen: &mut FnGen,
 ) -> Result<(LTy, String), CodegenError> {
-    let (t, v) = eval_expr(&args[0], gen)?;
-    if !is_str_fat(&t) {
+    let (t, mut v) = eval_expr(&args[0], gen)?;
+    // `&string` : pointeur vers la paire `{ptr, len}`, lue sur place
+    let is_string_ref = matches!(&t, LTy::Ptr)
+        && matches!(expr_ty(&args[0], gen), Ty::Ref { inner, .. } if matches!(*inner, Ty::String));
+    if is_string_ref {
+        let pair = gen.fresh_var("strref");
+        let _ = writeln!(gen.out, "  {pair} = load {{ ptr, i64 }}, ptr {v}");
+        v = pair;
+    } else if !is_str_fat(&t) {
         return Err(CodegenError {
-            message: format!("mem.{name} attend une chaîne (&str ou string)"),
+            message: format!("mem.{name} attend une chaîne (&str, string ou &string)"),
         });
     }
     let field = if name == "str_ptr" { 0 } else { 1 };

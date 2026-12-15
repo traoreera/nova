@@ -8,7 +8,8 @@ pub(super) fn expr_ty(expr: &Expr, gen: &FnGen) -> Ty {
         ExprKind::Literal(lit) => literal_ty(lit),
         ExprKind::Path(path) => {
             if path.segments.len() == 1 {
-                if let Some(ty) = gen.binding_ty(&path.segments[0].name) {
+                // TypeEnv, puis liaisons cachées du MIR (`__nova_tmp_N`)
+                if let Some(ty) = gen.sem_ty(&path.segments[0].name) {
                     return ty;
                 }
                 // variante sans payload : `None`, `Option::None`…
@@ -362,7 +363,7 @@ fn mem_builtin_ret_ty(name: &str, type_args: &[crate::ast::TypeArg], gen: &FnGen
             })
             .unwrap_or(Ty::Error),
         "size_of" | "align_of" | "str_len" | "hash" => usize_ty(),
-        "equal" => Ty::Bool,
+        "equal" | "is_null" => Ty::Bool,
         "str_ptr" => Ty::RawPtr {
             mutable: false,
             inner: Box::new(Ty::Int {

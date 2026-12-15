@@ -248,10 +248,12 @@ done:
     ));
 }
 
-/// Wrapper d'entrée C : `i32 @main` appelle `@nova_main` et
-/// retourne son code de sortie (void → 0).
+/// Wrapper d'entrée C : `i32 @main(argc, argv)` confie les arguments au
+/// runtime (`std::env::args`), appelle `@nova_main` et retourne son code de
+/// sortie (void → 0).
 pub(super) fn emit_main_wrapper(ret: &LTy, out: &mut String) {
-    out.push_str("define i32 @main() {\nbb0:\n");
+    out.push_str("define i32 @main(i32 %argc, ptr %argv) {\nbb0:\n");
+    out.push_str("  call void @nova_rt_set_args(i32 %argc, ptr %argv)\n");
     out.push_str(
         "  %main_exc_out = alloca { ptr, i64 }\n  store { ptr, i64 } zeroinitializer, ptr %main_exc_out\n",
     );

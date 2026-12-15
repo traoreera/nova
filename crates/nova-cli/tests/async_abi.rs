@@ -14,6 +14,10 @@ fn llvm_of(c: &str) -> String {
         "void".into()
     } else if c == "bool" {
         "i1".into()
+    } else if c == "int32_t" {
+        "i32".into()
+    } else if c == "int64_t" {
+        "i64".into()
     } else if c.contains('*') {
         // pointeurs de données comme pointeurs de fonction : `ptr` opaque
         "ptr".into()

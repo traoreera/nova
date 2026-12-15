@@ -2804,6 +2804,12 @@ impl<'a> FnChecker<'a> {
             // chaîne reconstruite depuis `(pointeur, longueur)` : `&str` =
             // vue sans copie, `string` = copie possédée NUL-terminée
             "str_from_raw" | "string_from_raw" => self.mem_str_from_raw_ty(name, args),
+            // `mem.is_null(p)` : vrai si le pointeur brut (fin) est nul — une
+            // simple comparaison, sans accès mémoire, donc hors `unsafe`
+            "is_null" => {
+                self.mem_raw_ptr_arg(name, &args[0]);
+                Ty::Bool
+            }
             "size_of" | "align_of" => {
                 match type_args.first() {
                     Some(crate::ast::TypeArg::Type(t)) => {
@@ -2845,12 +2851,13 @@ impl<'a> FnChecker<'a> {
                 | "string_from_raw"
                 | "hash"
                 | "equal"
+                | "is_null"
         );
         if !mem_ty {
             self.diagnostic(
                 span,
                 format!("'mem.{name}' n'est pas un builtin connu"),
-                Some("alloc, alloc_aligned, realloc, free, cast, read, write, addr, drop_in_place, size_of, align_of, str_ptr, str_len, str_from_raw, string_from_raw, hash, equal"),
+                Some("alloc, alloc_aligned, realloc, free, cast, read, write, addr, drop_in_place, size_of, align_of, str_ptr, str_len, str_from_raw, string_from_raw, hash, equal, is_null"),
             );
             return false;
         }
@@ -2858,7 +2865,7 @@ impl<'a> FnChecker<'a> {
         // lecture d'une chaîne (str_ptr/str_len) non
         if !matches!(
             name,
-            "size_of" | "align_of" | "str_ptr" | "str_len" | "hash" | "equal"
+            "size_of" | "align_of" | "str_ptr" | "str_len" | "hash" | "equal" | "is_null"
         ) && self.in_unsafe == 0
         {
             self.diagnostic(
@@ -2868,9 +2875,8 @@ impl<'a> FnChecker<'a> {
             );
         }
         let expect_arity = match name {
-            "alloc" | "free" | "cast" | "size_of" | "align_of" | "str_ptr" | "str_len" | "hash" => {
-                1
-            }
+            "alloc" | "free" | "cast" | "size_of" | "align_of" | "str_ptr" | "str_len" | "hash"
+            | "is_null" => 1,
             "alloc_aligned" | "realloc" | "read" | "drop_in_place" | "addr" | "str_from_raw"
             | "string_from_raw" | "equal" => 2,
             "write" => 3,
@@ -3016,12 +3022,12 @@ impl<'a> FnChecker<'a> {
     fn mem_str_view_ty(&mut self, name: &str, args: &[Expr]) -> Ty {
         let aty = self.infer(&args[0], None);
         let is_text = matches!(&aty, Ty::Str | Ty::String)
-            || matches!(&aty, Ty::Ref { inner, .. } if matches!(&**inner, Ty::Str));
+            || matches!(&aty, Ty::Ref { inner, .. } if matches!(&**inner, Ty::Str | Ty::String));
         if !is_text {
             self.diagnostic(
                 args[0].span,
                 format!(
-                    "mem.{name} attend une chaîne (&str ou string), reçu '{}'",
+                    "mem.{name} attend une chaîne (&str, string ou &string), reçu '{}'",
                     aty.display()
                 ),
                 None,

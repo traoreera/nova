@@ -44,7 +44,9 @@ pub(super) fn emit_function(
     // @extern : import C sans corps — déclaration seule, le symbole
     // est résolu à l'édition de liens (jamais de stub local).
     if sig.is_extern {
-        emit_extern_declaration(&callable_ret_ty, &llvm_name, &param_tys, out);
+        if shared.declared.insert(llvm_name.clone()) {
+            emit_extern_declaration(&callable_ret_ty, &llvm_name, &param_tys, out);
+        }
         return Ok(());
     }
 

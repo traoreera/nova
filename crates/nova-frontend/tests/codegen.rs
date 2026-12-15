@@ -299,7 +299,10 @@ fn main() -> void {
         ir.contains("define void @nova_main(ptr %nova_exc_out)"),
         "{ir}"
     );
-    assert!(ir.contains("define i32 @main()"), "{ir}");
+    assert!(
+        ir.contains("define i32 @main(i32 %argc, ptr %argv)"),
+        "{ir}"
+    );
 }
 
 #[test]

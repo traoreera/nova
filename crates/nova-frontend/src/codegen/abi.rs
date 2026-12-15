@@ -1,5 +1,6 @@
-//! Contrat ABI entre le code généré et le runtime C des futures
-//! (`crates/nova-cli/runtime/async.c`, lié à chaque binaire).
+//! Contrat ABI entre le code généré et le runtime C
+//! (`crates/nova-cli/runtime/async.c`, lié à chaque binaire) : futures, plus
+//! quelques services système (arguments, errno) lus par la std.
 //!
 //! C'est la seule source, côté Rust, de ce que les deux côtés partagent : les
 //! fonctions `nova_rt_*` importées, l'en-tête `{poll, drop}` de toute future
@@ -48,6 +49,38 @@ pub const ASYNC_RUNTIME_IMPORTS: &[RuntimeImport] = &[
         ret: "void",
         params: &[],
     },
+    // système : appelé par le `main` C ; les suivants sont lus par la std
+    // (`std::env`, `std::filesystem`) via leurs propres `@extern("C")`
+    RuntimeImport {
+        name: "nova_rt_set_args",
+        ret: "void",
+        params: &["i32", "ptr"],
+    },
+    RuntimeImport {
+        name: "nova_rt_arg_count",
+        ret: "i64",
+        params: &[],
+    },
+    RuntimeImport {
+        name: "nova_rt_arg",
+        ret: "ptr",
+        params: &["i64"],
+    },
+    RuntimeImport {
+        name: "nova_rt_errno",
+        ret: "i32",
+        params: &[],
+    },
+    RuntimeImport {
+        name: "nova_rt_path_kind",
+        ret: "i32",
+        params: &["ptr"],
+    },
+    RuntimeImport {
+        name: "nova_rt_dirent_name",
+        ret: "ptr",
+        params: &["ptr"],
+    },
 ];
 
 /// Indice du callback `poll` dans l'en-tête d'une future.
@@ -59,7 +92,7 @@ pub const FUTURE_POLL_SIG: (&str, &[&str]) = ("i1", &["ptr", "ptr", "ptr"]);
 /// `drop(future)`
 pub const FUTURE_DROP_SIG: (&str, &[&str]) = ("void", &["ptr"]);
 
-/// Lignes `declare` des fonctions du runtime des futures.
+/// Lignes `declare` des fonctions du runtime.
 pub(super) fn emit_runtime_declarations(out: &mut String) {
     for import in ASYNC_RUNTIME_IMPORTS {
         out.push_str(&format!(

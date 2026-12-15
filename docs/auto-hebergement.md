@@ -9,9 +9,9 @@ avec les chantiers V2.1 à V2.7 de `V0.2.md`.
 **Pas encore, mais c'est atteignable.** Le langage sait déjà exprimer
 l'essentiel d'un compilateur : enums récursifs via `Box`, `Vec`, `HashMap`,
 `StringBuilder`, génériques, interfaces, exceptions, FFI vers C. La seule
-fonctionnalité bloquante, les motifs empruntés, est désormais en place ; il
-manque quelques briques de std, sans lesquelles une réécriture serait soit
-impossible, soit bien plus longue et fragile que le code Rust qu'elle remplace.
+fonctionnalité bloquante, les motifs empruntés, est désormais en place, ainsi
+que les fichiers et les arguments. Il reste le lancement de processus, dont la
+CLI a besoin pour appeler `llvm-as`, `llc` et `cc`.
 
 ## Ce qui fonctionne déjà (vérifié)
 
@@ -30,9 +30,9 @@ impossible, soit bien plus longue et fragile que le code Rust qu'elle remplace.
 1. ~~**Motifs empruntés dans `match`.**~~ **Résolu** (nova.md §23.1) :
    `match e { Num(n) => … }` sur `e: &Expr` lie `n: &i64` sans déplacer
    l'arbre, et `&mut Expr` lie `&mut i64` pour modifier en place.
-2. **`std::filesystem` et arguments de la ligne de commande.** V2.4 est prévu
-   mais vide ; `main` ne reçoit pas `argv`. Contournable par FFI, mais à faire
-   proprement avant d'écrire la CLI.
+2. ~~**`std::filesystem` et arguments de la ligne de commande.**~~ **Résolu**
+   (nova.md §23.2) : `std::env::args()` et `std::filesystem` (lecture,
+   écriture, répertoires) sur Linux.
 3. **Lancement de processus.** La CLI appelle `llvm-as`, `llc` et `cc` ;
    `system()` via FFI suffit au début, `std::process` ensuite.
 
@@ -57,8 +57,8 @@ impossible, soit bien plus longue et fragile que le code Rust qu'elle remplace.
 L'amorçage se fait par étapes, le compilateur Rust restant l'« étape 0 »
 jusqu'au bout :
 
-1. **Prérequis langage** : motifs empruntés (fait), puis `std::filesystem`,
-   `argv` et `std::process`. Sans eux, ne pas commencer.
+1. **Prérequis langage** : motifs empruntés et `std::filesystem`/`argv`
+   (faits), puis `std::process`. Sans lui, ne pas commencer.
 2. **Lexer en NOVA** (`selfhost/lexer.nx`), compilé par le compilateur Rust.
    Critère : sur tous les fichiers de `std/` et `examples/`, il produit
    exactement les mêmes tokens que `lexer.rs` (test de comparaison dans
