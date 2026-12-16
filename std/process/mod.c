@@ -1,6 +1,7 @@
 /* `std::process` : lancement et attente de processus.
  * Unité C compagnon (nova.md §23.20) : compilée et liée par `nova build`
- * dès que le module est chargé ; déclarée côté NOVA dans `std::sys`. */
+ * dès que le module est chargé ; déclarée côté NOVA par les `@extern("C")` du
+ * `mod.nx` voisin. */
 
 #define _XOPEN_SOURCE 700
 /* `posix_spawn_file_actions_addchdir_np` (glibc ≥ 2.29, macOS) */

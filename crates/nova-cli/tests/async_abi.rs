@@ -187,11 +187,10 @@ fn llvm_of_nova(ty: &str) -> String {
     }
 }
 
-/// Signatures LLVM des `@extern("C") fn nova_rt_*` de `std/sys/mod.nx`.
-fn std_sys_externs() -> Vec<(String, String, Vec<String>)> {
-    let source = std::fs::read_to_string(std_dir().join("sys/mod.nx")).expect("std/sys/mod.nx");
+/// Signatures LLVM des `@extern("C") fn nova_rt_*` d'une source NOVA.
+fn nova_externs(source: &str) -> Vec<(String, String, Vec<String>)> {
     let mut out = Vec::new();
-    let mut rest = source.as_str();
+    let mut rest = source;
     while let Some(at) = rest.find("\nfn nova_rt_") {
         let decl = &rest[at + 4..];
         let open = decl.find('(').unwrap();
@@ -213,31 +212,50 @@ fn std_sys_externs() -> Vec<(String, String, Vec<String>)> {
     out
 }
 
+/// Chaque fonction d'un compagnon `std/<m>/mod.c` est déclarée, avec la même
+/// signature, par le `std/<m>/mod.nx` voisin ; chaque `nova_rt_*` déclaré dans
+/// un module de la std est défini par son compagnon (ou, pour les arguments
+/// de `std::env`, par `async.c`).
 #[test]
-fn compagnons_c_de_la_std_concordent_avec_std_sys() {
-    let externs = std_sys_externs();
+fn compagnons_c_de_la_std_concordent_avec_leur_module() {
     let companions = std_companions();
     assert!(!companions.is_empty(), "aucune unité C compagnon dans std/");
     let mut defined = exported_functions(ASYNC_C);
     for (file, source) in &companions {
+        let nx = file.strip_suffix(".c").unwrap().to_string() + ".nx";
+        let module = std::fs::read_to_string(std_dir().join(&nx))
+            .unwrap_or_else(|_| panic!("{file} n'a pas de module {nx}"));
+        let externs = nova_externs(&module);
         for name in exported_functions(source) {
             let (ret, params) = c_signature_in(source, file, &name);
             let (_, nova_ret, nova_params) = externs
                 .iter()
                 .find(|(n, _, _)| *n == name)
-                .unwrap_or_else(|| panic!("{name} ({file}) n'est pas déclaré dans std/sys/mod.nx"));
+                .unwrap_or_else(|| panic!("{name} ({file}) n'est pas déclaré dans {nx}"));
             assert_eq!(&ret, nova_ret, "retour de {name} ({file})");
             assert_eq!(&params, nova_params, "paramètres de {name} ({file})");
             assert!(!defined.contains(&name), "{name} est défini deux fois");
             defined.push(name);
         }
+        for (name, _, _) in &externs {
+            assert!(
+                exported_functions(source).contains(name)
+                    || exported_functions(ASYNC_C).contains(name),
+                "{name} est déclaré dans {nx} mais n'est défini ni par {file} ni par async.c"
+            );
+        }
     }
-    for (name, _, _) in &externs {
-        assert!(
-            defined.contains(name),
-            "{name} est déclaré dans std/sys/mod.nx mais défini nulle part en C"
-        );
+    // les modules sans compagnon ne déclarent que des fonctions d'`async.c`
+    let env = std::fs::read_to_string(std_dir().join("env/mod.nx")).expect("std/env/mod.nx");
+    for (name, ret, params) in nova_externs(&env) {
+        let (c_ret, c_params) = c_signature(&name);
+        assert_eq!((ret, params), (c_ret, c_params), "signature de {name}");
     }
+    let sys = std::fs::read_to_string(std_dir().join("sys/mod.nx")).expect("std/sys/mod.nx");
+    assert!(
+        nova_externs(&sys).is_empty(),
+        "std::sys ne déclare plus de nova_rt_*"
+    );
 }
 
 /// Champs, dans l'ordre, du `typedef struct { … } name;` de `async.c`.

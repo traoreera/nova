@@ -24,6 +24,37 @@ use std::io;
 use std::io::IoError;
 use std::sys;
 
+// ----- fonctions C de l'unité compagnon `mod.c` (nova.md §23.20) -----
+
+@extern("C")
+fn nova_rt_process_spawn(
+    argv: *mut *mut u8,
+    argc: i64,
+    capture: i32,
+    cwd: *mut u8,
+    env_changes: *mut *mut u8,
+    env_count: i64,
+    env_clear: i32,
+) -> *mut u8
+
+@extern("C")
+fn nova_rt_process_wait(process: *mut u8) -> i32
+
+@extern("C")
+fn nova_rt_process_stdout(process: *mut u8) -> *mut u8
+
+@extern("C")
+fn nova_rt_process_stdout_len(process: *mut u8) -> i64
+
+@extern("C")
+fn nova_rt_process_stderr(process: *mut u8) -> *mut u8
+
+@extern("C")
+fn nova_rt_process_stderr_len(process: *mut u8) -> i64
+
+@extern("C")
+fn nova_rt_process_free(process: *mut u8)
+
 // Résultat d'une commande dont les sorties ont été capturées.
 struct Output {
     // code de sortie ; 128 + n si le processus a été tué par le signal n
@@ -118,8 +149,8 @@ impl Command {
         let process = self.spawn(0)?
         let mut code: i32 = 0
         unsafe {
-            code = sys::nova_rt_process_wait(process)
-            sys::nova_rt_process_free(process)
+            code = nova_rt_process_wait(process)
+            nova_rt_process_free(process)
         }
         if code < 0 {
             return Err(io::last_error())
@@ -135,16 +166,16 @@ impl Command {
         let mut out: string = String.from("")
         let mut err: string = String.from("")
         unsafe {
-            code = sys::nova_rt_process_wait(process)
-            let out_len: i64 = sys::nova_rt_process_stdout_len(process)
+            code = nova_rt_process_wait(process)
+            let out_len: i64 = nova_rt_process_stdout_len(process)
             if out_len > 0 {
-                out = mem.string_from_raw(sys::nova_rt_process_stdout(process), out_len)
+                out = mem.string_from_raw(nova_rt_process_stdout(process), out_len)
             }
-            let err_len: i64 = sys::nova_rt_process_stderr_len(process)
+            let err_len: i64 = nova_rt_process_stderr_len(process)
             if err_len > 0 {
-                err = mem.string_from_raw(sys::nova_rt_process_stderr(process), err_len)
+                err = mem.string_from_raw(nova_rt_process_stderr(process), err_len)
             }
-            sys::nova_rt_process_free(process)
+            nova_rt_process_free(process)
         }
         if code < 0 {
             return Err(io::last_error())
@@ -181,7 +212,7 @@ impl Command {
         unsafe {
             let argc: i64 = try_as<i64>(count).unwrap()
             let envc: i64 = try_as<i64>(change_count).unwrap()
-            process = sys::nova_rt_process_spawn(pointers.ptr, argc, capture, dir.ptr, entries.ptr, envc, clear)
+            process = nova_rt_process_spawn(pointers.ptr, argc, capture, dir.ptr, entries.ptr, envc, clear)
         }
         if mem.is_null(process) {
             return Err(io::last_error())

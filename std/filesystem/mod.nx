@@ -21,11 +21,19 @@ use std::io::Done;
 use std::io::IoError;
 use std::sys;
 
+// ----- fonctions C de l'unité compagnon `mod.c` (nova.md §23.20) -----
+
+@extern("C")
+fn nova_rt_path_kind(path: *mut u8) -> i32
+
+@extern("C")
+fn nova_rt_dirent_name(entry: *mut u8) -> *mut u8
+
 // 0 absent, 1 fichier, 2 répertoire, 3 autre (liens suivis).
 fn path_kind(path: &str) -> i32 {
     let name = io::c_string(path)
     let mut kind: i32 = 0
-    unsafe { kind = sys::nova_rt_path_kind(name.ptr) }
+    unsafe { kind = nova_rt_path_kind(name.ptr) }
     return kind
 }
 
@@ -207,7 +215,7 @@ fn read_dir(path: &str) -> Result<Vec<string>, IoError> {
             done = true
         } else {
             unsafe {
-                let raw: *mut u8 = sys::nova_rt_dirent_name(entry)
+                let raw: *mut u8 = nova_rt_dirent_name(entry)
                 let len: u64 = sys::strlen(raw)
                 if !is_dot_entry(raw, len) {
                     names.push(mem.string_from_raw(raw, len))

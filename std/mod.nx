@@ -7,9 +7,10 @@
 // `collections` (`Vec`, `VecDeque`, `HashMap`) et `text` (`StringBuilder`) sont
 // implémentés au-dessus de `mem.*` ; `io` (erreurs, entrée standard),
 // `filesystem`, `process`, `env` (arguments), `threading` et `networking`
-// passent par la libc et par les unités C compagnons (`<module>/mod.c`,
-// nova.md §23.20, compilées et liées par `nova build`), déclarées dans `sys`
-// (interne, POSIX). `crypto` est une coquille vide.
+// passent par la libc, déclarée dans `sys` (interne, POSIX), et par leur
+// unité C compagnon (`<module>/mod.c`, nova.md §23.20, compilée et liée par
+// `nova build`), déclarée dans leur propre `mod.nx`. `crypto` est une
+// coquille vide.
 
 mod core;
 mod cmp;

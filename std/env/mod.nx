@@ -12,6 +12,14 @@ use std::collections::vec::Vec;
 use std::io;
 use std::sys;
 
+// ----- fonctions C du runtime lié à chaque binaire (`runtime/async.c`) -----
+
+@extern("C")
+fn nova_rt_arg_count() -> i64
+
+@extern("C")
+fn nova_rt_arg(index: i64) -> *mut u8
+
 // Valeur de la variable d'environnement `name` (copiée), `None` si elle
 // n'est pas définie. Les octets ne sont pas validés en UTF-8.
 fn var(name: &str) -> Option<string> {
@@ -33,11 +41,11 @@ fn var(name: &str) -> Option<string> {
 fn args() -> Vec<string> {
     let mut out: Vec<string> = Vec::new()
     let mut count: i64 = 0
-    unsafe { count = sys::nova_rt_arg_count() }
+    unsafe { count = nova_rt_arg_count() }
     let mut i: i64 = 0
     while i < count {
         unsafe {
-            let raw: *mut u8 = sys::nova_rt_arg(i)
+            let raw: *mut u8 = nova_rt_arg(i)
             let len: u64 = sys::strlen(raw)
             out.push(mem.string_from_raw(raw, len))
         }

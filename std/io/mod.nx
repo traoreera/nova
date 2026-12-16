@@ -18,7 +18,32 @@
 // avant l'attente.
 
 use std::collections::vec::Vec;
-use std::sys;
+
+// ----- fonctions C de l'unité compagnon `mod.c` (nova.md §23.20) -----
+
+@extern("C")
+fn nova_rt_errno() -> i32
+
+@extern("C")
+fn nova_rt_errno_kind(code: i32) -> i32
+
+@extern("C")
+fn nova_rt_errno_of_kind(kind: i32) -> i32
+
+@extern("C")
+fn nova_rt_stdin_line() -> *mut u8
+
+@extern("C")
+fn nova_rt_stdin_all() -> *mut u8
+
+@extern("C")
+fn nova_rt_buffer_data(buffer: *mut u8) -> *mut u8
+
+@extern("C")
+fn nova_rt_buffer_len(buffer: *mut u8) -> i64
+
+@extern("C")
+fn nova_rt_buffer_free(buffer: *mut u8)
 
 // Cause d'un échec d'entrée/sortie, d'après `errno`.
 enum IoError {
@@ -94,7 +119,7 @@ impl IoError {
             Other(code) => { return *code },
         }
         let mut code: i32 = 0
-        unsafe { code = sys::nova_rt_errno_of_kind(kind) }
+        unsafe { code = nova_rt_errno_of_kind(kind) }
         return code
     }
 }
@@ -105,8 +130,8 @@ fn last_error() -> IoError {
     let mut code: i32 = 0
     let mut kind: i32 = 0
     unsafe {
-        code = sys::nova_rt_errno()
-        kind = sys::nova_rt_errno_kind(code)
+        code = nova_rt_errno()
+        kind = nova_rt_errno_kind(code)
     }
 
     match kind {
@@ -147,11 +172,11 @@ fn c_string(text: &str) -> Vec<u8> {
 fn take_buffer(buffer: *mut u8) -> string {
     let mut text: string = String.from("")
     unsafe {
-        let len: i64 = sys::nova_rt_buffer_len(buffer)
+        let len: i64 = nova_rt_buffer_len(buffer)
         if len > 0 {
-            text = mem.string_from_raw(sys::nova_rt_buffer_data(buffer), len)
+            text = mem.string_from_raw(nova_rt_buffer_data(buffer), len)
         }
-        sys::nova_rt_buffer_free(buffer)
+        nova_rt_buffer_free(buffer)
     }
     return text
 }
@@ -160,8 +185,8 @@ fn take_buffer(buffer: *mut u8) -> string {
 // `Ok(None)` en fin d'entrée. Les octets ne sont pas validés en UTF-8.
 fn read_line() -> Result<Option<string>, IoError> {
     unsafe {
-        let buffer: *mut u8 = sys::nova_rt_stdin_line()
-        let code: i32 = sys::nova_rt_errno()
+        let buffer: *mut u8 = nova_rt_stdin_line()
+        let code: i32 = nova_rt_errno()
         if mem.is_null(buffer) {
             if code == 0 {
                 return Ok(None)
@@ -175,7 +200,7 @@ fn read_line() -> Result<Option<string>, IoError> {
 // Tout le reste de l'entrée standard.
 fn read_all() -> Result<string, IoError> {
     unsafe {
-        let buffer: *mut u8 = sys::nova_rt_stdin_all()
+        let buffer: *mut u8 = nova_rt_stdin_all()
         if mem.is_null(buffer) {
             return Err(last_error())
         }

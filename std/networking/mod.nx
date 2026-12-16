@@ -25,9 +25,61 @@ use std::collections::vec::Vec;
 use std::io;
 use std::io::Done;
 use std::io::IoError;
-use std::sys;
 use std::text;
 use std::text::StringBuilder;
+
+// ----- fonctions C de l'unité compagnon `mod.c` (nova.md §23.20) -----
+
+@extern("C")
+fn nova_rt_addr_new() -> *mut u8
+
+@extern("C")
+fn nova_rt_addr_free(addr: *mut u8)
+
+@extern("C")
+fn nova_rt_addr_port(addr: *mut u8) -> i32
+
+@extern("C")
+fn nova_rt_addr_ip(addr: *mut u8) -> *mut u8
+
+@extern("C")
+fn nova_rt_addr_is_v6(addr: *mut u8) -> i32
+
+@extern("C")
+fn nova_rt_tcp_connect(host: *mut u8, port: i32) -> i32
+
+@extern("C")
+fn nova_rt_tcp_listen(host: *mut u8, port: i32, backlog: i32) -> i32
+
+@extern("C")
+fn nova_rt_udp_bind(host: *mut u8, port: i32) -> i32
+
+@extern("C")
+fn nova_rt_tcp_accept(fd: i32, peer: *mut u8) -> i32
+
+@extern("C")
+fn nova_rt_socket_addr(fd: i32, peer: i32, out: *mut u8) -> i32
+
+@extern("C")
+fn nova_rt_socket_recv(fd: i32, data: *mut u8, len: i64) -> i64
+
+@extern("C")
+fn nova_rt_socket_send_all(fd: i32, data: *mut u8, len: i64) -> i32
+
+@extern("C")
+fn nova_rt_udp_send_to(fd: i32, data: *mut u8, len: i64, host: *mut u8, port: i32) -> i64
+
+@extern("C")
+fn nova_rt_udp_recv_from(fd: i32, data: *mut u8, len: i64, from: *mut u8) -> i64
+
+@extern("C")
+fn nova_rt_socket_timeout(fd: i32, write: i32, ms: i64) -> i32
+
+@extern("C")
+fn nova_rt_socket_shutdown(fd: i32, how: i32) -> i32
+
+@extern("C")
+fn nova_rt_socket_close(fd: i32)
 
 // Adresse d'un socket : IP en texte (`127.0.0.1`, `::1`) et port.
 struct SocketAddr {
@@ -134,9 +186,9 @@ fn take_addr(addr: *mut u8) -> SocketAddr {
     let mut port: i32 = 0
     let mut ip: string = String.from("")
     unsafe {
-        port = sys::nova_rt_addr_port(addr)
-        ip = io::take_buffer(sys::nova_rt_addr_ip(addr))
-        sys::nova_rt_addr_free(addr)
+        port = nova_rt_addr_port(addr)
+        ip = io::take_buffer(nova_rt_addr_ip(addr))
+        nova_rt_addr_free(addr)
     }
     return SocketAddr { ip: ip, port: to_port(port) }
 }
@@ -144,10 +196,10 @@ fn take_addr(addr: *mut u8) -> SocketAddr {
 // Adresse locale (`peer` = 0) ou distante (1) du socket `fd`.
 fn socket_addr(fd: i32, peer: i32) -> Result<SocketAddr, IoError> {
     unsafe {
-        let addr: *mut u8 = sys::nova_rt_addr_new()
-        if sys::nova_rt_socket_addr(fd, peer, addr) != 0 {
+        let addr: *mut u8 = nova_rt_addr_new()
+        if nova_rt_socket_addr(fd, peer, addr) != 0 {
             let error = io::last_error()
-            sys::nova_rt_addr_free(addr)
+            nova_rt_addr_free(addr)
             return Err(error)
         }
         return Ok(take_addr(addr))
@@ -156,7 +208,7 @@ fn socket_addr(fd: i32, peer: i32) -> Result<SocketAddr, IoError> {
 
 fn set_timeout(fd: i32, write: i32, ms: i64) -> Result<Done, IoError> {
     let mut code: i32 = 0
-    unsafe { code = sys::nova_rt_socket_timeout(fd, write, ms) }
+    unsafe { code = nova_rt_socket_timeout(fd, write, ms) }
     return status(code)
 }
 
@@ -181,7 +233,7 @@ impl TcpStream {
     fn connect(host: &str, port: u16) -> Result<TcpStream, IoError> {
         let name = io::c_string(host)
         let mut fd: i32 = 0
-        unsafe { fd = sys::nova_rt_tcp_connect(name.ptr, port as i32) }
+        unsafe { fd = nova_rt_tcp_connect(name.ptr, port as i32) }
         let opened = descriptor(fd)?
         return Ok(stream(opened))
     }
@@ -193,7 +245,7 @@ impl TcpStream {
         let mut got: i64 = 0
         unsafe {
             let target: *mut u8 = mem.addr<u8>(self.pending.ptr, used)
-            got = sys::nova_rt_socket_recv(self.fd, target, wide(max))
+            got = nova_rt_socket_recv(self.fd, target, wide(max))
         }
         let count = narrow(checked(got)?)
         self.pending.len = used + count
@@ -278,7 +330,7 @@ impl TcpStream {
         let mut code: i32 = 0
         unsafe {
             let source: *mut u8 = mem.cast<u8>(mem.str_ptr(data))
-            code = sys::nova_rt_socket_send_all(self.fd, source, wide(mem.str_len(data)))
+            code = nova_rt_socket_send_all(self.fd, source, wide(mem.str_len(data)))
         }
         return status(code)
     }
@@ -286,7 +338,7 @@ impl TcpStream {
     // Plus d'écriture : le pair lit la fin de flux.
     fn shutdown_write(&self) -> Result<Done, IoError> {
         let mut code: i32 = 0
-        unsafe { code = sys::nova_rt_socket_shutdown(self.fd, 1) }
+        unsafe { code = nova_rt_socket_shutdown(self.fd, 1) }
         return status(code)
     }
 
@@ -310,7 +362,7 @@ impl TcpStream {
     }
 
     fn drop(&mut self) {
-        unsafe { sys::nova_rt_socket_close(self.fd) }
+        unsafe { nova_rt_socket_close(self.fd) }
     }
 }
 
@@ -325,7 +377,7 @@ impl TcpListener {
     fn bind(host: &str, port: u16) -> Result<TcpListener, IoError> {
         let name = io::c_string(host)
         let mut fd: i32 = 0
-        unsafe { fd = sys::nova_rt_tcp_listen(name.ptr, port as i32, 128) }
+        unsafe { fd = nova_rt_tcp_listen(name.ptr, port as i32, 128) }
         let opened = descriptor(fd)?
         return Ok(TcpListener { fd: opened })
     }
@@ -334,9 +386,9 @@ impl TcpListener {
     fn accept(&self) -> Result<TcpStream, IoError> {
         let mut fd: i32 = 0
         unsafe {
-            let peer: *mut u8 = sys::nova_rt_addr_new()
-            fd = sys::nova_rt_tcp_accept(self.fd, peer)
-            sys::nova_rt_addr_free(peer)
+            let peer: *mut u8 = nova_rt_addr_new()
+            fd = nova_rt_tcp_accept(self.fd, peer)
+            nova_rt_addr_free(peer)
         }
         let opened = descriptor(fd)?
         return Ok(stream(opened))
@@ -347,7 +399,7 @@ impl TcpListener {
     }
 
     fn drop(&mut self) {
-        unsafe { sys::nova_rt_socket_close(self.fd) }
+        unsafe { nova_rt_socket_close(self.fd) }
     }
 }
 
@@ -371,7 +423,7 @@ impl UdpSocket {
     fn bind(host: &str, port: u16) -> Result<UdpSocket, IoError> {
         let name = io::c_string(host)
         let mut fd: i32 = 0
-        unsafe { fd = sys::nova_rt_udp_bind(name.ptr, port as i32) }
+        unsafe { fd = nova_rt_udp_bind(name.ptr, port as i32) }
         let opened = descriptor(fd)?
         return Ok(UdpSocket { fd: opened })
     }
@@ -383,7 +435,7 @@ impl UdpSocket {
         let mut sent: i64 = 0
         unsafe {
             let source: *mut u8 = mem.cast<u8>(mem.str_ptr(data))
-            sent = sys::nova_rt_udp_send_to(self.fd, source, wide(mem.str_len(data)), name.ptr, port as i32)
+            sent = nova_rt_udp_send_to(self.fd, source, wide(mem.str_len(data)), name.ptr, port as i32)
         }
         let count = checked(sent)?
         return Ok(narrow(count))
@@ -397,12 +449,12 @@ impl UdpSocket {
         }
         unsafe {
             let buffer: *mut u8 = mem.alloc(size)
-            let from: *mut u8 = sys::nova_rt_addr_new()
-            let got: i64 = sys::nova_rt_udp_recv_from(self.fd, buffer, wide(size), from)
+            let from: *mut u8 = nova_rt_addr_new()
+            let got: i64 = nova_rt_udp_recv_from(self.fd, buffer, wide(size), from)
             if got < 0 {
                 let error = io::last_error()
                 mem.free(buffer)
-                sys::nova_rt_addr_free(from)
+                nova_rt_addr_free(from)
                 return Err(error)
             }
             let mut data: string = String.from("")
@@ -424,6 +476,6 @@ impl UdpSocket {
     }
 
     fn drop(&mut self) {
-        unsafe { sys::nova_rt_socket_close(self.fd) }
+        unsafe { nova_rt_socket_close(self.fd) }
     }
 }

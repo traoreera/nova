@@ -2,7 +2,7 @@
 //! (`crates/nova-cli/runtime/async.c`, lié à chaque binaire) : futures et
 //! arguments de la ligne de commande. Les autres services système vivent dans
 //! les unités C compagnons de la std (`std/<module>/mod.c`, nova.md §23.20),
-//! déclarées côté NOVA par les `@extern("C")` de `std::sys`.
+//! déclarées côté NOVA par les `@extern("C")` du module qui les possède.
 //!
 //! C'est la seule source, côté Rust, de ce que les deux côtés partagent : les
 //! fonctions `nova_rt_*` importées, l'en-tête `{poll, drop}` de toute future
