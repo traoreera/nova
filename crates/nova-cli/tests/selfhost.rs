@@ -1549,3 +1549,203 @@ fn owned_nova_identique_au_rust() {
     cas.extend_from_slice(OWNED_CAS);
     comparer("owned", &cas, true);
 }
+
+/// Cas propres au MIR : boucles (`for` désucré, `break`/`continue`), drop
+/// flags, temporaires des builtins emprunteurs, résultats ignorés, `panic`,
+/// motifs en cascade (gardes, structures, imbriqués, plages, sujet emprunté)
+/// et `try` imbriqués.
+const MIR_CAS: &[(&str, &str)] = &[
+    (
+        "mir_boucles",
+        r#"struct R {
+    s: string,
+}
+
+fn donner(n: i64) -> R {
+    return R { s: String.from("x") }
+}
+
+fn prendre(r: R) -> i64 {
+    return 1
+}
+
+fn texte() -> string {
+    return String.from("t")
+}
+
+fn main() -> i32 {
+    let mut total: i64 = 0
+    let debut: i64 = 0
+    let fin: i64 = 10
+    for i in debut..fin {
+        if i == 3 {
+            continue
+        }
+        if i == 8 {
+            break
+        }
+        total += i
+        total *= 2
+    }
+    let mut r = donner(1)
+    let mut k: i64 = 0
+    while k < 3 {
+        if k == 1 {
+            let x = prendre(r)
+            r = donner(2)
+        }
+        k = k + 1
+    }
+    let mut maybe = donner(3)
+    if total > 5 {
+        let y = prendre(maybe)
+    }
+    print(texte(), donner(4).s)
+    donner(5)
+    unsafe {
+        let z: i64 = 4
+    }
+    if total < 0 {
+        panic("négatif")
+    }
+    return 0
+}
+"#,
+    ),
+    (
+        "mir_motifs",
+        r#"enum Forme {
+    Rond(string, i64),
+    Carre(i64),
+    Vide,
+}
+
+struct Point {
+    x: i64,
+    nom: string,
+}
+
+enum Arbre {
+    Feuille(i64),
+    Noeud(Option<string>, Forme),
+}
+
+fn aire(f: &Forme) -> i64 {
+    match f {
+        Forme::Rond(n, r) => {
+            return *r
+        }
+        Forme::Carre(c) if *c > 2 => {
+            return *c
+        }
+        _ => {
+            return 0
+        }
+    }
+}
+
+fn nom(p: Point) -> string {
+    match p {
+        Point { x: 0, nom } => {
+            return nom
+        }
+        Point { x, nom } => {
+            return nom
+        }
+    }
+}
+
+fn profond(a: Arbre) -> i64 {
+    match a {
+        Arbre::Noeud(Some(s), Forme::Rond(t, 3)) => {
+            return 1
+        }
+        Arbre::Noeud(None, f) => {
+            return 2
+        }
+        Arbre::Feuille(n) if n > 1 => {
+            return n
+        }
+        Arbre::Feuille(1..=9) => {
+            return 9
+        }
+        _ => {
+            return 0
+        }
+    }
+}
+
+fn simple(o: Option<i64>) -> i64 {
+    match o {
+        Some(v) => {
+            return v
+        }
+        None => {
+            return 0
+        }
+    }
+}
+
+fn main() -> i32 {
+    let f = Forme::Rond(String.from("r"), 2)
+    let a = aire(&f)
+    let b = nom(Point { x: 1, nom: String.from("p") })
+    let c = profond(Arbre::Feuille(3))
+    match f {
+        Forme::Rond(n, _) => print(n)
+        Forme::Carre(_) => print("c")
+        Vide => print("v")
+    }
+    return 0
+}
+"#,
+    ),
+    (
+        "mir_exceptions",
+        r#"struct R {
+    s: string,
+}
+
+fn prendre(r: R) -> i64 {
+    return 1
+}
+
+fn risque(n: i64) -> i64 {
+    if n > 2 {
+        raise n
+    }
+    return n
+}
+
+fn main() -> i32 {
+    let r = R { s: String.from("a") }
+    try {
+        let x = risque(3)
+        let y = prendre(r)
+        try {
+            raise 5
+        }
+        except i64 as e {
+            print(e)
+        }
+    }
+    except i64 as e {
+        print(e)
+    }
+    except {
+        print("autre")
+    }
+    return 0
+}
+"#,
+    ),
+];
+
+/// HIR et MIR (`selfhost/hir.nx`, `selfhost/mir.nx`) contre `nova mir`.
+#[test]
+fn mir_nova_identique_au_rust() {
+    let mut cas: Vec<(&str, &str)> = CAS_D_ERREUR.to_vec();
+    cas.extend_from_slice(OWNED_CAS);
+    cas.extend_from_slice(MIR_CAS);
+    comparer("mir", &cas, true);
+}

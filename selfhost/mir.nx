@@ -1,0 +1,2779 @@
+// MIR écrit en NOVA : port de `crates/nova-frontend/src/mir.rs`, fin de
+// l'étape 4 de docs/auto-hebergement.md.
+//
+// `render` écrit le texte de `nova mir` (`mir_dump.rs`) : si le typage ou
+// l'ownership des fichiers hors `std` échoue, leurs seuls diagnostics ;
+// sinon, pour chaque fichier hors `std`, le HIR (`hir.nx`) et le MIR de
+// chacune de ses fonctions : blocs de base, instructions avec leur contexte
+// d'unwind, terminateurs, liaisons à drop flag.
+//
+// Les expressions du MIR sont des nœuds de l'arène du fichier (une copie,
+// où sont ajoutés les nœuds synthétisés : chemins vers des liaisons
+// cachées, emprunts, déréférencements, désucrage du `for`…). Les types sont
+// ceux de l'arène du `Resolver`, lus à travers le `Checker` de l'`Owner`.
+
+use std::collections::vec::Vec;
+use std::collections::hash_map::HashMap;
+use std::text::StringBuilder;
+use parser::Node;
+use resolve::FnSig;
+use project::Located;
+use check::Checker;
+use check::Entry;
+use hir::HirFunction;
+use ownership::Owner;
+use ownership::Env;
+use tree::push_node;
+use types::Checks;
+
+fn no_ty() -> usize {
+    return 18446744073709551615
+}
+
+// ----- structures du MIR -----
+
+struct Unwind {
+    drops: Vec<string>,
+    has_target: bool,
+    target_name: string,
+    target_block: usize,
+    return_drops: Vec<string>,
+}
+
+fn empty_unwind() -> Unwind {
+    return Unwind { drops: Vec::new(), has_target: false, target_name: String.from(""), target_block: 0, return_drops: Vec::new() }
+}
+
+// genres : 0 contexte d'unwind, 1 let, 2 assign (a cible, b valeur), 3 eval,
+// 4 drop, 5 letexc, 6 letvariant, 7 letvariantref, 8 forget, 9 letreturn,
+// 10 drop flag (`flag`)
+struct MStmt {
+    kind: i64,
+    name: string,
+    subject: string,
+    variant: string,
+    field: usize,
+    a: usize,
+    b: usize,
+    flag: bool,
+    unwind: Unwind,
+}
+
+fn stmt(kind: i64, name: &str, a: usize) -> MStmt {
+    return MStmt { kind: kind, name: String.from(name), subject: String.from(""), variant: String.from(""), field: 0, a: a, b: 0, flag: false, unwind: empty_unwind() }
+}
+
+fn variant_stmt(kind: i64, name: &str, subject: &str, variant: &str, field: usize) -> MStmt {
+    return MStmt { kind: kind, name: String.from(name), subject: String.from(subject), variant: String.from(variant), field: field, a: 0, b: 0, flag: false, unwind: empty_unwind() }
+}
+
+// genres : 0 inatteignable, 1 goto (a), 2 branch (expr, a, b), 3 return
+// (expr, 0 = aucune), 4 raise (expr), 5 switch (sujet, bras, b = sinon),
+// 6 switchtype (sujet, types ou 0, b = sinon), 7 panic (expr ou 0)
+struct Term {
+    kind: i64,
+    a: usize,
+    b: usize,
+    expr: usize,
+    subject: string,
+    arms: Vec<usize>,
+    targets: Vec<usize>,
+}
+
+fn term(kind: i64, a: usize, b: usize, expr: usize) -> Term {
+    return Term { kind: kind, a: a, b: b, expr: expr, subject: String.from(""), arms: Vec::new(), targets: Vec::new() }
+}
+
+fn switch_term(kind: i64, subject: &str, arms: Vec<usize>, targets: Vec<usize>, otherwise: usize) -> Term {
+    return Term { kind: kind, a: 0, b: otherwise, expr: 0, subject: String.from(subject), arms: arms, targets: targets }
+}
+
+struct MBlock {
+    stmts: Vec<MStmt>,
+    term: Term,
+    term_unwind: Unwind,
+    alive: bool,
+}
+
+struct LoopCtx {
+    break_block: usize,
+    cont_block: usize,
+    scope_len: usize,
+    exits: Vec<Vec<Vec<string>>>,
+}
+
+struct ExceptCtx {
+    dispatch: usize,
+    exc_name: string,
+    scope_len: usize,
+}
+
+// test de motif (`PatternTest`)
+struct PTest {
+    subject: string,
+    sty: usize,
+    subject_is_ref: bool,
+    success: usize,
+    fail: usize,
+}
+
+// champ à atteindre : `variante[indice]` ou champ nommé
+struct Access {
+    is_variant: bool,
+    variant: string,
+    index: usize,
+    field: string,
+}
+
+// champ d'un motif : accès, sous-motif (0 : aucun, champ omis par `..`), type
+struct Child {
+    access: Access,
+    pattern: usize,
+    ty: usize,
+}
+
+struct SigHit {
+    sig: FnSig,
+    from_interface: bool,
+}
+
+fn copy_access(a: &Access) -> Access {
+    return Access { is_variant: a.is_variant, variant: String.from(&a.variant), index: a.index, field: String.from(&a.field) }
+}
+
+fn copy_names(v: &Vec<string>) -> Vec<string> {
+    return resolve::copy_strings(v)
+}
+
+fn copy_scopes(scopes: &Vec<Vec<string>>) -> Vec<Vec<string>> {
+    let mut out: Vec<Vec<string>> = Vec::new()
+    let mut i: usize = 0
+    while i < scopes.len() {
+        out.push(copy_names(scopes.get(i)))
+        i += 1
+    }
+    return out
+}
+
+fn contains(v: &Vec<string>, name: &str) -> bool {
+    return tree::contains_string(v, name)
+}
+
+fn position_of(v: &Vec<string>, name: &str) -> usize {
+    let mut i: usize = 0
+    while i < v.len() {
+        if v.get(i) == name {
+            return i
+        }
+        i += 1
+    }
+    return no_ty()
+}
+
+fn without_at(v: &Vec<string>, pos: usize) -> Vec<string> {
+    let mut out: Vec<string> = Vec::new()
+    let mut i: usize = 0
+    while i < v.len() {
+        if i != pos {
+            out.push(String.from(v.get(i)))
+        }
+        i += 1
+    }
+    return out
+}
+
+fn without_name(v: &Vec<string>, name: &str) -> Vec<string> {
+    let mut out: Vec<string> = Vec::new()
+    let mut i: usize = 0
+    while i < v.len() {
+        if v.get(i) != name {
+            out.push(String.from(v.get(i)))
+        }
+        i += 1
+    }
+    return out
+}
+
+// noms d'une liste de portées, de la plus interne à la plus externe, chacune
+// lue à l'envers, à partir de la portée `from`
+fn reversed_names(scopes: &Vec<Vec<string>>, from: usize) -> Vec<string> {
+    let mut out: Vec<string> = Vec::new()
+    let mut s = scopes.len()
+    while s > from {
+        s -= 1
+        let scope = scopes.get(s)
+        let mut i = scope.len()
+        while i > 0 {
+            i -= 1
+            out.push(String.from(scope.get(i)))
+        }
+    }
+    return out
+}
+
+fn copy_arena(src: &Vec<Node>) -> Vec<Node> {
+    let mut out: Vec<Node> = Vec::new()
+    let mut i: usize = 0
+    while i < src.len() {
+        let n = src.get(i)
+        out.push(Node { name: String.from(&n.name), has_span: n.has_span, start: n.start, end: n.end, text: String.from(&n.text), atoms: String.from(&n.atoms), kids: resolve::copy_usizes(&n.kids) })
+        i += 1
+    }
+    return out
+}
+
+fn env_map(entries: &Vec<Entry>) -> HashMap<string, usize> {
+    let mut out: HashMap<string, usize> = HashMap::new()
+    let mut e: usize = 0
+    while e < entries.len() {
+        let entry = entries.get(e)
+        let ty = entry.ty
+        let ignored = out.insert(String.from(&entry.name), ty)
+        e += 1
+    }
+    return out
+}
+
+struct Mir {
+    o: Owner,
+    nodes: Vec<Node>,
+    env_index: HashMap<string, usize>,
+    // ----- fonction courante -----
+    blocks: Vec<MBlock>,
+    current: usize,
+    loops: Vec<LoopCtx>,
+    exceptions: Vec<ExceptCtx>,
+    scopes: Vec<Vec<string>>,
+    temp_counter: usize,
+    has_env: bool,
+    env: HashMap<string, usize>,
+    decl_depth: HashMap<string, usize>,
+    flagged: Vec<string>,
+    moved_log: Vec<string>,
+}
+
+// ----- lecture de l'arène -----
+
+impl Mir {
+    fn is(&self, n: usize, name: &str) -> bool {
+        return tree::is(&self.nodes, n, name)
+    }
+
+    fn kid(&self, n: usize, i: usize) -> usize {
+        return tree::kid(&self.nodes, n, i)
+    }
+
+    fn kcount(&self, n: usize) -> usize {
+        return tree::kid_count(&self.nodes, n)
+    }
+
+    fn text(&self, n: usize) -> string {
+        return tree::text_of(&self.nodes, n)
+    }
+
+    fn start(&self, n: usize) -> usize {
+        return tree::start_of(&self.nodes, n)
+    }
+
+    fn end(&self, n: usize) -> usize {
+        return tree::end_of(&self.nodes, n)
+    }
+
+    fn word(&self, n: usize) -> string {
+        return check::atom_word(&self.nodes, n)
+    }
+
+    fn atoms_start(&self, n: usize, prefix: &str) -> bool {
+        return check::atoms_start_with(&self.nodes, n, prefix)
+    }
+
+    // `Pattern::span`
+    fn pat_start(&self, p: usize) -> usize {
+        if self.is(p, "PBind") || self.is(p, "PPath") {
+            return self.start(self.kid(p, 0))
+        }
+        return self.start(p)
+    }
+
+    fn pat_end(&self, p: usize) -> usize {
+        if self.is(p, "PBind") || self.is(p, "PPath") {
+            return self.end(self.kid(p, 0))
+        }
+        return self.end(p)
+    }
+
+    // texte du dernier segment d'un `Path`
+    fn last_segment(&self, path: usize) -> string {
+        let n = self.kcount(path)
+        if n == 0 {
+            return String.from("")
+        }
+        return self.text(self.kid(path, n - 1))
+    }
+
+    fn seg_count(&self, e: usize) -> usize {
+        return self.kcount(self.kid(e, 0))
+    }
+
+    fn seg_text(&self, e: usize, i: usize) -> string {
+        return self.text(self.kid(self.kid(e, 0), i))
+    }
+
+    fn is_deref(&self, e: usize) -> bool {
+        return self.is(e, "Unary") && self.word(e) == "Deref"
+    }
+
+    fn is_comparison(&self, e: usize) -> bool {
+        return ownership::is_comparison(&self.nodes, e)
+    }
+
+    fn is_builtin_borrow_call(&self, callee: usize) -> bool {
+        return ownership::is_builtin_borrow_call(&self.nodes, callee)
+    }
+
+    // liaison ou `_`
+    fn is_irrefutable_leaf(&self, p: usize) -> bool {
+        return self.is(p, "PBind") || self.is(p, "PWild")
+    }
+
+    // `is_nested_pattern`
+    fn is_nested_pattern(&self, p: usize) -> bool {
+        if self.is(p, "PTuple") {
+            let args = self.kid(p, 1)
+            let mut i: usize = 0
+            while i < self.kcount(args) {
+                if !self.is_irrefutable_leaf(self.kid(args, i)) {
+                    return true
+                }
+                i += 1
+            }
+            return false
+        }
+        return self.is(p, "PStruct")
+    }
+}
+
+// ----- nœuds synthétisés -----
+
+impl Mir {
+    fn node(&mut self, name: &str, has_span: bool, s: usize, t: usize, raw: &str, atoms: string, kids: Vec<usize>) -> usize {
+        return push_node(&mut self.nodes, name, has_span, s, t, raw, atoms, kids)
+    }
+
+    fn list(&mut self, kids: Vec<usize>) -> usize {
+        return self.node("*", false, 0, 0, "", String.from(""), kids)
+    }
+
+    fn one(&self, a: usize) -> Vec<usize> {
+        let mut v: Vec<usize> = Vec::new()
+        v.push(a)
+        return v
+    }
+
+    fn two(&self, a: usize, b: usize) -> Vec<usize> {
+        let mut v: Vec<usize> = Vec::new()
+        v.push(a)
+        v.push(b)
+        return v
+    }
+
+    fn path_of(&mut self, name: &str, s: usize, t: usize) -> usize {
+        let quoted = parser::quote(name)
+        let seg = self.node("Seg", true, s, t, name, quoted, Vec::new())
+        let kids = self.one(seg)
+        return self.node("Path", true, s, t, "", String.from(""), kids)
+    }
+
+    fn path_expr(&mut self, name: &str, s: usize, t: usize) -> usize {
+        let path = self.path_of(name, s, t)
+        let kids = self.one(path)
+        return self.node("EPath", true, s, t, "", String.from(""), kids)
+    }
+
+    fn borrow_expr(&mut self, e: usize, s: usize, t: usize) -> usize {
+        let atoms = parser::span_text(s, t)
+        let kids = self.one(e)
+        return self.node("Borrow", true, s, t, "", atoms, kids)
+    }
+
+    fn deref_expr_of(&mut self, e: usize, s: usize, t: usize) -> usize {
+        let span = parser::span_text(s, t)
+        let atoms = resolve::quoted(" Deref", &span, "")
+        let kids = self.one(e)
+        return self.node("Unary", true, s, t, "", atoms, kids)
+    }
+
+    fn deref_expr(&mut self, name: &str, s: usize, t: usize) -> usize {
+        let path = self.path_expr(name, s, t)
+        return self.deref_expr_of(path, s, t)
+    }
+
+    fn field_expr(&mut self, base: &str, field: &str, s: usize, t: usize) -> usize {
+        let b = self.path_expr(base, s, t)
+        let ident = tree::new_ident(&mut self.nodes, field, s, t)
+        let kids = self.two(b, ident)
+        return self.node("Member", true, s, t, "", String.from(""), kids)
+    }
+
+    fn binary(&mut self, left: usize, op: &str, right: usize, s: usize, t: usize, os: usize, ot: usize) -> usize {
+        let span = parser::span_text(os, ot)
+        let atoms = resolve::quoted(" ", op, &span)
+        let kids = self.two(left, right)
+        return self.node("Binary", true, s, t, "", atoms, kids)
+    }
+
+    fn int_one(&mut self, s: usize, t: usize) -> usize {
+        let quoted = parser::quote("1")
+        let lit = self.node("LInt", true, s, t, "1", quoted, Vec::new())
+        let kids = self.one(lit)
+        return self.node("Lit", true, s, t, "", String.from(""), kids)
+    }
+
+    // variante sans payload : `PTuple` sans arguments
+    fn bare_variant(&mut self, path: usize, s: usize, t: usize) -> usize {
+        let args = self.list(Vec::new())
+        let kids = self.two(path, args)
+        return self.node("PTuple", true, s, t, "", String.from(""), kids)
+    }
+
+    fn wildcard(&mut self, s: usize, t: usize) -> usize {
+        return self.node("PWild", true, s, t, "", String.from(""), Vec::new())
+    }
+}
+
+// ----- types -----
+
+impl Mir {
+    fn kind(&self, ty: usize) -> i64 {
+        return self.o.c.kind(ty)
+    }
+
+    fn tname(&self, ty: usize) -> string {
+        return self.o.c.name(ty)
+    }
+
+    fn kid_ty(&self, ty: usize, i: usize) -> usize {
+        return self.o.c.kid_ty(ty, i)
+    }
+
+    fn tkids(&self, ty: usize) -> Vec<usize> {
+        return self.o.c.kids(ty)
+    }
+
+    fn copyable(&self, ty: usize) -> bool {
+        return self.o.c.is_copyable(ty)
+    }
+
+    fn contains_type_param(&self, ty: usize) -> bool {
+        return self.o.c.contains_type_param(ty)
+    }
+
+    fn binding(&self, name: &str) -> usize {
+        if !self.has_env {
+            return no_ty()
+        }
+        let key = String.from(name)
+        match self.env.get(&key) {
+            Some(t) => { return *t },
+            None => { return no_ty() },
+        }
+    }
+
+    // type possédé hors référence
+    fn owned_ty(&self, ty: usize) -> bool {
+        return ty != no_ty() && !self.copyable(ty) && self.kind(ty) != 7
+    }
+
+    // `expr_ty`
+    fn expr_ty(&mut self, e: usize) -> usize {
+        if self.is(e, "EPath") {
+            let first = self.seg_text(e, 0)
+            let mut ty = self.binding(&first)
+            let mut i: usize = 1
+            while i < self.seg_count(e) && ty != no_ty() {
+                let seg = self.seg_text(e, i)
+                ty = self.field_ty(ty, &seg)
+                i += 1
+            }
+            return ty
+        }
+        if self.is(e, "Member") {
+            let base_ty = self.expr_ty(self.kid(e, 0))
+            if base_ty == no_ty() {
+                return no_ty()
+            }
+            let field = self.text(self.kid(e, 1))
+            return self.field_ty(base_ty, &field)
+        }
+        if self.is(e, "Index") {
+            let base_ty = self.expr_ty(self.kid(e, 0))
+            if base_ty != no_ty() && self.kind(base_ty) == 9 {
+                return self.kid_ty(base_ty, 0)
+            }
+            return no_ty()
+        }
+        if self.is(e, "Paren") {
+            return self.expr_ty(self.kid(e, 0))
+        }
+        if self.is(e, "Borrow") {
+            let inner = self.expr_ty(self.kid(e, 0))
+            if inner == no_ty() {
+                return no_ty()
+            }
+            let mutable = self.atoms_start(e, " mut")
+            return self.o.c.ref_ty(mutable, inner)
+        }
+        if self.is_deref(e) {
+            let inner = self.expr_ty(self.kid(e, 0))
+            if inner != no_ty() && (self.kind(inner) == 7 || self.kind(inner) == 8) {
+                return self.kid_ty(inner, 0)
+            }
+            return no_ty()
+        }
+        if self.is(e, "Call") {
+            return self.call_ret_ty(self.kid(e, 0))
+        }
+        return no_ty()
+    }
+
+    // `field_ty` : champ d'une structure, à travers les références
+    fn field_ty(&mut self, ty: usize, field: &str) -> usize {
+        let k = self.kind(ty)
+        if k == 7 || k == 8 {
+            return self.field_ty(self.kid_ty(ty, 0), field)
+        }
+        if k != 10 {
+            return no_ty()
+        }
+        let name = self.tname(ty)
+        let mut index: usize = 0
+        match self.o.c.r.struct_index(&name) {
+            Some(found) => { index = found },
+            None => { return no_ty() },
+        }
+        let params = self.o.c.struct_params(index)
+        let declared = self.o.c.struct_fields(index)
+        let args = self.tkids(ty)
+        let mut f: usize = 0
+        while f < declared.len() {
+            let entry = declared.get(f)
+            if entry.name == field {
+                let fty = entry.ty
+                return self.o.c.instantiate(fty, &params, &args)
+            }
+            f += 1
+        }
+        return no_ty()
+    }
+
+    fn function_ret(&self, name: &str) -> usize {
+        match self.o.c.r.function_index(name) {
+            Some(i) => {
+                let entry = self.o.c.r.program.functions.get(i)
+                return entry.sig.ret
+            },
+            None => { return no_ty() },
+        }
+    }
+
+    fn method_ret(&self, owner: &str, slot: &str) -> usize {
+        match self.o.c.r.method_position(owner, slot) {
+            Some(m) => {
+                let entry = self.o.c.r.program.methods.get(m)
+                return entry.sig.ret
+            },
+            None => { return no_ty() },
+        }
+    }
+
+    // `call_ret_ty`
+    fn call_ret_ty(&mut self, callee: usize) -> usize {
+        let callee_ty = self.expr_ty(callee)
+        if callee_ty != no_ty() && self.kind(callee_ty) == 12 {
+            let kids = self.tkids(callee_ty)
+            let ret = *kids.get(kids.len() - 1)
+            if self.contains_type_param(ret) {
+                return no_ty()
+            }
+            return ret
+        }
+        let s = self.start(callee)
+        let t = self.end(callee)
+        if self.is(callee, "Member") {
+            let recv_ty = self.expr_ty(self.kid(callee, 0))
+            if recv_ty == no_ty() {
+                return no_ty()
+            }
+            let method = self.text(self.kid(callee, 1))
+            return self.method_ret_ty(s, t, recv_ty, &method)
+        }
+        if !self.is(callee, "EPath") {
+            return no_ty()
+        }
+        let n = self.seg_count(callee)
+        if n == 2 {
+            let recv = self.seg_text(callee, 0)
+            let recv_ty = self.binding(&recv)
+            if recv_ty != no_ty() {
+                let method = self.seg_text(callee, 1)
+                return self.method_ret_ty(s, t, recv_ty, &method)
+            }
+        }
+        let mut ret = no_ty()
+        if n == 1 {
+            let name = self.seg_text(callee, 0)
+            ret = self.function_ret(&name)
+        } else if n == 2 {
+            let owner = self.seg_text(callee, 0)
+            let slot = self.seg_text(callee, 1)
+            ret = self.method_ret(&owner, &slot)
+        }
+        if ret == no_ty() || self.contains_type_param(ret) {
+            return no_ty()
+        }
+        return ret
+    }
+
+    // `method_ret_ty`
+    fn method_ret_ty(&mut self, s: usize, t: usize, recv_ty: usize, method: &str) -> usize {
+        let mut sig = check::empty_sig()
+        match self.method_sig_for_call(s, t, recv_ty, method) {
+            Some(hit) => {
+                if hit.from_interface {
+                    return no_ty()
+                }
+                sig = check::copy_sig(&hit.sig)
+            },
+            None => { return no_ty() },
+        }
+        let bound = self.o.c.impl_pre_bound(&sig, recv_ty)
+        let mut args: Vec<usize> = Vec::new()
+        let mut i: usize = 0
+        while i < sig.type_params.len() {
+            let p = sig.type_params.get(i)
+            match check::entry_position(&bound, p) {
+                Some(at) => {
+                    let entry = bound.get(at)
+                    args.push(entry.ty)
+                },
+                None => {
+                    let param = self.o.c.r.mk_ty(15, p, false, 0, Vec::new())
+                    args.push(param)
+                },
+            }
+            i += 1
+        }
+        let ret = self.o.c.instantiate(sig.ret, &sig.type_params, &args)
+        if self.contains_type_param(ret) {
+            return no_ty()
+        }
+        return ret
+    }
+
+    fn interface_method(&self, iface: &str, plain: &str) -> Option<SigHit> {
+        match self.o.c.r.interface_index(iface) {
+            Some(i) => {
+                let info = self.o.c.r.program.interfaces.get(i)
+                let mut j: usize = 0
+                while j < info.methods.len() {
+                    let m = info.methods.get(j)
+                    if m.name == plain {
+                        return Some(SigHit { sig: check::copy_sig(&m.sig), from_interface: true })
+                    }
+                    j += 1
+                }
+                return None
+            },
+            None => { return None },
+        }
+    }
+
+    fn method_sig(&self, owner: &str, slot: &str) -> Option<SigHit> {
+        match self.o.c.r.method_position(owner, slot) {
+            Some(m) => {
+                let entry = self.o.c.r.program.methods.get(m)
+                return Some(SigHit { sig: check::copy_sig(&entry.sig), from_interface: false })
+            },
+            None => { return None },
+        }
+    }
+
+    // `Program::lookup_method`
+    fn lookup_method(&self, owner: &str, plain: &str) -> Option<SigHit> {
+        let mut slots: Vec<string> = Vec::new()
+        match self.o.c.r.index_position(owner, plain) {
+            Some(i) => {
+                let entry = self.o.c.r.program.index.get(i)
+                slots = resolve::copy_strings(&entry.slots)
+            },
+            None => {
+            },
+        }
+        let mut chosen = String.from("")
+        let mut found = false
+        let mut i: usize = 0
+        while i < slots.len() && !found {
+            let slot = slots.get(i)
+            if !tree::contains_byte(slot, 64) {
+                chosen = String.from(slot)
+                found = true
+            }
+            i += 1
+        }
+        if !found && slots.len() == 1 {
+            chosen = String.from(slots.get(0))
+            found = true
+        }
+        if !found {
+            return None
+        }
+        return self.method_sig(owner, &chosen)
+    }
+
+    // premier argument du choix enregistré `@slot:s:e` s'il s'appelle
+    // `prefix` (`@slot` ou `@bound`), "" sinon
+    fn recorded_choice(&self, prefix: &str, s: usize, t: usize) -> string {
+        let key = check::span_key("@slot:", s, t)
+        let ty = self.binding(&key)
+        if ty == no_ty() || self.kind(ty) != 10 || self.tname(ty) != prefix {
+            return String.from("")
+        }
+        let kids = self.tkids(ty)
+        if kids.len() == 0 {
+            return String.from("")
+        }
+        let first = *kids.get(0)
+        if self.kind(first) != 10 {
+            return String.from("")
+        }
+        return self.tname(first)
+    }
+
+    // `method_sig_for_call`
+    fn method_sig_for_call(&mut self, s: usize, t: usize, recv_ty: usize, method: &str) -> Option<SigHit> {
+        let mut ty = recv_ty
+        while self.kind(ty) == 7 || self.kind(ty) == 8 {
+            ty = self.kid_ty(ty, 0)
+        }
+        let plain = check::plain_of(method)
+        if self.kind(ty) == 13 {
+            let iface = self.tname(ty)
+            return self.interface_method(&iface, &plain)
+        }
+        if self.kind(ty) == 15 {
+            let iface = self.recorded_choice("@bound", s, t)
+            if iface == "" {
+                return None
+            }
+            return self.interface_method(&iface, &plain)
+        }
+        let owner = self.o.c.r.method_owner_key(ty)
+        if owner == "" {
+            return None
+        }
+        let slot = self.recorded_choice("@slot", s, t)
+        if slot != "" {
+            return self.method_sig(&owner, &slot)
+        }
+        return self.lookup_method(&owner, &plain)
+    }
+
+    fn variant_fields(&mut self, ty: usize, variant: &str, out: &mut Vec<usize>) -> bool {
+        if ty == no_ty() {
+            return false
+        }
+        return self.o.c.variant_fields(ty, variant, out)
+    }
+
+    fn struct_fields(&mut self, ty: usize, name: &str, out: &mut Vec<Entry>) -> bool {
+        if ty == no_ty() {
+            return false
+        }
+        return self.o.c.struct_fields_of(ty, name, out)
+    }
+
+    // `filter_through_ref` : le type filtré, `no_ty()` sinon
+    fn filter_through_ref(&mut self, p: usize, ty: usize) -> usize {
+        if ty == no_ty() || self.kind(ty) != 7 {
+            return no_ty()
+        }
+        let inner = self.kid_ty(ty, 0)
+        let mut inspects = false
+        if self.is(p, "PTuple") || self.is(p, "PStruct") || self.is(p, "PPath") {
+            inspects = true
+        } else if self.is(p, "PBind") {
+            let name = self.text(self.kid(p, 0))
+            let mut ignored: Vec<usize> = Vec::new()
+            inspects = self.variant_fields(inner, &name, &mut ignored)
+        } else if self.is(p, "PLit") {
+            inspects = !self.is(self.kid(p, 0), "LStr") && self.o.c.is_scalar(inner)
+        } else if self.is(p, "PRange") {
+            inspects = self.o.c.is_scalar(inner)
+        }
+        let mut filterable = false
+        if self.kind(inner) == 10 {
+            filterable = self.o.c.is_enum_or_struct(inner)
+        } else {
+            filterable = self.o.c.is_scalar(inner) || self.kind(inner) == 7
+        }
+        if inspects && filterable {
+            return inner
+        }
+        return no_ty()
+    }
+}
+
+// ----- blocs, portées, émission -----
+
+impl Mir {
+    fn new_block(&mut self) -> usize {
+        self.blocks.push(MBlock { stmts: Vec::new(), term: term(0, 0, 0, 0), term_unwind: empty_unwind(), alive: true })
+        return self.blocks.len() - 1
+    }
+
+    fn fresh(&mut self, prefix: &str) -> string {
+        self.temp_counter += 1
+        let mut out = StringBuilder::new()
+        out.push_str("__nova_")
+        out.push_str(prefix)
+        out.push_str("_")
+        tree::push_usize(&mut out, self.temp_counter)
+        return out.to_string()
+    }
+
+    fn alive(&self) -> bool {
+        let b = self.blocks.get(self.current)
+        return b.alive
+    }
+
+    fn term_kind(&self, block: usize) -> i64 {
+        let b = self.blocks.get(block)
+        return b.term.kind
+    }
+
+    fn set_term(&mut self, block: usize, t: Term) {
+        let b = self.blocks.get_mut(block)
+        b.term = t
+    }
+
+    fn set_dead(&mut self, block: usize) {
+        let b = self.blocks.get_mut(block)
+        b.alive = false
+    }
+
+    fn ensure_open(&mut self) {
+        if self.term_kind(self.current) != 0 {
+            let id = self.new_block()
+            self.set_dead(id)
+            self.current = id
+        }
+    }
+
+    fn emit(&mut self, s: MStmt) {
+        self.ensure_open()
+        if self.alive() {
+            let u = self.unwind_context()
+            let mut context = stmt(0, "", 0)
+            context.unwind = u
+            let cur = self.current
+            let b = self.blocks.get_mut(cur)
+            b.stmts.push(context)
+            b.stmts.push(s)
+        }
+    }
+
+    fn seal(&mut self, t: Term) {
+        self.ensure_open()
+        if self.alive() {
+            let u = self.unwind_context()
+            let cur = self.current
+            let b = self.blocks.get_mut(cur)
+            b.term_unwind = u
+            b.term = t
+        }
+    }
+
+    fn last_exception(&self) -> ExceptCtx {
+        let exc = self.exceptions.get(self.exceptions.len() - 1)
+        return ExceptCtx { dispatch: exc.dispatch, exc_name: String.from(&exc.exc_name), scope_len: exc.scope_len }
+    }
+
+    fn unwind_context(&self) -> Unwind {
+        let mut out = empty_unwind()
+        let mut scope_start: usize = 0
+        let n = self.exceptions.len()
+        if n > 0 {
+            let exc = self.exceptions.get(n - 1)
+            out.has_target = true
+            out.target_name = String.from(&exc.exc_name)
+            out.target_block = exc.dispatch
+            scope_start = exc.scope_len
+        }
+        out.drops = reversed_names(&self.scopes, scope_start)
+        out.return_drops = reversed_names(&self.scopes, 0)
+        return out
+    }
+
+    fn set_decl_depth(&mut self, name: &str, depth: usize) {
+        let ignored = self.decl_depth.insert(String.from(name), depth)
+    }
+
+    fn push_into_scope(&mut self, depth: usize, name: &str) {
+        let scope = self.scopes.get_mut(depth)
+        scope.push(String.from(name))
+    }
+
+    fn register_owned(&mut self, name: &str) {
+        if self.scopes.len() > 0 {
+            let depth = self.scopes.len() - 1
+            self.set_decl_depth(name, depth)
+            self.push_into_scope(depth, name)
+        }
+    }
+
+    fn mark_flagged(&mut self, name: &str) {
+        if !contains(&self.flagged, name) {
+            self.flagged.push(String.from(name))
+        }
+    }
+
+    // retire `name` de la portée la plus interne qui le contient
+    fn remove_owned(&mut self, name: &str) -> bool {
+        let mut s = self.scopes.len()
+        while s > 0 {
+            s -= 1
+            let pos = position_of(self.scopes.get(s), name)
+            if pos != no_ty() {
+                let kept = without_at(self.scopes.get(s), pos)
+                self.scopes.set(s, kept)
+                return true
+            }
+        }
+        return false
+    }
+
+    fn any_scope_contains(&self, name: &str) -> bool {
+        let mut s: usize = 0
+        while s < self.scopes.len() {
+            if contains(self.scopes.get(s), name) {
+                return true
+            }
+            s += 1
+        }
+        return false
+    }
+
+    fn emit_let(&mut self, name: &str, value: usize) {
+        let binding_owned = self.owned_ty(self.binding(name))
+        let needs_drop = binding_owned || !self.expr_copyable(value)
+        self.consume_moves(value, true)
+        self.emit(stmt(1, name, value))
+        if needs_drop {
+            self.register_owned(name)
+        } else if self.scopes.len() > 0 {
+            let depth = self.scopes.len() - 1
+            self.set_decl_depth(name, depth)
+        }
+    }
+
+    // `hoist_borrowed_temporaries`
+    fn hoist_borrowed_temporaries(&mut self, e: usize) -> usize {
+        if !self.is(e, "Call") {
+            return e
+        }
+        let callee = self.kid(e, 0)
+        if !self.is_builtin_borrow_call(callee) {
+            return e
+        }
+        let args = tree::kids_of(&self.nodes, self.kid(e, 2))
+        let mut new_args: Vec<usize> = Vec::new()
+        let mut i: usize = 0
+        while i < args.len() {
+            new_args.push(self.hoist_temporary_root(*args.get(i)))
+            i += 1
+        }
+        let list = self.list(new_args)
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(callee)
+        kids.push(self.kid(e, 1))
+        kids.push(list)
+        let s = self.start(e)
+        let t = self.end(e)
+        return self.node("Call", true, s, t, "", String.from(""), kids)
+    }
+
+    // `hoist_temporary_root`
+    fn hoist_temporary_root(&mut self, arg: usize) -> usize {
+        let s = self.start(arg)
+        let t = self.end(arg)
+        if self.is(arg, "Call") {
+            let ty = self.expr_ty(arg)
+            if !(ty != no_ty() && self.copyable(ty)) {
+                let name = self.fresh("tmp")
+                self.emit_let(&name, arg)
+                return self.path_expr(&name, s, t)
+            }
+            return arg
+        }
+        if self.is(arg, "Member") {
+            let base = self.hoist_temporary_root(self.kid(arg, 0))
+            let kids = self.two(base, self.kid(arg, 1))
+            return self.node("Member", true, s, t, "", String.from(""), kids)
+        }
+        return arg
+    }
+
+    fn discarded_owned_result(&mut self, e: usize) -> bool {
+        if !self.is(e, "Call") {
+            return false
+        }
+        let ty = self.expr_ty(e)
+        return self.owned_ty(ty)
+    }
+
+    fn drop_discarded_result(&mut self, e: usize) {
+        let name = self.fresh("tmp")
+        self.emit_let(&name, e)
+        let n = self.scopes.len()
+        if n > 0 {
+            let last = self.scopes.get(n - 1)
+            let count = last.len()
+            if count > 0 && last.get(count - 1) == name {
+                let kept = without_at(last, count - 1)
+                self.scopes.set(n - 1, kept)
+            }
+        }
+        self.emit(stmt(4, &name, 0))
+    }
+
+    // `expr_copyable`
+    fn expr_copyable(&self, e: usize) -> bool {
+        if self.is(e, "Lit") {
+            return true
+        }
+        if self.is(e, "EPath") && self.seg_count(e) == 1 {
+            let name = self.seg_text(e, 0)
+            let ty = self.binding(&name)
+            if ty == no_ty() {
+                return true
+            }
+            return self.copyable(ty)
+        }
+        if self.is(e, "Borrow") {
+            return !self.atoms_start(e, " mut")
+        }
+        if self.is(e, "Paren") {
+            return self.expr_copyable(self.kid(e, 0))
+        }
+        return false
+    }
+
+    // `consume_moved_path`
+    fn consume_moved_path(&mut self, e: usize) {
+        if !self.is(e, "EPath") || self.seg_count(e) != 1 {
+            return
+        }
+        let name = self.seg_text(e, 0)
+        if !self.owned_ty(self.binding(&name)) {
+            return
+        }
+        if self.remove_owned(&name) {
+            self.moved_log.push(String.from(&name))
+            let mut flag = stmt(10, &name, 0)
+            flag.flag = false
+            self.emit(flag)
+        }
+    }
+
+    // `consume_method_receiver`
+    fn consume_method_receiver(&mut self, callee: usize) {
+        if !self.is(callee, "EPath") || self.seg_count(callee) < 2 {
+            return
+        }
+        let recv = self.seg_text(callee, 0)
+        let recv_ty = self.binding(&recv)
+        if recv_ty == no_ty() {
+            return
+        }
+        let method = self.seg_text(callee, 1)
+        let s = self.start(callee)
+        let t = self.end(callee)
+        match self.method_sig_for_call(s, t, recv_ty, &method) {
+            Some(hit) => {
+                if hit.sig.self_ref == 0 {
+                    let recv_expr = self.path_expr(&recv, s, t)
+                    self.consume_moved_path(recv_expr)
+                }
+            },
+            None => {
+            },
+        }
+    }
+
+    // `consume_moves`
+    fn consume_moves(&mut self, e: usize, consume_self: bool) {
+        if consume_self {
+            self.consume_moved_path(e)
+        }
+        if self.is(e, "Call") {
+            let callee = self.kid(e, 0)
+            self.consume_moves(callee, true)
+            let borrows = self.is_builtin_borrow_call(callee)
+            let args = tree::kids_of(&self.nodes, self.kid(e, 2))
+            let mut i: usize = 0
+            while i < args.len() {
+                self.consume_moves(*args.get(i), !borrows)
+                i += 1
+            }
+            self.consume_method_receiver(callee)
+        } else if self.is(e, "Member") {
+            self.consume_moves(self.kid(e, 0), false)
+        } else if self.is(e, "Index") {
+            self.consume_moves(self.kid(e, 0), false)
+            self.consume_moves(self.kid(e, 1), true)
+        } else if self.is(e, "Borrow") {
+            self.consume_moves(self.kid(e, 0), false)
+        } else if self.is(e, "Question") || self.is(e, "Await") || self.is(e, "Unary") || self.is(e, "Cast") || self.is(e, "Paren") {
+            self.consume_moves(self.kid(e, 0), consume_self)
+        } else if self.is(e, "Binary") {
+            let comparison = self.is_comparison(e)
+            self.consume_moves(self.kid(e, 0), !comparison)
+            self.consume_moves(self.kid(e, 1), !comparison)
+        } else if self.is(e, "StructLit") {
+            let fields = tree::kids_of(&self.nodes, self.kid(e, 1))
+            let mut i: usize = 0
+            while i < fields.len() {
+                self.consume_moves(self.kid(*fields.get(i), 1), true)
+                i += 1
+            }
+        } else if self.is(e, "ArrayLit") {
+            let elements = tree::kids_of(&self.nodes, self.kid(e, 0))
+            let mut i: usize = 0
+            while i < elements.len() {
+                self.consume_moves(*elements.get(i), true)
+                i += 1
+            }
+        }
+    }
+
+    // `panic_call` : le message (0 sans argument), `no_ty()` si ce n'est pas
+    // un appel au builtin `panic`
+    fn panic_call(&self, e: usize) -> usize {
+        let mut cur = e
+        while self.is(cur, "Paren") {
+            cur = self.kid(cur, 0)
+        }
+        if !self.is(cur, "Call") {
+            return no_ty()
+        }
+        let callee = self.kid(cur, 0)
+        if !self.is(callee, "EPath") || self.seg_count(callee) != 1 || self.seg_text(callee, 0) != "panic" {
+            return no_ty()
+        }
+        match self.o.c.r.function_index("panic") {
+            Some(_) => { return no_ty() },
+            None => {
+            },
+        }
+        let args = self.kid(cur, 2)
+        if self.kcount(args) == 0 {
+            return 0
+        }
+        return self.kid(args, 0)
+    }
+
+    fn lower_panic(&mut self, msg: usize) {
+        self.drop_scopes_to(0)
+        self.seal(term(7, 0, 0, msg))
+    }
+
+    fn drop_scopes_to(&mut self, len: usize) {
+        let names = reversed_names(&self.scopes, len)
+        let mut i: usize = 0
+        while i < names.len() {
+            self.emit(stmt(4, names.get(i), 0))
+            i += 1
+        }
+    }
+
+    fn exit_scopes_to(&mut self, len: usize) {
+        while self.scopes.len() > len {
+            let mut names: Vec<string> = Vec::new()
+            match self.scopes.pop() {
+                Some(scope) => { names = scope },
+                None => {
+                },
+            }
+            let mut i = names.len()
+            while i > 0 {
+                i -= 1
+                self.emit(stmt(4, names.get(i), 0))
+            }
+        }
+    }
+
+    fn diverged(&self) -> bool {
+        return !self.alive() || self.term_kind(self.current) != 0
+    }
+
+    fn lower_block(&mut self, block: usize, join: usize) -> bool {
+        return self.lower_block_with_pre(block, join, Vec::new(), Vec::new())
+    }
+
+    fn lower_block_with_pre(&mut self, block: usize, join: usize, pre: Vec<MStmt>, owned: Vec<string>) -> bool {
+        self.scopes.push(Vec::new())
+        let mut pending = pre
+        let mut ordered: Vec<MStmt> = Vec::new()
+        while pending.len() > 0 {
+            match pending.pop() {
+                Some(s) => { ordered.push(s) },
+                None => {
+                },
+            }
+        }
+        while ordered.len() > 0 {
+            match ordered.pop() {
+                Some(s) => { self.emit(s) },
+                None => {
+                },
+            }
+        }
+        let mut i: usize = 0
+        while i < owned.len() {
+            self.register_owned(owned.get(i))
+            i += 1
+        }
+        let statements = tree::kids_of(&self.nodes, block)
+        let mut k: usize = 0
+        while k < statements.len() {
+            self.lower_stmt(*statements.get(k))
+            k += 1
+        }
+        let diverged = self.diverged()
+        let depth = self.scopes.len() - 1
+        self.exit_scopes_to(depth)
+        self.seal(term(1, join, 0, 0))
+        return diverged
+    }
+
+    // `merge_branch_scopes`
+    fn merge_branch_scopes(&mut self, entry: &Vec<Vec<string>>, reaching: &Vec<Vec<Vec<string>>>) -> Vec<Vec<string>> {
+        if reaching.len() == 0 {
+            return copy_scopes(entry)
+        }
+        let mut merged: Vec<Vec<string>> = Vec::new()
+        let mut index: usize = 0
+        while index < entry.len() {
+            let mut candidates = copy_names(entry.get(index))
+            let mut r: usize = 0
+            while r < reaching.len() {
+                let state = reaching.get(r)
+                if index < state.len() {
+                    let scope = state.get(index)
+                    let mut j: usize = 0
+                    while j < scope.len() {
+                        candidates.push(String.from(scope.get(j)))
+                        j += 1
+                    }
+                }
+                r += 1
+            }
+            let mut names: Vec<string> = Vec::new()
+            let mut c: usize = 0
+            while c < candidates.len() {
+                let name = candidates.get(c)
+                if !contains(&names, name) {
+                    let mut any = false
+                    let mut all = true
+                    let mut q: usize = 0
+                    while q < reaching.len() {
+                        let state = reaching.get(q)
+                        let held = index < state.len() && contains(state.get(index), name)
+                        if held {
+                            any = true
+                        } else {
+                            all = false
+                        }
+                        q += 1
+                    }
+                    if any {
+                        if !all {
+                            self.mark_flagged(name)
+                        }
+                        names.push(String.from(name))
+                    }
+                }
+                c += 1
+            }
+            merged.push(names)
+            index += 1
+        }
+        return merged
+    }
+
+    fn outer_scopes(&self, len: usize) -> Vec<Vec<string>> {
+        let mut out: Vec<Vec<string>> = Vec::new()
+        let mut i: usize = 0
+        while i < len && i < self.scopes.len() {
+            out.push(copy_names(self.scopes.get(i)))
+            i += 1
+        }
+        return out
+    }
+}
+
+// ----- instructions -----
+
+impl Mir {
+    fn lower_stmt(&mut self, s: usize) {
+        if self.is(s, "Let") {
+            let name = self.text(self.kid(s, 0))
+            let value = self.hoist_borrowed_temporaries(self.kid(s, 2))
+            self.emit_let(&name, value)
+        } else if self.is(s, "Assign") {
+            self.lower_assign(s)
+        } else if self.is(s, "ExprStmt") {
+            let e = self.kid(s, 0)
+            let msg = self.panic_call(e)
+            if msg != no_ty() {
+                self.lower_panic(msg)
+            } else {
+                let hoisted = self.hoist_borrowed_temporaries(e)
+                if self.discarded_owned_result(hoisted) {
+                    self.drop_discarded_result(hoisted)
+                } else {
+                    self.consume_moves(hoisted, true)
+                    self.emit(stmt(3, "", hoisted))
+                }
+            }
+        } else if self.is(s, "Return") {
+            self.lower_return(s)
+        } else if self.is(s, "Break") || self.is(s, "Continue") {
+            let n = self.loops.len()
+            if n > 0 {
+                let lp = self.loops.get(n - 1)
+                let mut target = lp.break_block
+                if self.is(s, "Continue") {
+                    target = lp.cont_block
+                }
+                let len = lp.scope_len
+                self.record_loop_exit(len)
+                self.drop_scopes_to(len)
+                self.seal(term(1, target, 0, 0))
+            } else {
+                self.drop_scopes_to(0)
+                self.seal(term(0, 0, 0, 0))
+            }
+        } else if self.is(s, "Raise") {
+            let value = self.kid(s, 0)
+            let n = self.exceptions.len()
+            if n > 0 {
+                let exc = self.last_exception()
+                let dispatch = exc.dispatch
+                let name = String.from(&exc.exc_name)
+                let len = exc.scope_len
+                self.emit(stmt(5, &name, value))
+                self.drop_scopes_to(len)
+                self.seal(term(1, dispatch, 0, 0))
+            } else {
+                self.drop_scopes_to(0)
+                self.seal(term(4, 0, 0, value))
+            }
+        } else if self.is(s, "If") {
+            let condition = self.kid(s, 0)
+            self.consume_moves(condition, true)
+            self.lower_if(s)
+        } else if self.is(s, "While") {
+            let condition = self.kid(s, 0)
+            self.consume_moves(condition, true)
+            self.lower_while(condition, self.kid(s, 1))
+        } else if self.is(s, "For") {
+            self.lower_for(s)
+        } else if self.is(s, "Match") {
+            let scrutinee = self.kid(s, 0)
+            self.consume_moves(scrutinee, true)
+            self.lower_match(scrutinee, self.kid(s, 1))
+        } else if self.is(s, "Try") {
+            self.lower_try(s)
+        } else if self.is(s, "Unsafe") {
+            let join = self.new_block()
+            let ignored = self.lower_block(self.kid(s, 0), join)
+            self.current = join
+        }
+    }
+
+    fn lower_return(&mut self, s: usize) {
+        let value = self.kid(s, 0)
+        if value != 0 {
+            self.consume_moves(value, true)
+        }
+        let mut pending_drops = false
+        let mut i: usize = 0
+        while i < self.scopes.len() {
+            if self.scopes.get(i).len() > 0 {
+                pending_drops = true
+            }
+            i += 1
+        }
+        let mut returned = value
+        if value != 0 && pending_drops && !self.is(value, "EPath") && !self.is(value, "Lit") {
+            let name = self.fresh("ret")
+            self.emit(stmt(9, &name, value))
+            let start = self.start(value)
+            returned = self.path_expr(&name, start, start)
+        }
+        self.drop_scopes_to(0)
+        self.seal(term(3, 0, 0, returned))
+    }
+
+    // `lower_assign`
+    fn lower_assign(&mut self, s: usize) {
+        let target = self.kid(s, 0)
+        let raw = self.kid(s, 1)
+        let op = self.word(s)
+        let mut value = raw
+        if op != "Assign" {
+            let vs = self.start(raw)
+            let vt = self.end(raw)
+            value = self.binary(target, &op, raw, vs, vt, vs, vt)
+        }
+        self.consume_moves(value, true)
+        if self.is(target, "EPath") && self.seg_count(target) == 1 {
+            let n = self.seg_text(target, 0)
+            let ty = self.binding(&n)
+            let owned_ty = ty != no_ty() && !self.copyable(ty)
+            let present = self.any_scope_contains(&n)
+            if !present && (owned_ty || !self.expr_copyable(value)) {
+                if owned_ty {
+                    self.mark_flagged(&n)
+                }
+                let mut depth: usize = 0
+                if self.scopes.len() > 0 {
+                    depth = self.scopes.len() - 1
+                }
+                let key = String.from(&n)
+                match self.decl_depth.get(&key) {
+                    Some(d) => {
+                        if *d < self.scopes.len() {
+                            depth = *d
+                        }
+                    },
+                    None => {
+                    },
+                }
+                if depth < self.scopes.len() {
+                    self.push_into_scope(depth, &n)
+                }
+            }
+        }
+        let mut assign = stmt(2, "", target)
+        assign.b = value
+        self.emit(assign)
+    }
+
+    fn record_loop_exit(&mut self, len: usize) {
+        if !self.diverged() {
+            let state = self.outer_scopes(len)
+            let n = self.loops.len()
+            if n > 0 {
+                let lp = self.loops.get_mut(n - 1)
+                lp.exits.push(state)
+            }
+        }
+    }
+
+    fn finish_loop(&mut self, entry: Vec<Vec<string>>, body_end: Option<Vec<Vec<string>>>) {
+        let mut exits: Vec<Vec<Vec<string>>> = Vec::new()
+        match self.loops.pop() {
+            Some(lp) => {
+                let mut i: usize = 0
+                while i < lp.exits.len() {
+                    exits.push(copy_scopes(lp.exits.get(i)))
+                    i += 1
+                }
+            },
+            None => {
+            },
+        }
+        let mut reaching: Vec<Vec<Vec<string>>> = Vec::new()
+        reaching.push(copy_scopes(&entry))
+        match body_end {
+            Some(state) => { reaching.push(state) },
+            None => {
+            },
+        }
+        let mut k: usize = 0
+        while k < exits.len() {
+            reaching.push(copy_scopes(exits.get(k)))
+            k += 1
+        }
+        let merged = self.merge_branch_scopes(&entry, &reaching)
+        self.scopes = merged
+    }
+
+    fn lower_if(&mut self, s: usize) {
+        self.ensure_open()
+        let condition = self.kid(s, 0)
+        let then_branch = self.kid(s, 1)
+        let else_branch = self.kid(s, 2)
+        let then_block = self.new_block()
+        let else_block = self.new_block()
+        let join = self.new_block()
+        self.seal(term(2, then_block, else_block, condition))
+        let entry = copy_scopes(&self.scopes)
+        let mut reaching: Vec<Vec<Vec<string>>> = Vec::new()
+        self.current = then_block
+        if !self.lower_block(then_branch, join) {
+            reaching.push(copy_scopes(&self.scopes))
+        }
+        self.scopes = copy_scopes(&entry)
+        if else_branch != 0 && self.is(else_branch, "Block") {
+            self.current = else_block
+            if !self.lower_block(else_branch, join) {
+                reaching.push(copy_scopes(&self.scopes))
+            }
+        } else if else_branch != 0 {
+            self.current = else_block
+            self.lower_stmt(else_branch)
+            let diverged = self.diverged()
+            self.seal(term(1, join, 0, 0))
+            if !diverged {
+                reaching.push(copy_scopes(&self.scopes))
+            }
+        } else {
+            self.set_term(else_block, term(1, join, 0, 0))
+            reaching.push(copy_scopes(&entry))
+        }
+        let merged = self.merge_branch_scopes(&entry, &reaching)
+        self.scopes = merged
+        self.current = join
+    }
+
+    fn lower_while(&mut self, condition: usize, body: usize) {
+        self.ensure_open()
+        let header = self.new_block()
+        let body_entry = self.new_block()
+        let exit = self.new_block()
+        self.seal(term(1, header, 0, 0))
+        self.current = header
+        self.seal(term(2, body_entry, exit, condition))
+        let entry = copy_scopes(&self.scopes)
+        self.loops.push(LoopCtx { break_block: exit, cont_block: header, scope_len: self.scopes.len(), exits: Vec::new() })
+        self.current = body_entry
+        let diverged = self.lower_block(body, header)
+        let mut body_end: Option<Vec<Vec<string>>> = None
+        if !diverged {
+            body_end = Some(copy_scopes(&self.scopes))
+        }
+        self.finish_loop(entry, body_end)
+        self.current = exit
+    }
+
+    fn lower_for(&mut self, s: usize) {
+        self.ensure_open()
+        let ident = self.kid(s, 0)
+        let iterable = self.kid(s, 1)
+        let end = self.kid(s, 2)
+        let body = self.kid(s, 3)
+        let ss = self.start(ident)
+        let st = self.end(ident)
+        let iter = self.fresh("iter")
+        let end_tmp = self.fresh("end")
+        let i_tmp = self.fresh("i")
+        self.emit_let(&iter, iterable)
+        self.emit_let(&end_tmp, end)
+        let iter_path = self.path_expr(&iter, ss, st)
+        self.emit_let(&i_tmp, iter_path)
+        let header = self.new_block()
+        let body_entry = self.new_block()
+        let incr = self.new_block()
+        let exit = self.new_block()
+        self.seal(term(1, header, 0, 0))
+        self.current = header
+        let left = self.path_expr(&i_tmp, ss, st)
+        let right = self.path_expr(&end_tmp, ss, st)
+        let condition = self.binary(left, "Less", right, ss, st, ss, st)
+        self.seal(term(2, body_entry, exit, condition))
+        let entry = copy_scopes(&self.scopes)
+        self.loops.push(LoopCtx { break_block: exit, cont_block: incr, scope_len: self.scopes.len(), exits: Vec::new() })
+        self.current = body_entry
+        self.scopes.push(Vec::new())
+        let name = self.text(ident)
+        let i_path = self.path_expr(&i_tmp, ss, st)
+        self.emit_let(&name, i_path)
+        let statements = tree::kids_of(&self.nodes, body)
+        let mut k: usize = 0
+        while k < statements.len() {
+            self.lower_stmt(*statements.get(k))
+            k += 1
+        }
+        let diverged = self.diverged()
+        let depth = self.scopes.len() - 1
+        self.exit_scopes_to(depth)
+        self.seal(term(1, incr, 0, 0))
+        let mut body_end: Option<Vec<Vec<string>>> = None
+        if !diverged {
+            body_end = Some(copy_scopes(&self.scopes))
+        }
+        self.current = incr
+        let target = self.path_expr(&i_tmp, ss, st)
+        let cur = self.path_expr(&i_tmp, ss, st)
+        let one = self.int_one(ss, st)
+        let sum = self.binary(cur, "Add", one, ss, st, ss, st)
+        let mut assign = stmt(2, "", target)
+        assign.b = sum
+        self.emit(assign)
+        self.seal(term(1, header, 0, 0))
+        self.finish_loop(entry, body_end)
+        self.current = exit
+    }
+}
+
+// ----- match -----
+
+impl Mir {
+    // `variant_pattern`
+    fn variant_pattern(&mut self, p: usize, sty0: usize) -> usize {
+        if sty0 == no_ty() {
+            return p
+        }
+        let mut sty = sty0
+        while self.kind(sty) == 7 {
+            sty = self.kid_ty(sty, 0)
+        }
+        if self.is(p, "PBind") {
+            let ident = self.kid(p, 0)
+            let name = self.text(ident)
+            let mut ignored: Vec<usize> = Vec::new()
+            if self.variant_fields(sty, &name, &mut ignored) {
+                let s = self.start(ident)
+                let t = self.end(ident)
+                let path = self.path_of(&name, s, t)
+                return self.bare_variant(path, s, t)
+            }
+            return p
+        }
+        if self.is(p, "PPath") {
+            let path = self.kid(p, 0)
+            let last = self.last_segment(path)
+            let mut ignored: Vec<usize> = Vec::new()
+            if self.kcount(path) > 0 && self.variant_fields(sty, &last, &mut ignored) {
+                let s = self.start(path)
+                let t = self.end(path)
+                return self.bare_variant(path, s, t)
+            }
+            return p
+        }
+        if self.is(p, "PTuple") {
+            let path = self.kid(p, 0)
+            let vname = self.last_segment(path)
+            let mut fields: Vec<usize> = Vec::new()
+            let ignored = self.variant_fields(sty, &vname, &mut fields)
+            let args = tree::kids_of(&self.nodes, self.kid(p, 1))
+            let mut new_args: Vec<usize> = Vec::new()
+            let mut i: usize = 0
+            while i < args.len() {
+                let mut fty = no_ty()
+                if i < fields.len() {
+                    fty = *fields.get(i)
+                }
+                new_args.push(self.variant_pattern(*args.get(i), fty))
+                i += 1
+            }
+            let list = self.list(new_args)
+            let kids = self.two(path, list)
+            let s = self.start(p)
+            let t = self.end(p)
+            return self.node("PTuple", true, s, t, "", String.from(""), kids)
+        }
+        if self.is(p, "PStruct") {
+            let path = self.kid(p, 0)
+            let name = self.last_segment(path)
+            let mut declared: Vec<Entry> = Vec::new()
+            let ignored = self.struct_fields(sty, &name, &mut declared)
+            let fields = tree::kids_of(&self.nodes, self.kid(p, 1))
+            let mut new_fields: Vec<usize> = Vec::new()
+            let mut i: usize = 0
+            while i < fields.len() {
+                let f = *fields.get(i)
+                let ident = self.kid(f, 0)
+                let fname = self.text(ident)
+                let mut fty = no_ty()
+                match check::entry_position(&declared, &fname) {
+                    Some(at) => {
+                        let entry = declared.get(at)
+                        fty = entry.ty
+                    },
+                    None => {
+                    },
+                }
+                let sub = self.variant_pattern(self.kid(f, 1), fty)
+                let kids = self.two(ident, sub)
+                new_fields.push(self.node("PField", false, 0, 0, "", String.from(""), kids))
+                i += 1
+            }
+            let list = self.list(new_fields)
+            let kids = self.two(path, list)
+            let s = self.start(p)
+            let t = self.end(p)
+            let n = self.nodes.get(p)
+            let atoms = String.from(&n.atoms)
+            return self.node("PStruct", true, s, t, "", atoms, kids)
+        }
+        return p
+    }
+
+    // `flat_pattern`
+    fn flat_pattern(&mut self, p: usize) -> usize {
+        if !self.is(p, "PTuple") {
+            return p
+        }
+        let args = tree::kids_of(&self.nodes, self.kid(p, 1))
+        let mut new_args: Vec<usize> = Vec::new()
+        let mut i: usize = 0
+        while i < args.len() {
+            let a = *args.get(i)
+            if self.is_irrefutable_leaf(a) {
+                new_args.push(a)
+            } else {
+                let s = self.pat_start(a)
+                let t = self.pat_end(a)
+                new_args.push(self.wildcard(s, t))
+            }
+            i += 1
+        }
+        let list = self.list(new_args)
+        let kids = self.two(self.kid(p, 0), list)
+        let s = self.start(p)
+        let t = self.end(p)
+        return self.node("PTuple", true, s, t, "", String.from(""), kids)
+    }
+
+    fn lower_match(&mut self, scrutinee: usize, arm_list: usize) {
+        self.ensure_open()
+        let subject = self.fresh("match")
+        self.emit_let(&subject, scrutinee)
+        let join = self.new_block()
+        let otherwise = self.new_block()
+        self.set_dead(otherwise)
+        let arms = tree::kids_of(&self.nodes, arm_list)
+        let mut targets: Vec<usize> = Vec::new()
+        let mut i: usize = 0
+        while i < arms.len() {
+            targets.push(self.new_block())
+            i += 1
+        }
+        let raw_sty = self.expr_ty(scrutinee)
+        let mut sty = raw_sty
+        let mut by_ref = false
+        if raw_sty != no_ty() && self.kind(raw_sty) == 7 && self.o.c.is_enum_or_struct(self.kid_ty(raw_sty, 0)) {
+            sty = self.kid_ty(raw_sty, 0)
+            by_ref = true
+        }
+        let mut patterns: Vec<usize> = Vec::new()
+        let mut cascade = false
+        i = 0
+        while i < arms.len() {
+            let arm = *arms.get(i)
+            let p = self.variant_pattern(self.kid(arm, 0), sty)
+            patterns.push(p)
+            if self.kid(arm, 1) != 0 {
+                cascade = true
+            }
+            i += 1
+        }
+        i = 0
+        while i < patterns.len() && !cascade {
+            let p = *patterns.get(i)
+            if self.is_nested_pattern(p) || self.is(p, "PStruct") {
+                cascade = true
+            } else if sty != no_ty() && self.filter_through_ref(p, sty) != no_ty() {
+                cascade = true
+            }
+            i += 1
+        }
+        if cascade {
+            let mut tests: Vec<usize> = Vec::new()
+            i = 0
+            while i < arms.len() {
+                tests.push(self.new_block())
+                i += 1
+            }
+            let mut first = otherwise
+            if tests.len() > 0 {
+                first = *tests.get(0)
+            }
+            self.seal(term(1, first, 0, 0))
+            i = 0
+            while i < patterns.len() {
+                self.current = *tests.get(i)
+                let mut fail = otherwise
+                if i + 1 < tests.len() {
+                    fail = *tests.get(i + 1)
+                }
+                let arm = *arms.get(i)
+                let guard = self.kid(arm, 1)
+                let mut guard_block: usize = 0
+                if guard != 0 {
+                    guard_block = self.new_block()
+                }
+                let mut success = *targets.get(i)
+                if guard != 0 {
+                    success = guard_block
+                }
+                let test = PTest { subject: String.from(&subject), sty: sty, subject_is_ref: by_ref, success: success, fail: fail }
+                self.lower_pattern_test(*patterns.get(i), &test)
+                if guard != 0 {
+                    self.current = guard_block
+                    self.lower_guard(*patterns.get(i), guard, &subject, sty, by_ref)
+                    self.seal(term(2, *targets.get(i), fail, guard))
+                }
+                i += 1
+            }
+        } else {
+            let arm_patterns = resolve::copy_usizes(&patterns)
+            let arm_targets = resolve::copy_usizes(&targets)
+            self.seal(switch_term(5, &subject, arm_patterns, arm_targets, otherwise))
+        }
+        let entry = copy_scopes(&self.scopes)
+        let mut reaching: Vec<Vec<Vec<string>>> = Vec::new()
+        i = 0
+        while i < arms.len() {
+            let arm = *arms.get(i)
+            self.current = *targets.get(i)
+            self.scopes = copy_scopes(&entry)
+            let mut pre: Vec<MStmt> = Vec::new()
+            let mut owned: Vec<string> = Vec::new()
+            let consumed = self.arm_bindings(*patterns.get(i), &subject, sty, by_ref, &mut pre, &mut owned)
+            if consumed {
+                self.forget_owned(&subject)
+            }
+            let body = self.kid(arm, 2)
+            let mut diverged = false
+            if self.is(body, "Block") {
+                diverged = self.lower_block_with_pre(body, join, pre, owned)
+            } else {
+                self.scopes.push(owned)
+                let mut pending = pre
+                let mut ordered: Vec<MStmt> = Vec::new()
+                while pending.len() > 0 {
+                    match pending.pop() {
+                        Some(st) => { ordered.push(st) },
+                        None => {
+                        },
+                    }
+                }
+                while ordered.len() > 0 {
+                    match ordered.pop() {
+                        Some(st) => { self.emit(st) },
+                        None => {
+                        },
+                    }
+                }
+                let msg = self.panic_call(body)
+                if msg != no_ty() {
+                    self.lower_panic(msg)
+                    diverged = true
+                } else {
+                    self.consume_moves(body, true)
+                    self.emit(stmt(3, "", body))
+                }
+                let depth = self.scopes.len() - 1
+                self.exit_scopes_to(depth)
+                self.seal(term(1, join, 0, 0))
+            }
+            if !diverged {
+                reaching.push(copy_scopes(&self.scopes))
+            }
+            i += 1
+        }
+        let merged = self.merge_branch_scopes(&entry, &reaching)
+        self.scopes = merged
+        self.current = join
+    }
+
+    // `lower_pattern_test`
+    fn lower_pattern_test(&mut self, p: usize, test: &PTest) {
+        let s = self.pat_start(p)
+        let t = self.pat_end(p)
+        let inner = self.filter_through_ref(p, test.sty)
+        if inner != no_ty() {
+            let mut target = String.from(&test.subject)
+            if test.subject_is_ref {
+                target = self.fresh("mderef")
+                let value = self.deref_expr(&test.subject, s, t)
+                self.emit(stmt(1, &target, value))
+            }
+            let inner_test = PTest { subject: target, sty: inner, subject_is_ref: true, success: test.success, fail: test.fail }
+            self.lower_pattern_test(p, &inner_test)
+            return
+        }
+        if self.is(p, "PLit") || self.is(p, "PRange") {
+            let mut value = String.from(&test.subject)
+            if test.subject_is_ref {
+                value = self.fresh("mlit")
+                let deref = self.deref_expr(&test.subject, s, t)
+                self.emit(stmt(1, &value, deref))
+            }
+            let arms = self.one(p)
+            let targets = self.one(test.success)
+            self.seal(switch_term(5, &value, arms, targets, test.fail))
+            return
+        }
+        let children = self.refutable_children(p, test.sty)
+        let mut next = test.success
+        if children.len() > 0 {
+            next = self.new_block()
+        }
+        if self.is(p, "PStruct") {
+            self.seal(term(1, next, 0, 0))
+        } else {
+            let flat = self.flat_pattern(p)
+            let arms = self.one(flat)
+            let targets = self.one(next)
+            self.seal(switch_term(5, &test.subject, arms, targets, test.fail))
+        }
+        if children.len() == 0 {
+            return
+        }
+        self.current = next
+        let mut base = String.from(&test.subject)
+        if !test.subject_is_ref {
+            base = self.fresh("mtest")
+            let path = self.path_expr(&test.subject, s, t)
+            let borrow = self.borrow_expr(path, s, t)
+            self.emit(stmt(1, &base, borrow))
+        }
+        let count = children.len()
+        let mut k: usize = 0
+        while k < count {
+            let child = children.get(k)
+            let access = copy_access(&child.access)
+            let child_pattern = child.pattern
+            let child_ty = child.ty
+            let field = self.fresh("mfield")
+            let fs = self.field_ref_stmt(&field, &base, &access, s, t)
+            self.emit(fs)
+            let mut cont = test.success
+            if k + 1 < count {
+                cont = self.new_block()
+            }
+            let inner_test = PTest { subject: field, sty: child_ty, subject_is_ref: true, success: cont, fail: test.fail }
+            self.lower_pattern_test(child_pattern, &inner_test)
+            if k + 1 < count {
+                self.current = cont
+            }
+            k += 1
+        }
+    }
+
+    // `refutable_children`
+    fn refutable_children(&mut self, p: usize, sty: usize) -> Vec<Child> {
+        let mut out: Vec<Child> = Vec::new()
+        if self.is(p, "PTuple") {
+            let variant = self.last_segment(self.kid(p, 0))
+            let mut fields: Vec<usize> = Vec::new()
+            let ignored = self.variant_fields(sty, &variant, &mut fields)
+            let args = tree::kids_of(&self.nodes, self.kid(p, 1))
+            let mut i: usize = 0
+            while i < args.len() {
+                let a = *args.get(i)
+                if !self.is_irrefutable_leaf(a) {
+                    let mut ty = no_ty()
+                    if i < fields.len() {
+                        ty = *fields.get(i)
+                    }
+                    out.push(Child { access: Access { is_variant: true, variant: String.from(&variant), index: i, field: String.from("") }, pattern: a, ty: ty })
+                }
+                i += 1
+            }
+        } else if self.is(p, "PStruct") {
+            let name = self.last_segment(self.kid(p, 0))
+            let mut declared: Vec<Entry> = Vec::new()
+            let ignored = self.struct_fields(sty, &name, &mut declared)
+            let fields = tree::kids_of(&self.nodes, self.kid(p, 1))
+            let mut i: usize = 0
+            while i < fields.len() {
+                let f = *fields.get(i)
+                let sub = self.kid(f, 1)
+                if !self.is_irrefutable_leaf(sub) {
+                    let fname = self.text(self.kid(f, 0))
+                    let mut ty = no_ty()
+                    match check::entry_position(&declared, &fname) {
+                        Some(at) => {
+                            let entry = declared.get(at)
+                            ty = entry.ty
+                        },
+                        None => {
+                        },
+                    }
+                    out.push(Child { access: Access { is_variant: false, variant: String.from(""), index: 0, field: fname }, pattern: sub, ty: ty })
+                }
+                i += 1
+            }
+        }
+        return out
+    }
+
+    // `field_ref_stmt`
+    fn field_ref_stmt(&mut self, name: &str, base: &str, access: &Access, s: usize, t: usize) -> MStmt {
+        if access.is_variant {
+            return variant_stmt(7, name, base, &access.variant, access.index)
+        }
+        let field = self.field_expr(base, &access.field, s, t)
+        let borrow = self.borrow_expr(field, s, t)
+        return stmt(1, name, borrow)
+    }
+
+    // `take` d'`owned_lets` : déplacement d'un champ hors du sujet
+    fn take_stmt(&mut self, access: &Access, name: &str, subject: &str, s: usize, t: usize) -> MStmt {
+        if access.is_variant {
+            return variant_stmt(6, name, subject, &access.variant, access.index)
+        }
+        let field = self.field_expr(subject, &access.field, s, t)
+        return stmt(1, name, field)
+    }
+
+    // `lower_guard`
+    fn lower_guard(&mut self, p: usize, guard: usize, subject: &str, sty: usize, by_ref: bool) {
+        let s = self.start(guard)
+        let t = self.end(guard)
+        let mut pre: Vec<MStmt> = Vec::new()
+        if by_ref {
+            if self.is(p, "PBind") {
+                let ident = self.kid(p, 0)
+                let name = self.text(ident)
+                let value = self.path_expr(subject, self.start(ident), self.end(ident))
+                pre.push(stmt(1, &name, value))
+            } else {
+                self.borrowed_lets(p, subject, sty, &mut pre)
+            }
+        } else {
+            let peek = self.fresh("mpeek")
+            let path = self.path_expr(subject, s, t)
+            let borrow = self.borrow_expr(path, s, t)
+            let value = self.deref_expr_of(borrow, s, t)
+            self.emit(stmt(1, &peek, value))
+            let mut ignored: Vec<string> = Vec::new()
+            if self.is(p, "PBind") {
+                let name = self.text(self.kid(p, 0))
+                let peek_path = self.path_expr(&peek, s, t)
+                let peek_borrow = self.borrow_expr(peek_path, s, t)
+                let read = self.deref_expr_of(peek_borrow, s, t)
+                pre.push(stmt(1, &name, read))
+            } else {
+                let unused = self.owned_lets(p, &peek, sty, &mut pre, &mut ignored)
+            }
+        }
+        let mut ordered: Vec<MStmt> = Vec::new()
+        while pre.len() > 0 {
+            match pre.pop() {
+                Some(st) => { ordered.push(st) },
+                None => {
+                },
+            }
+        }
+        while ordered.len() > 0 {
+            match ordered.pop() {
+                Some(st) => { self.emit(st) },
+                None => {
+                },
+            }
+        }
+    }
+
+    // `forget_owned`
+    fn forget_owned(&mut self, name: &str) {
+        if self.remove_owned(name) {
+            self.moved_log.push(String.from(name))
+            let mut flag = stmt(10, name, 0)
+            flag.flag = false
+            self.emit(flag)
+        }
+    }
+
+    // `arm_bindings` : rend vrai si le sujet a cédé tout son contenu
+    fn arm_bindings(&mut self, p: usize, subject: &str, sty: usize, by_ref: bool, pre: &mut Vec<MStmt>, owned: &mut Vec<string>) -> bool {
+        if self.is(p, "PBind") {
+            let ident = self.kid(p, 0)
+            let name = self.text(ident)
+            let value = self.path_expr(subject, self.start(ident), self.end(ident))
+            pre.push(stmt(1, &name, value))
+            return false
+        }
+        if by_ref {
+            self.borrowed_lets(p, subject, sty, pre)
+            return false
+        }
+        return self.owned_lets(p, subject, sty, pre, owned)
+    }
+
+    // `owned_lets`
+    fn owned_lets(&mut self, p: usize, subject: &str, sty: usize, pre: &mut Vec<MStmt>, owned: &mut Vec<string>) -> bool {
+        let inner = self.filter_through_ref(p, sty)
+        if inner != no_ty() {
+            self.borrowed_lets(p, subject, inner, pre)
+            return false
+        }
+        let s = self.pat_start(p)
+        let t = self.pat_end(p)
+        let mut children: Vec<Child> = Vec::new()
+        let mut is_struct = false
+        if self.is(p, "PTuple") {
+            let variant = self.last_segment(self.kid(p, 0))
+            let mut fields: Vec<usize> = Vec::new()
+            let ignored = self.variant_fields(sty, &variant, &mut fields)
+            let args = tree::kids_of(&self.nodes, self.kid(p, 1))
+            let mut i: usize = 0
+            while i < args.len() {
+                let mut ty = no_ty()
+                if i < fields.len() {
+                    ty = *fields.get(i)
+                }
+                children.push(Child { access: Access { is_variant: true, variant: String.from(&variant), index: i, field: String.from("") }, pattern: *args.get(i), ty: ty })
+                i += 1
+            }
+        } else if self.is(p, "PStruct") {
+            is_struct = true
+            let name = self.last_segment(self.kid(p, 0))
+            let mut declared: Vec<Entry> = Vec::new()
+            let ignored = self.struct_fields(sty, &name, &mut declared)
+            let fields = tree::kids_of(&self.nodes, self.kid(p, 1))
+            let mut d: usize = 0
+            while d < declared.len() {
+                let entry = declared.get(d)
+                let fname = String.from(&entry.name)
+                let fty = entry.ty
+                let mut cited: usize = 0
+                let mut i: usize = 0
+                while i < fields.len() && cited == 0 {
+                    let f = *fields.get(i)
+                    if self.text(self.kid(f, 0)) == fname {
+                        cited = self.kid(f, 1)
+                    }
+                    i += 1
+                }
+                children.push(Child { access: Access { is_variant: false, variant: String.from(""), index: 0, field: fname }, pattern: cited, ty: fty })
+                d += 1
+            }
+        } else {
+            return false
+        }
+        let mut moved = false
+        let mut k: usize = 0
+        while k < children.len() {
+            let child = children.get(k)
+            let access = copy_access(&child.access)
+            let sub = child.pattern
+            let field_ty = child.ty
+            let owns = field_ty != no_ty() && !self.copyable(field_ty)
+            let mut counted = true
+            if sub != 0 && self.is(sub, "PBind") {
+                let name = self.text(self.kid(sub, 0))
+                let taken = self.take_stmt(&access, &name, subject, s, t)
+                pre.push(taken)
+                if owns {
+                    owned.push(name)
+                }
+            } else if sub != 0 && (self.is(sub, "PTuple") || self.is(sub, "PStruct")) {
+                let hidden = self.fresh("moved")
+                let taken = self.take_stmt(&access, &hidden, subject, s, t)
+                pre.push(taken)
+                if owns {
+                    owned.push(String.from(&hidden))
+                }
+                if self.owned_lets(sub, &hidden, field_ty, pre, owned) {
+                    let kept = without_name(&*owned, &hidden)
+                    *owned = kept
+                }
+            } else if owns {
+                let hidden = self.fresh("moved")
+                let taken = self.take_stmt(&access, &hidden, subject, s, t)
+                pre.push(taken)
+                owned.push(hidden)
+            } else {
+                counted = false
+            }
+            if counted && owns {
+                moved = true
+            }
+            k += 1
+        }
+        if is_struct {
+            return moved
+        }
+        if moved {
+            pre.push(variant_stmt(8, "", subject, "", 0))
+        }
+        return false
+    }
+
+    // `borrowed_lets`
+    fn borrowed_lets(&mut self, p: usize, subject: &str, sty: usize, pre: &mut Vec<MStmt>) {
+        let s = self.pat_start(p)
+        let t = self.pat_end(p)
+        let inner = self.filter_through_ref(p, sty)
+        if inner != no_ty() {
+            let target = self.fresh("mderef")
+            let value = self.deref_expr(subject, s, t)
+            pre.push(stmt(1, &target, value))
+            self.borrowed_lets(p, &target, inner, pre)
+            return
+        }
+        let mut children: Vec<Child> = Vec::new()
+        if self.is(p, "PTuple") {
+            let variant = self.last_segment(self.kid(p, 0))
+            let mut fields: Vec<usize> = Vec::new()
+            let ignored = self.variant_fields(sty, &variant, &mut fields)
+            let args = tree::kids_of(&self.nodes, self.kid(p, 1))
+            let mut i: usize = 0
+            while i < args.len() {
+                let mut ty = no_ty()
+                if i < fields.len() {
+                    ty = *fields.get(i)
+                }
+                children.push(Child { access: Access { is_variant: true, variant: String.from(&variant), index: i, field: String.from("") }, pattern: *args.get(i), ty: ty })
+                i += 1
+            }
+        } else if self.is(p, "PStruct") {
+            let name = self.last_segment(self.kid(p, 0))
+            let mut declared: Vec<Entry> = Vec::new()
+            let ignored = self.struct_fields(sty, &name, &mut declared)
+            let fields = tree::kids_of(&self.nodes, self.kid(p, 1))
+            let mut i: usize = 0
+            while i < fields.len() {
+                let f = *fields.get(i)
+                let fname = self.text(self.kid(f, 0))
+                let mut ty = no_ty()
+                match check::entry_position(&declared, &fname) {
+                    Some(at) => {
+                        let entry = declared.get(at)
+                        ty = entry.ty
+                    },
+                    None => {
+                    },
+                }
+                children.push(Child { access: Access { is_variant: false, variant: String.from(""), index: 0, field: fname }, pattern: self.kid(f, 1), ty: ty })
+                i += 1
+            }
+        } else {
+            return
+        }
+        let mut k: usize = 0
+        while k < children.len() {
+            let child = children.get(k)
+            let access = copy_access(&child.access)
+            let sub = child.pattern
+            let field_ty = child.ty
+            let mut name = String.from("")
+            let mut nested = false
+            if self.is(sub, "PBind") {
+                name = self.text(self.kid(sub, 0))
+            } else if self.is(sub, "PTuple") || self.is(sub, "PStruct") {
+                name = self.fresh("mref")
+                nested = true
+            }
+            if name != "" {
+                let fs = self.field_ref_stmt(&name, subject, &access, s, t)
+                pre.push(fs)
+                if nested {
+                    self.borrowed_lets(sub, &name, field_ty, pre)
+                }
+            }
+            k += 1
+        }
+    }
+}
+
+// ----- try -----
+
+impl Mir {
+    fn lower_try(&mut self, s: usize) {
+        self.ensure_open()
+        let body = self.kid(s, 0)
+        let handlers = tree::kids_of(&self.nodes, self.kid(s, 1))
+        let bs = self.start(body)
+        let bt = self.end(body)
+        let join = self.new_block()
+        let dispatch = self.new_block()
+        let propagate = self.new_block()
+        let exc = self.fresh("exc")
+        let entry = copy_scopes(&self.scopes)
+        let log_start = self.moved_log.len()
+        self.exceptions.push(ExceptCtx { dispatch: dispatch, exc_name: String.from(&exc), scope_len: self.scopes.len() })
+        let mut reaching: Vec<Vec<Vec<string>>> = Vec::new()
+        if !self.lower_block(body, join) {
+            reaching.push(copy_scopes(&self.scopes))
+        }
+        let ignored = self.exceptions.pop()
+        let body_end = copy_scopes(&self.scopes)
+        let mut both: Vec<Vec<Vec<string>>> = Vec::new()
+        both.push(copy_scopes(&entry))
+        both.push(body_end)
+        let mut handler_entry = self.merge_branch_scopes(&entry, &both)
+        let mut m = log_start
+        while m < self.moved_log.len() {
+            let name = String.from(self.moved_log.get(m))
+            let mut held = false
+            let mut h: usize = 0
+            while h < handler_entry.len() {
+                if contains(handler_entry.get(h), &name) {
+                    held = true
+                }
+                h += 1
+            }
+            if held {
+                self.mark_flagged(&name)
+            }
+            m += 1
+        }
+        while handler_entry.len() > entry.len() {
+            let dropped = handler_entry.pop()
+        }
+        self.scopes = copy_scopes(&handler_entry)
+        self.current = dispatch
+        let mut handler_blocks: Vec<usize> = Vec::new()
+        let mut types: Vec<usize> = Vec::new()
+        let mut i: usize = 0
+        while i < handlers.len() {
+            handler_blocks.push(self.new_block())
+            types.push(self.kid(*handlers.get(i), 0))
+            i += 1
+        }
+        let targets = resolve::copy_usizes(&handler_blocks)
+        self.seal(switch_term(6, &exc, types, targets, propagate))
+        self.current = propagate
+        let n = self.exceptions.len()
+        if n > 0 {
+            let parent = self.last_exception()
+            let parent_dispatch = parent.dispatch
+            let parent_name = String.from(&parent.exc_name)
+            let scope_len = parent.scope_len
+            let value = self.path_expr(&exc, bs, bt)
+            self.emit(stmt(5, &parent_name, value))
+            self.drop_scopes_to(scope_len)
+            self.seal(term(1, parent_dispatch, 0, 0))
+        } else {
+            let value = self.path_expr(&exc, bs, bt)
+            self.seal(term(4, 0, 0, value))
+        }
+        i = 0
+        while i < handlers.len() {
+            let handler = *handlers.get(i)
+            self.current = *handler_blocks.get(i)
+            let mut pre: Vec<MStmt> = Vec::new()
+            let binding = self.kid(handler, 1)
+            if binding != 0 {
+                let name = self.text(binding)
+                let value = self.path_expr(&exc, self.start(binding), self.end(binding))
+                pre.push(stmt(1, &name, value))
+            }
+            self.scopes = copy_scopes(&handler_entry)
+            if !self.lower_block_with_pre(self.kid(handler, 2), join, pre, Vec::new()) {
+                reaching.push(copy_scopes(&self.scopes))
+            }
+            i += 1
+        }
+        let merged = self.merge_branch_scopes(&entry, &reaching)
+        self.scopes = merged
+        self.current = join
+    }
+}
+
+// ----- fonctions -----
+
+impl Mir {
+    fn lower_function(&mut self, f: &HirFunction) {
+        self.blocks = Vec::new()
+        let first = self.new_block()
+        self.current = first
+        self.loops = Vec::new()
+        self.exceptions = Vec::new()
+        self.scopes = Vec::new()
+        self.temp_counter = 0
+        self.decl_depth = HashMap::new()
+        self.flagged = Vec::new()
+        self.moved_log = Vec::new()
+        self.has_env = false
+        self.env = HashMap::new()
+        let mut env_at = no_ty()
+        match self.env_index.get(&f.name) {
+            Some(e) => { env_at = *e },
+            None => {
+            },
+        }
+        if env_at != no_ty() {
+            let fn_env = self.o.c.env.get(env_at)
+            let map = env_map(&fn_env.entries)
+            self.env = map
+            self.has_env = true
+        }
+        if f.body != 0 {
+            let exit = self.new_block()
+            let mut names: Vec<string> = Vec::new()
+            let mut i: usize = 0
+            while i < f.params.len() {
+                let param = f.params.get(i)
+                names.push(String.from(&param.name))
+                i += 1
+            }
+            self.scopes.push(names)
+            i = 0
+            while i < f.params.len() {
+                let param = f.params.get(i)
+                self.set_decl_depth(&param.name, 0)
+                i += 1
+            }
+            let ignored = self.lower_block(f.body, exit)
+            if self.scopes.len() > 0 {
+                self.current = exit
+                self.exit_scopes_to(0)
+            }
+            if self.term_kind(exit) == 0 {
+                self.set_term(exit, term(3, 0, 0, 0))
+            }
+        } else {
+            self.seal(term(3, 0, 0, 0))
+        }
+    }
+}
+
+// ----- texte de `nova mir` -----
+
+fn push_names(out: &mut StringBuilder, names: &Vec<string>) {
+    let mut i: usize = 0
+    while i < names.len() {
+        out.push_str(" ")
+        out.push_str(names.get(i))
+        i += 1
+    }
+}
+
+fn push_unwind(out: &mut StringBuilder, mark: &str, u: &Unwind) {
+    out.push_str("    ")
+    out.push_str(mark)
+    push_names(out, &u.drops)
+    out.push_str(" |")
+    if u.has_target {
+        out.push_str(" ")
+        out.push_str(&u.target_name)
+        out.push_str(" ")
+        tree::push_usize(out, u.target_block)
+    } else {
+        out.push_str(" _")
+    }
+    out.push_str(" |")
+    push_names(out, &u.return_drops)
+    out.push_str("\n")
+}
+
+fn push_line(out: &mut StringBuilder, head: &str, name: &str) {
+    out.push_str("    ")
+    out.push_str(head)
+    if name != "" {
+        out.push_str(" ")
+        out.push_str(name)
+    }
+    out.push_str("\n")
+}
+
+fn push_option(out: &mut StringBuilder, nodes: &Vec<Node>, node: usize, depth: usize) {
+    if node == 0 {
+        let mut d: usize = 0
+        while d < depth {
+            out.push_str("  ")
+            d += 1
+        }
+        out.push_str("_\n")
+    } else {
+        parser::dump_node(out, nodes, node, depth)
+    }
+}
+
+fn push_variant(out: &mut StringBuilder, head: &str, s: &MStmt) {
+    out.push_str("    ")
+    out.push_str(head)
+    out.push_str(" ")
+    out.push_str(&s.name)
+    out.push_str(" ")
+    out.push_str(&s.subject)
+    out.push_str(" ")
+    out.push_str(&s.variant)
+    out.push_str(" ")
+    tree::push_usize(out, s.field)
+    out.push_str("\n")
+}
+
+fn push_stmt(out: &mut StringBuilder, nodes: &Vec<Node>, s: &MStmt) {
+    let k = s.kind
+    if k == 0 {
+        push_unwind(out, "~", &s.unwind)
+    } else if k == 1 {
+        push_line(out, "let", &s.name)
+        parser::dump_node(out, nodes, s.a, 3)
+    } else if k == 2 {
+        push_line(out, "assign", "")
+        parser::dump_node(out, nodes, s.a, 3)
+        parser::dump_node(out, nodes, s.b, 3)
+    } else if k == 3 {
+        push_line(out, "eval", "")
+        parser::dump_node(out, nodes, s.a, 3)
+    } else if k == 4 {
+        push_line(out, "drop", &s.name)
+    } else if k == 5 {
+        push_line(out, "letexc", &s.name)
+        parser::dump_node(out, nodes, s.a, 3)
+    } else if k == 6 {
+        push_variant(out, "letvariant", s)
+    } else if k == 7 {
+        push_variant(out, "letvariantref", s)
+    } else if k == 8 {
+        push_line(out, "forget", &s.subject)
+    } else if k == 9 {
+        push_line(out, "letreturn", &s.name)
+        parser::dump_node(out, nodes, s.a, 3)
+    } else {
+        out.push_str("    flag ")
+        out.push_str(&s.name)
+        if s.flag {
+            out.push_str(" true\n")
+        } else {
+            out.push_str(" false\n")
+        }
+    }
+}
+
+fn push_term(out: &mut StringBuilder, nodes: &Vec<Node>, t: &Term) {
+    let k = t.kind
+    if k == 0 {
+        out.push_str("    -> unreachable\n")
+    } else if k == 1 {
+        out.push_str("    -> goto ")
+        tree::push_usize(out, t.a)
+        out.push_str("\n")
+    } else if k == 2 {
+        out.push_str("    -> branch ")
+        tree::push_usize(out, t.a)
+        out.push_str(" ")
+        tree::push_usize(out, t.b)
+        out.push_str("\n")
+        parser::dump_node(out, nodes, t.expr, 3)
+    } else if k == 3 {
+        out.push_str("    -> return\n")
+        push_option(out, nodes, t.expr, 3)
+    } else if k == 4 {
+        out.push_str("    -> raise\n")
+        parser::dump_node(out, nodes, t.expr, 3)
+    } else if k == 5 || k == 6 {
+        if k == 5 {
+            out.push_str("    -> switch ")
+        } else {
+            out.push_str("    -> switchtype ")
+        }
+        out.push_str(&t.subject)
+        out.push_str(" ")
+        tree::push_usize(out, t.b)
+        out.push_str("\n")
+        let mut i: usize = 0
+        while i < t.arms.len() {
+            out.push_str("      arm ")
+            tree::push_usize(out, *t.targets.get(i))
+            out.push_str("\n")
+            push_option(out, nodes, *t.arms.get(i), 4)
+            i += 1
+        }
+    } else {
+        out.push_str("    -> panic\n")
+        push_option(out, nodes, t.expr, 3)
+    }
+}
+
+impl Mir {
+    // texte d'une fonction abaissée ; les mises à jour du drop flag d'une
+    // liaison sans flag sont retirées avec leur contexte d'unwind
+    fn dump_function(&self, out: &mut StringBuilder, f: &HirFunction) {
+        out.push_str("fn ")
+        out.push_str(&f.name)
+        out.push_str(" ")
+        tree::push_usize(out, f.start)
+        out.push_str(":")
+        tree::push_usize(out, f.end)
+        out.push_str("\n")
+        let mut i: usize = 0
+        while i < f.params.len() {
+            let p = f.params.get(i)
+            out.push_str("  param ")
+            out.push_str(&p.name)
+            out.push_str(" ")
+            tree::push_usize(out, p.start)
+            out.push_str(":")
+            tree::push_usize(out, p.end)
+            if p.mutable_receiver {
+                out.push_str(" mut")
+            }
+            out.push_str("\n")
+            i += 1
+        }
+        out.push_str("  flags")
+        push_names(out, &self.flagged)
+        out.push_str("\n")
+        let mut b: usize = 0
+        while b < self.blocks.len() {
+            let block = self.blocks.get(b)
+            out.push_str("  bb")
+            tree::push_usize(out, b)
+            if !block.alive {
+                out.push_str(" mort")
+            }
+            out.push_str("\n")
+            let mut k: usize = 0
+            while k < block.stmts.len() {
+                let s = block.stmts.get(k)
+                let mut skip = false
+                if s.kind == 0 && k + 1 < block.stmts.len() {
+                    let next = block.stmts.get(k + 1)
+                    if next.kind == 10 && !contains(&self.flagged, &next.name) {
+                        skip = true
+                    }
+                }
+                if skip {
+                    k += 2
+                } else {
+                    if !(s.kind == 10 && !contains(&self.flagged, &s.name)) {
+                        push_stmt(out, &self.nodes, s)
+                    }
+                    k += 1
+                }
+            }
+            push_term(out, &self.nodes, &block.term)
+            push_unwind(out, "~>", &block.term_unwind)
+            b += 1
+        }
+    }
+}
+
+fn is_std_file(module: &Vec<string>) -> bool {
+    return module.len() > 0 && module.get(0) == "std"
+}
+
+fn render(root: &str) -> Result<string, string> {
+    match project::load(root) {
+        Ok(loaded) => {
+            let mut project = loaded
+            let mut out = StringBuilder::new()
+            if project.diagnostics.len() > 0 {
+                project::push_diagnostics(&mut out, &project.diagnostics)
+                return Ok(out.to_string())
+            }
+            let imports = project::resolve_imports(&mut project)
+            if imports.len() > 0 {
+                project::push_diagnostics(&mut out, &imports)
+                return Ok(out.to_string())
+            }
+            let mut located: Vec<Located> = Vec::new()
+            let global = types::collect_project(&project, &mut located)
+            if located.len() > 0 {
+                project::push_diagnostics(&mut out, &located)
+                return Ok(out.to_string())
+            }
+            let mut c = check::new_checker(global)
+            let mut type_checks: Vec<Located> = Vec::new()
+            let mut f: usize = 0
+            while f < project.files.len() {
+                let file = project.files.get(f)
+                if !is_std_file(&file.module) {
+                    c.visible = resolve::copy_strings(&file.visible)
+                    c.check_file(&file.parsed.parser.nodes, file.parsed.root)
+                    types::locate(&mut type_checks, &file.path, &c.checks.diagnostics)
+                    c.checks.diagnostics = Vec::new()
+                }
+                f += 1
+            }
+            if type_checks.len() > 0 {
+                project::push_diagnostics(&mut out, &type_checks)
+                return Ok(out.to_string())
+            }
+            let mut env_index: HashMap<string, usize> = HashMap::new()
+            let mut e: usize = 0
+            while e < c.env.len() {
+                let fn_env = c.env.get(e)
+                let ignored = env_index.insert(String.from(&fn_env.key), e)
+                e += 1
+            }
+            let mut o = ownership::new_owner(c, env_index)
+            let mut g: usize = 0
+            while g < project.files.len() {
+                let file = project.files.get(g)
+                let mut summaries = o.collect_summaries(&file.parsed.parser.nodes, file.parsed.root)
+                while summaries.list.len() > 0 {
+                    match summaries.list.pop() {
+                        Some(s) => { o.global.put(s) },
+                        None => {
+                        },
+                    }
+                }
+                g += 1
+            }
+            let mut checks: Vec<Located> = Vec::new()
+            let mut h: usize = 0
+            while h < project.files.len() {
+                let file = project.files.get(h)
+                if !is_std_file(&file.module) {
+                    o.local = o.collect_summaries(&file.parsed.parser.nodes, file.parsed.root)
+                    o.analyze_file(&file.parsed.parser.nodes, file.parsed.root)
+                    types::locate(&mut checks, &file.path, &o.checks.diagnostics)
+                    o.checks.diagnostics = Vec::new()
+                }
+                h += 1
+            }
+            if checks.len() > 0 {
+                project::push_diagnostics(&mut out, &checks)
+                return Ok(out.to_string())
+            }
+            let mut index: HashMap<string, usize> = HashMap::new()
+            let mut x: usize = 0
+            while x < o.c.env.len() {
+                let fn_env = o.c.env.get(x)
+                let ignored = index.insert(String.from(&fn_env.key), x)
+                x += 1
+            }
+            let mut m = Mir {
+                o: o,
+                nodes: Vec::new(),
+                env_index: index,
+                blocks: Vec::new(),
+                current: 0,
+                loops: Vec::new(),
+                exceptions: Vec::new(),
+                scopes: Vec::new(),
+                temp_counter: 0,
+                has_env: false,
+                env: HashMap::new(),
+                decl_depth: HashMap::new(),
+                flagged: Vec::new(),
+                moved_log: Vec::new(),
+            }
+            let mut k: usize = 0
+            while k < project.files.len() {
+                let file = project.files.get(k)
+                if !is_std_file(&file.module) {
+                    let arena = copy_arena(&file.parsed.parser.nodes)
+                    let functions = hir::lower(&mut m.o.c.r, &arena, file.parsed.root)
+                    m.nodes = arena
+                    let mut i: usize = 0
+                    while i < functions.len() {
+                        let function = functions.get(i)
+                        m.lower_function(function)
+                        m.dump_function(&mut out, function)
+                        i += 1
+                    }
+                }
+                k += 1
+            }
+            return Ok(out.to_string())
+        }
+        Err(message) => {
+            return Err(message)
+        }
+    }
+}

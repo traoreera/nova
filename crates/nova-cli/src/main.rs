@@ -46,6 +46,7 @@ fn main() -> ExitCode {
         "decls" => declarations_dump(path),
         "typed" => typed_dump(path),
         "owned" => owned_dump(path),
+        "mir" => mir_dump(path),
         _ => {
             usage();
             ExitCode::from(2)
@@ -70,6 +71,7 @@ fn usage() {
     );
     eprintln!("  decls  imprime le programme fusionné et les diagnostics des déclarations");
     eprintln!("  owned  imprime résumés d'origine, destructions et diagnostics d'ownership");
+    eprintln!("  mir    imprime le HIR/MIR de chaque fonction hors std (ou les diagnostics)");
     eprintln!("  typed  imprime les types des liaisons de chaque corps et ses diagnostics");
 }
 
@@ -513,6 +515,72 @@ fn owned_dump(path: &Path) -> ExitCode {
         }
     }
     located_lines(&mut out, &checks);
+    print!("{out}");
+    ExitCode::SUCCESS
+}
+
+/// HIR et MIR de chaque fichier hors `std` (`mir_dump`), référence de
+/// `selfhost/mir.nx`. Si le typage ou l'ownership échoue, seuls leurs
+/// diagnostics sont écrits : le pipeline s'arrêterait là.
+fn mir_dump(path: &Path) -> ExitCode {
+    let mut out = String::new();
+    let (loaded, program) = match merged_program(path, &mut out) {
+        Ok(Some(merged)) => merged,
+        Ok(None) => {
+            print!("{out}");
+            return ExitCode::SUCCESS;
+        }
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut type_diagnostics = Vec::new();
+    let mut env = types::TypeEnv::new();
+    for file in &loaded.files {
+        if file.module_path.first().is_some_and(|m| m == "std") {
+            continue;
+        }
+        let (diagnostics, module_env) = types::check_typed(&file.ast, &program);
+        env.extend(module_env);
+        for diagnostic in diagnostics {
+            type_diagnostics.push(LocatedDiagnostic {
+                source: file.source.clone(),
+                diagnostic,
+            });
+        }
+    }
+    if !type_diagnostics.is_empty() {
+        located_lines(&mut out, &type_diagnostics);
+        print!("{out}");
+        return ExitCode::SUCCESS;
+    }
+    let mut checks = Vec::new();
+    for file in &loaded.files {
+        if file.module_path.first().is_some_and(|m| m == "std") {
+            continue;
+        }
+        let report = ownership::analyze(&file.source, &file.ast, Some(&env), Some(&program));
+        for diagnostic in report.diagnostics {
+            checks.push(LocatedDiagnostic {
+                source: file.source.clone(),
+                diagnostic,
+            });
+        }
+    }
+    if !checks.is_empty() {
+        located_lines(&mut out, &checks);
+        print!("{out}");
+        return ExitCode::SUCCESS;
+    }
+    for file in &loaded.files {
+        if file.module_path.first().is_some_and(|m| m == "std") {
+            continue;
+        }
+        let hir_file = hir::lower(&file.ast);
+        let module = mir::lower(&hir_file, &env, &program);
+        out.push_str(&nova_frontend::mir_dump::dump(&hir_file, &module));
+    }
     print!("{out}");
     ExitCode::SUCCESS
 }

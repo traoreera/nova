@@ -192,6 +192,22 @@ jusqu'au bout :
      `selfhost/`, les extraits des tests Rust (tout le corpus négatif
      d'ownership compris) et `OWNED_CAS` ; il est passé sans écart, sans
      révéler de bug du compilateur Rust.
+   - **HIR et MIR** (`selfhost/hir.nx`, `selfhost/mir.nx`, environ
+     2 800 lignes) — **fait**. `nova mir <racine>` (`mir_dump.rs`) écrit,
+     pour chaque fichier hors `std` dont le typage et l'ownership passent
+     (sinon leurs seuls diagnostics), chaque fonction du HIR (nom MIR,
+     `Type::slot` pour une méthode, paramètres) et son MIR : blocs de base
+     (` mort` pour un bloc inatteignable), instructions précédées de leur
+     contexte d'unwind (`~ drops | cible | return_drops`), terminateurs et
+     liaisons à drop flag ; expressions, motifs et types sont écrits comme
+     par `nova ast`. Côté NOVA, le HIR est la liste des fonctions sur
+     l'arène du parseur ; le MIR abaisse directement les nœuds et ajoute
+     dans une copie de l'arène ceux qu'il synthétise (chemins vers les
+     liaisons cachées `__nova_*`, emprunts et déréférencements des motifs en
+     cascade, désucrage du `for`, opérateurs composés). Le test compare les
+     mêmes sources que l'ownership plus `MIR_CAS` (boucles et drop flags,
+     motifs gardés, imbriqués et empruntés, `try` imbriqués) ; il est passé
+     sans écart. L'étape 4 est terminée.
 5. **Codegen** : critère « IR LLVM identique à l'octet près », la méthode déjà
    utilisée pour valider les refactorisations.
 6. **Amorçage** : le compilateur NOVA, compilé par le compilateur Rust, se

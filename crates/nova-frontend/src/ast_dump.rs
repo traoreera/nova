@@ -37,6 +37,36 @@ pub fn dump(file: &AstFile, diagnostics: &[Diagnostic]) -> String {
     w.out
 }
 
+/// Texte d'une expression seule, indentée de `depth` niveaux (vidage MIR).
+pub fn dump_expr(expr: &Expr, depth: usize) -> String {
+    let mut w = Writer {
+        out: String::new(),
+        depth,
+    };
+    w.expr(expr);
+    w.out
+}
+
+/// Texte d'un motif seul, indenté de `depth` niveaux (vidage MIR).
+pub fn dump_pattern(pattern: &Pattern, depth: usize) -> String {
+    let mut w = Writer {
+        out: String::new(),
+        depth,
+    };
+    w.pattern(pattern);
+    w.out
+}
+
+/// Texte d'un type syntaxique seul, indenté de `depth` niveaux (vidage MIR).
+pub fn dump_type(ty: &Type, depth: usize) -> String {
+    let mut w = Writer {
+        out: String::new(),
+        depth,
+    };
+    w.ty(ty);
+    w.out
+}
+
 /// Ligne `! début fin cause|attendu|trouvé|aide` d'un diagnostic.
 pub fn dump_diagnostic(d: &Diagnostic) -> String {
     format!(

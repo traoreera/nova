@@ -4343,6 +4343,33 @@ fn sorted_summaries(list: &Vec<Summary>) -> Vec<usize> {
     return order
 }
 
+// analyseur neuf sur le `Checker` qui a typé les fichiers
+fn new_owner(c: Checker, env_index: HashMap<string, usize>) -> Owner {
+    return Owner {
+        c: c,
+        checks: Checks { diagnostics: Vec::new() },
+        drops: Vec::new(),
+        drop_stack: Vec::new(),
+        env_index: env_index,
+        fn_env: HashMap::new(),
+        returns_reference: false,
+        return_lifetimes: Vec::new(),
+        allowed_return_params: Vec::new(),
+        local: new_summaries(),
+        global: new_summaries(),
+        dead: Vec::new(),
+        pinned: Vec::new(),
+        stmt_cursor: 0,
+        current_stmt: 0,
+        last: Vec::new(),
+        used: Vec::new(),
+        dies: Vec::new(),
+        bounds: Vec::new(),
+        phantom: 0,
+        env: Env { scopes: Vec::new(), borrows: Vec::new(), depth: 0, next_uid: 0 },
+    }
+}
+
 fn is_std_file(module: &Vec<string>) -> bool {
     return module.len() > 0 && module.get(0) == "std"
 }
@@ -4391,29 +4418,7 @@ fn render(root: &str) -> Result<string, string> {
                 let ignored = env_index.insert(String.from(&fn_env.key), e)
                 e += 1
             }
-            let mut o = Owner {
-                c: c,
-                checks: Checks { diagnostics: Vec::new() },
-                drops: Vec::new(),
-                drop_stack: Vec::new(),
-                env_index: env_index,
-                fn_env: HashMap::new(),
-                returns_reference: false,
-                return_lifetimes: Vec::new(),
-                allowed_return_params: Vec::new(),
-                local: new_summaries(),
-                global: new_summaries(),
-                dead: Vec::new(),
-                pinned: Vec::new(),
-                stmt_cursor: 0,
-                current_stmt: 0,
-                last: Vec::new(),
-                used: Vec::new(),
-                dies: Vec::new(),
-                bounds: Vec::new(),
-                phantom: 0,
-                env: Env { scopes: Vec::new(), borrows: Vec::new(), depth: 0, next_uid: 0 },
-            }
+            let mut o = new_owner(c, env_index)
             // résumés de tous les fichiers, `std` compris (`Program::call_origins`)
             let mut g: usize = 0
             while g < project.files.len() {

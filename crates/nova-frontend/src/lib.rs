@@ -6,6 +6,7 @@ pub mod hir;
 pub mod interfaces;
 pub mod lexer;
 pub mod mir;
+pub mod mir_dump;
 pub mod ownership;
 pub mod parser;
 pub mod project;
