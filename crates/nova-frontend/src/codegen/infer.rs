@@ -130,14 +130,56 @@ pub(super) fn function_value(path: &crate::ast::Path, gen: &FnGen) -> Option<(St
         .collect::<Vec<_>>()
         .join("::");
     let sig = gen.program.functions.get(&joined)?;
+    let c_abi = sig.is_extern || sig.is_export;
+    if sig.type_params.is_empty() {
+        return Some((
+            joined,
+            Ty::FnPtr {
+                params: sig.params.clone(),
+                ret: Box::new(sig.ret.clone()),
+                c_abi,
+            },
+        ));
+    }
+    // générique : instance choisie par le vérificateur (type attendu)
+    let inst = function_value_instance(path, sig, gen)?;
+    let at = |t: &Ty| {
+        types::instantiate(
+            &types::substitute_params(t.clone(), &sig.type_params),
+            &sig.type_params,
+            &inst,
+        )
+    };
     Some((
         joined,
         Ty::FnPtr {
-            params: sig.params.clone(),
-            ret: Box::new(sig.ret.clone()),
-            c_abi: sig.is_extern || sig.is_export,
+            params: sig.params.iter().map(at).collect(),
+            ret: Box::new(at(&sig.ret)),
+            c_abi,
         },
     ))
+}
+
+/// Arguments de type d'une fonction générique prise comme valeur, tels que
+/// le vérificateur les a enregistrés (`types::fn_value_inst_key`) et que la
+/// monomorphisation les a substitués.
+pub(super) fn function_value_instance(
+    path: &crate::ast::Path,
+    sig: &FnSig,
+    gen: &FnGen,
+) -> Option<Vec<Ty>> {
+    match gen.binding_ty(&types::fn_value_inst_key(path))? {
+        Ty::Adt { name, args }
+            if name == "@inst"
+                && args.len() == sig.type_params.len()
+                && args
+                    .iter()
+                    .all(|t| !t.is_error() && !types::contains_type_param(t)) =>
+        {
+            Some(args)
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn literal_ty(lit: &Literal) -> Ty {

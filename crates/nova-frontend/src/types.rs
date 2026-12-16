@@ -508,6 +508,15 @@ pub(crate) fn call_inst_key(callee_span: Span) -> String {
     format!("@inst:{}:{}", callee_span.start, callee_span.end)
 }
 
+/// Clé de l'instanciation d'une fonction générique prise comme valeur
+/// (`let f: fn(i64) -> i64 = ident`), sur l'étendue des segments du chemin :
+/// même forme que [`call_inst_key`], lue par `codegen::function_value`.
+pub(crate) fn fn_value_inst_key(path: &crate::ast::Path) -> String {
+    let start = path.segments.first().map_or(0, |s| s.span.start);
+    let end = path.segments.last().map_or(0, |s| s.span.end);
+    format!("@inst:{start}:{end}")
+}
+
 /// Nom du type cible d'un `impl` (dernier segment du chemin).
 pub(crate) fn impl_type_name(ty: &Type) -> String {
     match ty {
@@ -817,6 +826,47 @@ fn local_bounds(
 /// opaque (`T` dans un corps générique) le fait si une de ses bornes le dit ;
 /// un type concret, si une `impl` correspond et que ses propres bornes sont
 /// elles-mêmes satisfaites (`impl<T: Show> Show for Vec<T>`).
+/// Interface marqueur des types transférables entre threads.
+pub(crate) const SEND_INTERFACE: &str = "std::threading::Send";
+
+/// Type sans référence à aucun niveau (champs, payloads, arguments de type,
+/// pointés des pointeurs bruts) ni objet-interface : il peut passer d'un
+/// thread à un autre sans qu'un emprunt survive à son référent.
+pub(crate) fn sendable(ty: &Ty, program: &Program, visiting: &mut HashSet<String>) -> bool {
+    match ty {
+        Ty::Ref { .. } | Ty::Dyn { .. } | Ty::Error | Ty::TypeParam(_) | Ty::SelfT => false,
+        Ty::RawPtr { inner, .. } | Ty::Array { elem: inner, .. } | Ty::Future(inner) => {
+            sendable(inner, program, visiting)
+        }
+        Ty::Adt { name, args } => {
+            if !args.iter().all(|a| sendable(a, program, visiting)) {
+                return false;
+            }
+            if !visiting.insert(name.clone()) {
+                return true;
+            }
+            let at = |field: &Ty, params: &[String]| {
+                instantiate(&substitute_params(field.clone(), params), params, args)
+            };
+            let ok = match (program.structs.get(name), program.enums.get(name)) {
+                (Some(info), _) => info
+                    .fields
+                    .iter()
+                    .all(|(_, f)| sendable(&at(f, &info.type_params), program, visiting)),
+                (None, Some(info)) => info.variants.iter().all(|(_, fields)| {
+                    fields
+                        .iter()
+                        .all(|f| sendable(&at(f, &info.type_params), program, visiting))
+                }),
+                (None, None) => true,
+            };
+            visiting.remove(name);
+            ok
+        }
+        _ => true,
+    }
+}
+
 pub(crate) fn type_implements(
     program: &Program,
     local: &HashMap<String, Vec<crate::resolve::BoundRef>>,
@@ -834,6 +884,11 @@ pub(crate) fn type_implements(
                 .iter()
                 .any(|b| b.interface == interface && (args.is_empty() || b.args == args))
         });
+    }
+    // marqueur structurel : aucun `impl`, satisfait par tout type sans
+    // référence (nova.md §23.16)
+    if interface == SEND_INTERFACE {
+        return sendable(ty, program, &mut HashSet::new());
     }
     for imp in &program.impls {
         if imp.interface != interface {
@@ -2282,7 +2337,7 @@ impl<'a> FnChecker<'a> {
             }
             // fonction nommée utilisée comme valeur : pointeur de fonction
             if let Some(sig) = self.program.functions.get(name).cloned() {
-                return self.fn_value_ty(&sig, name, span);
+                return self.fn_value_ty(&sig, name, path, span, expected);
             }
             self.diagnostic(span, format!("nom inconnu '{name}'"), None);
             return Ty::Error;
@@ -2313,7 +2368,7 @@ impl<'a> FnChecker<'a> {
         // sinon :Possible fonction qualifiée module::f
         let joined = segments.join("::");
         if let Some(sig) = self.program.functions.get(&joined).cloned() {
-            return self.fn_value_ty(&sig, &joined, span);
+            return self.fn_value_ty(&sig, &joined, path, span, expected);
         }
         self.diagnostic(
             span,
@@ -2329,10 +2384,24 @@ impl<'a> FnChecker<'a> {
     /// future et une `unsafe` exigerait un type de pointeur `unsafe fn`. Une
     /// fonction `@extern`/`@export` suit l'ABI C (pas de slot d'exception) :
     /// sa valeur est un `extern fn(A) -> R` (rappel C, nova.md §23.15).
-    fn fn_value_ty(&mut self, sig: &crate::resolve::FnSig, name: &str, span: Span) -> Ty {
+    fn fn_value_ty(
+        &mut self,
+        sig: &crate::resolve::FnSig,
+        name: &str,
+        path: &crate::ast::Path,
+        span: Span,
+        expected: Option<&Ty>,
+    ) -> Ty {
         let c_abi = sig.is_extern || sig.is_export;
-        let reason = if !sig.type_params.is_empty() {
-            Some("fonction générique : elle n'a pas d'adresse unique")
+        // générique : instanciée par le type `fn(..)` attendu, qui doit lier
+        // tous ses paramètres (`let f: fn(i64) -> i64 = ident`)
+        let generic_inst = if sig.type_params.is_empty() || sig.is_async || sig.is_unsafe {
+            None
+        } else {
+            expected.and_then(|exp| generic_fn_value_inst(sig, exp))
+        };
+        let reason = if !sig.type_params.is_empty() && generic_inst.is_none() {
+            Some("fonction générique : son instance doit venir du type attendu (`let f: fn(i64) -> i64 = ident`)")
         } else if sig.is_async {
             Some("fonction async : elle rend une future")
         } else if sig.is_unsafe && !c_abi {
@@ -2349,6 +2418,35 @@ impl<'a> FnChecker<'a> {
                 Some("envelopper l'appel dans une fonction NOVA ordinaire"),
             );
             return Ty::Error;
+        }
+        if let Some(inst) = generic_inst {
+            self.check_bounds(sig, &inst, span);
+            self.recorded.insert(
+                fn_value_inst_key(path),
+                Ty::Adt {
+                    name: "@inst".to_string(),
+                    args: inst.clone(),
+                },
+            );
+            return Ty::FnPtr {
+                params: sig
+                    .params
+                    .iter()
+                    .map(|p| {
+                        instantiate(
+                            &substitute_params(p.clone(), &sig.type_params),
+                            &sig.type_params,
+                            &inst,
+                        )
+                    })
+                    .collect(),
+                ret: Box::new(instantiate(
+                    &substitute_params(sig.ret.clone(), &sig.type_params),
+                    &sig.type_params,
+                    &inst,
+                )),
+                c_abi,
+            };
         }
         Ty::FnPtr {
             params: sig.params.clone(),
@@ -4425,6 +4523,11 @@ impl<'a> FnChecker<'a> {
                 if enum_variant_fields(sty, &name.name, self.program).is_some() {
                     return; // variante, pas une liaison
                 }
+                // `None` sur un `Result` : une initiale majuscule nomme une
+                // variante, jamais une liaison attrape-tout
+                if name.name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                    self.unknown_variant_error(name.span, &name.name, sty);
+                }
                 let ty = borrowed_binding_ty(sty, by_ref);
                 self.scopes.last_mut().expect("scope").insert(
                     name.name.clone(),
@@ -4442,6 +4545,8 @@ impl<'a> FnChecker<'a> {
                 let Some(fields) = enum_variant_fields(sty, vname, self.program) else {
                     if nested && !sty.is_error() {
                         self.nested_pattern_error(*span, vname, sty);
+                    } else if !nested {
+                        self.unknown_variant_error(*span, vname, sty);
                     }
                     // les liaisons restent déclarées (type erreur) : pas
                     // d'erreurs « nom inconnu » en cascade dans le bras
@@ -4468,6 +4573,12 @@ impl<'a> FnChecker<'a> {
                 }
             }
             Pattern::Struct { .. } => self.struct_pattern_scope(pattern, sty, by_ref),
+            Pattern::Path(path) if !nested => {
+                let vname = path.segments.last().map(|s| s.name.as_str()).unwrap_or("");
+                if enum_variant_fields(sty, vname, self.program).is_none() {
+                    self.unknown_variant_error(path.span, vname, sty);
+                }
+            }
             Pattern::Path(path) if nested => {
                 let vname = path.segments.last().map(|s| s.name.as_str()).unwrap_or("");
                 if !sty.is_error() && enum_variant_fields(sty, vname, self.program).is_none() {
@@ -4602,6 +4713,24 @@ impl<'a> FnChecker<'a> {
                 Some("filtrer une référence : `match &valeur { … }`"),
             );
         }
+    }
+
+    /// Motif de variante au premier niveau d'un `match` sur un enum dont
+    /// la variante n'existe pas (`Some(n)` sur un `Result`). Ne dit rien
+    /// si le sujet n'est pas un enum (le reste du typage s'en charge).
+    fn unknown_variant_error(&mut self, span: Span, vname: &str, sty: &Ty) {
+        let Ty::Adt { name, .. } = sty else {
+            return;
+        };
+        let Some(info) = self.program.enums.get(name) else {
+            return;
+        };
+        let known: Vec<String> = info.variants.iter().map(|(v, _)| v.clone()).collect();
+        self.diagnostic(
+            span,
+            format!("'{}' n'est pas une variante de '{}'", vname, sty.display()),
+            Some(&format!("variantes de '{}' : {}", name, known.join(", "))),
+        );
     }
 
     fn nested_pattern_error(&mut self, span: Span, vname: &str, sty: &Ty) {
@@ -5169,6 +5298,38 @@ pub(crate) fn mem_write_elem(value: &Expr, value_ty: Ty, pointer_ty: &Ty) -> Ty 
         }
         _ => value_ty,
     }
+}
+
+/// Instanciation d'une fonction générique prise comme valeur là où un
+/// `fn(A) -> R` est attendu : chaque paramètre de type doit être lié par
+/// les paramètres ou le retour attendus, sinon `None`.
+fn generic_fn_value_inst(sig: &crate::resolve::FnSig, expected: &Ty) -> Option<Vec<Ty>> {
+    let Ty::FnPtr {
+        params,
+        c_abi: false,
+        ..
+    } = expected
+    else {
+        return None;
+    };
+    if params.len() != sig.params.len() {
+        return None;
+    }
+    let form = Ty::FnPtr {
+        params: sig
+            .params
+            .iter()
+            .map(|p| substitute_params(p.clone(), &sig.type_params))
+            .collect(),
+        ret: Box::new(substitute_params(sig.ret.clone(), &sig.type_params)),
+        c_abi: false,
+    };
+    let mut bound: HashMap<String, Ty> = HashMap::new();
+    collect_type_params(&form, expected, &mut bound);
+    sig.type_params
+        .iter()
+        .map(|p| bound.get(p).cloned().filter(|t| !t.is_error()))
+        .collect()
 }
 
 /// `true` si le type contient un `Ty::Error` (inférence incomplète).

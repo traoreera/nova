@@ -81,7 +81,7 @@ std/
 ├── process/      Command (status, output, current_dir, env), exit — lancer des programmes
 ├── sys/          interne : déclarations libc et runtime pour env/filesystem
 ├── networking/   vide — sockets hors v0.1
-├── threading/    spawn/block_on sont des builtins ; Mutex/Channel hors v0.1
+├── threading/    threads système : spawn/join, Send, Shared, Mutex, Condition, AtomicI64, Channel
 ├── crypto/       vide — primitives hors v0.1
 └── text/         StringBuilder — chaîne UTF-8 extensible
 ```

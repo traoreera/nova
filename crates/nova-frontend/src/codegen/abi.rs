@@ -152,6 +152,91 @@ pub const ASYNC_RUNTIME_IMPORTS: &[RuntimeImport] = &[
         name: "nova_rt_buffer_free",
         ret: "void",
         params: &["ptr"],
+    }, // threads système, verrous, conditions et atomiques (`std::threading`)
+    RuntimeImport {
+        name: "nova_rt_thread_spawn",
+        ret: "ptr",
+        params: &["ptr"],
+    },
+    RuntimeImport {
+        name: "nova_rt_thread_join",
+        ret: "i32",
+        params: &["ptr"],
+    },
+    RuntimeImport {
+        name: "nova_rt_available_parallelism",
+        ret: "i64",
+        params: &[],
+    },
+    RuntimeImport {
+        name: "nova_rt_sleep_ns",
+        ret: "void",
+        params: &["i64"],
+    },
+    RuntimeImport {
+        name: "nova_rt_mutex_new",
+        ret: "ptr",
+        params: &[],
+    },
+    RuntimeImport {
+        name: "nova_rt_mutex_lock",
+        ret: "void",
+        params: &["ptr"],
+    },
+    RuntimeImport {
+        name: "nova_rt_mutex_unlock",
+        ret: "void",
+        params: &["ptr"],
+    },
+    RuntimeImport {
+        name: "nova_rt_mutex_free",
+        ret: "void",
+        params: &["ptr"],
+    },
+    RuntimeImport {
+        name: "nova_rt_cond_new",
+        ret: "ptr",
+        params: &[],
+    },
+    RuntimeImport {
+        name: "nova_rt_cond_wait",
+        ret: "void",
+        params: &["ptr", "ptr"],
+    },
+    RuntimeImport {
+        name: "nova_rt_cond_signal",
+        ret: "void",
+        params: &["ptr"],
+    },
+    RuntimeImport {
+        name: "nova_rt_cond_broadcast",
+        ret: "void",
+        params: &["ptr"],
+    },
+    RuntimeImport {
+        name: "nova_rt_cond_free",
+        ret: "void",
+        params: &["ptr"],
+    },
+    RuntimeImport {
+        name: "nova_rt_atomic_add",
+        ret: "i64",
+        params: &["ptr", "i64"],
+    },
+    RuntimeImport {
+        name: "nova_rt_atomic_load",
+        ret: "i64",
+        params: &["ptr"],
+    },
+    RuntimeImport {
+        name: "nova_rt_atomic_store",
+        ret: "void",
+        params: &["ptr", "i64"],
+    },
+    RuntimeImport {
+        name: "nova_rt_atomic_compare_swap",
+        ret: "i64",
+        params: &["ptr", "i64", "i64"],
     },
 ];
 

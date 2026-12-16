@@ -223,3 +223,56 @@ fn hypot(x: f64, y: f64) -> f64
 @extern("C")
 @link("m")
 fn fmod(x: f64, y: f64) -> f64
+
+// ----- threads, verrous, conditions, atomiques (runtime, `std::threading`) -----
+
+@extern("C")
+fn nova_rt_thread_spawn(block: *mut u8) -> *mut u8
+
+@extern("C")
+fn nova_rt_thread_join(thread: *mut u8) -> i32
+
+@extern("C")
+fn nova_rt_available_parallelism() -> i64
+
+@extern("C")
+fn nova_rt_sleep_ns(nanoseconds: i64)
+
+@extern("C")
+fn nova_rt_mutex_new() -> *mut u8
+
+@extern("C")
+fn nova_rt_mutex_lock(mutex: *mut u8)
+
+@extern("C")
+fn nova_rt_mutex_unlock(mutex: *mut u8)
+
+@extern("C")
+fn nova_rt_mutex_free(mutex: *mut u8)
+
+@extern("C")
+fn nova_rt_cond_new() -> *mut u8
+
+@extern("C")
+fn nova_rt_cond_wait(cond: *mut u8, mutex: *mut u8)
+
+@extern("C")
+fn nova_rt_cond_signal(cond: *mut u8)
+
+@extern("C")
+fn nova_rt_cond_broadcast(cond: *mut u8)
+
+@extern("C")
+fn nova_rt_cond_free(cond: *mut u8)
+
+@extern("C")
+fn nova_rt_atomic_add(cell: *mut u8, delta: i64) -> i64
+
+@extern("C")
+fn nova_rt_atomic_load(cell: *mut u8) -> i64
+
+@extern("C")
+fn nova_rt_atomic_store(cell: *mut u8, value: i64)
+
+@extern("C")
+fn nova_rt_atomic_compare_swap(cell: *mut u8, expected: i64, desired: i64) -> i64

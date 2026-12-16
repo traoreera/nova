@@ -139,8 +139,16 @@ fn eval_path_value(
         }
         // fonction nommée comme valeur : son adresse
         if let Some((joined, _)) = function_value(path, gen) {
-            let (_, _, llvm_name) = sig_of(&joined, gen.program)?;
-            return Ok((LTy::Ptr, format!("@{llvm_name}")));
+            let (sig, _, llvm_name) = sig_of(&joined, gen.program)?;
+            if sig.type_params.is_empty() {
+                return Ok((LTy::Ptr, format!("@{llvm_name}")));
+            }
+            let inst = function_value_instance(path, sig, gen).ok_or_else(|| CodegenError {
+                message: format!(
+                    "fonction générique '{joined}' prise comme valeur : instance inconnue"
+                ),
+            })?;
+            return Ok((LTy::Ptr, format!("@{}", instance_symbol(&llvm_name, &inst))));
         }
         return Err(CodegenError {
             message: format!("variable '{}' inconnue", name),

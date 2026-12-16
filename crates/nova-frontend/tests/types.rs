@@ -2318,3 +2318,62 @@ fn f(v: &str) -> usize {
     );
     assert!(!errors.is_empty(), "&str n'est pas une &string");
 }
+
+#[test]
+fn variante_inconnue_au_premier_niveau_d_un_match_est_une_erreur() {
+    // `Some(n)` sur un `Result` passait le typage et n'échouait qu'au codegen ;
+    // `Rien` (initiale majuscule) devenait une liaison attrape-tout
+    let errors = check(
+        r#"
+enum Res {
+    Bon(i64),
+    Mauvais(i64),
+}
+fn f() -> Res {
+    return Res::Bon(1)
+}
+fn main() {
+    match f() {
+        Some(n) => print(n)
+        Rien => print(0)
+    }
+}
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("'Some' n'est pas une variante de 'Res'")),
+        "{errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("'Rien' n'est pas une variante de 'Res'")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn fonction_generique_comme_valeur_instanciee_par_le_type_attendu() {
+    let prelude = r#"
+fn ident<T>(x: T) -> T {
+    return x
+}
+fn appliquer(f: fn(i64) -> i64, x: i64) -> i64 {
+    return f(x)
+}
+"#;
+    let ok = check(&format!(
+        "{prelude}fn main() {{\n    let f: fn(i64) -> i64 = ident\n    let r = appliquer(ident, f(2))\n}}\n"
+    ));
+    assert!(ok.is_empty(), "{ok:?}");
+    // sans type attendu, l'instance ne peut pas être choisie
+    let errors = check(&format!("{prelude}fn main() {{\n    let f = ident\n}}\n"));
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("son instance doit venir du type attendu")),
+        "{errors:?}"
+    );
+}

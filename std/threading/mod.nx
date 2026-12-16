@@ -1,8 +1,434 @@
-// Parallélisme — coquille v0.1.
+// Threads système et synchronisation (nova.md §23.16), sur pthread.
 //
-// `spawn(Future<T>) -> Future<T>` et `block_on(Future<T>) -> T` sont
-// des builtins du compilateur (fibres + ordonnancement), pas du code
-// NOVA : il n'y a rien à encapsuler ici pour l'instant.
+// Usage :
+//   use std::threading;
+//   use std::threading::{Thread, Shared, Mutex, Channel, AtomicI64};
 //
-// REPORTÉ : `Mutex`, `Channel`, `Thread` déterrministes exigerait des
-// primitives de synchronisation absentes du modèle mémoire v0.1.
+//   fn carre(x: i64) -> i64 { return x * x }
+//   let t: Thread<i64> = threading::spawn(carre, 7)
+//   let r = t.join()                       // 49
+//
+// Un thread exécute une fonction NOVA ordinaire `fn(T) -> R` sur une valeur
+// déplacée dans le thread (pas de closures : l'état passe par `T`). `T` et
+// `R` doivent être `Send` : sans référence, à aucun niveau (un `&` vers la
+// pile d'un autre thread pourrait lui survivre). Le partage passe par
+// `Shared<T>` (compteur atomique, libéré par le dernier détenteur), les
+// modifications partagées par `Mutex<T>`, `AtomicI64` ou `Channel<T>`.
+//
+// Une exception ou un panic qui sort d'un thread termine le programme, avec
+// le même message que s'il sortait de `main`.
+//
+// Limites v0.2 : un `Guard` (verrou pris) ou une référence obtenue de
+// `Shared::get` ne sont pas liés par l'ownership à leur source : ne pas les
+// garder après la destruction du `Mutex` ou du dernier `Shared`.
+
+use std::sys;
+use std::collections::vec_deque::VecDeque;
+
+// Marqueur des types transférables entre threads : satisfait par tout type
+// sans référence (vérifié par le compilateur, aucun `impl` à écrire).
+interface Send {
+}
+
+// Taille d'allocation d'au moins un octet (`mem.alloc(0)` est refusé).
+fn bytes(size: usize) -> usize {
+    if size == 0 {
+        return 1
+    }
+    return size
+}
+
+// Nombre de processeurs disponibles (au moins 1).
+fn available_parallelism() -> u64 {
+    let mut count: i64 = 1
+    unsafe { count = sys::nova_rt_available_parallelism() }
+    let mut out: u64 = 1
+    match try_as<u64>(count) {
+        Ok(n) => {
+            out = n
+        }
+        Err(_) => {
+        }
+    }
+    return out
+}
+
+// Suspend le thread courant pendant `ms` millisecondes.
+fn sleep_ms(ms: i64) {
+    unsafe { sys::nova_rt_sleep_ns(ms * 1000000) }
+}
+
+// ----- threads -----
+
+// Bloc de démarrage, lu par le runtime : son premier champ est le point
+// d'entrée appelé dans le nouveau thread.
+struct Start<T, R> {
+    entry: fn(*mut Start<T, R>),
+    func: fn(T) -> R,
+    value: T,
+    out: *mut R,
+}
+
+// Corps du thread : reprend le bloc, appelle la fonction, range le résultat.
+fn run_start<T, R>(block: *mut Start<T, R>) {
+    unsafe {
+        let start: Start<T, R> = mem.read<Start<T, R>>(block, 0)
+        mem.free(mem.cast<u8>(block))
+        match start {
+            Start { entry: _, func, value, out } => {
+                let result = func(value)
+                mem.write(out, 0, result)
+            }
+        }
+    }
+}
+
+// Thread lancé par `spawn`, qui rendra un `R`.
+struct Thread<R> {
+    handle: *mut u8,
+    out: *mut R,
+    joined: bool,
+}
+
+// Lance `func(value)` dans un nouveau thread système.
+fn spawn<T: Send, R: Send>(func: fn(T) -> R, value: T) -> Thread<R> {
+    let entry: fn(*mut Start<T, R>) = run_start
+    unsafe {
+        let out: *mut R = mem.cast<R>(mem.alloc(bytes(mem.size_of<R>())))
+        let block: *mut Start<T, R> = mem.cast<Start<T, R>>(mem.alloc(bytes(mem.size_of<Start<T, R>>())))
+        mem.write(block, 0, Start { entry: entry, func: func, value: value, out: out })
+        let handle = sys::nova_rt_thread_spawn(mem.cast<u8>(block))
+        if mem.is_null(handle) {
+            panic("threading::spawn : création du thread impossible")
+        }
+        return Thread { handle: handle, out: out, joined: false }
+    }
+}
+
+impl<R> Thread<R> {
+    // Attend la fin du thread et rend son résultat.
+    fn join(self) -> R {
+        let mut me = self
+        unsafe {
+            if sys::nova_rt_thread_join(me.handle) != 0 {
+                panic("Thread::join : attente du thread impossible")
+            }
+            let result: R = mem.read<R>(me.out, 0)
+            mem.free(mem.cast<u8>(me.out))
+            me.joined = true
+            return result
+        }
+    }
+
+    // Un thread jamais attendu l'est à sa destruction ; son résultat est
+    // détruit.
+    fn drop(&mut self) {
+        if self.joined {
+            return
+        }
+        unsafe {
+            if sys::nova_rt_thread_join(self.handle) == 0 {
+                mem.drop_in_place<R>(self.out, 0)
+            }
+            mem.free(mem.cast<u8>(self.out))
+        }
+    }
+}
+
+// ----- valeur partagée -----
+
+// Valeur partagée entre threads, détruite par le dernier détenteur.
+struct Shared<T> {
+    count: *mut i64,
+    value: *mut T,
+}
+
+impl<T> Shared<T> {
+    fn new(value: T) -> Shared<T> {
+        unsafe {
+            let count: *mut i64 = mem.cast<i64>(mem.alloc(8))
+            mem.write(count, 0, 1)
+            let cell: *mut T = mem.cast<T>(mem.alloc(bytes(mem.size_of<T>())))
+            mem.write(cell, 0, value)
+            return Shared { count: count, value: cell }
+        }
+    }
+
+    // Nouveau détenteur de la même valeur.
+    fn clone(&self) -> Shared<T> {
+        unsafe { sys::nova_rt_atomic_add(mem.cast<u8>(self.count), 1) }
+        return Shared { count: self.count, value: self.value }
+    }
+
+    // Référence vers la valeur partagée (lecture seule : modifier passe par
+    // `Mutex`, `AtomicI64` ou `Channel`).
+    fn get(&self) -> &T {
+        unsafe {
+            return &*mem.addr<T>(self.value, 0)
+        }
+    }
+
+    // Nombre de détenteurs actuels.
+    fn holders(&self) -> i64 {
+        let mut n: i64 = 0
+        unsafe { n = sys::nova_rt_atomic_load(mem.cast<u8>(self.count)) }
+        return n
+    }
+
+    fn drop(&mut self) {
+        unsafe {
+            if sys::nova_rt_atomic_add(mem.cast<u8>(self.count), -1) == 1 {
+                mem.drop_in_place<T>(self.value, 0)
+                mem.free(mem.cast<u8>(self.value))
+                mem.free(mem.cast<u8>(self.count))
+            }
+        }
+    }
+}
+
+// ----- verrou -----
+
+// Valeur protégée par un verrou : `lock` rend un `Guard` qui donne accès à
+// la valeur et libère le verrou à sa destruction.
+struct Mutex<T> {
+    raw: *mut u8,
+    value: *mut T,
+}
+
+// Verrou pris sur un `Mutex<T>`.
+struct Guard<T> {
+    raw: *mut u8,
+    value: *mut T,
+}
+
+impl<T> Mutex<T> {
+    fn new(value: T) -> Mutex<T> {
+        unsafe {
+            let cell: *mut T = mem.cast<T>(mem.alloc(bytes(mem.size_of<T>())))
+            mem.write(cell, 0, value)
+            let raw = sys::nova_rt_mutex_new()
+            return Mutex { raw: raw, value: cell }
+        }
+    }
+
+    // Prend le verrou (attend s'il est tenu ailleurs).
+    fn lock(&self) -> Guard<T> {
+        unsafe { sys::nova_rt_mutex_lock(self.raw) }
+        return Guard { raw: self.raw, value: self.value }
+    }
+
+    fn drop(&mut self) {
+        unsafe {
+            mem.drop_in_place<T>(self.value, 0)
+            mem.free(mem.cast<u8>(self.value))
+            sys::nova_rt_mutex_free(self.raw)
+        }
+    }
+}
+
+impl<T> Guard<T> {
+    fn get(&self) -> &T {
+        unsafe {
+            return &*mem.addr<T>(self.value, 0)
+        }
+    }
+
+    fn get_mut(&mut self) -> &mut T {
+        unsafe {
+            return &mut *mem.addr<T>(self.value, 0)
+        }
+    }
+
+    // Remplace la valeur protégée (l'ancienne est détruite).
+    fn set(&mut self, value: T) {
+        unsafe {
+            mem.drop_in_place<T>(self.value, 0)
+            mem.write(self.value, 0, value)
+        }
+    }
+
+    fn drop(&mut self) {
+        unsafe { sys::nova_rt_mutex_unlock(self.raw) }
+    }
+}
+
+// Condition associée à un verrou : `wait` libère le verrou du `Guard`,
+// attend un `notify_*`, puis le reprend (réveils intempestifs possibles :
+// retester la condition dans une boucle).
+struct Condition {
+    raw: *mut u8,
+}
+
+impl Condition {
+    fn new() -> Condition {
+        unsafe {
+            return Condition { raw: sys::nova_rt_cond_new() }
+        }
+    }
+
+    fn wait<T>(&self, guard: &mut Guard<T>) {
+        unsafe { sys::nova_rt_cond_wait(self.raw, guard.raw) }
+    }
+
+    fn notify_one(&self) {
+        unsafe { sys::nova_rt_cond_signal(self.raw) }
+    }
+
+    fn notify_all(&self) {
+        unsafe { sys::nova_rt_cond_broadcast(self.raw) }
+    }
+
+    fn drop(&mut self) {
+        unsafe { sys::nova_rt_cond_free(self.raw) }
+    }
+}
+
+// ----- entier atomique -----
+
+// Entier 64 bits modifié atomiquement (à partager par `Shared<AtomicI64>`).
+struct AtomicI64 {
+    cell: *mut i64,
+}
+
+impl AtomicI64 {
+    fn new(value: i64) -> AtomicI64 {
+        unsafe {
+            let cell: *mut i64 = mem.cast<i64>(mem.alloc(8))
+            mem.write(cell, 0, value)
+            return AtomicI64 { cell: cell }
+        }
+    }
+
+    fn load(&self) -> i64 {
+        let mut v: i64 = 0
+        unsafe { v = sys::nova_rt_atomic_load(mem.cast<u8>(self.cell)) }
+        return v
+    }
+
+    fn store(&self, value: i64) {
+        unsafe { sys::nova_rt_atomic_store(mem.cast<u8>(self.cell), value) }
+    }
+
+    // Ajoute `delta` ; rend la valeur précédente.
+    fn fetch_add(&self, delta: i64) -> i64 {
+        let mut v: i64 = 0
+        unsafe { v = sys::nova_rt_atomic_add(mem.cast<u8>(self.cell), delta) }
+        return v
+    }
+
+    // Remplace la valeur par `desired` si elle vaut `expected` ; rend la
+    // valeur trouvée (égale à `expected` si le remplacement a eu lieu).
+    fn compare_swap(&self, expected: i64, desired: i64) -> i64 {
+        let mut v: i64 = 0
+        unsafe { v = sys::nova_rt_atomic_compare_swap(mem.cast<u8>(self.cell), expected, desired) }
+        return v
+    }
+
+    fn drop(&mut self) {
+        unsafe { mem.free(mem.cast<u8>(self.cell)) }
+    }
+}
+
+// ----- canal -----
+
+struct ChannelState<T> {
+    queue: VecDeque<T>,
+    closed: bool,
+}
+
+// File FIFO partagée entre threads (plusieurs émetteurs et récepteurs) :
+// chaque `clone` est un nouveau détenteur ; la file est détruite avec le
+// dernier.
+struct Channel<T> {
+    count: *mut i64,
+    raw: *mut u8,
+    ready: *mut u8,
+    state: *mut ChannelState<T>,
+}
+
+impl<T> Channel<T> {
+    fn new() -> Channel<T> {
+        unsafe {
+            let count: *mut i64 = mem.cast<i64>(mem.alloc(8))
+            mem.write(count, 0, 1)
+            let state: *mut ChannelState<T> = mem.cast<ChannelState<T>>(mem.alloc(bytes(mem.size_of<ChannelState<T>>())))
+            let queue: VecDeque<T> = VecDeque::new()
+            mem.write(state, 0, ChannelState { queue: queue, closed: false })
+            let raw = sys::nova_rt_mutex_new()
+            let ready = sys::nova_rt_cond_new()
+            return Channel { count: count, raw: raw, ready: ready, state: state }
+        }
+    }
+
+    fn clone(&self) -> Channel<T> {
+        unsafe { sys::nova_rt_atomic_add(mem.cast<u8>(self.count), 1) }
+        return Channel { count: self.count, raw: self.raw, ready: self.ready, state: self.state }
+    }
+
+    // Envoie `value` ; `false` (et la valeur est détruite) si le canal est
+    // fermé.
+    fn send(&self, value: T) -> bool {
+        unsafe {
+            sys::nova_rt_mutex_lock(self.raw)
+            let state = &mut *mem.addr<ChannelState<T>>(self.state, 0)
+            if state.closed {
+                sys::nova_rt_mutex_unlock(self.raw)
+                return false
+            }
+            state.queue.push_back(value)
+            sys::nova_rt_cond_signal(self.ready)
+            sys::nova_rt_mutex_unlock(self.raw)
+        }
+        return true
+    }
+
+    // Prochaine valeur, en attendant qu'il y en ait une ; `None` quand le
+    // canal est fermé et vide.
+    fn recv(&self) -> Option<T> {
+        unsafe {
+            sys::nova_rt_mutex_lock(self.raw)
+            let state = &mut *mem.addr<ChannelState<T>>(self.state, 0)
+            while state.queue.len() == 0 && !state.closed {
+                sys::nova_rt_cond_wait(self.ready, self.raw)
+            }
+            let value = state.queue.pop_front()
+            sys::nova_rt_mutex_unlock(self.raw)
+            return value
+        }
+    }
+
+    // Prochaine valeur si elle est déjà là, sans attendre.
+    fn try_recv(&self) -> Option<T> {
+        unsafe {
+            sys::nova_rt_mutex_lock(self.raw)
+            let state = &mut *mem.addr<ChannelState<T>>(self.state, 0)
+            let value = state.queue.pop_front()
+            sys::nova_rt_mutex_unlock(self.raw)
+            return value
+        }
+    }
+
+    // Ferme le canal : les envois échouent, les réceptions vident la file
+    // puis rendent `None`.
+    fn close(&self) {
+        unsafe {
+            sys::nova_rt_mutex_lock(self.raw)
+            let state = &mut *mem.addr<ChannelState<T>>(self.state, 0)
+            state.closed = true
+            sys::nova_rt_cond_broadcast(self.ready)
+            sys::nova_rt_mutex_unlock(self.raw)
+        }
+    }
+
+    fn drop(&mut self) {
+        unsafe {
+            if sys::nova_rt_atomic_add(mem.cast<u8>(self.count), -1) == 1 {
+                mem.drop_in_place<ChannelState<T>>(self.state, 0)
+                mem.free(mem.cast<u8>(self.state))
+                sys::nova_rt_cond_free(self.ready)
+                sys::nova_rt_mutex_free(self.raw)
+                mem.free(mem.cast<u8>(self.count))
+            }
+        }
+    }
+}

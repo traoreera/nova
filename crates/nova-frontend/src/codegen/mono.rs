@@ -343,6 +343,20 @@ pub(super) fn scan_expr(
                 scan_expr(&f.value, gen, pending, done)?;
             }
         }
+        // fonction générique prise comme valeur : son instance doit exister
+        ExprKind::Path(path) => {
+            if let Some((joined, _)) = function_value(path, gen) {
+                if let Some(sig) = gen.program.functions.get(&joined) {
+                    if !sig.type_params.is_empty() {
+                        if let Some(inst) = function_value_instance(path, sig, gen) {
+                            if !done.contains(&instance_mir_name(&joined, &inst)) {
+                                pending.push((joined, inst));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         _ => {}
     }
     Ok(())
