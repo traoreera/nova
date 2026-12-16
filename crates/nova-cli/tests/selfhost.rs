@@ -863,10 +863,12 @@ fn decls_nova_identiques_au_rust() {
 }
 
 /// Typage des corps (`nova typed`, `selfhost/check.nx`) : liaisons et clés
-/// `@…` de chaque fonction, puis diagnostics. Le portage couvre pour
-/// l'instant instructions, littéraux, opérateurs, structures, champs,
-/// indices, `?`, conversions, appels de fonctions et variantes ; les
-/// méthodes, la généricité des appels et `match` viendront ensuite.
+/// `@…` de chaque fonction, puis diagnostics. Comparé comme les autres
+/// étapes sur `std/`, `examples/`, `selfhost/`, les extraits des tests Rust
+/// et ces cas : instructions et opérateurs, méthodes (créneaux, bornes,
+/// `Box` auto-déréférencée), appels génériques (`@inst`, littéraux
+/// différés), `match` (motifs imbriqués, gardes, exhaustivité), builtins
+/// `mem.*` et objets-interfaces `dyn`.
 const TYPED_CAS: &[(&str, &str)] = &[
     (
         "typed_noyau.nx",
@@ -1052,18 +1054,326 @@ fn main() -> i32 {
 }
 "#,
     ),
+    (
+        "typed_methodes.nx",
+        r#"use std::collections::vec::Vec;
+
+struct Compteur {
+    n: i64,
+}
+
+impl Compteur {
+    fn nouveau() -> Compteur {
+        return Compteur { n: 0 }
+    }
+
+    fn incr(&mut self, pas: i64) {
+        self.n = self.n + pas
+    }
+
+    fn valeur(&self) -> i64 {
+        return self.n
+    }
+
+    fn consomme(self) -> i64 {
+        return self.n
+    }
+}
+
+struct Boite<T> {
+    v: T,
+}
+
+impl<T> Boite<T> {
+    fn lire(&self) -> &T {
+        return &self.v
+    }
+
+    fn remplace(&mut self, v: T) {
+        self.v = v
+    }
+}
+
+fn identite<T>(x: T) -> T {
+    return x
+}
+
+fn premier<T>(v: &Vec<T>) -> Option<&T> {
+    if v.len() == 0 {
+        return None
+    }
+    return Some(v.get(0))
+}
+
+fn main() -> i32 {
+    let mut c = Compteur::nouveau()
+    c.incr(2)
+    let x = c.valeur()
+    let r = &c
+    r.incr(1)
+    let y = r.consomme()
+    c.inconnue()
+    c.drop()
+    let mut v: Vec<i64> = Vec::new()
+    v.push(3)
+    v.push(true)
+    let n = v.len()
+    let p = premier(&v)
+    let a = identite(5)
+    let b = identite<i64>(5)
+    let d = identite<i64, bool>(5)
+    let mut bo = Boite { v: 3 }
+    bo.remplace(4)
+    let l = bo.lire()
+    let w = Vec::new()
+    let z: Vec<string> = Vec::new()
+    let t = Compteur::nouveau().valeur()
+    let k = v.get(0)
+    return 0
+}
+"#,
+    ),
+    (
+        "typed_match.nx",
+        r#"enum Forme {
+    Cercle(i64),
+    Carre(i64, i64),
+    Vide,
+}
+
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+fn aire(f: &Forme) -> i64 {
+    match f {
+        Forme::Cercle(r) => {
+            return *r
+        }
+        Forme::Carre(a, b) => {
+            return *a + *b
+        }
+        Vide => {
+            return 0
+        }
+    }
+}
+
+fn main() -> i32 {
+    let f = Forme::Cercle(3)
+    match f {
+        Forme::Cercle(r) => {
+            print(r)
+        }
+        Forme::Carre(a, _) => {
+            print(a)
+        }
+    }
+    let o: Option<Option<i64>> = Some(Some(3))
+    match o {
+        Some(Some(n)) if n > 2 => {
+            print(n)
+        }
+        Some(None) => {
+            print(0)
+        }
+        None => {
+            print(1)
+        }
+    }
+    let res: Result<i64, i32> = Ok(1)
+    match res {
+        Some(x) => {
+            print(x)
+        }
+        Ok(v) => {
+            print(v)
+        }
+    }
+    let b = true
+    match b {
+        true => {
+            print(1)
+        }
+    }
+    let n: i64 = 3
+    match n {
+        1 => {
+            print(1)
+        }
+    }
+    let p = Point { x: 1, y: 2 }
+    match p {
+        Point { x, y: 2 } => {
+            print(x)
+        }
+        Point { x, z, x } => {
+            print(x)
+        }
+        Point { .. } => {
+            print(0)
+        }
+    }
+    match o {
+        Some(Some(n)) => {
+            print(n)
+        }
+        Some(Ok(z)) => {
+            print(z)
+        }
+        _ => {
+            print(2)
+        }
+    }
+    match &f {
+        Forme::Cercle(r) => print(*r)
+        _ => print(0)
+    }
+    match n {
+        x if x => print(x)
+        _ => print(0)
+    }
+    return 0
+}
+"#,
+    ),
+    (
+        "typed_interfaces.nx",
+        r#"interface Montre {
+    fn montre(&self) -> i64
+    fn double(&self) -> i64 {
+        return self.montre() * 2
+    }
+}
+
+interface Zero {
+    fn zero() -> Self
+}
+
+struct A {
+    v: i64,
+}
+
+impl Montre for A {
+    fn montre(&self) -> i64 {
+        return self.v
+    }
+}
+
+impl Zero for A {
+    fn zero() -> A {
+        return A { v: 0 }
+    }
+}
+
+struct B {
+    v: i64,
+}
+
+fn somme<T: Montre>(x: &T) -> i64 {
+    return x.montre() + x.double()
+}
+
+fn nul<T: Zero>() -> T {
+    return T::zero()
+}
+
+fn rien<T>(x: &T) -> i64 {
+    return x.montre()
+}
+
+fn main() -> i32 {
+    let a = A { v: 2 }
+    let s = somme(&a)
+    let b = B { v: 3 }
+    let t = somme(&b)
+    let z: A = nul()
+    let z2 = A::zero()
+    let m = Montre::montre(&a)
+    return 0
+}
+"#,
+    ),
+    (
+        "typed_mem.nx",
+        r#"struct P { a: i64, f: f64 }
+struct K { a: i64, s: string }
+fn main() -> i32 {
+    let p = mem.alloc(8)
+    let q = mem.alloc(true)
+    let n: u64 = mem.size_of<i64>()
+    let z = mem.size_of()
+    let h = mem.hash<K>(&K { a: 1, s: String.from("x") })
+    let h2 = mem.hash<P>(&P { a: 1, f: 2.0 })
+    let e = mem.equal<i64>(&1, &2)
+    let l = mem.str_len("abc")
+    let bad = mem.str_len(3)
+    let nope = mem.frobnicate(1)
+    let few = mem.free()
+    unsafe {
+        let t = mem.cast<i64>(p)
+        mem.write(t, 0, 42)
+        let r = mem.read<i64>(t, 0)
+        let a = mem.addr<i64>(t, 1)
+        let u = mem.cast(p)
+        let v = mem.read(t, 0)
+        let w = mem.str_from_raw(mem.str_ptr("ab"), 2)
+        let x = mem.string_from_raw(mem.str_ptr("ab"), true)
+        mem.free(5)
+        let nul = mem.is_null(t)
+        let g = mem.realloc(p, 16)
+    }
+    return 0
+}
+"#,
+    ),
+    (
+        "typed_dyn.nx",
+        r#"interface Shape {
+    fn area(&self) -> i64
+    fn grow(&mut self, by: i64)
+    fn make() -> Self
+    fn same(&self, o: &Self) -> bool
+}
+interface Other {
+    fn x(&self) -> i64
+}
+struct Sq { s: i64 }
+struct No { n: i64 }
+impl Shape for Sq {
+    fn area(&self) -> i64 { return self.s * self.s }
+    fn grow(&mut self, by: i64) { self.s = self.s + by }
+    fn make() -> Self { return Sq { s: 1 } }
+    fn same(&self, o: &Sq) -> bool { return self.s == o.s }
+}
+fn total(a: &dyn Shape) -> i64 {
+    return a.area()
+}
+fn main() -> i32 {
+    let mut q = Sq { s: 2 }
+    let n = No { n: 1 }
+    let a = total(&q)
+    let b = total(&n)
+    let r: &dyn Shape = &q
+    let x = r.area()
+    r.grow(1)
+    let y = r.missing()
+    let z = r.same(&q)
+    let w = r.area(3)
+    let m: &mut dyn Shape = &q
+    let o: &dyn Other = &q
+    return 0
+}
+"#,
+    ),
 ];
 
 #[test]
 fn typed_nova_identique_au_rust() {
-    let racine = racine();
-    let bac = Bac::nouveau();
-    let executable = construire(&racine, &bac);
-    let mut sources = Vec::new();
+    let mut cas: Vec<(&str, &str)> = CAS_D_ERREUR.to_vec();
     for (nom, texte) in TYPED_CAS {
-        let chemin = bac.0.join(nom);
-        fs::write(&chemin, texte).expect("écriture d'un cas");
-        sources.push(chemin);
+        cas.push((nom.trim_end_matches(".nx"), texte));
     }
-    verifier("typed", &executable, &sources, &racine, &bac);
+    comparer("typed", &cas, true);
 }

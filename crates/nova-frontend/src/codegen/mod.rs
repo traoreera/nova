@@ -195,6 +195,65 @@ fn declared_symbols(ir: &str) -> HashSet<String> {
         .collect()
 }
 
+/// Remonte chaque `alloca` en tête du bloc d'entrée de sa fonction. Un
+/// `alloca` placé dans un bloc de boucle réserve de la pile à chaque
+/// itération, sans la rendre avant la sortie de la fonction : une boucle
+/// longue (des dizaines de milliers de tours) déborde alors la pile. En tête
+/// du bloc d'entrée, LLVM les alloue une fois et les promeut en registres.
+/// Aucun `alloca` émis n'a de taille dynamique : déplacer la ligne est sûr.
+fn hoist_allocas(module: &str) -> String {
+    let mut out = String::with_capacity(module.len());
+    let mut body: Vec<&str> = Vec::new();
+    let mut allocas: Vec<&str> = Vec::new();
+    let mut header: Option<&str> = None;
+    for line in module.split_inclusive('\n') {
+        match header {
+            None => {
+                if line.starts_with("define ") && line.trim_end().ends_with('{') {
+                    header = Some(line);
+                } else {
+                    out.push_str(line);
+                }
+            }
+            Some(head) => {
+                if line.starts_with('}') {
+                    out.push_str(head);
+                    // une étiquette en tête nomme le bloc d'entrée : les
+                    // `alloca` vont juste après elle
+                    let mut rest = body.as_slice();
+                    if let Some(first) = rest.first() {
+                        if first.trim_end().ends_with(':') && !first.starts_with(' ') {
+                            out.push_str(first);
+                            rest = &rest[1..];
+                        }
+                    }
+                    for alloca in &allocas {
+                        out.push_str(alloca);
+                    }
+                    for kept in rest {
+                        out.push_str(kept);
+                    }
+                    out.push_str(line);
+                    body.clear();
+                    allocas.clear();
+                    header = None;
+                } else if line.trim_start().starts_with('%') && line.contains(" = alloca ") {
+                    allocas.push(line);
+                } else {
+                    body.push(line);
+                }
+            }
+        }
+    }
+    if let Some(head) = header {
+        out.push_str(head);
+        for line in allocas.iter().chain(body.iter()) {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 pub fn generate_with_options(
     module: &MirModule,
     program: &Program,
@@ -272,7 +331,7 @@ pub fn generate_with_options(
         out.push_str(&g);
         out.push('\n');
     }
-    Ok(out)
+    Ok(hoist_allocas(&out))
 }
 
 // ------------------------------------------------------------------

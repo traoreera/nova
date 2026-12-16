@@ -1872,21 +1872,26 @@ impl Parser {
         let raw = self.cur_text()
         self.bump()
         if cls == 2 {
-            return self.leaf("LInt", start, end, quote(&raw))
+            let node = self.leaf("LInt", start, end, quote(&raw))
+            return self.set_text(node, &raw)
         }
         if cls == 3 {
-            return self.leaf("LFloat", start, end, quote(&raw))
+            let node = self.leaf("LFloat", start, end, quote(&raw))
+            return self.set_text(node, &raw)
         }
         if cls == 4 {
             let decoded = decode_string(&raw)
-            return self.leaf("LStr", start, end, quote(&decoded))
+            let node = self.leaf("LStr", start, end, quote(&decoded))
+            return self.set_text(node, &decoded)
         }
         if cls == 5 {
             let decoded = decode_string(&raw)
-            return self.leaf("LCStr", start, end, quote(&decoded))
+            let node = self.leaf("LCStr", start, end, quote(&decoded))
+            return self.set_text(node, &decoded)
         }
         let decoded = decode_char(&raw)
-        return self.leaf("LChar", start, end, quote(&decoded))
+        let node = self.leaf("LChar", start, end, quote(&decoded))
+        return self.set_text(node, &decoded)
     }
 
     fn bool_here(&mut self) -> usize {

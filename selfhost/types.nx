@@ -12,6 +12,7 @@
 // `Program.tys` du `Resolver` global (genres documentés dans `resolve.nx`).
 
 use std::collections::vec::Vec;
+use std::text;
 use std::text::StringBuilder;
 use lexer::Diagnostic;
 use parser::Node;
@@ -194,8 +195,42 @@ struct Checks {
 
 impl Checks {
     fn add(&mut self, start: usize, end: usize, cause: string, help: Option<string>) {
-        self.diagnostics.push(Diagnostic { start: start, end: end, cause: cause, expected: None, found: None, help: help })
+        // les noms renommés par `unique` (`x·2`) s'affichent `x`
+        let shown = strip_marks(&cause)
+        let mut shown_help: Option<string> = None
+        match help {
+            Some(text) => {
+                shown_help = Some(strip_marks(&text))
+            },
+            None => {
+            },
+        }
+        self.diagnostics.push(Diagnostic { start: start, end: end, cause: shown, expected: None, found: None, help: shown_help })
     }
+}
+
+fn is_digit_byte(b: u8) -> bool {
+    return b >= 48 && b <= 57
+}
+
+// `unique::strip_marks` : retire chaque `·N` (U+00B7 = C2 B7, puis chiffres)
+fn strip_marks(text: &str) -> string {
+    let len = mem.str_len(text)
+    let mut out = StringBuilder::new()
+    let mut i: usize = 0
+    while i < len {
+        let b = text::byte_at(text, i)
+        if b == 194 && i + 2 < len && text::byte_at(text, i + 1) == 183 && is_digit_byte(text::byte_at(text, i + 2)) {
+            i += 2
+            while i < len && is_digit_byte(text::byte_at(text, i)) {
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    return out.to_string()
 }
 
 fn type_start(nodes: &Vec<Node>, ty: usize) -> usize {

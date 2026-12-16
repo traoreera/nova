@@ -145,22 +145,33 @@ jusqu'au bout :
      autre conteneur), et un sujet de `match` sans référence libère ses
      emprunts temporaires avant les bras.
    - **`types`, deuxième partie : corps de fonction** (`selfhost/check.nx`)
-     — **noyau fait**. `nova typed <racine>` écrit, pour chaque fichier hors
+     — **fait**. `nova typed <racine>` écrit, pour chaque fichier hors
      `std`, l'environnement de types de `types::check_typed` (une ligne
      `fn clé` par fonction, puis `  liaison : type` triées, clés `@…`
      comprises) puis les diagnostics, déclarations et corps. Le portage du
      `FnChecker` couvre les instructions (`let`, affectations, `if`,
      `while`, `for`, `try`/`except`, `raise`, `unsafe`, `return` et la
      garantie de retour), les littéraux et leur type par défaut, les
-     opérateurs, `unify` (adresse → pointeur brut, `&string` → `&str`
-     enregistré `@coerce`), les structures, champs, indices, `?`, `as`,
-     les appels de fonctions et de variantes, les fonctions comme valeurs ;
-     ce qui ne l'est pas encore (méthodes, appels génériques et bornes,
-     `match` et exhaustivité, `dyn`, `mem.*`) produit un diagnostic
-     « non porté : … » qui fait échouer la comparaison. Le test compare un
-     corpus dédié (`TYPED_CAS`). Le port a révélé un bug de codegen : une
-     comparaison de textes `v.get(i).nom < w.get(j).nom` détruisait les
-     chaînes lues à travers une référence (`owned_text_temporary`).
+     opérateurs, `unify` (adresse → pointeur brut, `&string` → `&str`,
+     `&T` → `&dyn I` et `Box<T>` → `Box<dyn I>`, enregistrés `@coerce`),
+     les structures, champs, indices, `?`, `as`, les appels de fonctions et
+     de variantes, les fonctions comme valeurs, les méthodes (choix du
+     créneau inhérent ou d'interface visible `@slot`, appel sur un `T` borné
+     `@bound`, fonctions associées, `Box` auto-déréférencée `@autoderef`,
+     receveur temporaire, méthodes de `dyn I`), les appels génériques
+     (arguments explicites, inférence par les arguments puis le type
+     attendu, littéraux différés, instanciation `@inst`, vérification des
+     bornes et de `Send`), `match` (motifs imbriqués, de structure, à
+     travers une référence, gardes, exhaustivité par l'algorithme d'utilité
+     avec témoin) et les builtins `mem.*`. Le test compare, comme les étapes
+     précédentes, `std/`, `examples/`, `selfhost/`, les extraits des tests
+     Rust et un corpus dédié (`TYPED_CAS`). Le port a révélé trois bugs :
+     une comparaison de textes `v.get(i).nom < w.get(j).nom` détruisait les
+     chaînes lues à travers une référence (`owned_text_temporary`) ; le
+     codegen émettait des `alloca` dans les blocs de boucle, si bien que la
+     pile grandissait à chaque tour jusqu'au débordement (`hoist_allocas`
+     les remonte tous dans le bloc d'entrée) ; et `parser.nx` ne gardait pas
+     le texte des littéraux, si bien que `1i64` était typé `i32`.
 5. **Codegen** : critère « IR LLVM identique à l'octet près », la méthode déjà
    utilisée pour valider les refactorisations.
 6. **Amorçage** : le compilateur NOVA, compilé par le compilateur Rust, se

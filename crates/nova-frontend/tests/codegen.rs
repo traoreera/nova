@@ -926,3 +926,54 @@ fn main() -> i32 {
     // LLVM ne connaît que `\XX` : un `\"` fermerait la constante
     assert!(ir.contains(r#"c"a \22b\22 \5C c\00""#), "{ir}");
 }
+
+/// Un `alloca` émis dans une boucle réserverait de la pile à chaque tour
+/// (débordement sur une longue boucle) : tous sont remontés dans le bloc
+/// d'entrée, avant la première instruction de branchement.
+#[test]
+fn allocas_remontes_dans_le_bloc_d_entree() {
+    let ir = generate(
+        r#"
+struct Pair {
+    a: i64,
+    b: i64,
+}
+fn make(n: i64) -> Pair {
+    return Pair { a: n, b: n + 1 }
+}
+fn main() -> i64 {
+    let mut total: i64 = 0
+    let mut i: i64 = 0
+    while i < 1000 {
+        let p = make(i)
+        let q = p.a + p.b
+        total = total + q
+        i = i + 1
+    }
+    return total
+}
+"#,
+    )
+    .expect("codegen");
+    let mut in_function = false;
+    let mut branched = false;
+    let mut checked = 0;
+    for line in ir.lines() {
+        if line.starts_with("define ") {
+            in_function = true;
+            branched = false;
+        } else if line.starts_with('}') {
+            in_function = false;
+        } else if in_function {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("br ") || trimmed.starts_with("switch ") {
+                branched = true;
+            }
+            if line.contains(" = alloca ") {
+                checked += 1;
+                assert!(!branched, "alloca hors du bloc d'entrée : {line}\n{ir}");
+            }
+        }
+    }
+    assert!(checked > 0, "aucun alloca vu :\n{ir}");
+}
