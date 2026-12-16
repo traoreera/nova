@@ -189,16 +189,27 @@ fn link_libraries(project: &project::LoadedProject) -> Vec<String> {
 }
 
 /// IR LLVM du projet et bibliothèques C à lier (`@link`).
+/// Ce qu'une édition de liens ajoute à l'IR : bibliothèques `@link` et
+/// unités C compagnons des modules (`nova.md` §23.20).
+#[derive(Default)]
+struct LinkExtras {
+    libraries: Vec<String>,
+    c_companions: Vec<PathBuf>,
+}
+
 fn frontend_ir(
     path: &Path,
     emit_ir: bool,
     target: Option<&str>,
-) -> Result<(String, Vec<String>), Vec<LocatedDiagnostic>> {
+) -> Result<(String, LinkExtras), Vec<LocatedDiagnostic>> {
     let (project, program, env) = analyze_project(path)?;
     if !emit_ir {
-        return Ok((String::new(), Vec::new()));
+        return Ok((String::new(), LinkExtras::default()));
     }
-    let libraries = link_libraries(&project);
+    let extras = LinkExtras {
+        libraries: link_libraries(&project),
+        c_companions: project::c_companions(&project),
+    };
 
     let mut hir_file = hir::HirFile {
         functions: Vec::new(),
@@ -212,7 +223,7 @@ fn frontend_ir(
         data_layout: target.and_then(default_data_layout).map(ToOwned::to_owned),
     };
     match codegen::generate_with_options(&module, &program, &env, &options) {
-        Ok(ir) => Ok((ir, libraries)),
+        Ok(ir) => Ok((ir, extras)),
         Err(error) => {
             let source = project.files[0].source.clone();
             let span = Span {
@@ -1167,7 +1178,7 @@ fn build(
         }
     }
     match frontend_ir(path, true, target.as_deref()) {
-        Ok((ir, libraries)) => {
+        Ok((ir, extras)) => {
             let out_path: PathBuf = output_arg.map(PathBuf::from).unwrap_or_else(|| {
                 if path.extension() == Some(OsStr::new(project::SOURCE_EXTENSION)) {
                     path.with_extension("ll")
@@ -1181,7 +1192,25 @@ fn build(
                 return write_ir(&out_path, &ir);
             }
             // sortie binaire : .ll → .bc → .o → exécutable via cc
-            let plan = LinkPlan::new(&out_path, link_inputs, &libraries, target.as_deref(), &cc);
+            // compagnons C des modules (std comprise), puis entrées `--link` ;
+            // un `--link` qui désigne déjà un compagnon n'est lié qu'une fois
+            let mut inputs = extras.c_companions;
+            for input in link_inputs {
+                let same = |known: &PathBuf| match (known.canonicalize(), input.canonicalize()) {
+                    (Ok(a), Ok(b)) => a == b,
+                    _ => false,
+                };
+                if !inputs.iter().any(same) {
+                    inputs.push(input.clone());
+                }
+            }
+            let plan = LinkPlan::new(
+                &out_path,
+                &inputs,
+                &extras.libraries,
+                target.as_deref(),
+                &cc,
+            );
             link_binary(path, &ir, &out_path, &plan)
         }
         Err(diagnostics) => {

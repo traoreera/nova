@@ -4,12 +4,12 @@
 // utilisables sans `use` (effet prélude). Les fonctions et types libres
 // s'importent par `use std::<module>` ou un chemin qualifié `std::<module>::nom`.
 //
-// `collections` (`Vec`) et `text` (`StringBuilder`) sont implémentés au-dessus
-// de `mem.*` ; `io` (erreurs, entrée standard), `filesystem`, `process` et `env` (arguments)
-// passent par la libc et le runtime C via `sys` (interne, POSIX).
-// `networking`, `threading` et `crypto` sont des coquilles vides : leur
-// implémentation exige des facilities hors périmètre (sockets, partage
-// mémoire sûr, primitives cryptographiques) — voir chaque `mod.nx`.
+// `collections` (`Vec`, `VecDeque`, `HashMap`) et `text` (`StringBuilder`) sont
+// implémentés au-dessus de `mem.*` ; `io` (erreurs, entrée standard),
+// `filesystem`, `process`, `env` (arguments), `threading` et `networking`
+// passent par la libc et par les unités C compagnons (`<module>/mod.c`,
+// nova.md §23.20, compilées et liées par `nova build`), déclarées dans `sys`
+// (interne, POSIX). `crypto` est une coquille vide.
 
 mod core;
 mod cmp;

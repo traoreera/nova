@@ -64,14 +64,19 @@ fn param_type(param: &str) -> String {
 
 /// Signature LLVM `(retour, paramètres)` de la fonction C non statique `name`.
 fn c_signature(name: &str) -> (String, Vec<String>) {
-    let lines: Vec<&str> = ASYNC_C.lines().collect();
+    c_signature_in(ASYNC_C, "async.c", name)
+}
+
+/// Comme `c_signature`, dans la source C `source` (nommée `file`).
+fn c_signature_in(source: &str, file: &str, name: &str) -> (String, Vec<String>) {
+    let lines: Vec<&str> = source.lines().collect();
     let start = lines
         .iter()
         .position(|l| {
             !l.starts_with("static") && !l.starts_with(' ') && l.contains(&format!(" {name}("))
                 || l.contains(&format!("*{name}("))
         })
-        .unwrap_or_else(|| panic!("{name} n'est pas défini dans async.c"));
+        .unwrap_or_else(|| panic!("{name} n'est pas défini dans {file}"));
     // une signature longue continue sur les lignes suivantes jusqu'au `{`
     let mut line = String::new();
     for part in &lines[start..] {
@@ -102,22 +107,136 @@ fn fonctions_du_runtime_concordent_avec_async_c() {
     }
 }
 
-#[test]
-fn toute_fonction_publique_d_async_c_est_dans_le_contrat() {
-    for line in ASYNC_C.lines() {
-        if line.starts_with("static") || line.starts_with(' ') || !line.ends_with('{') {
+/// Noms des fonctions `nova_rt_*` non statiques définies dans `source`.
+fn exported_functions(source: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in source.lines() {
+        // une définition commence en colonne 0 par son type de retour ; sa
+        // signature peut continuer sur les lignes suivantes
+        if line.starts_with("static")
+            || line.starts_with("extern")
+            || line.starts_with(['/', '#', '*', ' ', '}'])
+            || line.ends_with(';')
+        {
             continue;
         }
-        if let Some(start) = line.find("nova_rt_") {
-            let name: String = line[start..]
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect();
-            assert!(
-                abi::ASYNC_RUNTIME_IMPORTS.iter().any(|i| i.name == name),
-                "{name} est exporté par async.c mais absent de codegen::abi"
+        let Some(start) = line.find("nova_rt_") else {
+            continue;
+        };
+        if line[start..].contains('(') {
+            names.push(
+                line[start..]
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect(),
             );
         }
+    }
+    names
+}
+
+#[test]
+fn toute_fonction_publique_d_async_c_est_dans_le_contrat() {
+    for name in exported_functions(ASYNC_C) {
+        assert!(
+            abi::ASYNC_RUNTIME_IMPORTS.iter().any(|i| i.name == name),
+            "{name} est exporté par async.c mais absent de codegen::abi"
+        );
+    }
+}
+
+// ----- unités C compagnons de la std (nova.md §23.20) -----
+
+fn std_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../std")
+}
+
+/// `(chemin relatif, source)` de chaque `std/**/*.c`.
+fn std_companions() -> Vec<(String, String)> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("lecture de std/") {
+            let path = entry.expect("entrée de std/").path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().is_some_and(|e| e == "c") {
+                out.push(path);
+            }
+        }
+    }
+    let root = std_dir();
+    let mut paths = Vec::new();
+    walk(&root, &mut paths);
+    paths.sort();
+    paths
+        .into_iter()
+        .map(|path| {
+            let name = path.strip_prefix(&root).unwrap().display().to_string();
+            (name, std::fs::read_to_string(&path).expect("lecture du C"))
+        })
+        .collect()
+}
+
+/// Type NOVA d'une déclaration `@extern("C")` → type LLVM.
+fn llvm_of_nova(ty: &str) -> String {
+    match ty.trim() {
+        "" => "void".into(),
+        "i32" => "i32".into(),
+        "i64" => "i64".into(),
+        t if t.starts_with("*mut ") => "ptr".into(),
+        t => panic!("type NOVA non prévu par le contrat : {t}"),
+    }
+}
+
+/// Signatures LLVM des `@extern("C") fn nova_rt_*` de `std/sys/mod.nx`.
+fn std_sys_externs() -> Vec<(String, String, Vec<String>)> {
+    let source = std::fs::read_to_string(std_dir().join("sys/mod.nx")).expect("std/sys/mod.nx");
+    let mut out = Vec::new();
+    let mut rest = source.as_str();
+    while let Some(at) = rest.find("\nfn nova_rt_") {
+        let decl = &rest[at + 4..];
+        let open = decl.find('(').unwrap();
+        let name = decl[..open].to_string();
+        let close = decl.find(')').unwrap();
+        let params = split_params(&decl[open + 1..close])
+            .iter()
+            .filter(|p| !p.trim().is_empty())
+            .map(|p| llvm_of_nova(p.split_once(':').expect("paramètre typé").1))
+            .collect();
+        let line_end = decl[close..].find('\n').map_or(decl.len(), |i| close + i);
+        let ret = decl[close + 1..line_end]
+            .trim()
+            .strip_prefix("->")
+            .unwrap_or("");
+        out.push((name, llvm_of_nova(ret), params));
+        rest = &decl[close..];
+    }
+    out
+}
+
+#[test]
+fn compagnons_c_de_la_std_concordent_avec_std_sys() {
+    let externs = std_sys_externs();
+    let companions = std_companions();
+    assert!(!companions.is_empty(), "aucune unité C compagnon dans std/");
+    let mut defined = exported_functions(ASYNC_C);
+    for (file, source) in &companions {
+        for name in exported_functions(source) {
+            let (ret, params) = c_signature_in(source, file, &name);
+            let (_, nova_ret, nova_params) = externs
+                .iter()
+                .find(|(n, _, _)| *n == name)
+                .unwrap_or_else(|| panic!("{name} ({file}) n'est pas déclaré dans std/sys/mod.nx"));
+            assert_eq!(&ret, nova_ret, "retour de {name} ({file})");
+            assert_eq!(&params, nova_params, "paramètres de {name} ({file})");
+            assert!(!defined.contains(&name), "{name} est défini deux fois");
+            defined.push(name);
+        }
+    }
+    for (name, _, _) in &externs {
+        assert!(
+            defined.contains(name),
+            "{name} est déclaré dans std/sys/mod.nx mais défini nulle part en C"
+        );
     }
 }
 

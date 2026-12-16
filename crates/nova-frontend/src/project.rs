@@ -28,6 +28,9 @@ pub struct ProjectFile {
     pub source: SourceFile,
     pub ast: AstFile,
     pub module_path: Vec<String>,
+    /// Unité C compagnon (`nova.md` §23.20) : `x.c` à côté de `x.nx`
+    /// (`foo/mod.c` pour `foo/mod.nx`), compilée et liée par `nova build`.
+    pub c_companion: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -87,6 +90,22 @@ pub fn load(root: &Path) -> Result<LoadedProject, String> {
     );
     load_std(&mut visited, &mut project);
     Ok(project)
+}
+
+/// Unité C compagnon d'un fichier de module : même chemin, extension `.c`,
+/// si ce fichier existe (`nova.md` §23.20).
+pub fn c_companion(path: &Path) -> Option<PathBuf> {
+    let companion = path.with_extension("c");
+    companion.is_file().then_some(companion)
+}
+
+/// Unités C compagnons du projet, dans l'ordre de chargement des modules.
+pub fn c_companions(project: &LoadedProject) -> Vec<PathBuf> {
+    project
+        .files
+        .iter()
+        .filter_map(|file| file.c_companion.clone())
+        .collect()
 }
 
 /// Répertoire de la bibliothèque standard : variable `NOVA_STDLIB`,
@@ -186,6 +205,7 @@ fn load_file(
         source: source.clone(),
         ast: parsed.file,
         module_path: module_path.clone(),
+        c_companion: c_companion(&path),
     });
 
     let mut declared_names = HashSet::new();

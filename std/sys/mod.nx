@@ -2,8 +2,11 @@
 //
 // Ces fonctions ne sont pas destinées aux programmes : passer par
 // `std::filesystem` et `std::env`, qui encapsulent l'`unsafe`. Les
-// `nova_rt_*` sont fournies par le runtime C lié à chaque binaire
-// (`crates/nova-cli/runtime/async.c`) ; les autres viennent de la libc.
+// `nova_rt_*` sont définies par les unités C compagnons de la std
+// (`std/<module>/mod.c`, compilées et liées par `nova build`, nova.md §23.20),
+// sauf les arguments (`crates/nova-cli/runtime/async.c`) ; les autres
+// viennent de la libc. `nova-cli/tests/async_abi.rs` vérifie que les deux
+// côtés concordent.
 // Tout pointeur C est un `*mut u8`, `const` compris (même ABI) : NOVA ne
 // convertit pas `*mut` en `*const`. Les pointeurs opaques (`FILE *`,
 // `DIR *`, `struct dirent *`) le sont aussi ; une chaîne C littérale se passe

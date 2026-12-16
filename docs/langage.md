@@ -167,7 +167,7 @@ Limites connues (v0.1) : analyse conservative (résumés d'appels approximatifs,
 - `await` attend une future (et cède au runtime selon le modèle de fibres).
 - `spawn(future)` planifie une future.
 - `block_on(future)` exécute jusqu'à complétion.
-- Le runtime async est fourni par `crates/nova-cli/runtime/async.c` et lié aux binaires.
+- Le runtime async (fibres, ordonnanceur, arguments) est fourni par `crates/nova-cli/runtime/async.c` et lié aux binaires.
 
 ## 10. FFI C et interop
 
@@ -175,6 +175,7 @@ Limites connues (v0.1) : analyse conservative (résumés d'appels approximatifs,
 - Représentation/layout : `@repr(C)`, `@align(N)` pour les structures compatibles.
 - Génération d'en-tête : `nova header fichier.nx -o fichier.h`.
 - Liaison d'unités C/objets/archives : `nova build fichier.nx -o app --link support.c`.
+- Unité C compagnon (nova.md §23.20) : `foo.c` (ou `foo/mod.c`) à côté du module `foo.nx` (ou `foo/mod.nx`) est compilé et lié automatiquement ; la std place ainsi son C système dans `std/<module>/mod.c`.
 - Les types exposés à l'ABI C doivent être représentables en C ; les cas non supportés sont diagnostiqués.
 
 ## 11. Bibliothèque standard (état v0.1)

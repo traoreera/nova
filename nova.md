@@ -1887,3 +1887,10 @@ Une liaison de type `&mut T` n'est pas copiable : en v0.1, la passer en argument
 - Une liaison déclarée dans le corps d'une boucle est neuve à chaque itération : son dernier usage dans le même corps reste linéaire, et une mutation de l'emprunté qui le suit dans la même itération est acceptée (`let e = self.items.get(i)` puis `self.count += 1` dans un `while`).
 - Un usage dans une boucle interne d'une liaison déclarée dans la boucle externe la garde vivante pendant toute la boucle interne.
 - `Vec::replace(i, v) -> T` remplace l'élément `i` et rend l'ancien, possédé et non détruit (l'équivalent de `std::mem::replace` sur un élément).
+
+### **23.20 Unités C compagnons des modules**
+
+- Un module dont le fichier est `foo.nx` (ou `foo/mod.nx`) peut avoir une unité C compagnon `foo.c` (ou `foo/mod.c`) à côté de lui. Dès que le module est chargé — fichier racine compris, et pour la bibliothèque standard comme pour le code utilisateur —, `nova build` compile ce C avec le compilateur C choisi (`--cc`, `-pthread`, même `--target`) et le lie au binaire, sans `--link`.
+- Le module déclare ce que son compagnon définit par des fonctions `@extern("C")` (§22.9) ; rien d'autre ne relie les deux côtés. Un `--link` qui désigne un fichier déjà lié comme compagnon n'est lié qu'une fois.
+- `nova check`, `nova ir` et la sortie `.ll` ignorent les compagnons, qui ne concernent que l'édition de liens.
+- La bibliothèque standard s'en sert pour ses services système : `std/sys/mod.c` (classement de `errno`), `std/filesystem/mod.c`, `std/process/mod.c`, `std/io/mod.c` (entrée standard et tampons), `std/threading/mod.c` et `std/networking/mod.c`, tous déclarés dans `std::sys`. Le runtime lié à chaque binaire (`runtime/async.c`) ne garde que les fibres, l'ordonnanceur des futures et les arguments de la ligne de commande.
