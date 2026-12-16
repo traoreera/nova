@@ -498,7 +498,7 @@ fn emit_text_comparison(
         parts[0].0, parts[0].1, parts[1].0, parts[1].1
     );
     for operand in [&left, &right] {
-        if matches!(operand.sem, Ty::String) && !is_place_in(operand.expr, gen) {
+        if matches!(operand.sem, Ty::String) && owned_text_temporary(operand.expr, gen) {
             emit_deep_free(&operand.sem, &operand.lty, &operand.val, gen)?;
         }
     }
@@ -513,6 +513,26 @@ fn emit_text_comparison(
     let t = gen.fresh_var("bin");
     let _ = writeln!(gen.out, "  {t} = icmp {cond} i32 {order}, 0");
     Ok((LTy::Bool, t))
+}
+
+/// Opérande texte possédé par la comparaison, à détruire après elle : ni un
+/// emplacement, ni un champ lu à travers une référence (`v.get(i).name`
+/// emprunte le texte rangé dans `v`).
+fn owned_text_temporary(expr: &Expr, gen: &FnGen) -> bool {
+    if is_place_in(expr, gen) {
+        return false;
+    }
+    match &expr.kind {
+        ExprKind::Paren(inner) => owned_text_temporary(inner, gen),
+        ExprKind::FieldAccess { base, .. } | ExprKind::Index { base, .. } => {
+            !matches!(expr_ty(base, gen), Ty::Ref { .. } | Ty::RawPtr { .. })
+                && owned_text_temporary(base, gen)
+        }
+        ExprKind::Unary {
+            op: UnaryOp::Deref, ..
+        } => false,
+        _ => true,
+    }
 }
 
 /// Opérations dont le résultat a le type des opérandes : le type attendu

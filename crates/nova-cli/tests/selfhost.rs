@@ -861,3 +861,209 @@ fn decls_nova_identiques_au_rust() {
         &bac,
     );
 }
+
+/// Typage des corps (`nova typed`, `selfhost/check.nx`) : liaisons et clés
+/// `@…` de chaque fonction, puis diagnostics. Le portage couvre pour
+/// l'instant instructions, littéraux, opérateurs, structures, champs,
+/// indices, `?`, conversions, appels de fonctions et variantes ; les
+/// méthodes, la généricité des appels et `match` viendront ensuite.
+const TYPED_CAS: &[(&str, &str)] = &[
+    (
+        "typed_noyau.nx",
+        r#"struct Point {
+    x: i64,
+    y: i64,
+}
+
+fn somme(p: &Point) -> i64 {
+    return p.x + p.y
+}
+
+fn main() -> i32 {
+    let a = 1
+    let b: i64 = 2
+    let mut c = a + 3
+    c = c * 2
+    let p = Point { x: b, y: 4 }
+    let s = somme(&p)
+    let t = "texte"
+    let ok = t == "x" && s > 3
+    let arr = [1, 2, 3]
+    let e = arr[1]
+    let f = 2.5
+    let g = -f
+    if ok {
+        print(s, e, g)
+    }
+    let mut i: i64 = 0
+    while i < 10 {
+        i += 1
+    }
+    for j in 0..3 {
+        print(j)
+    }
+    let r = &p
+    let z: i64 = a
+    let q = Point { x: 1 }
+    return 0
+}
+"#,
+    ),
+    (
+        "typed_erreurs.nx",
+        r#"struct Paire {
+    a: i64,
+    b: string,
+}
+
+fn double(x: i64) -> i64 {
+    return x * 2
+}
+
+fn peut_echouer(x: i64) -> Result<i64, i32> {
+    if x > 0 {
+        return Ok(x)
+    }
+    return Err(3)
+}
+
+fn chaine(x: i64) -> Result<i64, i32> {
+    let v = peut_echouer(x)?
+    return Ok(v + 1)
+}
+
+fn option(x: i64) -> Option<i64> {
+    let o: Option<i64> = Some(x)
+    let w = o?
+    return None
+}
+
+fn sans_retour(x: i64) -> i64 {
+    if x > 0 {
+        return 1
+    }
+}
+
+fn mauvais(x: i64) -> i64 {
+    let y = peut_echouer(x)?
+    return y
+}
+
+fn main() -> i32 {
+    let p = Paire { a: 1, b: String.from("x") }
+    let q = Paire { a: 1, b: String.from("x"), a: 2 }
+    let r = Paire { a: 1, c: 3, b: String.from("y") }
+    let s = Inconnue { a: 1 }
+    let n = double(3)
+    let m = double(true)
+    let k = double(1, 2)
+    let u: u8 = 3
+    let w = u as i64
+    let x = n as i32
+    let y = !n
+    let z = -u
+    let t = ~true
+    let mut tab = [1, 2]
+    tab[0] = 5
+    let idx = tab[true]
+    let pq = p.c
+    let pp = n.a
+    let rr = &double(2)
+    let ee = []
+    let f: f32 = 1.5
+    let g = f as f64
+    let h = 1 + true
+    let i = n % 2
+    let j = 2.0 % 1.0
+    let cmp = p.b == "x"
+    let bad = p == p
+    let lt = true < false
+    let and = n && true
+    let l = n.a.b
+    inconnue(3)
+    let v = variable_inconnue
+    return 0
+}
+"#,
+    ),
+    (
+        "typed_references.nx",
+        r#"struct Boite<T> {
+    v: T,
+}
+
+struct Cellule {
+    n: i64,
+}
+
+fn lire(c: &Cellule) -> i64 {
+    return c.n
+}
+
+fn ecrire(c: &mut Cellule) {
+    c.n = 4
+}
+
+fn fausse(c: &Cellule) {
+    c.n = 4
+}
+
+unsafe fn brut(p: *mut i64) -> i64 {
+    return *p
+}
+
+fn hors(p: *mut i64) -> i64 {
+    return *p
+}
+
+fn main() -> i32 {
+    let b = Boite { v: 3 }
+    let c: Boite<i64> = Boite { v: 3 }
+    let d = Boite { v: String.from("s") }
+    let mut cel = Cellule { n: 1 }
+    ecrire(&mut cel)
+    let l = lire(&cel)
+    let mut x: i64 = 5
+    let r = &mut x
+    *r = 6
+    let rr = &x
+    *rr = 7
+    let s = String.from("abc")
+    let vue: &str = &s
+    try {
+        raise 3
+    } except e: i32 {
+        print(e)
+    }
+    let mut i = 0
+    while i < 3 {
+        i = i + 1
+        if i == 2 {
+            break
+        }
+    }
+    let a: i64 = 3
+    let o = a
+    let w = a + 1
+    unsafe {
+        let pp = &mut x
+    }
+    panic("fin")
+}
+"#,
+    ),
+];
+
+#[test]
+fn typed_nova_identique_au_rust() {
+    let racine = racine();
+    let bac = Bac::nouveau();
+    let executable = construire(&racine, &bac);
+    let mut sources = Vec::new();
+    for (nom, texte) in TYPED_CAS {
+        let chemin = bac.0.join(nom);
+        fs::write(&chemin, texte).expect("écriture d'un cas");
+        sources.push(chemin);
+    }
+    verifier("typed", &executable, &sources, &racine, &bac);
+}

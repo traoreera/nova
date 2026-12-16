@@ -143,9 +143,24 @@ jusqu'au bout :
      §23.13) : une liaison de motif dont le type ne peut contenir de
      référence n'hérite plus des origines du sujet (`v.pop()` rangé dans un
      autre conteneur), et un sujet de `match` sans référence libère ses
-     emprunts temporaires avant les bras. Prochaine partie : le vérificateur
-     des corps de fonction (`FnChecker`), comparé sur l'environnement de
-     types et les choix enregistrés (`@inst`, `@slot`, `@coerce`…).
+     emprunts temporaires avant les bras.
+   - **`types`, deuxième partie : corps de fonction** (`selfhost/check.nx`)
+     — **noyau fait**. `nova typed <racine>` écrit, pour chaque fichier hors
+     `std`, l'environnement de types de `types::check_typed` (une ligne
+     `fn clé` par fonction, puis `  liaison : type` triées, clés `@…`
+     comprises) puis les diagnostics, déclarations et corps. Le portage du
+     `FnChecker` couvre les instructions (`let`, affectations, `if`,
+     `while`, `for`, `try`/`except`, `raise`, `unsafe`, `return` et la
+     garantie de retour), les littéraux et leur type par défaut, les
+     opérateurs, `unify` (adresse → pointeur brut, `&string` → `&str`
+     enregistré `@coerce`), les structures, champs, indices, `?`, `as`,
+     les appels de fonctions et de variantes, les fonctions comme valeurs ;
+     ce qui ne l'est pas encore (méthodes, appels génériques et bornes,
+     `match` et exhaustivité, `dyn`, `mem.*`) produit un diagnostic
+     « non porté : … » qui fait échouer la comparaison. Le test compare un
+     corpus dédié (`TYPED_CAS`). Le port a révélé un bug de codegen : une
+     comparaison de textes `v.get(i).nom < w.get(j).nom` détruisait les
+     chaînes lues à travers une référence (`owned_text_temporary`).
 5. **Codegen** : critère « IR LLVM identique à l'octet près », la méthode déjà
    utilisée pour valider les refactorisations.
 6. **Amorçage** : le compilateur NOVA, compilé par le compilateur Rust, se

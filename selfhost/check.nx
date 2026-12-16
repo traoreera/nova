@@ -1,0 +1,3014 @@
+// Vérification des corps de fonctions, écrite en NOVA : port de
+// `FnChecker` (`crates/nova-frontend/src/types.rs`), suite de l'étape 4 de
+// docs/auto-hebergement.md.
+//
+// `render` écrit le texte de `nova typed` : pour chaque fonction des
+// fichiers hors `std` (clés du `TypeEnv`, triées), les types de ses liaisons
+// et les enregistrements `@inst`/`@slot`/`@coerce` destinés au codegen, puis
+// les diagnostics de `types::check_typed` (déclarations comprises, dans le
+// même ordre que côté Rust).
+//
+// Le port avance par parties ; une construction pas encore portée produit le
+// diagnostic « non porté : … », que la comparaison avec `nova typed` fait
+// échouer à coup sûr.
+//
+// Un type attendu absent (`None` côté Rust) est `no_ty()`.
+
+use std::collections::vec::Vec;
+use std::text;
+use std::text::StringBuilder;
+use lexer::Diagnostic;
+use parser::Node;
+use resolve::Resolver;
+use resolve::FnSig;
+use resolve::ParamBounds;
+use resolve::BoundRef;
+use project::Located;
+use project::Project;
+use tree::kid;
+use tree::kid_count;
+use tree::is;
+use tree::text_of;
+use tree::start_of;
+use tree::end_of;
+use types::Checks;
+
+fn no_ty() -> usize {
+    return 18446744073709551615
+}
+
+struct Binding {
+    name: string,
+    ty: usize,
+    is_param: bool,
+}
+
+// liaison (ou clé `@…`) enregistrée, ou association paramètre → type
+struct Entry {
+    name: string,
+    ty: usize,
+}
+
+// utilisation d'une liaison typée par le défaut d'un littéral
+struct Use {
+    start: usize,
+    end: usize,
+    name: string,
+}
+
+struct FnEnv {
+    key: string,
+    entries: Vec<Entry>,
+}
+
+struct Checker {
+    r: Resolver,
+    checks: Checks,
+    env: Vec<FnEnv>,
+    // ----- fonction courante -----
+    scopes: Vec<Vec<Binding>>,
+    recorded: Vec<Entry>,
+    ret_ty: usize,
+    is_async: bool,
+    in_unsafe: usize,
+    type_params: Vec<string>,
+    // étendue du `callee` de l'appel en cours (`call_inst_key`)
+    has_callee: bool,
+    callee_start: usize,
+    callee_end: usize,
+    bounds: Vec<ParamBounds>,
+    // interfaces visibles du fichier ; `all_visible` : toutes
+    visible: Vec<string>,
+    all_visible: bool,
+    literal_defaulted: Vec<Entry>,
+    defaulted_uses: Vec<Use>,
+}
+
+// ----- petites aides -----
+
+fn copy_sig(sig: &FnSig) -> FnSig {
+    let mut iface: Option<string> = None
+    match &sig.iface {
+        Some(name) => { iface = Some(String.from(name)) },
+        None => {
+        },
+    }
+    return FnSig {
+        params: resolve::copy_usizes(&sig.params),
+        ret: sig.ret,
+        is_async: sig.is_async,
+        is_extern: sig.is_extern,
+        is_export: sig.is_export,
+        is_unsafe: sig.is_unsafe,
+        has_body: sig.has_body,
+        type_params: resolve::copy_strings(&sig.type_params),
+        impl_param_count: sig.impl_param_count,
+        self_ref: sig.self_ref,
+        has_form: sig.has_form,
+        self_form: sig.self_form,
+        bounds: resolve::copy_bounds(&sig.bounds),
+        iface: iface,
+        is_static: sig.is_static,
+    }
+}
+
+fn span_key(prefix: &str, start: usize, end: usize) -> string {
+    let mut out = StringBuilder::new()
+    out.push_str(prefix)
+    tree::push_usize(&mut out, start)
+    out.push_str(":")
+    tree::push_usize(&mut out, end)
+    return out.to_string()
+}
+
+// mot de tête des attributs d'un nœud (` Add 87:88` → `Add`)
+fn atom_word(nodes: &Vec<Node>, node: usize) -> string {
+    let n = nodes.get(node)
+    let atoms = &n.atoms
+    let len = mem.str_len(atoms)
+    let mut end: usize = 1
+    while end < len && text::byte_at(atoms, end) != 32 {
+        end += 1
+    }
+    if len == 0 {
+        return String.from("")
+    }
+    return text::substring(atoms, 1, end)
+}
+
+fn atoms_start_with(nodes: &Vec<Node>, node: usize, prefix: &str) -> bool {
+    let n = nodes.get(node)
+    return resolve::starts_with(&n.atoms, prefix)
+}
+
+// texte des segments d'un `Path`
+fn segments(nodes: &Vec<Node>, path: usize) -> Vec<string> {
+    let mut out: Vec<string> = Vec::new()
+    let mut i: usize = 0
+    while i < kid_count(nodes, path) {
+        out.push(text_of(nodes, kid(nodes, path, i)))
+        i += 1
+    }
+    return out
+}
+
+fn join(names: &Vec<string>, separator: &str) -> string {
+    let mut out = StringBuilder::new()
+    let mut i: usize = 0
+    while i < names.len() {
+        if i > 0 {
+            out.push_str(separator)
+        }
+        out.push_str(names.get(i))
+        i += 1
+    }
+    return out.to_string()
+}
+
+fn entry_position(entries: &Vec<Entry>, name: &str) -> Option<usize> {
+    let mut i: usize = 0
+    while i < entries.len() {
+        let e = entries.get(i)
+        if e.name == name {
+            return Some(i)
+        }
+        i += 1
+    }
+    return None
+}
+
+fn has_entry(entries: &Vec<Entry>, name: &str) -> bool {
+    match entry_position(entries, name) {
+        Some(_) => { return true },
+        None => { return false },
+    }
+}
+
+// `HashMap::insert` : remplace ou ajoute
+fn put_entry(entries: &mut Vec<Entry>, name: &str, ty: usize) {
+    match entry_position(&*entries, name) {
+        Some(i) => {
+            let e = entries.get_mut(i)
+            e.ty = ty
+        },
+        None => { entries.push(Entry { name: String.from(name), ty: ty }) },
+    }
+}
+
+fn entry_ty(entries: &Vec<Entry>, name: &str) -> usize {
+    match entry_position(entries, name) {
+        Some(i) => {
+            let e = entries.get(i)
+            return e.ty
+        },
+        None => { return no_ty() },
+    }
+}
+
+fn remove_entry(entries: &mut Vec<Entry>, name: &str) {
+    match entry_position(&*entries, name) {
+        Some(i) => {
+            let mut kept: Vec<Entry> = Vec::new()
+            let mut j: usize = 0
+            while j < entries.len() {
+                if j != i {
+                    let e = entries.get(j)
+                    kept.push(Entry { name: String.from(&e.name), ty: e.ty })
+                }
+                j += 1
+            }
+            *entries = kept
+        },
+        None => {
+        },
+    }
+}
+
+// `split_float_suffix(text).1.is_some()`
+fn has_float_suffix(value: &str) -> bool {
+    if !(resolve::ends_with(value, "f32") || resolve::ends_with(value, "f64")) {
+        return false
+    }
+    let n = mem.str_len(value) - 3
+    let mut i: usize = 0
+    while i < n {
+        let b = text::byte_at(value, i)
+        if b >= 48 && b <= 57 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// suffixe entier d'un littéral (`split_int_suffix`), vide sans suffixe
+fn int_suffix(value: &str) -> string {
+    let stripped = resolve::without_int_suffix(value)
+    let n = mem.str_len(&stripped)
+    let m = mem.str_len(value)
+    if n == m {
+        return String.from("")
+    }
+    return text::substring(value, n, m)
+}
+
+// `is_unsuffixed_numeric_literal`
+fn is_unsuffixed_numeric_literal(nodes: &Vec<Node>, e: usize) -> bool {
+    if is(nodes, e, "Paren") || is(nodes, e, "Unary") {
+        return is_unsuffixed_numeric_literal(nodes, kid(nodes, e, 0))
+    }
+    if !is(nodes, e, "Lit") {
+        return false
+    }
+    let lit = kid(nodes, e, 0)
+    let value = text_of(nodes, lit)
+    if is(nodes, lit, "LInt") {
+        let tmp1 = int_suffix(&value)
+        return mem.str_len(&tmp1) == 0
+    }
+    if is(nodes, lit, "LFloat") {
+        return !(resolve::ends_with(&value, "f32") || resolve::ends_with(&value, "f64"))
+    }
+    return false
+}
+
+// `is_untyped_numeric_literal`
+fn is_untyped_numeric_literal(nodes: &Vec<Node>, e: usize) -> bool {
+    if is(nodes, e, "Paren") || (is(nodes, e, "Unary") && atom_word(nodes, e) == "Neg") {
+        return is_untyped_numeric_literal(nodes, kid(nodes, e, 0))
+    }
+    if !is(nodes, e, "Lit") {
+        return false
+    }
+    let lit = kid(nodes, e, 0)
+    let value = text_of(nodes, lit)
+    if is(nodes, lit, "LInt") {
+        let tmp2 = int_suffix(&value)
+        return mem.str_len(&tmp2) == 0
+    }
+    if is(nodes, lit, "LFloat") {
+        return !has_float_suffix(&value)
+    }
+    return false
+}
+
+// `is_panic_call` : appel du builtin `panic` (une fonction homonyme prime)
+fn is_panic_call(r: &Resolver, nodes: &Vec<Node>, e: usize) -> bool {
+    let mut x = e
+    while is(nodes, x, "Paren") {
+        x = kid(nodes, x, 0)
+    }
+    if !is(nodes, x, "Call") {
+        return false
+    }
+    let callee = kid(nodes, x, 0)
+    if !is(nodes, callee, "EPath") {
+        return false
+    }
+    let path = kid(nodes, callee, 0)
+    if kid_count(nodes, path) != 1 || text_of(nodes, kid(nodes, path, 0)) != "panic" {
+        return false
+    }
+    match r.function_index("panic") {
+        Some(_) => { return false },
+        None => { return true },
+    }
+}
+
+// `block_guarantees_return`
+fn block_guarantees_return(r: &Resolver, nodes: &Vec<Node>, block: usize) -> bool {
+    let n = kid_count(nodes, block)
+    if n == 0 {
+        return false
+    }
+    let last = kid(nodes, block, n - 1)
+    if is(nodes, last, "Return") {
+        return kid(nodes, last, 0) != 0
+    }
+    if is(nodes, last, "If") {
+        let else_b = kid(nodes, last, 2)
+        if else_b == 0 {
+            return false
+        }
+        let mut else_returns = false
+        if is(nodes, else_b, "Block") {
+            else_returns = block_guarantees_return(r, nodes, else_b)
+        } else {
+            else_returns = stmt_guarantees_return(r, nodes, else_b)
+        }
+        return block_guarantees_return(r, nodes, kid(nodes, last, 1)) && else_returns
+    }
+    if is(nodes, last, "Match") {
+        let arms = kid(nodes, last, 1)
+        if kid_count(nodes, arms) == 0 {
+            return false
+        }
+        let mut i: usize = 0
+        while i < kid_count(nodes, arms) {
+            let body = kid(nodes, kid(nodes, arms, i), 2)
+            if is(nodes, body, "Block") {
+                if !block_guarantees_return(r, nodes, body) {
+                    return false
+                }
+            } else if !is_panic_call(r, nodes, body) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    if is(nodes, last, "Try") {
+        let handlers = kid(nodes, last, 1)
+        if !block_guarantees_return(r, nodes, kid(nodes, last, 0)) || kid_count(nodes, handlers) == 0 {
+            return false
+        }
+        let mut i: usize = 0
+        while i < kid_count(nodes, handlers) {
+            if !block_guarantees_return(r, nodes, kid(nodes, kid(nodes, handlers, i), 2)) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    if is(nodes, last, "Unsafe") {
+        return block_guarantees_return(r, nodes, kid(nodes, last, 0))
+    }
+    if is(nodes, last, "ExprStmt") {
+        return is_panic_call(r, nodes, kid(nodes, last, 0))
+    }
+    return false
+}
+
+fn stmt_guarantees_return(r: &Resolver, nodes: &Vec<Node>, stmt: usize) -> bool {
+    if is(nodes, stmt, "Return") {
+        return kid(nodes, stmt, 0) != 0
+    }
+    if is(nodes, stmt, "If") {
+        let else_b = kid(nodes, stmt, 2)
+        if else_b == 0 || !block_guarantees_return(r, nodes, kid(nodes, stmt, 1)) {
+            return false
+        }
+        if is(nodes, else_b, "Block") {
+            return block_guarantees_return(r, nodes, else_b)
+        }
+        return stmt_guarantees_return(r, nodes, else_b)
+    }
+    if is(nodes, stmt, "Unsafe") {
+        return block_guarantees_return(r, nodes, kid(nodes, stmt, 0))
+    }
+    if is(nodes, stmt, "ExprStmt") {
+        return is_panic_call(r, nodes, kid(nodes, stmt, 0))
+    }
+    return false
+}
+
+// ----- types -----
+
+impl Checker {
+    fn kind(&self, ty: usize) -> i64 {
+        return types::kind_of(&self.r, ty)
+    }
+
+    fn name(&self, ty: usize) -> string {
+        return types::name_of(&self.r, ty)
+    }
+
+    fn kids(&self, ty: usize) -> Vec<usize> {
+        return types::kids_of_ty(&self.r, ty)
+    }
+
+    fn kid_ty(&self, ty: usize, index: usize) -> usize {
+        return types::kid_ty(&self.r, ty, index)
+    }
+
+    fn flag(&self, ty: usize) -> bool {
+        let t = self.r.program.tys.get(ty)
+        return t.flag
+    }
+
+    fn num(&self, ty: usize) -> u64 {
+        let t = self.r.program.tys.get(ty)
+        return t.num
+    }
+
+    fn eq(&self, a: usize, b: usize) -> bool {
+        return types::ty_eq(&self.r, a, b)
+    }
+
+    fn show(&self, ty: usize) -> string {
+        return self.r.display(ty)
+    }
+
+    fn is_error(&self, ty: usize) -> bool {
+        return self.kind(ty) == 16
+    }
+
+    fn is_void(&self, ty: usize) -> bool {
+        return self.kind(ty) == 0
+    }
+
+    fn is_int(&self, ty: usize) -> bool {
+        return self.kind(ty) == 3
+    }
+
+    fn is_numeric(&self, ty: usize) -> bool {
+        let k = self.kind(ty)
+        return k == 3 || k == 4
+    }
+
+    fn is_scalar(&self, ty: usize) -> bool {
+        let k = self.kind(ty)
+        return k == 1 || k == 2 || k == 3 || k == 4
+    }
+
+    fn is_copyable(&self, ty: usize) -> bool {
+        let k = self.kind(ty)
+        if k == 1 || k == 2 || k == 3 || k == 4 || k == 8 || k == 12 || k == 0 || k == 14 || k == 16 {
+            return true
+        }
+        if k == 7 {
+            return !self.flag(ty)
+        }
+        if k == 9 {
+            return self.is_copyable(self.kid_ty(ty, 0))
+        }
+        return false
+    }
+
+    fn error_ty(&mut self) -> usize {
+        return self.r.simple_ty(16)
+    }
+
+    fn bool_ty(&mut self) -> usize {
+        return self.r.simple_ty(1)
+    }
+
+    fn ref_ty(&mut self, mutable: bool, inner: usize) -> usize {
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(inner)
+        return self.r.mk_ty(7, "", mutable, 0, kids)
+    }
+
+    fn raw_ty(&mut self, mutable: bool, inner: usize) -> usize {
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(inner)
+        return self.r.mk_ty(8, "", mutable, 0, kids)
+    }
+
+    fn adt(&mut self, name: &str, args: Vec<usize>) -> usize {
+        return self.r.adt_ty(name, args)
+    }
+
+    fn errors(&mut self, count: usize) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new()
+        let mut i: usize = 0
+        while i < count {
+            out.push(self.r.simple_ty(16))
+            i += 1
+        }
+        return out
+    }
+
+    // `Option<T>` → T, sinon `no_ty()`
+    fn as_option(&self, ty: usize) -> usize {
+        if self.kind(ty) == 10 && self.name(ty) == "Option" && self.kids(ty).len() == 1 {
+            return self.kid_ty(ty, 0)
+        }
+        return no_ty()
+    }
+
+    fn is_result(&self, ty: usize) -> bool {
+        return self.kind(ty) == 10 && self.name(ty) == "Result" && self.kids(ty).len() == 2
+    }
+
+    fn as_future(&self, ty: usize) -> usize {
+        if self.kind(ty) == 11 {
+            return self.kid_ty(ty, 0)
+        }
+        return no_ty()
+    }
+
+    fn subst(&mut self, ty: usize) -> usize {
+        let params = resolve::copy_strings(&self.type_params)
+        return types::substitute_params(&mut self.r, ty, &params)
+    }
+
+    fn subst_with(&mut self, ty: usize, params: &Vec<string>) -> usize {
+        return types::substitute_params(&mut self.r, ty, params)
+    }
+
+    fn instantiate(&mut self, ty: usize, params: &Vec<string>, args: &Vec<usize>) -> usize {
+        return types::instantiate(&mut self.r, ty, params, args)
+    }
+
+    // `contains_type_param`
+    fn contains_type_param(&self, ty: usize) -> bool {
+        let k = self.kind(ty)
+        if k == 15 {
+            return true
+        }
+        if k == 7 || k == 8 || k == 9 || k == 10 || k == 11 || k == 12 || k == 13 {
+            let kids = self.kids(ty)
+            let mut i: usize = 0
+            while i < kids.len() {
+                if self.contains_type_param(*kids.get(i)) {
+                    return true
+                }
+                i += 1
+            }
+        }
+        return false
+    }
+
+    // `ty_has_error`
+    fn has_error(&self, ty: usize) -> bool {
+        let k = self.kind(ty)
+        if k == 16 {
+            return true
+        }
+        if k == 7 || k == 8 || k == 9 || k == 10 || k == 11 || k == 12 || k == 13 {
+            let kids = self.kids(ty)
+            let mut i: usize = 0
+            while i < kids.len() {
+                if self.has_error(*kids.get(i)) {
+                    return true
+                }
+                i += 1
+            }
+        }
+        return false
+    }
+
+    // `collect_type_params` : paramètres de `expected` → types de `actual`
+    fn collect_type_params(&self, expected: usize, actual: usize, map: &mut Vec<Entry>) {
+        let ek = self.kind(expected)
+        let ak = self.kind(actual)
+        if ek == 15 {
+            let name = self.name(expected)
+            if !has_entry(&*map, &name) {
+                map.push(Entry { name: name, ty: actual })
+            }
+            return
+        }
+        let same = (ek == 10 && ak == 10) || (ek == 13 && ak == 13) || (ek == 9 && ak == 9) || (ek == 7 && ak == 7) || (ek == 8 && ak == 8) || (ek == 11 && ak == 11)
+        if same {
+            let e = self.kids(expected)
+            let a = self.kids(actual)
+            let mut i: usize = 0
+            while i < e.len() && i < a.len() {
+                self.collect_type_params(*e.get(i), *a.get(i), map)
+                i += 1
+            }
+            return
+        }
+        if ek == 12 && ak == 12 {
+            // paramètres deux à deux, puis retours (dernier enfant)
+            let e = self.kids(expected)
+            let a = self.kids(actual)
+            let mut i: usize = 0
+            while i + 1 < e.len() && i + 1 < a.len() {
+                self.collect_type_params(*e.get(i), *a.get(i), map)
+                i += 1
+            }
+            self.collect_type_params(*e.get(e.len() - 1), *a.get(a.len() - 1), map)
+        }
+    }
+
+    // `contains_async_borrow`
+    fn contains_async_borrow(&mut self, ty: usize, visiting: &mut Vec<string>) -> bool {
+        let k = self.kind(ty)
+        if k == 7 || k == 8 || k == 6 || k == 15 || k == 11 {
+            return true
+        }
+        if k == 9 {
+            return self.contains_async_borrow(self.kid_ty(ty, 0), visiting)
+        }
+        if k != 10 {
+            return false
+        }
+        let args = self.kids(ty)
+        let mut i: usize = 0
+        while i < args.len() {
+            if self.contains_async_borrow(*args.get(i), visiting) {
+                return true
+            }
+            i += 1
+        }
+        let name = self.name(ty)
+        if tree::contains_string(&*visiting, &name) {
+            return false
+        }
+        visiting.push(String.from(&name))
+        let mut fields: Vec<usize> = Vec::new()
+        let mut params: Vec<string> = Vec::new()
+        match self.r.struct_index(&name) {
+            Some(s) => {
+                let info = self.r.program.structs.get(s)
+                params = resolve::copy_strings(&info.type_params)
+                let mut f: usize = 0
+                while f < info.fields.len() {
+                    let field = info.fields.get(f)
+                    fields.push(field.ty)
+                    f += 1
+                }
+            },
+            None => {
+                match self.r.enum_index(&name) {
+                    Some(e) => {
+                        let info = self.r.program.enums.get(e)
+                        params = resolve::copy_strings(&info.type_params)
+                        let mut v: usize = 0
+                        while v < info.variants.len() {
+                            let variant = info.variants.get(v)
+                            let mut p: usize = 0
+                            while p < variant.payload.len() {
+                                fields.push(*variant.payload.get(p))
+                                p += 1
+                            }
+                            v += 1
+                        }
+                    },
+                    None => {
+                    },
+                }
+            },
+        }
+        let mut contains = false
+        let mut f: usize = 0
+        while f < fields.len() && !contains {
+            let field = self.substitute_type_params(*fields.get(f), &params, &args)
+            if self.contains_async_borrow(field, visiting) {
+                contains = true
+            }
+            f += 1
+        }
+        let mut kept: Vec<string> = Vec::new()
+        let mut j: usize = 0
+        while j < visiting.len() {
+            if visiting.get(j) != &name {
+                kept.push(String.from(visiting.get(j)))
+            }
+            j += 1
+        }
+        *visiting = kept
+        return contains
+    }
+
+    // `substitute_type_params` : seuls les `TypeParam` sont remplacés (pas
+    // les ADT homonymes), à travers références, pointeurs, tableaux, ADT et
+    // futures
+    fn substitute_type_params(&mut self, ty: usize, params: &Vec<string>, args: &Vec<usize>) -> usize {
+        let k = self.kind(ty)
+        if k == 15 {
+            let name = self.name(ty)
+            match types::position_of(params, &name) {
+                Some(i) => {
+                    if i < args.len() {
+                        return *args.get(i)
+                    }
+                    return ty
+                },
+                None => { return ty },
+            }
+        }
+        if k == 7 || k == 8 || k == 9 || k == 10 || k == 11 {
+            let old = self.kids(ty)
+            let mut kids: Vec<usize> = Vec::new()
+            let mut i: usize = 0
+            while i < old.len() {
+                kids.push(self.substitute_type_params(*old.get(i), params, args))
+                i += 1
+            }
+            return types::with_kids(&mut self.r, ty, kids)
+        }
+        return ty
+    }
+}
+
+// ----- état de la fonction courante -----
+
+impl Checker {
+    fn diag(&mut self, start: usize, end: usize, cause: string, help: Option<string>) {
+        self.checks.add(start, end, cause, help)
+    }
+
+    fn unported(&mut self, start: usize, end: usize, what: &str) {
+        let cause = resolve::quoted("non porté : ", what, "")
+        self.diag(start, end, cause, None)
+    }
+
+    fn lookup(&self, name: &str) -> usize {
+        let mut s = self.scopes.len()
+        while s > 0 {
+            s -= 1
+            let scope = self.scopes.get(s)
+            let mut i: usize = 0
+            while i < scope.len() {
+                let b = scope.get(i)
+                if b.name == name {
+                    return b.ty
+                }
+                i += 1
+            }
+        }
+        return no_ty()
+    }
+
+    fn is_binding(&self, name: &str) -> bool {
+        return self.lookup(name) != no_ty()
+    }
+
+    fn record(&mut self, name: &str, ty: usize) {
+        put_entry(&mut self.recorded, name, ty)
+    }
+
+    fn recorded_has(&self, name: &str) -> bool {
+        return has_entry(&self.recorded, name)
+    }
+
+    fn insert_binding(&mut self, depth: usize, name: &str, ty: usize, is_param: bool) {
+        let scope = self.scopes.get_mut(depth)
+        let mut i: usize = 0
+        while i < scope.len() {
+            let b = scope.get_mut(i)
+            if b.name == name {
+                b.ty = ty
+                b.is_param = is_param
+                return
+            }
+            i += 1
+        }
+        scope.push(Binding { name: String.from(name), ty: ty, is_param: is_param })
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(Vec::new())
+    }
+
+    fn pop_scope(&mut self) {
+        let dropped = self.scopes.pop()
+    }
+
+    fn recorded_copy(&self) -> Vec<Entry> {
+        let mut entries: Vec<Entry> = Vec::new()
+        let mut e: usize = 0
+        while e < self.recorded.len() {
+            let entry = self.recorded.get(e)
+            entries.push(Entry { name: String.from(&entry.name), ty: entry.ty })
+            e += 1
+        }
+        return entries
+    }
+
+    fn env_position(&self, key: &str) -> usize {
+        let mut k: usize = 0
+        while k < self.env.len() {
+            let existing = self.env.get(k)
+            if existing.key == key {
+                return k
+            }
+            k += 1
+        }
+        return no_ty()
+    }
+
+    fn declared_in(&self, depth: usize, name: &str) -> bool {
+        let last = self.scopes.get(depth)
+        let mut i: usize = 0
+        while i < last.len() {
+            let b = last.get(i)
+            if b.name == name {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    fn struct_params(&self, index: usize) -> Vec<string> {
+        let info = self.r.program.structs.get(index)
+        return resolve::copy_strings(&info.type_params)
+    }
+
+    // champs déclarés, dans l'ordre (`entry_ty` rend le premier)
+    fn struct_fields(&self, index: usize) -> Vec<Entry> {
+        let info = self.r.program.structs.get(index)
+        let mut out: Vec<Entry> = Vec::new()
+        let mut f: usize = 0
+        while f < info.fields.len() {
+            let field = info.fields.get(f)
+            out.push(Entry { name: String.from(&field.name), ty: field.ty })
+            f += 1
+        }
+        return out
+    }
+
+    fn declare(&mut self, name: &str, start: usize, end: usize, ty: usize) {
+        // un paramètre ou une déclaration du même bloc ne peut être masqué
+        let mut masks_param = false
+        let mut s: usize = 0
+        while s < self.scopes.len() {
+            let scope = self.scopes.get(s)
+            let mut i: usize = 0
+            while i < scope.len() {
+                let b = scope.get(i)
+                if b.name == name && b.is_param {
+                    masks_param = true
+                }
+                i += 1
+            }
+            s += 1
+        }
+        if masks_param {
+            let cause = resolve::quoted("la déclaration '", name, "' masque un paramètre")
+            self.diag(start, end, cause, None)
+            return
+        }
+        let depth = self.scopes.len() - 1
+        let duplicate = self.declared_in(depth, name)
+        if duplicate {
+            let cause = resolve::quoted("déclaration en double de '", name, "' dans ce bloc")
+            self.diag(start, end, cause, None)
+            return
+        }
+        self.insert_binding(depth, name, ty, false)
+        self.record(name, ty)
+    }
+
+    // `is_place_expr_with` : liaison, champ, indice ou déréférencement
+    fn is_place(&self, nodes: &Vec<Node>, e: usize) -> bool {
+        if is(nodes, e, "EPath") {
+            let path = kid(nodes, e, 0)
+            let tmp3 = text_of(nodes, kid(nodes, path, 0))
+            return kid_count(nodes, path) == 1 || self.is_binding(&tmp3)
+        }
+        if is(nodes, e, "Member") || is(nodes, e, "Index") || is(nodes, e, "Paren") {
+            return self.is_place(nodes, kid(nodes, e, 0))
+        }
+        if is(nodes, e, "Unary") {
+            return atom_word(nodes, e) == "Deref"
+        }
+        return false
+    }
+}
+
+// ----- instructions -----
+
+impl Checker {
+    fn block(&mut self, nodes: &Vec<Node>, block: usize) {
+        self.push_scope()
+        let mut i: usize = 0
+        while i < kid_count(nodes, block) {
+            self.stmt(nodes, kid(nodes, block, i))
+            i += 1
+        }
+        self.pop_scope()
+    }
+
+    fn stmt(&mut self, nodes: &Vec<Node>, stmt: usize) {
+        let s = start_of(nodes, stmt)
+        let e = end_of(nodes, stmt)
+        if is(nodes, stmt, "Let") {
+            self.let_stmt(nodes, kid(nodes, stmt, 0), kid(nodes, stmt, 1), kid(nodes, stmt, 2))
+        } else if is(nodes, stmt, "Assign") {
+            let target = kid(nodes, stmt, 0)
+            let value = kid(nodes, stmt, 1)
+            let target_ty = self.infer_place(nodes, target)
+            self.check_deref_assign(nodes, target)
+            let value_ty = self.infer(nodes, value, target_ty)
+            self.unify(start_of(nodes, value), end_of(nodes, value), value_ty, target_ty, "affectation")
+        } else if is(nodes, stmt, "ExprStmt") {
+            let ty = self.infer(nodes, kid(nodes, stmt, 0), no_ty())
+        } else if is(nodes, stmt, "Return") {
+            self.return_stmt(nodes, kid(nodes, stmt, 0), s, e)
+        } else if is(nodes, stmt, "If") {
+            self.condition(nodes, kid(nodes, stmt, 0))
+            self.block(nodes, kid(nodes, stmt, 1))
+            let else_b = kid(nodes, stmt, 2)
+            if else_b != 0 {
+                if is(nodes, else_b, "Block") {
+                    self.block(nodes, else_b)
+                } else {
+                    self.stmt(nodes, else_b)
+                }
+            }
+        } else if is(nodes, stmt, "While") {
+            self.condition(nodes, kid(nodes, stmt, 0))
+            self.block(nodes, kid(nodes, stmt, 1))
+        } else if is(nodes, stmt, "For") {
+            let name = kid(nodes, stmt, 0)
+            let ity = self.infer(nodes, kid(nodes, stmt, 1), no_ty())
+            let ety = self.infer(nodes, kid(nodes, stmt, 2), ity)
+            if !self.is_int(ity) || !self.eq(ity, ety) {
+                self.diag(s, e, String.from("une boucle for exige deux bornes du même type entier"), None)
+            }
+            self.push_scope()
+            let tmp4 = text_of(nodes, name)
+            self.declare(&tmp4, start_of(nodes, name), end_of(nodes, name), ity)
+            self.block(nodes, kid(nodes, stmt, 3))
+            self.pop_scope()
+        } else if is(nodes, stmt, "Match") {
+            let sty = self.infer(nodes, kid(nodes, stmt, 0), no_ty())
+            self.check_match(nodes, sty, kid(nodes, stmt, 1), s, e)
+        } else if is(nodes, stmt, "Try") {
+            self.try_stmt(nodes, kid(nodes, stmt, 0), kid(nodes, stmt, 1))
+        } else if is(nodes, stmt, "Raise") {
+            self.raise_stmt(nodes, kid(nodes, stmt, 0))
+        } else if is(nodes, stmt, "Unsafe") {
+            self.in_unsafe += 1
+            self.block(nodes, kid(nodes, stmt, 0))
+            self.in_unsafe -= 1
+        }
+    }
+
+    fn condition(&mut self, nodes: &Vec<Node>, cond: usize) {
+        let b = self.bool_ty()
+        let cty = self.infer(nodes, cond, b)
+        let b2 = self.bool_ty()
+        self.unify(start_of(nodes, cond), end_of(nodes, cond), cty, b2, "condition")
+    }
+
+    fn let_stmt(&mut self, nodes: &Vec<Node>, name: usize, ty_node: usize, value: usize) {
+        let mut expected = no_ty()
+        if ty_node != 0 {
+            let raw = self.r.ty_of(nodes, ty_node)
+            expected = self.subst(raw)
+            self.check_sized(expected, resolve::type_start(nodes, ty_node), resolve::type_end(nodes, ty_node))
+        }
+        let value_ty = self.infer(nodes, value, expected)
+        let binding = text_of(nodes, name)
+        let mut final_ty = value_ty
+        if expected != no_ty() {
+            if self.numeric_literal_adopts(nodes, value, expected) {
+                final_ty = expected
+            } else if self.eq(expected, value_ty) || self.is_error(value_ty) || self.is_error(expected) {
+                final_ty = expected
+            } else {
+                self.unify(start_of(nodes, value), end_of(nodes, value), value_ty, expected, "initialisation")
+                // coercion `&T → &dyn I` acceptée : la liaison a le type attendu
+                let tmp5 = span_key("@coerce:", start_of(nodes, value), end_of(nodes, value))
+                if self.recorded_has(&tmp5) {
+                    final_ty = expected
+                }
+            }
+        } else if is_unsuffixed_numeric_literal(nodes, value) {
+            put_entry(&mut self.literal_defaulted, &binding, value_ty)
+        } else {
+            remove_entry(&mut self.literal_defaulted, &binding)
+        }
+        self.declare(&binding, start_of(nodes, name), end_of(nodes, name), final_ty)
+    }
+
+    // `numeric_literal_adopts` : littéral entier/flottant (non parenthésé)
+    fn numeric_literal_adopts(&self, nodes: &Vec<Node>, e: usize, expected: usize) -> bool {
+        if !is(nodes, e, "Lit") {
+            return false
+        }
+        let lit = kid(nodes, e, 0)
+        return (is(nodes, lit, "LInt") && self.kind(expected) == 3) || (is(nodes, lit, "LFloat") && self.kind(expected) == 4)
+    }
+
+    fn return_stmt(&mut self, nodes: &Vec<Node>, value: usize, start: usize, end: usize) {
+        let ret = self.ret_ty
+        if value != 0 {
+            if self.is_void(ret) {
+                self.diag(start_of(nodes, value), end_of(nodes, value), String.from("valeur retournée dans une fonction void"), None)
+            } else {
+                let vty = self.infer(nodes, value, ret)
+                self.unify(start_of(nodes, value), end_of(nodes, value), vty, ret, "retour")
+            }
+        } else if !self.is_void(ret) {
+            self.diag(start, end, String.from("return sans valeur dans une fonction non void"), None)
+        }
+    }
+
+    fn try_stmt(&mut self, nodes: &Vec<Node>, body: usize, handlers: usize) {
+        self.block(nodes, body)
+        let mut i: usize = 0
+        while i < kid_count(nodes, handlers) {
+            let handler = kid(nodes, handlers, i)
+            self.push_scope()
+            let ty_node = kid(nodes, handler, 0)
+            if ty_node != 0 {
+                let raw = self.r.ty_of(nodes, ty_node)
+                let hty = self.subst(raw)
+                if self.is_void(hty) || self.is_error(hty) {
+                    self.diag(start_of(nodes, handler), end_of(nodes, handler), String.from("type d'exception invalide"), None)
+                }
+                let binding = kid(nodes, handler, 1)
+                if binding != 0 {
+                    let tmp6 = text_of(nodes, binding)
+                    self.declare(&tmp6, start_of(nodes, binding), end_of(nodes, binding), hty)
+                }
+            }
+            self.block(nodes, kid(nodes, handler, 2))
+            self.pop_scope()
+            i += 1
+        }
+    }
+
+    fn raise_stmt(&mut self, nodes: &Vec<Node>, value: usize) {
+        let vty = self.infer(nodes, value, no_ty())
+        let s = start_of(nodes, value)
+        let e = end_of(nodes, value)
+        if self.is_void(vty) || self.is_error(vty) {
+            self.diag(s, e, String.from("raise exige une valeur non void"), None)
+        } else if !self.is_scalar(vty) {
+            let tmp7 = self.show(vty)
+            let cause = resolve::quoted("raise exige un type scalaire, reçu '", &tmp7, "'")
+            self.diag(s, e, cause, Some(String.from("les exceptions sont transportées par une charge utile i64")))
+        }
+        if self.is_async {
+            let mut visiting: Vec<string> = Vec::new()
+            if self.contains_async_borrow(vty, &mut visiting) {
+                self.diag(s, e, String.from("une exception levée par une fonction async doit être transférable"), Some(String.from("lever une valeur possédée sans référence ni pointeur brut")))
+            }
+        }
+    }
+
+    // `check_sized` : pas de `dyn I` nu par valeur
+    fn check_sized(&mut self, ty: usize, start: usize, end: usize) {
+        match types::dyn_problem(&self.r, ty) {
+            Some(problem) => {
+                self.diag(start, end, problem, Some(String.from("déclarer `interface Nom { … }` ou l'importer")))
+                return
+            },
+            None => {
+            },
+        }
+        if types::unsized_by_value(&self.r, ty) {
+            let tmp8 = self.show(ty)
+            let cause = resolve::quoted("le type '", &tmp8, "' n'a pas de taille connue")
+            self.diag(start, end, cause, Some(String.from("un objet-interface se manipule derrière une référence : `&dyn I`, `&mut dyn I`")))
+        }
+    }
+}
+
+// ----- expressions -----
+
+impl Checker {
+    fn infer(&mut self, nodes: &Vec<Node>, e: usize, expected: usize) -> usize {
+        let s = start_of(nodes, e)
+        let t = end_of(nodes, e)
+        if is(nodes, e, "Lit") {
+            return self.literal_ty(nodes, kid(nodes, e, 0), expected)
+        }
+        if is(nodes, e, "EPath") {
+            return self.path_ty(nodes, kid(nodes, e, 0), s, t, expected)
+        }
+        if is(nodes, e, "Call") {
+            let callee = kid(nodes, e, 0)
+            let type_args = kid(nodes, e, 1)
+            let args = kid(nodes, e, 2)
+            if is(nodes, callee, "EPath") {
+                let path = kid(nodes, callee, 0)
+                if kid_count(nodes, path) == 1 && text_of(nodes, kid(nodes, path, 0)) == "try_as" && !self.has_function("try_as") {
+                    return self.try_as_ty(nodes, args, type_args, s, t)
+                }
+            }
+            // `generic_sig_call` lit l'étendue de l'appelé avant d'analyser
+            // les arguments : les appels imbriqués restaurent la valeur
+            let had = self.has_callee
+            let outer_start = self.callee_start
+            let outer_end = self.callee_end
+            self.has_callee = true
+            self.callee_start = start_of(nodes, callee)
+            self.callee_end = end_of(nodes, callee)
+            let ty = self.call_ty(nodes, callee, args, type_args, s, t, expected)
+            self.has_callee = had
+            self.callee_start = outer_start
+            self.callee_end = outer_end
+            return ty
+        }
+        if is(nodes, e, "Member") {
+            let bty = self.infer(nodes, kid(nodes, e, 0), no_ty())
+            let field = kid(nodes, e, 1)
+            let tmp9 = text_of(nodes, field)
+            return self.field_ty(bty, &tmp9, start_of(nodes, field), end_of(nodes, field))
+        }
+        if is(nodes, e, "Index") {
+            return self.index_ty(nodes, kid(nodes, e, 0), kid(nodes, e, 1))
+        }
+        if is(nodes, e, "Question") {
+            return self.try_operator_ty(nodes, kid(nodes, e, 0), s, t)
+        }
+        if is(nodes, e, "Await") {
+            if !self.is_async {
+                self.diag(s, t, String.from("await hors fonction async"), None)
+            }
+            let inner = kid(nodes, e, 0)
+            let ity = self.infer(nodes, inner, no_ty())
+            let out = self.as_future(ity)
+            if out == no_ty() {
+                let tmp10 = self.show(ity)
+                let cause = resolve::quoted("await exige Future<T>, trouvé '", &tmp10, "'")
+                self.diag(start_of(nodes, inner), end_of(nodes, inner), cause, None)
+                return self.error_ty()
+            }
+            return out
+        }
+        if is(nodes, e, "Unary") {
+            let tmp11 = atom_word(nodes, e)
+            return self.unary_ty(nodes, &tmp11, kid(nodes, e, 0), expected)
+        }
+        if is(nodes, e, "Borrow") {
+            return self.borrow_ty(nodes, atoms_start_with(nodes, e, " mut"), kid(nodes, e, 0), s, t, expected)
+        }
+        if is(nodes, e, "Binary") {
+            let tmp12 = atom_word(nodes, e)
+            return self.binary_ty(nodes, &tmp12, kid(nodes, e, 0), kid(nodes, e, 1), s, t, expected)
+        }
+        if is(nodes, e, "Cast") {
+            return self.cast_ty(nodes, kid(nodes, e, 0), kid(nodes, e, 1), s, t)
+        }
+        if is(nodes, e, "StructLit") {
+            return self.struct_literal_ty(nodes, kid(nodes, e, 0), kid(nodes, e, 1), s, t, expected)
+        }
+        if is(nodes, e, "ArrayLit") {
+            return self.array_literal_ty(nodes, kid(nodes, e, 0), s, t, expected)
+        }
+        if is(nodes, e, "Paren") {
+            return self.infer(nodes, kid(nodes, e, 0), expected)
+        }
+        self.unported(s, t, "expression")
+        return self.error_ty()
+    }
+
+    fn has_function(&self, name: &str) -> bool {
+        match self.r.function_index(name) {
+            Some(_) => { return true },
+            None => { return false },
+        }
+    }
+
+    fn function_sig(&self, name: &str) -> Option<FnSig> {
+        match self.r.function_index(name) {
+            Some(i) => {
+                let entry = self.r.program.functions.get(i)
+                return Some(copy_sig(&entry.sig))
+            },
+            None => { return None },
+        }
+    }
+
+    fn i32_ty(&mut self) -> usize {
+        return self.r.int_ty(true, 32)
+    }
+
+    fn try_as_ty(&mut self, nodes: &Vec<Node>, args: usize, type_args: usize, s: usize, t: usize) -> usize {
+        if kid_count(nodes, args) != 1 {
+            self.diag(s, t, String.from("try_as attend exactement 1 argument"), None)
+            return self.error_ty()
+        }
+        let first = if_first_type(nodes, type_args)
+        if first == 0 {
+            self.diag(s, t, String.from("try_as exige un argument de type explicite"), Some(String.from("exemple : try_as<u8>(value)")))
+            return self.error_ty()
+        }
+        let raw = self.r.ty_of(nodes, first)
+        let target = self.subst(raw)
+        let vty = self.infer(nodes, kid(nodes, args, 0), target)
+        if !(self.is_numeric(vty) && self.is_numeric(target)) {
+            let mut out = StringBuilder::new()
+            out.push_str("try_as exige une conversion numérique, reçu '")
+            let tmp13 = self.show(vty)
+            out.push_str(&tmp13)
+            out.push_str("' -> '")
+            let tmp14 = self.show(target)
+            out.push_str(&tmp14)
+            out.push_str("'")
+            self.diag(s, t, out.to_string(), None)
+            return self.error_ty()
+        }
+        let vk = self.kind(vty)
+        let tk = self.kind(target)
+        let mut supported = false
+        if vk == 3 && tk == 3 {
+            supported = self.num(vty) <= 128 && self.num(target) <= 128
+        } else if vk == 3 && tk == 4 {
+            supported = self.num(vty) <= 128
+        } else if vk == 4 && tk == 3 {
+            supported = self.num(target) <= 128
+        } else if vk == 4 && tk == 4 {
+            supported = true
+        }
+        if !supported {
+            let mut out = StringBuilder::new()
+            out.push_str("try_as conversion numérique non supportée pour l'instant : '")
+            let tmp15 = self.show(vty)
+            out.push_str(&tmp15)
+            out.push_str("' -> '")
+            let tmp16 = self.show(target)
+            out.push_str(&tmp16)
+            out.push_str("'")
+            self.diag(s, t, out.to_string(), None)
+            return self.error_ty()
+        }
+        let conversion = self.adt("ConversionError", Vec::new())
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(target)
+        kids.push(conversion)
+        return self.adt("Result", kids)
+    }
+
+    fn literal_ty(&mut self, nodes: &Vec<Node>, lit: usize, expected: usize) -> usize {
+        if is(nodes, lit, "LBool") {
+            return self.r.simple_ty(1)
+        }
+        if is(nodes, lit, "LChar") {
+            return self.r.simple_ty(2)
+        }
+        if is(nodes, lit, "LInt") {
+            let tmp17 = text_of(nodes, lit)
+            let suffix = int_suffix(&tmp17)
+            if mem.str_len(&suffix) > 0 {
+                return self.r.int_named(&suffix)
+            }
+            if expected != no_ty() && self.kind(expected) == 3 {
+                return expected
+            }
+            return self.i32_ty()
+        }
+        if is(nodes, lit, "LFloat") {
+            let value = text_of(nodes, lit)
+            if has_float_suffix(&value) {
+                if resolve::ends_with(&value, "f32") {
+                    return self.r.mk_ty(4, "", false, 32, Vec::new())
+                }
+                return self.r.mk_ty(4, "", false, 64, Vec::new())
+            }
+            if expected != no_ty() && self.kind(expected) == 4 {
+                return expected
+            }
+            return self.r.mk_ty(4, "", false, 64, Vec::new())
+        }
+        if is(nodes, lit, "LStr") {
+            let str_ty = self.r.simple_ty(6)
+            return self.ref_ty(false, str_ty)
+        }
+        let byte = self.r.int_ty(false, 8)
+        return self.raw_ty(false, byte)
+    }
+
+    fn path_ty(&mut self, nodes: &Vec<Node>, path: usize, s: usize, t: usize, expected: usize) -> usize {
+        let names = segments(nodes, path)
+        if names.len() == 1 {
+            let name = names.get(0)
+            let ty = self.lookup(name)
+            if ty != no_ty() {
+                if has_entry(&self.literal_defaulted, name) {
+                    self.defaulted_uses.push(Use { start: s, end: t, name: String.from(name) })
+                }
+                return ty
+            }
+            // variante non qualifiée (Option/Result intégrés ou enum local)
+            let variant = self.unqualified_variant(name, expected)
+            if variant != no_ty() {
+                return variant
+            }
+            // fonction nommée utilisée comme valeur : pointeur de fonction
+            match self.function_sig(name) {
+                Some(sig) => { return self.fn_value_ty(nodes, &sig, name, path, s, t, expected) },
+                None => {
+                },
+            }
+            let cause = resolve::quoted("nom inconnu '", name, "'")
+            self.diag(s, t, cause, None)
+            return self.error_ty()
+        }
+        // accès à un champ : premier segment = liaison locale
+        let head = names.get(0)
+        let head_ty = self.lookup(head)
+        if head_ty != no_ty() {
+            let mut ty = head_ty
+            let mut i: usize = 1
+            while i < names.len() {
+                let seg = kid(nodes, path, i)
+                ty = self.field_ty(ty, names.get(i), start_of(nodes, seg), end_of(nodes, seg))
+                if self.is_error(ty) {
+                    return self.error_ty()
+                }
+                i += 1
+            }
+            return ty
+        }
+        // chemin qualifié : Type::Variante ou module::nom
+        let last_seg = kid(nodes, path, names.len() - 1)
+        match self.r.enum_index(head) {
+            Some(_) => {
+                let ty = self.variant_ty(head, names.get(names.len() - 1), start_of(nodes, last_seg), end_of(nodes, last_seg), expected)
+                if ty != no_ty() {
+                    return ty
+                }
+            },
+            None => {
+            },
+        }
+        let joined = join(&names, "::")
+        match self.function_sig(&joined) {
+            Some(sig) => { return self.fn_value_ty(nodes, &sig, &joined, path, s, t, expected) },
+            None => {
+            },
+        }
+        let tmp18 = join(&names, ".")
+        let cause = resolve::quoted("chemin non résolu '", &tmp18, "'")
+        self.diag(s, t, cause, None)
+        return self.error_ty()
+    }
+
+    fn fn_ptr(&mut self, params: &Vec<usize>, ret: usize, c_abi: bool) -> usize {
+        let mut kids = resolve::copy_usizes(params)
+        kids.push(ret)
+        return self.r.mk_ty(12, "", c_abi, 0, kids)
+    }
+
+    // `generic_fn_value_inst` : instance liée par le `fn(..)` attendu
+    fn generic_fn_value_inst(&mut self, sig: &FnSig, expected: usize) -> Option<Vec<usize>> {
+        if self.kind(expected) != 12 || self.flag(expected) {
+            return None
+        }
+        if self.kids(expected).len() - 1 != sig.params.len() {
+            return None
+        }
+        let mut params: Vec<usize> = Vec::new()
+        let mut i: usize = 0
+        while i < sig.params.len() {
+            params.push(self.subst_with(*sig.params.get(i), &sig.type_params))
+            i += 1
+        }
+        let ret = self.subst_with(sig.ret, &sig.type_params)
+        let form = self.fn_ptr(&params, ret, false)
+        let mut bound: Vec<Entry> = Vec::new()
+        self.collect_type_params(form, expected, &mut bound)
+        let mut out: Vec<usize> = Vec::new()
+        let mut p: usize = 0
+        while p < sig.type_params.len() {
+            let ty = entry_ty(&bound, sig.type_params.get(p))
+            if ty == no_ty() || self.is_error(ty) {
+                return None
+            }
+            out.push(ty)
+            p += 1
+        }
+        return Some(out)
+    }
+
+    fn fn_value_ty(&mut self, nodes: &Vec<Node>, sig: &FnSig, name: &str, path: usize, s: usize, t: usize, expected: usize) -> usize {
+        let c_abi = sig.is_extern || sig.is_export
+        let mut inst: Option<Vec<usize>> = None
+        if sig.type_params.len() > 0 && !sig.is_async && !sig.is_unsafe && expected != no_ty() {
+            inst = self.generic_fn_value_inst(sig, expected)
+        }
+        let mut reason = String.from("")
+        if sig.type_params.len() > 0 && inst.is_none() {
+            reason = String.from("fonction générique : son instance doit venir du type attendu (`let f: fn(i64) -> i64 = ident`)")
+        } else if sig.is_async {
+            reason = String.from("fonction async : elle rend une future")
+        } else if sig.is_unsafe && !c_abi {
+            reason = String.from("fonction unsafe")
+        } else if !sig.has_body && !c_abi {
+            reason = String.from("fonction sans corps")
+        }
+        if mem.str_len(&reason) > 0 {
+            let mut out = StringBuilder::new()
+            out.push_str("la fonction '")
+            out.push_str(name)
+            out.push_str("' ne peut pas être utilisée comme valeur : ")
+            out.push_str(&reason)
+            self.diag(s, t, out.to_string(), Some(String.from("envelopper l'appel dans une fonction NOVA ordinaire")))
+            return self.error_ty()
+        }
+        match inst {
+            Some(args) => {
+                self.check_bounds(sig, &args, s, t)
+                let first = kid(nodes, path, 0)
+                let last = kid(nodes, path, kid_count(nodes, path) - 1)
+                let key = span_key("@inst:", start_of(nodes, first), end_of(nodes, last))
+                let value = self.adt("@inst", resolve::copy_usizes(&args))
+                self.record(&key, value)
+                let mut params: Vec<usize> = Vec::new()
+                let mut i: usize = 0
+                while i < sig.params.len() {
+                    let p = self.subst_with(*sig.params.get(i), &sig.type_params)
+                    params.push(self.instantiate(p, &sig.type_params, &args))
+                    i += 1
+                }
+                let r0 = self.subst_with(sig.ret, &sig.type_params)
+                let ret = self.instantiate(r0, &sig.type_params, &args)
+                return self.fn_ptr(&params, ret, c_abi)
+            },
+            None => {
+                return self.fn_ptr(&sig.params, sig.ret, c_abi)
+            },
+        }
+    }
+
+    fn indirect_call_ty(&mut self, nodes: &Vec<Node>, callee_ty: usize, args: usize, s: usize, t: usize) -> usize {
+        if self.kind(callee_ty) != 12 {
+            return self.error_ty()
+        }
+        let kids = self.kids(callee_ty)
+        let ret = *kids.get(kids.len() - 1)
+        if self.flag(callee_ty) && self.in_unsafe == 0 {
+            self.diag(s, t, String.from("appel d'un pointeur de fonction C hors bloc unsafe"), Some(String.from("encadrer l'appel dans unsafe { }")))
+        }
+        let count = kids.len() - 1
+        if count != kid_count(nodes, args) {
+            let mut out = StringBuilder::new()
+            out.push_str("le pointeur de fonction '")
+            let tmp19 = self.show(callee_ty)
+            out.push_str(&tmp19)
+            out.push_str("' attend ")
+            tree::push_usize(&mut out, count)
+            out.push_str(" argument(s), ")
+            tree::push_usize(&mut out, kid_count(nodes, args))
+            out.push_str(" fourni(s)")
+            self.diag(s, t, out.to_string(), None)
+            let mut i: usize = 0
+            while i < kid_count(nodes, args) {
+                let ignored = self.infer(nodes, kid(nodes, args, i), no_ty())
+                i += 1
+            }
+            return ret
+        }
+        let mut i: usize = 0
+        while i < count {
+            let arg = kid(nodes, args, i)
+            let param = *kids.get(i)
+            let aty = self.infer(nodes, arg, param)
+            self.unify(start_of(nodes, arg), end_of(nodes, arg), aty, param, "argument")
+            i += 1
+        }
+        return ret
+    }
+
+    // enum qui déclare la variante `name` (premier trouvé)
+    fn enum_of_variant(&self, name: &str) -> Option<usize> {
+        let mut e: usize = 0
+        while e < self.r.program.enums.len() {
+            let info = self.r.program.enums.get(e)
+            let mut v: usize = 0
+            while v < info.variants.len() {
+                let variant = info.variants.get(v)
+                if variant.name == name {
+                    return Some(e)
+                }
+                v += 1
+            }
+            e += 1
+        }
+        return None
+    }
+
+    // arguments de l'enum : ceux du type attendu s'il s'agit du même enum
+    fn enum_args_from(&mut self, enum_name: &str, param_count: usize, expected: usize) -> Vec<usize> {
+        if expected != no_ty() && self.kind(expected) == 10 && self.name(expected) == enum_name {
+            return self.kids(expected)
+        }
+        return self.errors(param_count)
+    }
+
+    fn unqualified_variant(&mut self, name: &str, expected: usize) -> usize {
+        match self.enum_of_variant(name) {
+            Some(e) => {
+                let info = self.r.program.enums.get(e)
+                let enum_name = String.from(&info.name)
+                let count = info.type_params.len()
+                let args = self.enum_args_from(&enum_name, count, expected)
+                return self.adt(&enum_name, args)
+            },
+            None => { return no_ty() },
+        }
+    }
+
+    fn variant_payload(&self, e: usize, variant: &str) -> Option<Vec<usize>> {
+        let info = self.r.program.enums.get(e)
+        let mut v: usize = 0
+        while v < info.variants.len() {
+            let entry = info.variants.get(v)
+            if entry.name == variant {
+                return Some(resolve::copy_usizes(&entry.payload))
+            }
+            v += 1
+        }
+        return None
+    }
+
+    fn variant_ty(&mut self, enum_name: &str, variant: &str, s: usize, t: usize, expected: usize) -> usize {
+        let mut e: usize = 0
+        match self.r.enum_index(enum_name) {
+            Some(found) => { e = found },
+            None => { return no_ty() },
+        }
+        let mut payloads: Vec<usize> = Vec::new()
+        match self.variant_payload(e, variant) {
+            Some(p) => { payloads = p },
+            None => { return no_ty() },
+        }
+        let info = self.r.program.enums.get(e)
+        let count = info.type_params.len()
+        let args = self.enum_args_from(enum_name, count, expected)
+        if payloads.len() > 0 {
+            let mut out = StringBuilder::new()
+            out.push_str("la variante '")
+            out.push_str(enum_name)
+            out.push_str(".")
+            out.push_str(variant)
+            out.push_str("' attend des arguments")
+            self.diag(s, t, out.to_string(), None)
+        }
+        return self.adt(enum_name, args)
+    }
+}
+
+// premier argument de type d'une liste (0 si aucun ou si c'est une durée de vie)
+fn if_first_type(nodes: &Vec<Node>, type_args: usize) -> usize {
+    if kid_count(nodes, type_args) == 0 {
+        return 0
+    }
+    let first = kid(nodes, type_args, 0)
+    if is(nodes, first, "Lifetime") {
+        return 0
+    }
+    return first
+}
+
+// ----- appels -----
+
+impl Checker {
+    fn call_ty(&mut self, nodes: &Vec<Node>, callee: usize, args: usize, type_args: usize, s: usize, t: usize, expected: usize) -> usize {
+        if is(nodes, callee, "EPath") {
+            let path = kid(nodes, callee, 0)
+            let builtin = self.builtin_call_ty(nodes, path, args, type_args, s, t)
+            if builtin != no_ty() {
+                return builtin
+            }
+            // méthode : callee = Path [récepteur, méthode]
+            if kid_count(nodes, path) >= 2 {
+                return self.qualified_call_ty(nodes, path, args, type_args, s, t, expected)
+            }
+            return self.simple_call_ty(nodes, path, args, type_args, s, t, expected)
+        }
+        // `base.méthode(...)` où `base` n'est pas une simple liaison
+        if is(nodes, callee, "Member") {
+            let field = kid(nodes, callee, 1)
+            let tmp20 = text_of(nodes, field)
+            return self.receiver_call_ty(nodes, kid(nodes, callee, 0), &tmp20, args, type_args, s, t, expected)
+        }
+        // callee quelconque : doit être un pointeur de fonction
+        let cty = self.infer(nodes, callee, no_ty())
+        if self.kind(cty) == 12 {
+            return self.indirect_call_ty(nodes, cty, args, s, t)
+        }
+        let tmp21 = self.show(cty)
+        let cause = resolve::quoted("appel d'une valeur de type '", &tmp21, "' non supporté")
+        self.diag(start_of(nodes, callee), end_of(nodes, callee), cause, None)
+        return self.error_ty()
+    }
+
+    // builtins `String.from`, `mem.*`, `spawn`, `block_on` ; `no_ty()` sinon
+    fn builtin_call_ty(&mut self, nodes: &Vec<Node>, path: usize, args: usize, type_args: usize, s: usize, t: usize) -> usize {
+        let names = segments(nodes, path)
+        if names.len() == 2 && names.get(0) == "String" && names.get(1) == "from" {
+            return self.string_from_ty(nodes, args, s, t)
+        }
+        if names.len() == 2 && names.get(0) == "mem" && !self.has_function("mem::alloc") {
+            self.unported(s, t, "builtins mem.*")
+            return self.error_ty()
+        }
+        if names.len() == 1 && names.get(0) == "spawn" && !self.has_function("spawn") {
+            return self.future_builtin(nodes, args, s, t, "spawn", true)
+        }
+        if names.len() == 1 && names.get(0) == "block_on" && !self.has_function("block_on") {
+            return self.future_builtin(nodes, args, s, t, "block_on", false)
+        }
+        return no_ty()
+    }
+
+    fn string_from_ty(&mut self, nodes: &Vec<Node>, args: usize, s: usize, t: usize) -> usize {
+        if kid_count(nodes, args) != 1 {
+            self.diag(s, t, String.from("String.from attend exactement 1 argument"), None)
+            return self.error_ty()
+        }
+        let arg = kid(nodes, args, 0)
+        let aty = self.infer(nodes, arg, no_ty())
+        let k = self.kind(aty)
+        let mut ok = k == 5 || k == 6
+        if k == 7 {
+            let ik = self.kind(self.kid_ty(aty, 0))
+            ok = ik == 5 || ik == 6
+        }
+        if !ok {
+            let tmp22 = self.show(aty)
+            let cause = resolve::quoted("String.from attend &str, reçu '", &tmp22, "'")
+            self.diag(start_of(nodes, arg), end_of(nodes, arg), cause, None)
+            return self.error_ty()
+        }
+        return self.r.simple_ty(5)
+    }
+
+    // `spawn(Future<T>) -> Future<T>` et `block_on(Future<T>) -> T`
+    fn future_builtin(&mut self, nodes: &Vec<Node>, args: usize, s: usize, t: usize, name: &str, wrap: bool) -> usize {
+        if kid_count(nodes, args) != 1 {
+            let cause = resolve::quoted("", name, " attend exactement 1 argument")
+            self.diag(s, t, cause, None)
+            return self.error_ty()
+        }
+        let arg = kid(nodes, args, 0)
+        let fty = self.infer(nodes, arg, no_ty())
+        let inner = self.as_future(fty)
+        if inner == no_ty() {
+            let mut out = StringBuilder::new()
+            out.push_str(name)
+            out.push_str(" exige Future<T>, reçu '")
+            let tmp23 = self.show(fty)
+            out.push_str(&tmp23)
+            out.push_str("'")
+            self.diag(start_of(nodes, arg), end_of(nodes, arg), out.to_string(), None)
+            return self.error_ty()
+        }
+        if wrap {
+            let mut kids: Vec<usize> = Vec::new()
+            kids.push(inner)
+            return self.r.mk_ty(11, "", false, 0, kids)
+        }
+        return inner
+    }
+
+    fn qualified_call_ty(&mut self, nodes: &Vec<Node>, path: usize, args: usize, type_args: usize, s: usize, t: usize, expected: usize) -> usize {
+        let names = segments(nodes, path)
+        let recv_ty = self.lookup(names.get(0))
+        if recv_ty != no_ty() {
+            return self.method_call_ty(nodes, recv_ty, names.get(1), args, type_args, s, t, expected)
+        }
+        // fonction associée : `T::f(..)` (paramètre borné) ou `Type::f(..)`
+        if names.len() == 2 {
+            let ty = self.associated_call_ty(nodes, names.get(0), names.get(1), args, type_args, s, t, expected)
+            if ty != no_ty() {
+                return ty
+            }
+        }
+        // sinon chemin qualifié module::f
+        let joined = join(&names, "::")
+        match self.function_sig(&joined) {
+            Some(sig) => { return self.sig_call_ty(nodes, &sig, args, type_args, s, t, &joined, expected) },
+            None => {
+            },
+        }
+        // variante d'enum qualifiée : `Shape::Circle(r)`
+        if names.len() == 2 {
+            match self.r.enum_index(names.get(0)) {
+                Some(_) => {
+                    let ty = self.variant_call_in(nodes, names.get(0), names.get(1), args, s, t, expected)
+                    if ty != no_ty() {
+                        return ty
+                    }
+                },
+                None => {
+                },
+            }
+        }
+        let cause = resolve::quoted("fonction ou méthode '", &joined, "' introuvable")
+        self.diag(s, t, cause, None)
+        return self.error_ty()
+    }
+
+    fn simple_call_ty(&mut self, nodes: &Vec<Node>, path: usize, args: usize, type_args: usize, s: usize, t: usize, expected: usize) -> usize {
+        let name = text_of(nodes, kid(nodes, path, 0))
+        // une liaison locale de type `fn(..)` masque une fonction homonyme
+        let local = self.lookup(&name)
+        if local != no_ty() && self.kind(local) == 12 {
+            return self.indirect_call_ty(nodes, local, args, s, t)
+        }
+        match self.function_sig(&name) {
+            Some(sig) => {
+                self.check_unsafe_call(&sig, s, t)
+                return self.sig_call_ty(nodes, &sig, args, type_args, s, t, &name, expected)
+            },
+            None => {
+            },
+        }
+        // builtin `print` : variadique, void
+        if name == "print" {
+            let mut i: usize = 0
+            while i < kid_count(nodes, args) {
+                let arg = kid(nodes, args, i)
+                let aty = self.infer(nodes, arg, no_ty())
+                if self.is_void(aty) {
+                    self.diag(start_of(nodes, arg), end_of(nodes, arg), String.from("print ne peut pas afficher void"), None)
+                }
+                i += 1
+            }
+            return self.r.simple_ty(0)
+        }
+        // builtin `panic()` / `panic(msg)`
+        if name == "panic" && !self.has_function("panic") {
+            if kid_count(nodes, args) > 1 {
+                self.diag(s, t, String.from("panic attend au plus 1 argument"), None)
+            }
+            if kid_count(nodes, args) > 0 {
+                let arg = kid(nodes, args, 0)
+                let aty = self.infer(nodes, arg, no_ty())
+                let k = self.kind(aty)
+                let mut ok = k == 5 || k == 6
+                if k == 7 {
+                    let ik = self.kind(self.kid_ty(aty, 0))
+                    ok = ik == 5 || ik == 6
+                }
+                if !ok {
+                    let tmp24 = self.show(aty)
+                    let cause = resolve::quoted("panic attend un message &str ou string, reçu '", &tmp24, "'")
+                    self.diag(start_of(nodes, arg), end_of(nodes, arg), cause, None)
+                }
+            }
+            return self.r.simple_ty(0)
+        }
+        // variante non qualifiée avec payload : chercher dans tous les enums
+        let mut found = String.from("")
+        let mut count: usize = 0
+        let mut e: usize = 0
+        while e < self.r.program.enums.len() {
+            let info = self.r.program.enums.get(e)
+            let mut v: usize = 0
+            while v < info.variants.len() {
+                let variant = info.variants.get(v)
+                if variant.name == name {
+                    count += 1
+                    found = String.from(&info.name)
+                }
+                v += 1
+            }
+            e += 1
+        }
+        if count > 1 {
+            let cause = resolve::quoted("variante '", &name, "' ambiguë")
+            self.diag(s, t, cause, None)
+            return self.error_ty()
+        }
+        if count == 1 {
+            let ty = self.variant_call_in(nodes, &found, &name, args, s, t, expected)
+            if ty != no_ty() {
+                return ty
+            }
+        }
+        let cause = resolve::quoted("'", &name, "' n'est pas appelable")
+        self.diag(s, t, cause, None)
+        return self.error_ty()
+    }
+
+    fn check_unsafe_call(&mut self, sig: &FnSig, s: usize, t: usize) {
+        if (sig.is_extern || sig.is_unsafe) && self.in_unsafe == 0 {
+            self.diag(s, t, String.from("appel de fonction unsafe/extern hors bloc unsafe"), Some(String.from("encadrer l'appel dans unsafe { }")))
+        }
+    }
+
+    fn arity_error(&mut self, name: &str, wanted: usize, given: usize, s: usize, t: usize) {
+        let mut out = StringBuilder::new()
+        out.push_str("'")
+        out.push_str(name)
+        out.push_str("' attend ")
+        tree::push_usize(&mut out, wanted)
+        out.push_str(" argument(s), ")
+        tree::push_usize(&mut out, given)
+        out.push_str(" fourni(s)")
+        self.diag(s, t, out.to_string(), None)
+    }
+
+    fn sig_call_ty(&mut self, nodes: &Vec<Node>, sig: &FnSig, args: usize, type_args: usize, s: usize, t: usize, name: &str, expected: usize) -> usize {
+        if sig.params.len() != kid_count(nodes, args) {
+            self.arity_error(name, sig.params.len(), kid_count(nodes, args), s, t)
+            return sig.ret
+        }
+        if sig.type_params.len() == 0 {
+            return self.sig_call_ty_inner(nodes, sig, args)
+        }
+        let pre_bound: Vec<Entry> = Vec::new()
+        return self.generic_sig_call(nodes, sig, args, type_args, s, t, name, pre_bound, expected)
+    }
+
+    fn sig_call_ty_inner(&mut self, nodes: &Vec<Node>, sig: &FnSig, args: usize) -> usize {
+        let mut i: usize = 0
+        while i < sig.params.len() {
+            let arg = kid(nodes, args, i)
+            let param = *sig.params.get(i)
+            let aty = self.infer(nodes, arg, param)
+            self.unify(start_of(nodes, arg), end_of(nodes, arg), aty, param, "argument")
+            i += 1
+        }
+        return sig.ret
+    }
+
+    // `variant_call_in` : `Enum::V(..)`, `Some(x)` ; `no_ty()` si la
+    // variante n'existe pas
+    fn variant_call_in(&mut self, nodes: &Vec<Node>, enum_name: &str, variant: &str, args: usize, s: usize, t: usize, expected: usize) -> usize {
+        let mut e: usize = 0
+        match self.r.enum_index(enum_name) {
+            Some(found) => { e = found },
+            None => { return no_ty() },
+        }
+        let info = self.r.program.enums.get(e)
+        let params = resolve::copy_strings(&info.type_params)
+        let mut raw: Vec<usize> = Vec::new()
+        match self.variant_payload(e, variant) {
+            Some(p) => { raw = p },
+            None => { return no_ty() },
+        }
+        let mut payloads: Vec<usize> = Vec::new()
+        let mut i: usize = 0
+        while i < raw.len() {
+            payloads.push(self.subst_with(*raw.get(i), &params))
+            i += 1
+        }
+        let given = kid_count(nodes, args)
+        if payloads.len() != given {
+            let mut out = StringBuilder::new()
+            out.push_str("la variante '")
+            out.push_str(enum_name)
+            out.push_str(".")
+            out.push_str(variant)
+            out.push_str("' attend ")
+            tree::push_usize(&mut out, payloads.len())
+            out.push_str(" argument(s), ")
+            tree::push_usize(&mut out, given)
+            out.push_str(" fourni(s)")
+            self.diag(s, t, out.to_string(), None)
+            let errs = self.errors(params.len())
+            return self.adt(enum_name, errs)
+        }
+        let mut exp_args: Vec<usize> = Vec::new()
+        if expected != no_ty() && self.kind(expected) == 10 && self.name(expected) == enum_name {
+            exp_args = self.kids(expected)
+        }
+        let mut inferred: Vec<Entry> = Vec::new()
+        let mut i: usize = 0
+        while i < given {
+            let arg = kid(nodes, args, i)
+            let payload = *payloads.get(i)
+            // le type attendu de l'enum, quand il fixe le payload, type l'argument
+            let from_expected = self.instantiate(payload, &params, &exp_args)
+            let mut target = payload
+            if exp_args.len() == params.len() && !self.has_error(from_expected) {
+                target = from_expected
+            }
+            let mut arg_ty = self.infer(nodes, arg, target)
+            self.unify(start_of(nodes, arg), end_of(nodes, arg), arg_ty, target, "variante")
+            let tmp25 = span_key("@coerce:", start_of(nodes, arg), end_of(nodes, arg))
+            if self.recorded_has(&tmp25) {
+                arg_ty = target
+            }
+            self.collect_type_params(payload, arg_ty, &mut inferred)
+            i += 1
+        }
+        // paramètres non inférés : le type attendu, sinon `<erreur>`
+        let mut args_ty: Vec<usize> = Vec::new()
+        let mut p: usize = 0
+        while p < params.len() {
+            let ty = entry_ty(&inferred, params.get(p))
+            if ty != no_ty() {
+                args_ty.push(ty)
+            } else if p < exp_args.len() {
+                args_ty.push(*exp_args.get(p))
+            } else {
+                args_ty.push(self.error_ty())
+            }
+            p += 1
+        }
+        return self.adt(enum_name, args_ty)
+    }
+
+    // ----- parties portées plus tard -----
+
+    fn receiver_call_ty(&mut self, nodes: &Vec<Node>, base: usize, method: &str, args: usize, type_args: usize, s: usize, t: usize, expected: usize) -> usize {
+        self.unported(s, t, "appel de méthode sur une expression")
+        return self.error_ty()
+    }
+
+    fn method_call_ty(&mut self, nodes: &Vec<Node>, recv_ty: usize, method: &str, args: usize, type_args: usize, s: usize, t: usize, expected: usize) -> usize {
+        self.unported(s, t, "appel de méthode")
+        return self.error_ty()
+    }
+
+    fn associated_call_ty(&mut self, nodes: &Vec<Node>, owner: &str, method: &str, args: usize, type_args: usize, s: usize, t: usize, expected: usize) -> usize {
+        if tree::contains_string(&self.type_params, owner) {
+            self.unported(s, t, "fonction associée d'un paramètre borné")
+            return self.error_ty()
+        }
+        let mut found = false
+        let mut i: usize = 0
+        while i < self.r.program.index.len() {
+            let entry = self.r.program.index.get(i)
+            if entry.type_key == owner && entry.plain == method {
+                found = true
+            }
+            i += 1
+        }
+        if found {
+            self.unported(s, t, "fonction associée")
+            return self.error_ty()
+        }
+        return no_ty()
+    }
+
+    fn generic_sig_call(&mut self, nodes: &Vec<Node>, sig: &FnSig, args: usize, type_args: usize, s: usize, t: usize, name: &str, pre_bound: Vec<Entry>, expected: usize) -> usize {
+        self.unported(s, t, "appel générique")
+        return self.error_ty()
+    }
+
+    fn check_bounds(&mut self, sig: &FnSig, inst: &Vec<usize>, s: usize, t: usize) {
+        if sig.bounds.len() > 0 {
+            self.unported(s, t, "bornes d'interface")
+        }
+    }
+
+    fn check_match(&mut self, nodes: &Vec<Node>, sty: usize, arms: usize, s: usize, t: usize) {
+        self.unported(s, t, "match")
+    }
+
+    fn try_dyn_coercion(&mut self, s: usize, t: usize, actual: usize, expected: usize) -> bool {
+        let ak = self.kind(actual)
+        let ek = self.kind(expected)
+        if ak == 10 && ek == 10 {
+            if self.name(actual) == "std::boxed::Box" && self.name(expected) == "std::boxed::Box" {
+                let a = self.kids(actual)
+                let e = self.kids(expected)
+                if a.len() == 1 && e.len() == 1 && self.kind(*e.get(0)) == 13 {
+                    if self.kind(*a.get(0)) == 13 {
+                        return false
+                    }
+                    self.unported(s, t, "coercion Box<dyn I>")
+                    return true
+                }
+            }
+            return false
+        }
+        if ak != 7 || ek != 7 {
+            return false
+        }
+        if self.kind(self.kid_ty(expected, 0)) != 13 || self.kind(self.kid_ty(actual, 0)) == 13 {
+            return false
+        }
+        self.unported(s, t, "coercion &dyn I")
+        return true
+    }
+}
+
+// ----- structures, champs, opérateurs -----
+
+impl Checker {
+    fn struct_literal_ty(&mut self, nodes: &Vec<Node>, path: usize, fields: usize, s: usize, t: usize, expected: usize) -> usize {
+        let name = text_of(nodes, kid(nodes, path, kid_count(nodes, path) - 1))
+        let mut index: usize = 0
+        match self.r.struct_index(&name) {
+            Some(found) => { index = found },
+            None => {
+                let cause = resolve::quoted("structure '", &name, "' inconnue")
+                self.diag(s, t, cause, None)
+                return self.error_ty()
+            },
+        }
+        let params = self.struct_params(index)
+        let declared = self.struct_fields(index)
+        // arguments de type : le type attendu, sinon inférés des champs
+        let mut args: Vec<usize> = Vec::new()
+        if expected != no_ty() && self.kind(expected) == 10 && self.name(expected) == name && self.kids(expected).len() == params.len() {
+            args = self.kids(expected)
+        }
+        let mut value_tys: Vec<Entry> = Vec::new()
+        if args.len() == 0 && params.len() > 0 {
+            let mut subst: Vec<Entry> = Vec::new()
+            let mut i: usize = 0
+            while i < kid_count(nodes, fields) {
+                let init = kid(nodes, fields, i)
+                let fname = text_of(nodes, kid(nodes, init, 0))
+                let fty = entry_ty(&declared, &fname)
+                if fty != no_ty() {
+                    let param_form = self.subst_with(fty, &params)
+                    let mut field_expected = no_ty()
+                    if !self.contains_type_param(param_form) {
+                        field_expected = param_form
+                    }
+                    let vty = self.infer(nodes, kid(nodes, init, 1), field_expected)
+                    put_entry(&mut value_tys, &fname, vty)
+                    self.collect_type_params(param_form, vty, &mut subst)
+                }
+                i += 1
+            }
+            let mut p: usize = 0
+            while p < params.len() {
+                let ty = entry_ty(&subst, params.get(p))
+                if ty != no_ty() {
+                    args.push(ty)
+                } else {
+                    args.push(self.error_ty())
+                }
+                p += 1
+            }
+        }
+        // exactement un initialiseur par champ
+        let mut seen: Vec<string> = Vec::new()
+        let mut i: usize = 0
+        while i < kid_count(nodes, fields) {
+            let init = kid(nodes, fields, i)
+            let fname = text_of(nodes, kid(nodes, init, 0))
+            if tree::contains_string(&seen, &fname) {
+                let cause = resolve::quoted("champ '", &fname, "' dupliqué")
+                self.diag(start_of(nodes, init), end_of(nodes, init), cause, None)
+            } else {
+                seen.push(String.from(&fname))
+            }
+            let fty = entry_ty(&declared, &fname)
+            if fty == no_ty() {
+                let mut out = StringBuilder::new()
+                out.push_str("champ '")
+                out.push_str(&fname)
+                out.push_str("' inconnu de '")
+                out.push_str(&name)
+                out.push_str("'")
+                self.diag(start_of(nodes, init), end_of(nodes, init), out.to_string(), None)
+            } else {
+                let instantiated = self.instantiate(fty, &params, &args)
+                let value = kid(nodes, init, 1)
+                let mut vty = entry_ty(&value_tys, &fname)
+                if vty == no_ty() {
+                    vty = self.infer(nodes, value, instantiated)
+                }
+                self.unify(start_of(nodes, value), end_of(nodes, value), vty, instantiated, "champ")
+            }
+            i += 1
+        }
+        let mut d: usize = 0
+        while d < declared.len() {
+            let field = declared.get(d)
+            if !tree::contains_string(&seen, &field.name) {
+                let mut out = StringBuilder::new()
+                out.push_str("champ '")
+                out.push_str(&field.name)
+                out.push_str("' manquant dans '")
+                out.push_str(&name)
+                out.push_str("'")
+                self.diag(s, t, out.to_string(), None)
+            }
+            d += 1
+        }
+        let mut any_error = false
+        let mut a: usize = 0
+        while a < args.len() {
+            if self.is_error(*args.get(a)) {
+                any_error = true
+            }
+            a += 1
+        }
+        if any_error && params.len() > 0 {
+            let cause = resolve::quoted("paramètre de type de '", &name, "' non inféré : annoter le type ou typer les champs")
+            self.diag(s, t, cause, None)
+        }
+        return self.adt(&name, args)
+    }
+
+    fn field_ty(&mut self, base: usize, field: &str, s: usize, t: usize) -> usize {
+        let mut type_name = String.from("")
+        let mut args: Vec<usize> = Vec::new()
+        let k = self.kind(base)
+        if k == 10 {
+            type_name = self.name(base)
+            args = self.kids(base)
+        } else if k == 7 {
+            let inner = self.kid_ty(base, 0)
+            if self.kind(inner) == 10 {
+                type_name = self.name(inner)
+                args = self.kids(inner)
+            }
+        }
+        match self.r.struct_index(&type_name) {
+            Some(index) => {
+                let params = self.struct_params(index)
+                let declared = self.struct_fields(index)
+                let fty = entry_ty(&declared, field)
+                if fty != no_ty() {
+                    return self.instantiate(fty, &params, &args)
+                }
+                let mut out = StringBuilder::new()
+                out.push_str("champ '")
+                out.push_str(field)
+                out.push_str("' inconnu de '")
+                out.push_str(&type_name)
+                out.push_str("'")
+                self.diag(s, t, out.to_string(), None)
+                return self.error_ty()
+            },
+            None => {
+            },
+        }
+        let mut out = StringBuilder::new()
+        out.push_str("accès au champ '")
+        out.push_str(field)
+        out.push_str("' impossible sur '")
+        let tmp26 = self.show(base)
+        out.push_str(&tmp26)
+        out.push_str("'")
+        self.diag(s, t, out.to_string(), None)
+        return self.error_ty()
+    }
+
+    fn index_ty(&mut self, nodes: &Vec<Node>, base: usize, index: usize) -> usize {
+        let bty = self.infer(nodes, base, no_ty())
+        let i32_ty = self.i32_ty()
+        let ity = self.infer(nodes, index, i32_ty)
+        if !self.is_int(ity) {
+            self.diag(start_of(nodes, index), end_of(nodes, index), String.from("indice de tableau doit être entier"), None)
+        }
+        let k = self.kind(bty)
+        if k == 9 {
+            return self.kid_ty(bty, 0)
+        }
+        if k == 10 || k == 5 || k == 6 {
+            return self.error_ty()
+        }
+        let tmp27 = self.show(bty)
+        let cause = resolve::quoted("indexation impossible sur '", &tmp27, "'")
+        self.diag(start_of(nodes, base), end_of(nodes, base), cause, None)
+        return self.error_ty()
+    }
+
+    // opérateur `?` sur `Result` (même erreur que le retour) ou `Option`
+    fn try_operator_ty(&mut self, nodes: &Vec<Node>, inner: usize, s: usize, t: usize) -> usize {
+        let ity = self.infer(nodes, inner, no_ty())
+        let ret = self.ret_ty
+        if self.is_result(ity) {
+            if self.is_result(ret) {
+                if !self.eq(self.kid_ty(ret, 1), self.kid_ty(ity, 1)) {
+                    self.diag(s, t, String.from("le type d'erreur de '?' ne correspond pas au retour"), None)
+                }
+                return self.kid_ty(ity, 0)
+            }
+            self.diag(s, t, String.from("'?' sur Result exige un retour Result<T, E>"), None)
+            return self.error_ty()
+        }
+        let inner_t = self.as_option(ity)
+        if inner_t != no_ty() {
+            if self.as_option(ret) != no_ty() {
+                return inner_t
+            }
+            self.diag(s, t, String.from("'?' sur Option exige un retour Option<T>"), None)
+            return self.error_ty()
+        }
+        self.diag(s, t, String.from("'?' n'est défini que pour Result et Option"), None)
+        return self.error_ty()
+    }
+
+    fn unary_ty(&mut self, nodes: &Vec<Node>, op: &str, inner: usize, expected: usize) -> usize {
+        let ity = self.infer(nodes, inner, expected)
+        let s = start_of(nodes, inner)
+        let t = end_of(nodes, inner)
+        let k = self.kind(ity)
+        if op == "Not" {
+            if k != 1 && k != 16 {
+                self.diag(s, t, String.from("'!' exige un booléen"), None)
+            }
+            return self.bool_ty()
+        }
+        if op == "Neg" {
+            if k == 3 {
+                if self.flag(ity) {
+                    return ity
+                }
+                self.diag(s, t, String.from("'-' exige un type numérique signé"), None)
+                return self.error_ty()
+            }
+            if k == 4 || k == 16 {
+                return ity
+            }
+            self.diag(s, t, String.from("'-' exige un nombre"), None)
+            return self.error_ty()
+        }
+        if op == "BitNot" {
+            if k == 3 {
+                return ity
+            }
+            self.diag(s, t, String.from("'~' exige un entier"), None)
+            return self.error_ty()
+        }
+        // déréférencement
+        if k == 7 {
+            return self.kid_ty(ity, 0)
+        }
+        if k == 8 {
+            if self.in_unsafe == 0 {
+                self.diag(s, t, String.from("déréférencement de pointeur brut hors bloc unsafe"), Some(String.from("encadrer dans unsafe { }")))
+            }
+            return self.kid_ty(ity, 0)
+        }
+        self.diag(s, t, String.from("déréférencement non pointeur"), None)
+        return self.error_ty()
+    }
+
+    fn borrow_ty(&mut self, nodes: &Vec<Node>, mutable: bool, inner: usize, s: usize, t: usize, expected: usize) -> usize {
+        // `&5` attendu `&i64` : le référent reçoit le type attendu
+        let mut inner_expected = no_ty()
+        if expected != no_ty() && self.kind(expected) == 7 {
+            inner_expected = self.kid_ty(expected, 0)
+        }
+        let ity = self.infer(nodes, inner, inner_expected)
+        if !self.is_place(nodes, inner) && !self.is_error(ity) && !self.is_copyable(ity) {
+            self.diag(s, t, String.from("emprunt d'une valeur temporaire non copiable"), Some(String.from("lier d'abord la valeur avec `let`, puis emprunter la liaison")))
+        }
+        return self.ref_ty(mutable, ity)
+    }
+
+    // `cast_ok` : même type, élargissement entier, uN → iM (M > N), f32 → f64
+    fn cast_ok(&self, from: usize, to: usize) -> bool {
+        if self.eq(from, to) || self.is_error(from) || self.is_error(to) {
+            return true
+        }
+        let fk = self.kind(from)
+        let tk = self.kind(to)
+        if fk == 3 && tk == 3 {
+            let s1 = self.flag(from)
+            let s2 = self.flag(to)
+            let b1 = self.num(from)
+            let b2 = self.num(to)
+            return (s1 == s2 && b2 >= b1) || (!s1 && s2 && b2 > b1)
+        }
+        return fk == 4 && tk == 4 && self.num(from) == 32 && self.num(to) == 64
+    }
+
+    fn cast_ty(&mut self, nodes: &Vec<Node>, inner: usize, ty_node: usize, s: usize, t: usize) -> usize {
+        let ity = self.infer(nodes, inner, no_ty())
+        let raw = self.r.ty_of(nodes, ty_node)
+        let tty = self.subst(raw)
+        let ik = self.kind(ity)
+        let tk = self.kind(tty)
+        let ptr_cast = ((ik == 7 || ik == 8) && (tk == 8 || tk == 3)) || (ik == 3 && (tk == 7 || tk == 8))
+        if ptr_cast {
+            self.diag(s, t, String.from("conversion de pointeur avec 'as' non définie en v0.1"), None)
+            return self.error_ty()
+        }
+        if self.cast_ok(ity, tty) {
+            return tty
+        }
+        let mut out = StringBuilder::new()
+        out.push_str("conversion '")
+        let tmp28 = self.show(ity)
+        out.push_str(&tmp28)
+        out.push_str("' → '")
+        let tmp29 = self.show(tty)
+        out.push_str(&tmp29)
+        out.push_str("' interdite : utiliser try_as<T>()")
+        self.diag(s, t, out.to_string(), None)
+        return self.error_ty()
+    }
+
+    fn array_literal_ty(&mut self, nodes: &Vec<Node>, elements: usize, s: usize, t: usize, expected: usize) -> usize {
+        let mut elem_ty = no_ty()
+        if expected != no_ty() && self.kind(expected) == 9 {
+            elem_ty = self.kid_ty(expected, 0)
+        }
+        if elem_ty == no_ty() {
+            elem_ty = self.error_ty()
+        }
+        let n = kid_count(nodes, elements)
+        let mut i: usize = 0
+        while i < n {
+            let el = kid(nodes, elements, i)
+            if i == 0 {
+                let mut hint = elem_ty
+                if self.is_error(elem_ty) {
+                    hint = no_ty()
+                }
+                elem_ty = self.infer(nodes, el, hint)
+            } else {
+                let ety = self.infer(nodes, el, elem_ty)
+                self.unify(start_of(nodes, el), end_of(nodes, el), ety, elem_ty, "tableau")
+            }
+            i += 1
+        }
+        if n == 0 && self.is_error(elem_ty) {
+            self.diag(s, t, String.from("tableau vide : type et taille indéterminés"), Some(String.from("annoter le type de la variable")))
+        }
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(elem_ty)
+        let len: u64 = n as u64
+        return self.r.mk_ty(9, "", false, len, kids)
+    }
+
+    // type d'un emplacement (cible d'affectation)
+    fn infer_place(&mut self, nodes: &Vec<Node>, e: usize) -> usize {
+        if is(nodes, e, "EPath") {
+            let path = kid(nodes, e, 0)
+            let names = segments(nodes, path)
+            let mut ty = self.lookup(names.get(0))
+            if ty == no_ty() {
+                let cause = resolve::quoted("nom inconnu '", names.get(0), "'")
+                self.diag(start_of(nodes, path), end_of(nodes, path), cause, None)
+                ty = self.error_ty()
+            }
+            let mut i: usize = 1
+            while i < names.len() && !self.is_error(ty) {
+                let seg = kid(nodes, path, i)
+                ty = self.field_ty(ty, names.get(i), start_of(nodes, seg), end_of(nodes, seg))
+                i += 1
+            }
+            return ty
+        }
+        if is(nodes, e, "Member") {
+            let bty = self.infer_place(nodes, kid(nodes, e, 0))
+            let field = kid(nodes, e, 1)
+            let tmp30 = text_of(nodes, field)
+            return self.field_ty(bty, &tmp30, start_of(nodes, field), end_of(nodes, field))
+        }
+        if is(nodes, e, "Index") {
+            let i32_ty = self.i32_ty()
+            let ignored = self.infer(nodes, kid(nodes, e, 1), i32_ty)
+            let base = kid(nodes, e, 0)
+            let bty = self.infer_place(nodes, base)
+            if self.kind(bty) == 9 {
+                return self.kid_ty(bty, 0)
+            }
+            let tmp31 = self.show(bty)
+            let cause = resolve::quoted("indexation sur '", &tmp31, "'")
+            self.diag(start_of(nodes, base), end_of(nodes, base), cause, None)
+            return self.error_ty()
+        }
+        if is(nodes, e, "Unary") && atom_word(nodes, e) == "Deref" {
+            let ity = self.infer_place(nodes, kid(nodes, e, 0))
+            let k = self.kind(ity)
+            if k == 7 {
+                return self.kid_ty(ity, 0)
+            }
+            if k == 8 {
+                if self.in_unsafe == 0 {
+                    self.diag(start_of(nodes, e), end_of(nodes, e), String.from("déréférencement de pointeur brut hors bloc unsafe"), Some(String.from("encadrer dans unsafe { }")))
+                }
+                return self.kid_ty(ity, 0)
+            }
+            return self.error_ty()
+        }
+        if is(nodes, e, "Paren") {
+            return self.infer_place(nodes, kid(nodes, e, 0))
+        }
+        self.diag(start_of(nodes, e), end_of(nodes, e), String.from("emplacement invalide"), None)
+        return self.error_ty()
+    }
+
+    // écriture à travers des références : la dernière traversée doit être `&mut`
+    fn check_deref_assign(&mut self, nodes: &Vec<Node>, target: usize) {
+        // étapes de l'extérieur vers la racine : 0 champ, 1 indice, 2 déréf.
+        let mut steps: Vec<i64> = Vec::new()
+        let mut step_names: Vec<string> = Vec::new()
+        let mut current = target
+        let mut done = false
+        while !done {
+            if is(nodes, current, "Paren") {
+                current = kid(nodes, current, 0)
+            } else if is(nodes, current, "Member") {
+                steps.push(0)
+                step_names.push(text_of(nodes, kid(nodes, current, 1)))
+                current = kid(nodes, current, 0)
+            } else if is(nodes, current, "Index") {
+                steps.push(1)
+                step_names.push(String.from(""))
+                current = kid(nodes, current, 0)
+            } else if is(nodes, current, "Unary") && atom_word(nodes, current) == "Deref" {
+                steps.push(2)
+                step_names.push(String.from(""))
+                current = kid(nodes, current, 0)
+            } else if is(nodes, current, "EPath") {
+                done = true
+            } else {
+                return
+            }
+        }
+        let path = kid(nodes, current, 0)
+        let names = segments(nodes, path)
+        let mut ty = self.lookup(names.get(0))
+        if ty == no_ty() {
+            return
+        }
+        // chaîne de l'intérieur vers l'extérieur : segments du chemin, puis étapes
+        let mut chain: Vec<i64> = Vec::new()
+        let mut chain_names: Vec<string> = Vec::new()
+        let mut i: usize = 1
+        while i < names.len() {
+            chain.push(0)
+            chain_names.push(String.from(names.get(i)))
+            i += 1
+        }
+        let mut j = steps.len()
+        while j > 0 {
+            j -= 1
+            chain.push(*steps.get(j))
+            chain_names.push(String.from(step_names.get(j)))
+        }
+        // -1 aucune référence traversée, 0 partagée, 1 mutable
+        let mut last_ref: i64 = 0 - 1
+        let mut c: usize = 0
+        while c < chain.len() {
+            let step = *chain.get(c)
+            if step == 2 {
+                let k = self.kind(ty)
+                if k != 7 && k != 8 {
+                    return
+                }
+                if self.flag(ty) {
+                    last_ref = 1
+                } else {
+                    last_ref = 0
+                }
+                ty = self.kid_ty(ty, 0)
+            } else {
+                while self.kind(ty) == 7 || self.kind(ty) == 8 {
+                    if self.flag(ty) {
+                        last_ref = 1
+                    } else {
+                        last_ref = 0
+                    }
+                    ty = self.kid_ty(ty, 0)
+                }
+                if self.is_error(ty) {
+                    return
+                }
+                if step == 0 {
+                    if self.kind(ty) != 10 {
+                        return
+                    }
+                    let mut index: usize = 0
+                    let tmp32 = self.name(ty)
+                    match self.r.struct_index(&tmp32) {
+                        Some(found) => { index = found },
+                        None => { return },
+                    }
+                    let declared = self.struct_fields(index)
+                    let wanted = chain_names.get(c)
+                    let next = entry_ty(&declared, wanted)
+                    if next == no_ty() {
+                        return
+                    }
+                    ty = next
+                } else if self.kind(ty) == 9 {
+                    ty = self.kid_ty(ty, 0)
+                } else {
+                    return
+                }
+            }
+            c += 1
+        }
+        if last_ref == 0 {
+            self.diag(start_of(nodes, target), end_of(nodes, target), String.from("affectation à travers une référence non mutable"), Some(String.from("emprunter avec '&mut'")))
+        }
+    }
+
+    // `is_text_ty` : `string`, `str`, `&string`, `&str`
+    fn is_text(&self, ty: usize) -> bool {
+        let k = self.kind(ty)
+        if k == 5 || k == 6 {
+            return true
+        }
+        if k == 7 {
+            let ik = self.kind(self.kid_ty(ty, 0))
+            return ik == 5 || ik == 6
+        }
+        return false
+    }
+
+    fn binary_ty(&mut self, nodes: &Vec<Node>, op: &str, left: usize, right: usize, s: usize, t: usize, expected: usize) -> usize {
+        let arith = op == "Add" || op == "Sub" || op == "Mul" || op == "Div" || op == "Rem" || op == "BitAnd" || op == "BitOr" || op == "BitXor" || op == "Shl" || op == "Shr"
+        let mut operand_expected = no_ty()
+        if arith && expected != no_ty() && (self.kind(expected) == 3 || self.kind(expected) == 4) {
+            operand_expected = expected
+        }
+        let lty = self.infer(nodes, left, operand_expected)
+        let rty = self.infer(nodes, right, lty)
+        if op == "Or" || op == "And" {
+            let b = self.bool_ty()
+            self.unify(start_of(nodes, left), end_of(nodes, left), lty, b, "opérande")
+            let b2 = self.bool_ty()
+            self.unify(start_of(nodes, right), end_of(nodes, right), rty, b2, "opérande")
+            return self.bool_ty()
+        }
+        let comparison = op == "Eq" || op == "NotEq" || op == "Less" || op == "LessEq" || op == "Greater" || op == "GreaterEq"
+        if comparison && self.is_text(lty) && self.is_text(rty) {
+            return self.bool_ty()
+        }
+        if op == "Eq" || op == "NotEq" {
+            if !(self.is_error(lty) || (self.is_scalar(lty) && self.eq(lty, rty))) {
+                self.diag(s, t, String.from("== et != exigent deux opérandes scalaires du même type, ou deux textes"), None)
+            }
+            return self.bool_ty()
+        }
+        if comparison {
+            let k = self.kind(lty)
+            let ok = (k == 3 || k == 4 || k == 2) && self.eq(lty, rty)
+            if !ok && !self.is_error(lty) {
+                self.diag(s, t, String.from("comparaison exige deux opérandes du même type entier, flottant ou char, ou deux textes"), None)
+            }
+            return self.bool_ty()
+        }
+        if op == "Add" || op == "Sub" || op == "Mul" || op == "Div" {
+            if !(self.is_error(lty) || (self.is_numeric(lty) && self.eq(lty, rty))) {
+                self.diag(s, t, String.from("opération arithmétique exige deux opérandes du même type numérique"), None)
+                return self.error_ty()
+            }
+            return lty
+        }
+        if !(self.is_error(lty) || (self.is_int(lty) && self.is_int(rty))) {
+            self.diag(s, t, String.from("opérateur exige des entiers"), None)
+            return self.error_ty()
+        }
+        return lty
+    }
+
+    fn unify(&mut self, s: usize, t: usize, actual: usize, expected: usize, what: &str) {
+        if self.is_error(actual) || self.is_error(expected) || self.eq(actual, expected) {
+            return
+        }
+        let ak = self.kind(actual)
+        let ek = self.kind(expected)
+        // `&T → *T` : conversion depuis une adresse, en unsafe
+        if ak == 7 && ek == 8 {
+            let rin = self.kid_ty(actual, 0)
+            let ein = self.kid_ty(expected, 0)
+            if self.eq(rin, ein) && (self.flag(actual) || !self.flag(expected)) && self.kind(rin) != 6 {
+                if self.in_unsafe == 0 {
+                    self.diag(s, t, String.from("conversion adresse → pointeur brut hors bloc unsafe"), Some(String.from("encadrer dans unsafe { }")))
+                }
+                return
+            }
+        }
+        // `&string` → `&str` : vue sur le texte possédé
+        if ak == 7 && ek == 7 && !self.flag(expected) {
+            if self.kind(self.kid_ty(actual, 0)) == 5 && self.kind(self.kid_ty(expected, 0)) == 6 {
+                let value = self.adt("@strref", Vec::new())
+                let tmp33 = span_key("@coerce:", s, t)
+                self.record(&tmp33, value)
+                return
+            }
+        }
+        if self.try_dyn_coercion(s, t, actual, expected) {
+            return
+        }
+        // un paramètre de type est une variable d'inférence
+        if self.contains_type_param(expected) {
+            return
+        }
+        let help = self.defaulted_literal_help(s, t, actual, expected)
+        let mut out = StringBuilder::new()
+        out.push_str("type inattendu pour ")
+        out.push_str(what)
+        out.push_str(" : '")
+        let tmp34 = self.show(actual)
+        out.push_str(&tmp34)
+        out.push_str("' au lieu de '")
+        let tmp35 = self.show(expected)
+        out.push_str(&tmp35)
+        out.push_str("'")
+        self.diag(s, t, out.to_string(), help)
+    }
+
+    // cœur numérique d'un type, à travers les références (`no_ty()` sinon)
+    fn numeric_core(&self, ty: usize) -> usize {
+        let k = self.kind(ty)
+        if k == 7 {
+            return self.numeric_core(self.kid_ty(ty, 0))
+        }
+        if k == 3 || k == 4 {
+            return ty
+        }
+        return no_ty()
+    }
+
+    fn defaulted_literal_help(&self, s: usize, t: usize, actual: usize, expected: usize) -> Option<string> {
+        let found = self.numeric_core(actual)
+        let wanted = self.numeric_core(expected)
+        if found == no_ty() || wanted == no_ty() {
+            return None
+        }
+        let mut i = self.defaulted_uses.len()
+        while i > 0 {
+            i -= 1
+            let u = self.defaulted_uses.get(i)
+            if u.start >= s && u.end <= t {
+                let defaulted = entry_ty(&self.literal_defaulted, &u.name)
+                if defaulted != no_ty() && self.eq(defaulted, found) {
+                    let mut out = StringBuilder::new()
+                    out.push_str("'")
+                    out.push_str(&u.name)
+                    out.push_str("' a pris le type '")
+                    let tmp36 = self.show(found)
+                    out.push_str(&tmp36)
+                    out.push_str("' par défaut (littéral sans suffixe) : annoter la déclaration, `let ")
+                    out.push_str(&u.name)
+                    out.push_str(": ")
+                    let tmp37 = self.show(wanted)
+                    out.push_str(&tmp37)
+                    out.push_str(" = …`, ou suffixer le littéral")
+                    return Some(out.to_string())
+                }
+            }
+        }
+        return None
+    }
+}
+
+// ----- fonctions -----
+
+impl Checker {
+    // type d'un paramètre `self` selon son receveur
+    fn receiver_ty(&mut self, nodes: &Vec<Node>, receiver: usize, has_self: bool, self_ty: usize) -> usize {
+        let mut inner = self_ty
+        if !has_self {
+            inner = self.error_ty()
+        }
+        if resolve::atoms_are(nodes, receiver, " refmut") {
+            return self.ref_ty(true, inner)
+        }
+        if resolve::atoms_are(nodes, receiver, " ref") {
+            return self.ref_ty(false, inner)
+        }
+        return inner
+    }
+
+    fn self_form(&mut self, ty: usize, has_self: bool, self_ty: usize) -> usize {
+        if has_self {
+            return types::substitute_self(&mut self.r, ty, self_ty)
+        }
+        return ty
+    }
+
+    // `check_function` : un corps, avec ses paramètres, rangé sous `key`
+    fn check_function(&mut self, nodes: &Vec<Node>, function: usize, has_self: bool, self_ty: usize, key: &str, type_params: Vec<string>, bounds: &Vec<ParamBounds>) {
+        let ident = kid(nodes, function, 1)
+        let ret_node = kid(nodes, function, 4)
+        self.scopes = Vec::new()
+        self.scopes.push(Vec::new())
+        self.recorded = Vec::new()
+        self.type_params = type_params
+        self.is_async = resolve::fn_is_async(nodes, function)
+        self.in_unsafe = 0
+        if resolve::fn_is_unsafe(nodes, function) {
+            self.in_unsafe = 1
+        }
+        self.has_callee = false
+        self.literal_defaulted = Vec::new()
+        self.defaulted_uses = Vec::new()
+        // `local_bounds` : arguments des bornes exprimés en paramètres
+        self.bounds = Vec::new()
+        let mut b: usize = 0
+        while b < bounds.len() {
+            let entry = bounds.get(b)
+            let mut list: Vec<BoundRef> = Vec::new()
+            let mut j: usize = 0
+            while j < entry.bounds.len() {
+                let bound = entry.bounds.get(j)
+                let mut args: Vec<usize> = Vec::new()
+                let mut a: usize = 0
+                while a < bound.args.len() {
+                    args.push(self.subst(*bound.args.get(a)))
+                    a += 1
+                }
+                list.push(BoundRef { iface: String.from(&bound.iface), args: args })
+                j += 1
+            }
+            self.bounds.push(ParamBounds { param: String.from(&entry.param), bounds: list })
+            b += 1
+        }
+        self.ret_ty = self.r.mk_ty(0, "", false, 0, Vec::new())
+        if ret_node != 0 {
+            let raw = self.r.ty_of(nodes, ret_node)
+            let with_self = self.self_form(raw, has_self, self_ty)
+            self.ret_ty = self.subst(with_self)
+            let rty = self.ret_ty
+            self.check_sized(rty, resolve::type_start(nodes, ret_node), resolve::type_end(nodes, ret_node))
+        }
+        // paramètres
+        let params = kid(nodes, function, 3)
+        let mut capture = false
+        let mut i: usize = 0
+        while i < kid_count(nodes, params) {
+            let param = kid(nodes, params, i)
+            let first = kid(nodes, param, 0)
+            if is(nodes, first, "Receiver") {
+                let ty = self.receiver_ty(nodes, first, has_self, self_ty)
+                self.insert_binding(0, "self", ty, true)
+                self.record("self", ty)
+            } else {
+                let ty_node = kid(nodes, param, 1)
+                let raw = self.r.ty_of(nodes, ty_node)
+                let with_self = self.self_form(raw, has_self, self_ty)
+                let pty = self.subst(with_self)
+                self.check_sized(pty, resolve::type_start(nodes, ty_node), resolve::type_end(nodes, ty_node))
+                let name = text_of(nodes, first)
+                self.insert_binding(0, &name, pty, true)
+                self.record(&name, pty)
+            }
+            i += 1
+        }
+        if self.is_async {
+            let mut p: usize = 0
+            while p < kid_count(nodes, params) {
+                let param = kid(nodes, params, p)
+                let first = kid(nodes, param, 0)
+                let mut ty: usize = 0
+                if is(nodes, first, "Receiver") {
+                    ty = self.receiver_ty(nodes, first, has_self, self_ty)
+                } else {
+                    let raw = self.r.ty_of(nodes, kid(nodes, param, 1))
+                    ty = self.self_form(raw, has_self, self_ty)
+                }
+                let mut visiting: Vec<string> = Vec::new()
+                if self.contains_async_borrow(ty, &mut visiting) {
+                    capture = true
+                }
+                p += 1
+            }
+            let mut visiting: Vec<string> = Vec::new()
+            let rty = self.ret_ty
+            if capture || self.contains_async_borrow(rty, &mut visiting) {
+                self.diag(start_of(nodes, ident), end_of(nodes, ident), String.from("les fonctions async ne peuvent pas capturer ou retourner des valeurs non transférables"), Some(String.from("utiliser des valeurs propriétaires sans références ni pointeurs bruts")))
+            }
+        }
+        let body = kid(nodes, function, 5)
+        self.block(nodes, body)
+        if !self.is_void(self.ret_ty) && !block_guarantees_return(&self.r, nodes, body) {
+            let tmp38 = text_of(nodes, ident)
+            let cause = resolve::quoted("la fonction '", &tmp38, "' peut se terminer sans retourner de valeur")
+            self.diag(start_of(nodes, ident), end_of(nodes, ident), cause, Some(String.from("retourner une valeur sur tous les chemins")))
+        }
+        let entries = self.recorded_copy()
+        let found = self.env_position(key)
+        if found != no_ty() {
+            self.env.set(found, FnEnv { key: String.from(key), entries: entries })
+        } else {
+            self.env.push(FnEnv { key: String.from(key), entries: entries })
+        }
+    }
+
+    fn absorb(&mut self, local: Checks) {
+        let mut i: usize = 0
+        while i < local.diagnostics.len() {
+            self.checks.diagnostics.push(parser::copy_diagnostic(local.diagnostics.get(i)))
+            i += 1
+        }
+    }
+
+    // `check_file` avec les corps : déclarations puis fonctions, dans
+    // l'ordre des items
+    fn check_file(&mut self, nodes: &Vec<Node>, root: usize) {
+        let mut local = Checks { diagnostics: Vec::new() }
+        types::check_value_recursion(&mut self.r, nodes, root, &mut local)
+        self.absorb(local)
+        let mut i: usize = 0
+        while i < kid_count(nodes, root) {
+            let item = kid(nodes, root, i)
+            if is(nodes, item, "Struct") {
+                let mut local = Checks { diagnostics: Vec::new() }
+                types::check_struct_fields(&mut self.r, nodes, item, &mut local)
+                self.absorb(local)
+            } else if is(nodes, item, "Fn") {
+                let mut local = Checks { diagnostics: Vec::new() }
+                types::check_c_abi(&mut self.r, nodes, item, false, 0, &mut local)
+                self.absorb(local)
+                if kid(nodes, item, 5) != 0 {
+                    let type_params = self.r.type_param_names(nodes, kid(nodes, item, 2))
+                    let bounds = self.r.bounds_of(nodes, kid(nodes, item, 2))
+                    let key = text_of(nodes, kid(nodes, item, 1))
+                    self.check_function(nodes, item, false, 0, &key, type_params, &bounds)
+                }
+            } else if is(nodes, item, "Impl") {
+                let ty_node = kid(nodes, item, 2)
+                let type_name = self.r.impl_type_name(nodes, ty_node)
+                let impl_params = self.r.type_param_names(nodes, kid(nodes, item, 0))
+                let raw = self.r.ty_of(nodes, ty_node)
+                let self_ty = types::substitute_params(&mut self.r, raw, &impl_params)
+                let mut slot_suffix = String.from("")
+                let iface_node = kid(nodes, item, 1)
+                if iface_node != 0 {
+                    let mut local = Checks { diagnostics: Vec::new() }
+                    types::check_interface_impl(&mut self.r, nodes, item, &mut local)
+                    self.absorb(local)
+                    let bound_ref = self.r.bound_ref_of(nodes, iface_node)
+                match bound_ref {
+                        Some(bound) => {
+                            let id = self.r.iface_slot_id(&bound.iface, &bound.args)
+                            slot_suffix = resolve::quoted("@", &id, "")
+                        },
+                        None => {
+                        },
+                    }
+                }
+                let impl_bounds = self.r.bounds_of(nodes, kid(nodes, item, 0))
+                let methods = kid(nodes, item, 3)
+                let mut m: usize = 0
+                while m < kid_count(nodes, methods) {
+                    let method = kid(nodes, methods, m)
+                    let mut local = Checks { diagnostics: Vec::new() }
+                    types::check_c_abi(&mut self.r, nodes, method, true, self_ty, &mut local)
+                    self.absorb(local)
+                    let name = text_of(nodes, kid(nodes, method, 1))
+                    if name == "drop" {
+                        let mut local = Checks { diagnostics: Vec::new() }
+                        types::check_drop_signature(&mut self.r, nodes, method, &mut local)
+                        self.absorb(local)
+                    }
+                    if kid(nodes, method, 5) != 0 {
+                        let mut type_params = resolve::copy_strings(&impl_params)
+                        let own = self.r.type_param_names(nodes, kid(nodes, method, 2))
+                        let mut p: usize = 0
+                        while p < own.len() {
+                            type_params.push(String.from(own.get(p)))
+                            p += 1
+                        }
+                        let mut bounds: Vec<ParamBounds> = resolve::copy_bounds(&impl_bounds)
+                        let own_bounds = self.r.bounds_of(nodes, kid(nodes, method, 2))
+                        let mut own_copy = resolve::copy_bounds(&own_bounds)
+                        let mut tail: Vec<ParamBounds> = Vec::new()
+                        while own_copy.len() > 0 {
+                            match own_copy.pop() {
+                                Some(entry) => { tail.push(entry) },
+                                None => {
+                                },
+                            }
+                        }
+                        while tail.len() > 0 {
+                            match tail.pop() {
+                                Some(entry) => { bounds.push(entry) },
+                                None => {
+                                },
+                            }
+                        }
+                        let mut key = StringBuilder::new()
+                        key.push_str(&type_name)
+                        key.push_str("::")
+                        key.push_str(&name)
+                        key.push_str(&slot_suffix)
+                        let tmp39 = key.to_string()
+                        self.check_function(nodes, method, true, self_ty, &tmp39, type_params, &bounds)
+                    }
+                    m += 1
+                }
+            }
+            i += 1
+        }
+    }
+}
+
+// ----- texte de `nova typed` -----
+
+// ordre des octets, comme `String::cmp`
+fn sorted_order_env(envs: &Vec<FnEnv>) -> Vec<usize> {
+    let mut order: Vec<usize> = Vec::new()
+    let mut i: usize = 0
+    while i < envs.len() {
+        order.push(i)
+        let mut at = order.len() - 1
+        while at > 0 && envs.get(*order.get(at)).key < envs.get(*order.get(at - 1)).key {
+            let previous = *order.get(at - 1)
+            let current = *order.get(at)
+            order.set(at - 1, current)
+            order.set(at, previous)
+            at -= 1
+        }
+        i += 1
+    }
+    return order
+}
+
+fn sorted_order_entries(entries: &Vec<Entry>) -> Vec<usize> {
+    let mut order: Vec<usize> = Vec::new()
+    let mut i: usize = 0
+    while i < entries.len() {
+        order.push(i)
+        let mut at = order.len() - 1
+        while at > 0 && entries.get(*order.get(at)).name < entries.get(*order.get(at - 1)).name {
+            let previous = *order.get(at - 1)
+            let current = *order.get(at)
+            order.set(at - 1, current)
+            order.set(at, previous)
+            at -= 1
+        }
+        i += 1
+    }
+    return order
+}
+
+fn render(root: &str) -> Result<string, string> {
+    match project::load(root) {
+        Ok(loaded) => {
+            let mut project = loaded
+            let mut out = StringBuilder::new()
+            if project.diagnostics.len() > 0 {
+                project::push_diagnostics(&mut out, &project.diagnostics)
+                return Ok(out.to_string())
+            }
+            let imports = project::resolve_imports(&mut project)
+            if imports.len() > 0 {
+                project::push_diagnostics(&mut out, &imports)
+                return Ok(out.to_string())
+            }
+            let mut located: Vec<Located> = Vec::new()
+            let global = types::collect_project(&project, &mut located)
+            if located.len() > 0 {
+                project::push_diagnostics(&mut out, &located)
+                return Ok(out.to_string())
+            }
+            let mut c = Checker {
+                r: global,
+                checks: Checks { diagnostics: Vec::new() },
+                env: Vec::new(),
+                scopes: Vec::new(),
+                recorded: Vec::new(),
+                ret_ty: 0,
+                is_async: false,
+                in_unsafe: 0,
+                type_params: Vec::new(),
+                has_callee: false,
+                callee_start: 0,
+                callee_end: 0,
+                bounds: Vec::new(),
+                visible: Vec::new(),
+                all_visible: false,
+                literal_defaulted: Vec::new(),
+                defaulted_uses: Vec::new(),
+            }
+            let mut checks: Vec<Located> = Vec::new()
+            let mut f: usize = 0
+            while f < project.files.len() {
+                let file = project.files.get(f)
+                if file.module.len() == 0 || file.module.get(0) != "std" {
+                    c.env = Vec::new()
+                    c.visible = resolve::copy_strings(&file.visible)
+                    c.check_file(&file.parsed.parser.nodes, file.parsed.root)
+                    let order = sorted_order_env(&c.env)
+                    let mut k: usize = 0
+                    while k < order.len() {
+                        let fn_env = c.env.get(*order.get(k))
+                        out.push_str("fn ")
+                        out.push_str(&fn_env.key)
+                        out.push_str("\n")
+                        let entries = sorted_order_entries(&fn_env.entries)
+                        let mut e: usize = 0
+                        while e < entries.len() {
+                            let entry = fn_env.entries.get(*entries.get(e))
+                            out.push_str("  ")
+                            out.push_str(&entry.name)
+                            out.push_str(" : ")
+                            let tmp40 = c.show(entry.ty)
+                            out.push_str(&tmp40)
+                            out.push_str("\n")
+                            e += 1
+                        }
+                        k += 1
+                    }
+                    types::locate(&mut checks, &file.path, &c.checks.diagnostics)
+                    c.checks.diagnostics = Vec::new()
+                }
+                f += 1
+            }
+            project::push_diagnostics(&mut out, &checks)
+            return Ok(out.to_string())
+        }
+        Err(message) => {
+            return Err(message)
+        }
+    }
+}

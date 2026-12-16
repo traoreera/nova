@@ -44,6 +44,7 @@ fn main() -> ExitCode {
         "resolve" => resolve_symbols(path),
         "project" => project_dump(path),
         "decls" => declarations_dump(path),
+        "typed" => typed_dump(path),
         _ => {
             usage();
             ExitCode::from(2)
@@ -66,6 +67,8 @@ fn usage() {
     eprintln!(
         "  project imprime les fichiers chargés, chemins qualifiés (référence de project NOVA)"
     );
+    eprintln!("  decls  imprime le programme fusionné et les diagnostics des déclarations");
+    eprintln!("  typed  imprime les types des liaisons de chaque corps et ses diagnostics");
 }
 
 fn analyze_project(
@@ -326,29 +329,21 @@ fn located_lines(out: &mut String, diagnostics: &[LocatedDiagnostic]) {
     }
 }
 
-/// Programme fusionné de tous les fichiers du projet puis diagnostics des
-/// déclarations (`types::check_declarations`), sans les corps : référence de
-/// `selfhost/types.nx`. Comme `analyze_project`, s'arrête à la première
-/// étape (chargement, imports, table des symboles) qui signale une erreur.
-fn declarations_dump(path: &Path) -> ExitCode {
-    let mut loaded = match project::load(path) {
-        Ok(loaded) => loaded,
-        Err(message) => {
-            eprintln!("{message}");
-            return ExitCode::from(1);
-        }
-    };
-    let mut out = String::new();
+/// Charge le projet et fusionne ses tables (`nova decls`, `nova typed`) ; `None`
+/// si une étape a produit des diagnostics, alors écrits dans `out`.
+fn merged_program(
+    path: &Path,
+    out: &mut String,
+) -> Result<Option<(project::LoadedProject, resolve::Program)>, String> {
+    let mut loaded = project::load(path)?;
     if !loaded.diagnostics.is_empty() {
-        located_lines(&mut out, &loaded.diagnostics);
-        print!("{out}");
-        return ExitCode::SUCCESS;
+        located_lines(out, &loaded.diagnostics);
+        return Ok(None);
     }
     let imports = project::resolve_imports(&mut loaded);
     if !imports.is_empty() {
-        located_lines(&mut out, &imports);
-        print!("{out}");
-        return ExitCode::SUCCESS;
+        located_lines(out, &imports);
+        return Ok(None);
     }
     let mut program = resolve::Program::default();
     let mut resolve_diagnostics = Vec::new();
@@ -365,14 +360,78 @@ fn declarations_dump(path: &Path) -> ExitCode {
         }
     }
     if !resolve_diagnostics.is_empty() {
-        located_lines(&mut out, &resolve_diagnostics);
-        print!("{out}");
-        return ExitCode::SUCCESS;
+        located_lines(out, &resolve_diagnostics);
+        return Ok(None);
     }
+    Ok(Some((loaded, program)))
+}
+
+/// Programme fusionné de tous les fichiers du projet puis diagnostics des
+/// déclarations (`types::check_declarations`), sans les corps : référence de
+/// `selfhost/types.nx`. Comme `analyze_project`, s'arrête à la première
+/// étape (chargement, imports, table des symboles) qui signale une erreur.
+fn declarations_dump(path: &Path) -> ExitCode {
+    let mut out = String::new();
+    let (loaded, program) = match merged_program(path, &mut out) {
+        Ok(Some(merged)) => merged,
+        Ok(None) => {
+            print!("{out}");
+            return ExitCode::SUCCESS;
+        }
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(1);
+        }
+    };
     out.push_str(&nova_frontend::resolve_dump::dump(&program, &[]));
     let mut checks = Vec::new();
     for file in &loaded.files {
         for diagnostic in types::check_declarations(&file.ast, &program) {
+            checks.push(LocatedDiagnostic {
+                source: file.source.clone(),
+                diagnostic,
+            });
+        }
+    }
+    located_lines(&mut out, &checks);
+    print!("{out}");
+    ExitCode::SUCCESS
+}
+
+/// Vérification des corps (`types::check_typed`) des fichiers du projet hors
+/// `std` : pour chaque fonction (clé du `TypeEnv`, triée), ses liaisons et
+/// enregistrements `@…` triés, `  nom : type` ; puis les diagnostics.
+/// Référence de `selfhost/check.nx`.
+fn typed_dump(path: &Path) -> ExitCode {
+    let mut out = String::new();
+    let (loaded, program) = match merged_program(path, &mut out) {
+        Ok(Some(merged)) => merged,
+        Ok(None) => {
+            print!("{out}");
+            return ExitCode::SUCCESS;
+        }
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut checks = Vec::new();
+    for file in &loaded.files {
+        if file.module_path.first().is_some_and(|m| m == "std") {
+            continue;
+        }
+        let (diagnostics, env) = types::check_typed(&file.ast, &program);
+        let mut functions: Vec<_> = env.iter().collect();
+        functions.sort_by(|a, b| a.0.cmp(b.0));
+        for (function, bindings) in functions {
+            out.push_str(&format!("fn {function}\n"));
+            let mut entries: Vec<_> = bindings.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            for (name, ty) in entries {
+                out.push_str(&format!("  {name} : {}\n", ty.display()));
+            }
+        }
+        for diagnostic in diagnostics {
             checks.push(LocatedDiagnostic {
                 source: file.source.clone(),
                 diagnostic,

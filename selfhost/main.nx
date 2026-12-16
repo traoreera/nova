@@ -12,7 +12,9 @@
 //   project le projet chargé depuis ce fichier racine, chemins qualifiés,
 //           au format de `nova project` (voir `project.nx`) ;
 //   decls   le programme fusionné du projet et les diagnostics de ses
-//           déclarations, au format de `nova decls` (voir `types.nx`).
+//           déclarations, au format de `nova decls` (voir `types.nx`) ;
+//   typed   le typage des corps de fonctions hors `std` (liaisons, clés
+//           `@…`, diagnostics), au format de `nova typed` (voir `check.nx`).
 
 mod lexer;
 mod parser;
@@ -22,6 +24,7 @@ mod unique;
 mod interfaces;
 mod project;
 mod types;
+mod check;
 
 use std::env;
 use std::filesystem;
@@ -64,13 +67,15 @@ fn write_output(path: &str, text: &string) -> i32 {
 fn main() -> i32 {
     let args = env::args()
     if args.len() != 4 {
-        print("usage : selfhost <tokens|ast|parsed|resolve|project|decls> <entrée.nx> <sortie>")
+        print("usage : selfhost <tokens|ast|parsed|resolve|project|decls|typed> <entrée.nx> <sortie>")
         return 2
     }
-    if args.get(1) == "project" || args.get(1) == "decls" {
+    if args.get(1) == "project" || args.get(1) == "decls" || args.get(1) == "typed" {
         let mut rendered = project::render(args.get(2))
         if args.get(1) == "decls" {
             rendered = types::render(args.get(2))
+        } else if args.get(1) == "typed" {
+            rendered = check::render(args.get(2))
         }
         match rendered {
             Ok(text) => {
@@ -89,7 +94,7 @@ fn main() -> i32 {
                     return write_output(args.get(3), &dumped)
                 }
                 None => {
-                    print("mode inconnu : tokens, ast, parsed, resolve, project ou decls")
+                    print("mode inconnu : tokens, ast, parsed, resolve, project, decls ou typed")
                     return 2
                 }
             }

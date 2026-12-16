@@ -2694,6 +2694,39 @@ fn main() -> i32 {
 }
 
 #[test]
+fn comparaison_de_champs_texte_lus_par_reference_ne_les_libere_pas() {
+    // `v.get(i).nom` emprunte le texte rangé dans `v` : la comparaison ne
+    // doit pas le détruire (double libération sinon)
+    let run = compiler_et_executer(
+        r#"
+use std::collections::vec::Vec;
+
+struct Entree {
+    nom: string,
+}
+
+fn main() -> i32 {
+    let mut v: Vec<Entree> = Vec::new()
+    v.push(Entree { nom: String.from("b") })
+    v.push(Entree { nom: String.from("a") })
+    let mut n: i64 = 0
+    let mut i: usize = 0
+    while i < 3 {
+        if v.get(1).nom < v.get(0).nom {
+            n += 1
+        }
+        i += 1
+    }
+    print(n, v.get(0).nom == "b", v.get(1).nom)
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(run.lignes(), vec!["3 true a"]);
+}
+
+#[test]
 fn et_ou_logiques_court_circuitent_l_operande_droit() {
     // `&&`/`||` n'évaluent pas leur droite quand la gauche suffit
     // (nova.md §22) : sinon `i < n && byte_at(s, i)` lit hors du texte
