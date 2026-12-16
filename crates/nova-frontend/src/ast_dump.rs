@@ -506,6 +506,17 @@ impl Writer {
                 });
                 self.close();
             }
+            Pattern::Range {
+                start,
+                end,
+                inclusive,
+                span,
+            } => {
+                self.open("PRange", Some(*span), if *inclusive { " incl" } else { "" });
+                self.literal(start);
+                self.literal(end);
+                self.close();
+            }
         }
     }
 

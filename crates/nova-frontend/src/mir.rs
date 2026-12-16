@@ -1572,7 +1572,7 @@ impl<'a> FnCtx<'a> {
             };
             return self.lower_pattern_test(pattern, &inner_test);
         }
-        if let Pattern::Literal { .. } = pattern {
+        if let Pattern::Literal { .. } | Pattern::Range { .. } = pattern {
             let value = if test.subject_is_ref {
                 let value = self.fresh("mlit");
                 self.emit(MirStatement::Let {

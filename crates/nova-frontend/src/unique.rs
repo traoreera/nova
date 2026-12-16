@@ -299,7 +299,10 @@ impl Renamer {
                     self.pattern(&mut field.pattern);
                 }
             }
-            Pattern::Wildcard { .. } | Pattern::Literal { .. } | Pattern::Path(_) => {}
+            Pattern::Wildcard { .. }
+            | Pattern::Literal { .. }
+            | Pattern::Range { .. }
+            | Pattern::Path(_) => {}
         }
     }
 

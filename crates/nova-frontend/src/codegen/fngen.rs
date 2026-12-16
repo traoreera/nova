@@ -50,6 +50,12 @@ pub(super) struct GenShared {
 }
 
 impl FnGen<'_> {
+    /// Numéro unique dans le module, pour nommer une famille de valeurs.
+    pub(super) fn fresh_id(&mut self) -> usize {
+        self.shared.label += 1;
+        self.shared.label
+    }
+
     pub(super) fn fresh_var(&mut self, base: &str) -> String {
         self.shared.label += 1;
         format!("%{}_{}", sanitize(base), self.shared.label)

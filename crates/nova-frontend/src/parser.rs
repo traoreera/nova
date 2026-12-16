@@ -1448,6 +1448,82 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Littéral d'un motif, éventuellement négatif (`-1`, `-2.5`) : le
+    /// signe est collé au texte du littéral, son étendue couvre les deux.
+    fn parse_pattern_literal(&mut self) -> Result<Literal, ()> {
+        if self.at_punct(Punctuation::Minus) {
+            let minus = self.bump();
+            let token = self.cur().clone();
+            if !matches!(
+                token.kind,
+                TokenKind::IntegerLiteral | TokenKind::FloatLiteral
+            ) {
+                self.expected_error("littéral numérique");
+                return Err(());
+            }
+            self.bump();
+            let span = self.span_from(minus.span.start, token.span.end);
+            let text = format!("-{}", token.lexeme);
+            return Ok(if token.kind == TokenKind::IntegerLiteral {
+                Literal::Integer { text, span }
+            } else {
+                Literal::Float { text, span }
+            });
+        }
+        let token = self.bump();
+        Ok(literal_from_token(&token))
+    }
+
+    /// `début..fin` ou `début..=fin` (nova.md §23.18) : bornes entières ou
+    /// `char`, de même nature ; `..=` est lu comme `..` suivi d'un `=` collé.
+    fn parse_range_pattern(&mut self, start: Literal) -> Result<Pattern, ()> {
+        let first = literal_span(&start).start;
+        if !matches!(start, Literal::Integer { .. } | Literal::Char { .. }) {
+            let span = literal_span(&start);
+            self.error(
+                span,
+                "une plage de motif exige des bornes entières ou char",
+                Some("borne entière ou char"),
+            );
+            return Err(());
+        }
+        let dots = self.bump();
+        let mut inclusive = false;
+        if self.at_punct(Punctuation::Assign) && self.cur().span.start == dots.span.end {
+            self.bump();
+            inclusive = true;
+        }
+        let integer = matches!(start, Literal::Integer { .. });
+        let fits = match self.kind() {
+            TokenKind::IntegerLiteral | TokenKind::Punctuation(Punctuation::Minus) => integer,
+            TokenKind::CharLiteral => !integer,
+            _ => false,
+        };
+        if !fits {
+            self.expected_error(if integer {
+                "borne entière"
+            } else {
+                "borne char"
+            });
+            return Err(());
+        }
+        let end = self.parse_pattern_literal()?;
+        if !matches!(end, Literal::Integer { .. } | Literal::Char { .. }) {
+            self.error(
+                literal_span(&end),
+                "une plage de motif exige des bornes entières ou char",
+                Some("borne entière ou char"),
+            );
+            return Err(());
+        }
+        Ok(Pattern::Range {
+            span: self.node_span(first),
+            start,
+            end,
+            inclusive,
+        })
+    }
+
     fn parse_pattern(&mut self) -> Result<Pattern, ()> {
         let token = self.cur().clone();
         match token.kind {
@@ -1459,11 +1535,15 @@ impl<'a> Parser<'a> {
             | TokenKind::FloatLiteral
             | TokenKind::StringLiteral
             | TokenKind::CStringLiteral
-            | TokenKind::CharLiteral => {
-                self.bump();
+            | TokenKind::CharLiteral
+            | TokenKind::Punctuation(Punctuation::Minus) => {
+                let literal = self.parse_pattern_literal()?;
+                if self.at_punct(Punctuation::DotDot) {
+                    return self.parse_range_pattern(literal);
+                }
                 Ok(Pattern::Literal {
-                    literal: literal_from_token(&token),
-                    span: token.span,
+                    span: literal_span(&literal),
+                    literal,
                 })
             }
             TokenKind::Keyword(Keyword::True) | TokenKind::Keyword(Keyword::False) => {
@@ -2037,6 +2117,17 @@ fn is_place(expr: &Expr) -> bool {
                 ..
             }
     )
+}
+
+fn literal_span(literal: &Literal) -> Span {
+    match literal {
+        Literal::Integer { span, .. }
+        | Literal::Float { span, .. }
+        | Literal::String { span, .. }
+        | Literal::CString { span, .. }
+        | Literal::Char { span, .. }
+        | Literal::Bool { span, .. } => *span,
+    }
 }
 
 fn literal_from_token(token: &Token) -> Literal {

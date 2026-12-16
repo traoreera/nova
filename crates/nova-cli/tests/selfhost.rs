@@ -867,7 +867,7 @@ fn decls_nova_identiques_au_rust() {
 /// étapes sur `std/`, `examples/`, `selfhost/`, les extraits des tests Rust
 /// et ces cas : instructions et opérateurs, méthodes (créneaux, bornes,
 /// `Box` auto-déréférencée), appels génériques (`@inst`, littéraux
-/// différés), `match` (motifs imbriqués, gardes, exhaustivité), builtins
+/// différés), `match` (motifs imbriqués, plages, gardes, exhaustivité), builtins
 /// `mem.*` et objets-interfaces `dyn`.
 const TYPED_CAS: &[(&str, &str)] = &[
     (
@@ -1364,6 +1364,33 @@ fn main() -> i32 {
     let m: &mut dyn Shape = &q
     let o: &dyn Other = &q
     return 0
+}
+"#,
+    ),
+    (
+        "typed_plages.nx",
+        r#"fn f(n: i64, c: char, b: &u8) -> i64 {
+    match c {
+        'é'..='ü' => { return 1 }
+        'ü'..'é' => { return 2 }
+        _ => { return 0 }
+    }
+    match n {
+        1_000..=999 => { return 5 }
+        -0..=0 => { return 6 }
+        0..-0 => { return 7 }
+        _ => { return 8 }
+    }
+    match b {
+        1..3 => { return 9 }
+        _ => { return 0 }
+    }
+    match Some(n) {
+        Some(1..3) => { return 1 }
+        Some(-1) => { return 2 }
+        Some('a'..'c') => { return 2 }
+        _ => { return 0 }
+    }
 }
 "#,
     ),

@@ -1002,7 +1002,10 @@ fn normalize_pattern(
                 normalize_pattern(&mut field.pattern, current, aliases, catalog);
             }
         }
-        Pattern::Wildcard { .. } | Pattern::Literal { .. } | Pattern::Binding { .. } => {}
+        Pattern::Wildcard { .. }
+        | Pattern::Literal { .. }
+        | Pattern::Range { .. }
+        | Pattern::Binding { .. } => {}
     }
 }
 

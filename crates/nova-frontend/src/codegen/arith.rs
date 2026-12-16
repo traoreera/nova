@@ -84,29 +84,9 @@ pub(super) fn literal_val(lit: &Literal, gen: &mut FnGen) -> Result<(LTy, String
     }
 }
 
-/// Valeur décimale d'un littéral entier (radix, '_' ignorés, suffixe ôté).
+/// Valeur d'un littéral entier (signe, radix, '_' ignorés, suffixe ôté).
 pub(super) fn int_literal_decimal(text: &str) -> Option<i128> {
-    let (digits, _suffix) = types::split_int_suffix(text);
-    let digits: String = digits.chars().filter(|c| *c != '_').collect();
-    let (radix, rest) = if let Some(h) = digits
-        .strip_prefix("0x")
-        .or_else(|| digits.strip_prefix("0X"))
-    {
-        (16, h.to_string())
-    } else if let Some(b) = digits
-        .strip_prefix("0b")
-        .or_else(|| digits.strip_prefix("0B"))
-    {
-        (2, b.to_string())
-    } else if let Some(o) = digits
-        .strip_prefix("0o")
-        .or_else(|| digits.strip_prefix("0O"))
-    {
-        (8, o.to_string())
-    } else {
-        (10, digits.clone())
-    };
-    i128::from_str_radix(&rest, radix).ok()
+    types::int_literal_value(text)
 }
 
 // ------------------------------------------------------------------

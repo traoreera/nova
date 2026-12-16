@@ -4585,6 +4585,12 @@ impl<'a> FnChecker<'a> {
                     self.nested_pattern_error(path.span, vname, sty);
                 }
             }
+            Pattern::Range {
+                start,
+                end,
+                inclusive,
+                span,
+            } => self.range_pattern_check(start, end, *inclusive, *span, sty),
             Pattern::Literal { literal, span } if nested => {
                 let fits = match literal {
                     Literal::Integer { .. } => sty.is_int(),
@@ -4609,6 +4615,47 @@ impl<'a> FnChecker<'a> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// `a..b` / `a..=b` (nova.md §23.18) : bornes entières sur un sujet
+    /// entier, `char` sur un `char`, et plage non vide.
+    fn range_pattern_check(
+        &mut self,
+        start: &Literal,
+        end: &Literal,
+        inclusive: bool,
+        span: Span,
+        sty: &Ty,
+    ) {
+        let integer = matches!(start, Literal::Integer { .. });
+        let fits = if integer {
+            sty.is_int()
+        } else {
+            matches!(sty, Ty::Char)
+        };
+        if !fits {
+            if !sty.is_error() {
+                self.diagnostic(
+                    span,
+                    format!(
+                        "motif de plage incompatible avec le type '{}'",
+                        sty.display()
+                    ),
+                    Some("une plage filtre un entier (bornes entières) ou un char (bornes char)"),
+                );
+            }
+            return;
+        }
+        let (Some(low), Some(high)) = (literal_bound(start), literal_bound(end)) else {
+            return;
+        };
+        if low > high || (low == high && !inclusive) {
+            self.diagnostic(
+                span,
+                "plage de motif vide",
+                Some("la borne de début doit être inférieure à la borne de fin (ou égale avec `..=`)"),
+            );
         }
     }
 
@@ -5113,6 +5160,47 @@ fn numeric_literal_adopts(expr: &Expr, expected: &Ty) -> bool {
     )
 }
 
+/// Valeur d'une borne de plage : entier (signe, base et `_` compris) ou
+/// point de code d'un `char`.
+pub(crate) fn literal_bound(literal: &Literal) -> Option<i128> {
+    match literal {
+        Literal::Integer { text, .. } => int_literal_value(text),
+        Literal::Char { text, .. } => text.chars().next().map(|c| c as i128),
+        _ => None,
+    }
+}
+
+/// Valeur d'un littéral entier : `-` initial, préfixes `0x`/`0b`/`0o`,
+/// séparateurs `_` et suffixe de type admis.
+pub(crate) fn int_literal_value(text: &str) -> Option<i128> {
+    let (negative, text) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (digits, _suffix) = split_int_suffix(text);
+    let digits: String = digits.chars().filter(|c| *c != '_').collect();
+    let (radix, rest) = if let Some(h) = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        (16, h)
+    } else if let Some(b) = digits
+        .strip_prefix("0b")
+        .or_else(|| digits.strip_prefix("0B"))
+    {
+        (2, b)
+    } else if let Some(o) = digits
+        .strip_prefix("0o")
+        .or_else(|| digits.strip_prefix("0O"))
+    {
+        (8, o)
+    } else {
+        (10, digits.as_str())
+    };
+    let value = i128::from_str_radix(rest, radix).ok()?;
+    Some(if negative { -value } else { value })
+}
+
 pub(crate) fn split_int_suffix(text: &str) -> (&str, Option<&str>) {
     for suffix in [
         "i128", "u128", "i64", "u64", "i32", "u32", "i16", "u16", "i8", "u8", "isize", "usize",
@@ -5503,6 +5591,7 @@ pub(crate) fn filter_through_ref(
         Pattern::Literal { literal, .. } => {
             !matches!(literal, Literal::String { .. }) && inner.is_scalar()
         }
+        Pattern::Range { .. } => inner.is_scalar(),
         Pattern::Wildcard { .. } => false,
     };
     let filterable = match &**inner {
@@ -5581,6 +5670,8 @@ fn simplify_pattern(pattern: &Pattern, ty: &Ty, program: &Program) -> SimplePatt
             // domaine infini : un littéral ne couvre jamais tout le type
             other => SimplePattern::Ctor(format!("#{other:?}"), Vec::new()),
         },
+        // domaine infini aussi : une plage ne couvre jamais tout le type
+        Pattern::Range { .. } => SimplePattern::Ctor(format!("#{pattern:?}"), Vec::new()),
     }
 }
 

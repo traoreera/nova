@@ -419,3 +419,68 @@ fn match_trailing_comma() {
         "fn f(x: i32) {\n    match x {\n        0 => { return },\n        _ => { return },\n    }\n}\n",
     );
 }
+
+#[test]
+fn motifs_de_plage_et_litteraux_negatifs_acceptes() {
+    assert_accepted(
+        "plages",
+        r#"fn f(n: i64, c: char) {
+    match n {
+        -10..0 => { return }
+        0 => { return }
+        1..=9 => { return }
+        -1 => { return }
+        _ => { return }
+    }
+    match c {
+        'a'..='z' => { return }
+        _ => { return }
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn bornes_de_plage_invalides_rejetees() {
+    assert_rejected(
+        "plage flottante",
+        r#"fn f(x: f64) {
+    match x {
+        1.5..3 => { return }
+        _ => { return }
+    }
+}
+"#,
+    );
+    assert_rejected(
+        "bornes de natures différentes",
+        r#"fn f(n: i64) {
+    match n {
+        1..'c' => { return }
+        _ => { return }
+    }
+}
+"#,
+    );
+    assert_rejected(
+        "borne de fin manquante",
+        r#"fn f(n: i64) {
+    match n {
+        1.. => { return }
+        _ => { return }
+    }
+}
+"#,
+    );
+    assert_rejected(
+        "signe sans littéral",
+        r#"fn f(n: i64) {
+    match n {
+        -x => { return }
+        _ => { return }
+    }
+}
+"#,
+    );
+}

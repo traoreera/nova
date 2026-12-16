@@ -2377,3 +2377,42 @@ fn appliquer(f: fn(i64) -> i64, x: i64) -> i64 {
         "{errors:?}"
     );
 }
+
+#[test]
+fn motif_de_plage_vide_ou_incompatible_est_une_erreur() {
+    let errors = check(
+        r#"
+fn f(n: i64, c: char, s: &str) {
+    match n {
+        5..5 => { return }
+        9..=2 => { return }
+        'a'..'z' => { return }
+        3..=3 => { return }
+        _ => { return }
+    }
+    match c {
+        1..3 => { return }
+        _ => { return }
+    }
+    match s {
+        1..3 => { return }
+        _ => { return }
+    }
+    match n {
+        1..=3 => { return }
+    }
+}
+"#,
+    );
+    assert_eq!(
+        errors,
+        vec![
+            "plage de motif vide",
+            "plage de motif vide",
+            "motif de plage incompatible avec le type 'i64'",
+            "motif de plage incompatible avec le type 'char'",
+            "motif de plage incompatible avec le type '&str'",
+            "match non exhaustif : clause '_' requise pour ce type",
+        ]
+    );
+}

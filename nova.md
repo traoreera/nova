@@ -1872,3 +1872,11 @@ Une liaison de type `&mut T` n'est pas copiable : en v0.1, la passer en argument
 - Erreurs : `IoError` gagne `ConnectionRefused`, `ConnectionReset`, `BrokenPipe` (écriture vers un pair parti : jamais de `SIGPIPE`), `AddrInUse`, `AddrNotAvailable`, `TimedOut` (délai d'un socket dépassé), `NotConnected` et `HostNotFound` (nom non résolu, sans `errno` : `code()` rend 0).
 - `SocketAddr { ip: string, port: u16 }` ; `to_string()` donne `ip:port`, `[ip]:port` en IPv6.
 - Lire un champ copiable sur un temporaire possédé (`f().n`, `g()?.port`) est accepté : le champ est copié et le reste du temporaire est détruit aussitôt. Un champ non copiable reste un déplacement partiel refusé.
+
+### **23.18 Motifs de plage et littéraux négatifs**
+
+- **Plage.** `début..fin` filtre les valeurs de `début` (inclus) à `fin` (exclue) ; `début..=fin` inclut `fin`. Les deux bornes sont des littéraux de même nature : entiers (éventuellement négatifs, avec `_` et suffixe de type) sur un sujet entier, ou caractères sur un sujet `char` (comparés par point de code). Une plage sur un autre type est une erreur, comme une plage vide (`5..5`, `9..=2`). La comparaison est signée ou non selon le type du sujet.
+- Une plage s'emploie partout où un littéral est admis : au niveau du sujet, dans un champ de variante (`Some(0..10)`), à travers une référence (`match n { 1..5 => … }` avec `n: &i64`), avec une garde. Les bras sont essayés dans l'ordre, si bien qu'une plage et un littéral peuvent se recouvrir : le premier bras qui correspond est choisi.
+- **Littéral négatif.** Un littéral entier ou flottant de motif peut être précédé de `-` (`-1 =>`, `Some(-2.5)`, `-10..0`).
+- **Exhaustivité.** Une plage ne couvre jamais tout son type, même quand ses bornes en atteignent les extrêmes (`0..=255` sur `u8`) : un bras `_` reste exigé.
+- `..=` n'est pas un jeton : c'est `..` immédiatement suivi de `=`.

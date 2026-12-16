@@ -39,6 +39,15 @@ pub(super) fn emit_switch(
         }
     }
 
+    // une plage (nova.md §23.18) n'est pas un cas de `switch` : chaîne de
+    // comparaisons
+    if arms
+        .iter()
+        .any(|(pattern, _)| matches!(pattern, Pattern::Range { .. }))
+    {
+        return emit_match_chain(subject, &ty, arms, otherwise, gen);
+    }
+
     // sujets entiers/bool/char → instruction `switch`
     if ty.is_int()
         && !matches!(
@@ -145,12 +154,41 @@ pub(super) fn emit_match_chain(
                     chk_names[n].clone()
                 };
                 let step = ChainStep {
-                    index: i,
+                    index: gen.fresh_id(),
                     ty,
                     target: *target,
                     next: &next,
                 };
                 emit_chain_literal(&mut d, &step, literal, &alloca, gen)?;
+            }
+            Pattern::Range {
+                start,
+                end,
+                inclusive,
+                ..
+            } => {
+                let next = if i + 1 < n {
+                    chk_names[i + 1].clone()
+                } else {
+                    chk_names[n].clone()
+                };
+                let step = ChainStep {
+                    index: gen.fresh_id(),
+                    ty,
+                    target: *target,
+                    next: &next,
+                };
+                let signed = matches!(
+                    gen.sem_ty(subject),
+                    Some(crate::types::Ty::Int { signed: true, .. })
+                );
+                let bounds = RangeBounds {
+                    start,
+                    end,
+                    inclusive: *inclusive,
+                    signed,
+                };
+                emit_chain_range(&mut d, &step, &bounds, &alloca, gen)?;
             }
             Pattern::Wildcard { .. } | Pattern::Binding { .. } => {
                 let _ = writeln!(d, "  br label %bb{}", target);
@@ -178,7 +216,8 @@ pub(super) fn emit_match_chain(
     Ok(())
 }
 
-/// Bras littéral `index` d'une chaîne de comparaisons : type du sujet,
+/// Bras littéral d'une chaîne de comparaisons (`index` : numéro unique qui
+/// nomme ses valeurs, deux chaînes pouvant partager une fonction) : type du sujet,
 /// bloc MIR cible si égal, bloc de test suivant sinon.
 struct ChainStep<'a> {
     index: usize,
@@ -225,6 +264,17 @@ fn emit_chain_literal(
             );
             let _ = writeln!(d, "  br i1 {}, label %bb{}, label %{}", eq, target, next);
         }
+        // entier, char ou bool mêlé à des plages : égalité
+        Literal::Integer { .. } | Literal::Char { .. } | Literal::Bool { .. } if ty.is_int() => {
+            let Some(value) = literal_case(literal, ty) else {
+                return Err(CodegenError {
+                    message: "motif de match non supporté".into(),
+                });
+            };
+            let eq = gen.fresh_var("meq");
+            let _ = writeln!(d, "  {} = icmp eq {} {}, {}", eq, ty.llvm(), ld, value);
+            let _ = writeln!(d, "  br i1 {}, label %bb{}, label %{}", eq, target, next);
+        }
         Literal::String { text, .. } if is_str_fat(ty) || *ty == LTy::Ptr => {
             let (glob, _len) = gen.string_global(text);
             emit_chain_str_test(d, step, &ld, &glob, text.len() as i64);
@@ -239,6 +289,54 @@ fn emit_chain_literal(
             });
         }
     }
+    Ok(())
+}
+
+/// Bornes d'un motif de plage et signe de la comparaison.
+struct RangeBounds<'a> {
+    start: &'a Literal,
+    end: &'a Literal,
+    inclusive: bool,
+    signed: bool,
+}
+
+/// Recharge le sujet entier (ou `char`) et teste `début <= sujet` et
+/// `sujet < fin` (`<=` pour `..=`), signés ou non selon le type du sujet.
+fn emit_chain_range(
+    d: &mut String,
+    step: &ChainStep<'_>,
+    bounds: &RangeBounds<'_>,
+    alloca: &str,
+    gen: &mut FnGen,
+) -> Result<(), CodegenError> {
+    let ChainStep {
+        ty, target, next, ..
+    } = *step;
+    let (Some(low), Some(high)) = (
+        crate::types::literal_bound(bounds.start),
+        crate::types::literal_bound(bounds.end),
+    ) else {
+        return Err(CodegenError {
+            message: "bornes de plage non supportées".into(),
+        });
+    };
+    if !ty.is_int() {
+        return Err(CodegenError {
+            message: format!("motif de plage non supporté sur {}", ty.llvm()),
+        });
+    }
+    let sign = if bounds.signed { "s" } else { "u" };
+    let upper = if bounds.inclusive { "le" } else { "lt" };
+    let ld = gen.fresh_var("mrld");
+    let ge = gen.fresh_var("mrge");
+    let lt = gen.fresh_var("mrlt");
+    let ok = gen.fresh_var("mrok");
+    let llvm = ty.llvm();
+    let _ = writeln!(d, "  {ld} = load {llvm}, {} {alloca}", ptr_ty(ty));
+    let _ = writeln!(d, "  {ge} = icmp {sign}ge {llvm} {ld}, {low}");
+    let _ = writeln!(d, "  {lt} = icmp {sign}{upper} {llvm} {ld}, {high}");
+    let _ = writeln!(d, "  {ok} = and i1 {ge}, {lt}");
+    let _ = writeln!(d, "  br i1 {ok}, label %bb{target}, label %{next}");
     Ok(())
 }
 
@@ -433,9 +531,9 @@ pub(super) fn emit_switch_type(
                 let ty = gen.ty_of(ast_ty);
                 let tag_str = ty.display();
                 let (glob, _len) = gen.exc_tag_global(&tag_str);
-                let tagld = format!("%tagld_{}", i);
-                let sc = format!("%sc_{}", i);
-                let eq = format!("%eq_{}", i);
+                let tagld = gen.fresh_var("tagld");
+                let sc = gen.fresh_var("sc");
+                let eq = gen.fresh_var("eq");
                 let next = &chk_names[i + 1];
                 let _ = writeln!(d, "  {} = load ptr, ptr {}", tagld, tag_alloca);
                 let _ = writeln!(

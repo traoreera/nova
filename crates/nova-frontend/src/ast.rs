@@ -303,6 +303,14 @@ pub enum Pattern {
         rest: bool,
         span: Span,
     },
+    /// `a..b` (fin exclue) ou `a..=b` (fin incluse) : bornes littérales
+    /// entières ou `char` (nova.md §23.18).
+    Range {
+        start: Literal,
+        end: Literal,
+        inclusive: bool,
+        span: Span,
+    },
 }
 
 /// Champ d'un motif de structure : `a` (abrégé de `a: a`) ou `a: motif`.
@@ -321,6 +329,7 @@ impl Pattern {
             Self::Path(path) => path.span,
             Self::TupleVariant { span, .. } => *span,
             Self::Struct { span, .. } => *span,
+            Self::Range { span, .. } => *span,
         }
     }
 }

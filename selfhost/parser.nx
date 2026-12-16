@@ -430,6 +430,11 @@ impl Parser {
         return n.name == name
     }
 
+    fn name_of(&self, node: usize) -> string {
+        let n = self.nodes.get(node)
+        return String.from(&n.name)
+    }
+
     fn start_of(&self, node: usize) -> usize {
         let n = self.nodes.get(node)
         return n.start
@@ -1864,6 +1869,78 @@ impl Parser {
         return Some(self.mk("PStruct", true, start, self.node_end(start), atoms, kids))
     }
 
+    // littéral d'un motif, éventuellement négatif (`-1`, `-2.5`) : le signe
+    // est collé au texte, l'étendue couvre les deux tokens
+    fn parse_pattern_literal(&mut self) -> Option<usize> {
+        if self.at_punct("-") {
+            let start = self.bump()
+            let cls = self.cls()
+            if cls != 2 && cls != 3 {
+                self.expected_error("littéral numérique")
+                return None
+            }
+            let end = self.cur_end()
+            let digits = self.cur_text()
+            let raw = cat("-", &digits)
+            self.bump()
+            let mut name = "LInt"
+            if cls == 3 {
+                name = "LFloat"
+            }
+            let node = self.leaf(name, start, end, quote(&raw))
+            return Some(self.set_text(node, &raw))
+        }
+        return Some(self.literal_here())
+    }
+
+    // `début..fin` ou `début..=fin` : bornes entières ou char, de même nature
+    fn parse_range_pattern(&mut self, start: usize) -> Option<usize> {
+        let first = self.start_of(start)
+        let start_name = self.name_of(start)
+        if start_name != "LInt" && start_name != "LChar" {
+            let s = self.start_of(start)
+            let e = self.end_of(start)
+            self.error(s, e, String.from("une plage de motif exige des bornes entières ou char"), some_text("borne entière ou char"))
+            return None
+        }
+        let dots_end = self.cur_end()
+        self.bump()
+        let mut atoms = String.from("")
+        if self.at_punct("=") && self.cur_start() == dots_end {
+            self.bump()
+            atoms = String.from(" incl")
+        }
+        let integer = start_name == "LInt"
+        let cls = self.cls()
+        let mut fits = false
+        if cls == 2 || self.at_punct("-") {
+            fits = integer
+        }
+        if cls == 6 {
+            fits = !integer
+        }
+        if !fits {
+            if integer {
+                self.expected_error("borne entière")
+            } else {
+                self.expected_error("borne char")
+            }
+            return None
+        }
+        let end = self.parse_pattern_literal()?
+        let end_name = self.name_of(end)
+        if end_name != "LInt" && end_name != "LChar" {
+            let s = self.start_of(end)
+            let e = self.end_of(end)
+            self.error(s, e, String.from("une plage de motif exige des bornes entières ou char"), some_text("borne entière ou char"))
+            return None
+        }
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(start)
+        kids.push(end)
+        return Some(self.mk("PRange", true, first, self.node_end(first), atoms, kids))
+    }
+
     // littéral du token courant (consommé)
     fn literal_here(&mut self) -> usize {
         let cls = self.cls()
@@ -1917,9 +1994,14 @@ impl Parser {
             self.bump()
             return Some(self.leaf("PWild", start, end, String.from("")))
         }
-        if self.at_literal() {
-            let literal = self.literal_here()
-            return Some(self.wrap("PLit", start, end, String.from(""), literal))
+        if self.at_literal() || self.at_punct("-") {
+            let literal = self.parse_pattern_literal()?
+            if self.at_punct("..") {
+                return self.parse_range_pattern(literal)
+            }
+            let lit_start = self.start_of(literal)
+            let lit_end = self.end_of(literal)
+            return Some(self.wrap("PLit", lit_start, lit_end, String.from(""), literal))
         }
         if self.at_kw("true") || self.at_kw("false") {
             let literal = self.bool_here()
