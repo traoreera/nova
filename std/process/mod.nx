@@ -19,10 +19,11 @@
 // celles du programme. Une commande sans effet de bord se lance aussi sans
 // liaison : `Command::new("true").status()`.
 
+mod sys;
+
 use std::collections::vec::Vec;
 use std::io;
 use std::io::IoError;
-use std::sys;
 
 // ----- fonctions C de l'unité compagnon `mod.c` (nova.md §23.20) -----
 

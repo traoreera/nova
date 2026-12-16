@@ -15,11 +15,12 @@
 //
 // Les chemins sont des `&str` ; les octets lus ne sont pas validés en UTF-8.
 
+mod sys;
+
 use std::collections::vec::Vec;
 use std::io;
 use std::io::Done;
 use std::io::IoError;
-use std::sys;
 
 // ----- fonctions C de l'unité compagnon `mod.c` (nova.md §23.20) -----
 

@@ -8,9 +8,10 @@
 //   print(*args.get(0)) // nom du programme
 //   match env::var("HOME") { Some(home) => print(home)  None => {} }
 
+mod sys;
+
 use std::collections::vec::Vec;
 use std::io;
-use std::sys;
 
 // ----- fonctions C du runtime lié à chaque binaire (`runtime/async.c`) -----
 

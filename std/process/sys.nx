@@ -1,0 +1,8 @@
+// Déclarations de la libc pour `std::process` (POSIX, testé sur Linux). Module
+// interne, non destiné aux programmes : passer par `std::process`, qui
+// encapsule l'`unsafe`.
+// Tout pointeur C est un `*mut u8`, `const` compris (même ABI) : NOVA ne
+// convertit pas `*mut` en `*const`.
+
+@extern("C")
+fn exit(status: i32)

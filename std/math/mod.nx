@@ -1,6 +1,6 @@
 // Fonctions mathématiques sur `f64`.
 //
-// Les fonctions transcendantes viennent de la libm du système (`std::sys`,
+// Les fonctions transcendantes viennent de la libm du système (`std::math::sys`,
 // déclarées `@link("m")`, donc `-lm` est passé à l'éditeur de liens) ; ces
 // enveloppes les rendent sûres (sans `unsafe`). Sémantique IEEE 754 : un
 // argument hors domaine rend NaN (`sqrt(-1.0)`, `ln(-1.0)`), testable avec
@@ -9,7 +9,7 @@
 // Usage : `use std::math;` puis `math::sqrt(2.0)`, ou
 // `use std::math::sqrt;` puis `sqrt(2.0)`.
 
-use std::sys;
+mod sys;
 
 // ----- constantes -----
 

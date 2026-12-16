@@ -2981,7 +2981,7 @@ fn main() -> i32 {
 
 #[test]
 fn std_math_s_appuie_sur_la_libm() {
-    // `std::sys` déclare la libm avec `@link("m")` : `-lm` est passé à cc.
+    // `std::math::sys` déclare la libm avec `@link("m")` : `-lm` est passé à cc.
     let run = compiler_et_executer(
         r#"
 use std::math;

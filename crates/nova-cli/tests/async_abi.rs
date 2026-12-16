@@ -251,11 +251,6 @@ fn compagnons_c_de_la_std_concordent_avec_leur_module() {
         let (c_ret, c_params) = c_signature(&name);
         assert_eq!((ret, params), (c_ret, c_params), "signature de {name}");
     }
-    let sys = std::fs::read_to_string(std_dir().join("sys/mod.nx")).expect("std/sys/mod.nx");
-    assert!(
-        nova_externs(&sys).is_empty(),
-        "std::sys ne déclare plus de nova_rt_*"
-    );
 }
 
 /// Champs, dans l'ordre, du `typedef struct { … } name;` de `async.c`.

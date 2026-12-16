@@ -339,7 +339,8 @@ fn main() -> i32 {
 
 #[test]
 fn std_et_programme_peuvent_importer_la_meme_fonction_c() {
-    // `strlen` est déclarée par le préambule du codegen, par `std::sys` et
+    // `strlen` est déclarée par le préambule du codegen, par `std::env::sys`,
+    // par `std::filesystem::sys` et
     // par le programme : une seule déclaration LLVM doit subsister
     let bac = Bac::nouveau();
     let run = executer(
