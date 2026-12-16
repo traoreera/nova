@@ -14,7 +14,7 @@ repository = "https://github.com/traoreera/nova"
 # remplacer `repository` par "file:///chemin/absolu/vers/nova".
 [grammars.nova]
 repository = "https://github.com/traoreera/nova"
-rev = "GRAMMARE_A_EPINGLER"
+rev = "3db3e7baa6a7e005eda1874d39ed51d9726dab4f"
 path = "zed-extension/grammars/nova"
 
 # Le binaire `novalsp` (crate crates/nova-lsp) doit être dans le PATH.
