@@ -6,16 +6,16 @@ schema_version = 1
 authors = ["traoreera"]
 repository = "https://github.com/traoreera/nova"
 
-# La grammaire tree-sitter vit dans ce même dépôt, sous
-# zed-extension/grammars/nova. Zed récupère la grammaire via git à la
-# révision `rev` : elle doit être le SHA d'un commit contenant
-# zed-extension/grammars/nova/src/parser.c (à mettre à jour quand la
-# grammaire change). Pour un développement local avant publication,
-# remplacer `repository` par "file:///chemin/absolu/vers/nova".
+# La grammaire tree-sitter vit dans ce même dépôt, sous grammars/nova.
+# Zed clone le dépôt à la révision `rev` dans zed-extension/grammars/nova/
+# (répertoire géré, gitignoré) : `rev` doit être le SHA d'un commit
+# contenant grammars/nova/src/parser.c (à mettre à jour quand la grammaire
+# change). Pour un développement local avant publication, remplacer
+# `repository` par "file:///chemin/absolu/vers/nova".
 [grammars.nova]
 repository = "https://github.com/traoreera/nova"
 rev = "3db3e7baa6a7e005eda1874d39ed51d9726dab4f"
-path = "zed-extension/grammars/nova"
+path = "grammars/nova"
 
 # Le binaire `novalsp` (crate crates/nova-lsp) doit être dans le PATH.
 [language_servers.nova-lsp]
