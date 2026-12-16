@@ -14,7 +14,7 @@ repository = "https://github.com/traoreera/nova"
 # `repository` par "file:///chemin/absolu/vers/nova".
 [grammars.nova]
 repository = "https://github.com/traoreera/nova"
-rev = "3db3e7baa6a7e005eda1874d39ed51d9726dab4f"
+rev = "9d8c35d43f2c6b9b23dc76356311efdf8c0dcc54"
 path = "grammars/nova"
 
 # Le binaire `novalsp` (crate crates/nova-lsp) doit être dans le PATH.
