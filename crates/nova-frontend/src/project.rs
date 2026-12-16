@@ -67,7 +67,19 @@ struct Catalog {
 }
 
 pub fn load(root: &Path) -> Result<LoadedProject, String> {
-    let text = fs::read_to_string(root)
+    load_with_overrides(root, &HashMap::new())
+}
+
+/// `load` avec des textes qui remplacent ceux du disque, indexés par le
+/// chemin canonique du fichier : utilisé par le serveur de langage pour
+/// analyser les tampons non enregistrés. Un fichier sans `mod` déclaré
+/// est quand même chargé ; les textes des fichiers non surchargés sont
+/// lus normalement.
+pub fn load_with_overrides(
+    root: &Path,
+    overrides: &HashMap<PathBuf, String>,
+) -> Result<LoadedProject, String> {
+    let text = read_source(root, overrides)
         .map_err(|error| format!("lecture de {} : {error}", root.display()))?;
     let root_dir = root
         .parent()
@@ -85,11 +97,22 @@ pub fn load(root: &Path) -> Result<LoadedProject, String> {
         Vec::new(),
         root_dir,
         None,
+        overrides,
         &mut visited,
         &mut project,
     );
-    load_std(&mut visited, &mut project);
+    load_std(overrides, &mut visited, &mut project);
     Ok(project)
+}
+
+/// Texte d'un fichier source : surcharge du tampon si présente, sinon
+/// le disque. La clé est le chemin canonique (comme `visited`).
+fn read_source(path: &Path, overrides: &HashMap<PathBuf, String>) -> std::io::Result<String> {
+    let identity = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(text) = overrides.get(&identity) {
+        return Ok(text.clone());
+    }
+    fs::read_to_string(path)
 }
 
 /// Unité C compagnon d'un fichier de module : même chemin, extension `.c`,
@@ -136,12 +159,16 @@ fn std_dir() -> Option<PathBuf> {
 /// enregistrés globalement — leurs méthodes sont disponibles dans tout
 /// programme sans `use` (effet prélude) ; les fonctions et types libres
 /// s'importent par `use std::<module>` ou chemins qualifiés.
-fn load_std(visited: &mut HashSet<PathBuf>, project: &mut LoadedProject) {
+fn load_std(
+    overrides: &HashMap<PathBuf, String>,
+    visited: &mut HashSet<PathBuf>,
+    project: &mut LoadedProject,
+) {
     let Some(std) = std_dir() else {
         return;
     };
     let entry = std.join(module_index());
-    let Ok(text) = fs::read_to_string(&entry) else {
+    let Ok(text) = read_source(&entry, overrides) else {
         return;
     };
     load_file(
@@ -150,17 +177,20 @@ fn load_std(visited: &mut HashSet<PathBuf>, project: &mut LoadedProject) {
         vec!["std".to_string()],
         std,
         None,
+        overrides,
         visited,
         project,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_file(
     path: PathBuf,
     text: String,
     module_path: Vec<String>,
     module_dir: PathBuf,
     declared_at: Option<(SourceFile, Span, String)>,
+    overrides: &HashMap<PathBuf, String>,
     visited: &mut HashSet<PathBuf>,
     project: &mut LoadedProject,
 ) {
@@ -232,7 +262,7 @@ fn load_file(
                 continue;
             }
         };
-        let child_text = match fs::read_to_string(&child_path) {
+        let child_text = match read_source(&child_path, overrides) {
             Ok(text) => text,
             Err(error) => {
                 project.diagnostics.push(LocatedDiagnostic {
@@ -255,6 +285,7 @@ fn load_file(
             child_module_path,
             child_module_dir,
             Some((source.clone(), declaration.span, declaration.name.name)),
+            overrides,
             visited,
             project,
         );
