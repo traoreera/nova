@@ -275,3 +275,81 @@ int main(void) {
     let _ = fs::remove_file(&binary);
     assert!(run.success(), "worker pool harness returned {run}");
 }
+
+#[test]
+fn future_detruit_chaque_argument_et_resultat_une_seule_fois() {
+    // un argument passé au corps démarré, un résultat déjà pris par `poll`
+    // et le résultat absent d'un corps qui a levé ne sont pas détruits par
+    // la future ; un argument d'une future jamais démarrée l'est
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("horloge postérieure à l'epoch")
+        .as_nanos();
+    let source = std::env::temp_dir().join(format!("nova_async_drop_{nonce}.nx"));
+    let binary = std::env::temp_dir().join(format!("nova_async_drop_{nonce}"));
+    fs::write(
+        &source,
+        r#"
+struct Boite {
+    n: i64,
+}
+
+impl Boite {
+    fn drop(&mut self) {
+        print("drop", self.n)
+    }
+}
+
+async fn fabrique(x: i64) -> Boite {
+    return Boite { n: x }
+}
+
+async fn echoue(b: Boite) -> Boite {
+    if b.n > 0 {
+        raise 3
+    }
+    return Boite { n: 0 }
+}
+
+async fn garde(b: Boite) -> i64 {
+    return b.n
+}
+
+fn main() -> i32 {
+    let b = block_on(fabrique(7))
+    print("lu", b.n)
+    print("garde", block_on(garde(Boite { n: 5 })))
+    let f = fabrique(8)
+    let g = echoue(Boite { n: 9 })
+    try {
+        let h = block_on(echoue(Boite { n: 10 }))
+    }
+    except {
+        print("exception")
+    }
+    return 0
+}
+"#,
+    )
+    .expect("écriture du source");
+    let build = Command::new(env!("CARGO_BIN_EXE_nova"))
+        .arg("build")
+        .arg(&source)
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .expect("lancement de nova build");
+    let _ = fs::remove_file(&source);
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&binary).output().expect("exécution");
+    let _ = fs::remove_file(&binary);
+    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "lu 7 \ndrop 5 \ngarde 5 \ndrop 10 \nexception \ndrop 9 \ndrop 7 \n"
+    );
+}

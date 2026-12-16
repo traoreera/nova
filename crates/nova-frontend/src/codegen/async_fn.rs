@@ -21,6 +21,10 @@ struct FutureLayout {
     entry_name: String,
     args_start: usize,
     result_field: Option<usize>,
+    /// case `i1` « résultat présent » (après les arguments) : vraie une fois
+    /// le résultat écrit par le corps, remise à faux quand `poll` le prend ;
+    /// seul un résultat présent est détruit avec la future
+    live_field: Option<usize>,
 }
 
 pub(super) fn emit_async_future(
@@ -38,6 +42,7 @@ pub(super) fn emit_async_future(
         entry_name: format!("nova_async_entry_{suffix}"),
         args_start: if has_result { 6 } else { 5 },
         result_field: has_result.then_some(5),
+        live_field: has_result.then_some(6 + function.param_tys.len()),
     };
     emit_future_constructor(&function, &layout, out);
     emit_future_poll(&function, &layout, out);
@@ -68,6 +73,9 @@ fn emit_future_constructor(function: &AsyncFnInfo<'_>, layout: &FutureLayout, ou
         fields.push(function.result_ty.llvm());
     }
     fields.extend(function.param_tys.iter().map(LTy::llvm));
+    if layout.live_field.is_some() {
+        fields.push("i1".to_string());
+    }
     let _ = writeln!(out, "{} = type {{ {} }}", state_ty, fields.join(", "));
 
     let _ = write!(out, "define ptr @{}(", function.llvm_name);
@@ -216,6 +224,14 @@ fn emit_future_poll(function: &AsyncFnInfo<'_>, layout: &FutureLayout, out: &mut
             "  store {} zeroinitializer, ptr %poll_result_slot",
             function.result_ty.llvm()
         );
+        if let Some(live_field) = layout.live_field {
+            let _ = writeln!(
+                out,
+                "  %poll_live_slot = getelementptr {}, ptr %future, i32 0, i32 {}",
+                state_ty, live_field
+            );
+            out.push_str("  store i1 false, ptr %poll_live_slot\n");
+        }
         out.push_str("  ret i1 true\nready_unread:\n  ret i1 true\n}\n\n");
     } else {
         out.push_str("  ret i1 true\n}\n\n");
@@ -294,6 +310,18 @@ fn emit_future_entry(function: &AsyncFnInfo<'_>, layout: &FutureLayout, out: &mu
             "  store {} %entry_result, ptr %entry_result_slot",
             function.result_ty.llvm()
         );
+        // une exception laisse le résultat absent : la case reste à faux
+        if let Some(live_field) = layout.live_field {
+            let _ = writeln!(
+                out,
+                "  %entry_live_slot = getelementptr {}, ptr %future, i32 0, i32 {}",
+                state_ty, live_field
+            );
+            out.push_str("  %entry_exc = load { ptr, i64 }, ptr %entry_exception_slot\n");
+            out.push_str("  %entry_exc_tag = extractvalue { ptr, i64 } %entry_exc, 0\n");
+            out.push_str("  %entry_ok = icmp eq ptr %entry_exc_tag, null\n");
+            out.push_str("  store i1 %entry_ok, ptr %entry_live_slot\n");
+        }
     }
     let _ = writeln!(
         out,
@@ -303,8 +331,10 @@ fn emit_future_entry(function: &AsyncFnInfo<'_>, layout: &FutureLayout, out: &mu
     out.push_str("  store i1 true, ptr %entry_done_slot\n  ret void\n}\n\n");
 }
 
-/// Émet le callback de destruction : détruit la fibre, le résultat non
-/// lu et les arguments non copiables, puis libère la future.
+/// Émet le callback de destruction : détruit la fibre, puis les
+/// arguments non copiables si le corps n'a jamais démarré (sinon ils lui
+/// appartiennent déjà), et le résultat s'il est présent (écrit sans
+/// exception et pas encore pris par `poll`), et libère la future.
 fn emit_future_drop(
     function: &AsyncFnInfo<'_>,
     layout: &FutureLayout,
@@ -317,6 +347,7 @@ fn emit_future_drop(
         drop_name,
         args_start,
         result_field,
+        live_field,
         ..
     } = layout;
     let args_start = *args_start;
@@ -349,49 +380,78 @@ fn emit_future_drop(
         globals: Vec::new(),
         shared,
     };
-    if let Some(result_field) = result_field {
-        let _ = writeln!(
-            out,
-            "  %drop_result_slot = getelementptr {}, ptr %future, i32 0, i32 {}",
-            state_ty, result_field
+    let owned_args: Vec<usize> = (0..function.param_tys.len())
+        .filter(|index| {
+            function
+                .param_sem_tys
+                .get(*index)
+                .is_some_and(|sem_ty| !sem_ty.is_copyable())
+        })
+        .collect();
+    if !owned_args.is_empty() {
+        drop_gen
+            .out
+            .push_str("  %drop_unstarted = icmp eq ptr %drop_fiber, null\n");
+        drop_gen.out.push_str(
+            "  br i1 %drop_unstarted, label %drop_args, label %drop_args_done\ndrop_args:\n",
         );
-        let _ = writeln!(
-            out,
-            "  %drop_result = load {}, ptr %drop_result_slot",
-            function.result_ty.llvm()
-        );
-        emit_deep_free(
-            function.result_sem,
-            function.result_ty,
-            "%drop_result",
-            &mut drop_gen,
-        )?;
-    }
-    for (index, ty) in function.param_tys.iter().enumerate() {
-        if function
-            .param_sem_tys
-            .get(index)
-            .is_none_or(|sem_ty| sem_ty.is_copyable())
-        {
-            continue;
+        for index in owned_args {
+            let ty = &function.param_tys[index];
+            let field = index + args_start;
+            let _ = writeln!(
+                drop_gen.out,
+                "  %drop_arg_slot_{index} = getelementptr {}, ptr %future, i32 0, i32 {}",
+                state_ty, field
+            );
+            let _ = writeln!(
+                drop_gen.out,
+                "  %drop_arg_{index} = load {}, ptr %drop_arg_slot_{index}",
+                ty.llvm()
+            );
+            emit_deep_free(
+                &function.param_sem_tys[index],
+                ty,
+                &format!("%drop_arg_{index}"),
+                &mut drop_gen,
+            )?;
         }
-        let field = index + args_start;
-        let _ = writeln!(
-            out,
-            "  %drop_arg_slot_{index} = getelementptr {}, ptr %future, i32 0, i32 {}",
-            state_ty, field
-        );
-        let _ = writeln!(
-            out,
-            "  %drop_arg_{index} = load {}, ptr %drop_arg_slot_{index}",
-            ty.llvm()
-        );
-        emit_deep_free(
-            &function.param_sem_tys[index],
-            ty,
-            &format!("%drop_arg_{index}"),
-            &mut drop_gen,
-        )?;
+        drop_gen
+            .out
+            .push_str("  br label %drop_args_done\ndrop_args_done:\n");
+    }
+    if let (Some(result_field), Some(live_field)) = (result_field, live_field) {
+        if !function.result_sem.is_copyable() {
+            let _ = writeln!(
+                drop_gen.out,
+                "  %drop_live_slot = getelementptr {}, ptr %future, i32 0, i32 {}",
+                state_ty, live_field
+            );
+            drop_gen
+                .out
+                .push_str("  %drop_live = load i1, ptr %drop_live_slot\n");
+            drop_gen.out.push_str(
+                "  br i1 %drop_live, label %drop_result_live, label %drop_result_done\ndrop_result_live:\n",
+            );
+            let _ = writeln!(
+                drop_gen.out,
+                "  %drop_result_slot = getelementptr {}, ptr %future, i32 0, i32 {}",
+                state_ty, result_field
+            );
+            let _ = writeln!(
+                drop_gen.out,
+                "  %drop_result = load {}, ptr %drop_result_slot",
+                function.result_ty.llvm()
+            );
+            emit_deep_free(
+                function.result_sem,
+                function.result_ty,
+                "%drop_result",
+                &mut drop_gen,
+            )?;
+            drop_gen
+                .out
+                .push_str("  br label %drop_result_done\ndrop_result_done:\n");
+        }
     }
     out.push_str(&drop_gen.out);
     out.push_str("  call void @free(ptr %future)\n  ret void\n}\n\n");

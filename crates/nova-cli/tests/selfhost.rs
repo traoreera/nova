@@ -1806,6 +1806,44 @@ fn main() -> i32 {
 }
 "#,
     ),
+    (
+        "ir_async_destructions",
+        r#"struct Boite {
+    n: i64,
+}
+
+impl Boite {
+    fn drop(&mut self) {
+        print("drop", self.n)
+    }
+}
+
+async fn fabrique(x: i64) -> Boite {
+    return Boite { n: x }
+}
+
+async fn echoue(b: Boite) -> Boite {
+    if b.n > 0 {
+        raise 3
+    }
+    return Boite { n: 0 }
+}
+
+fn main() -> i32 {
+    let b = block_on(fabrique(7))
+    print("lu", b.n)
+    let f = fabrique(8)
+    let g = echoue(Boite { n: 9 })
+    try {
+        let h = block_on(echoue(Boite { n: 10 }))
+    }
+    except {
+        print("exception")
+    }
+    return 0
+}
+"#,
+    ),
 ];
 
 #[test]

@@ -24,6 +24,10 @@ struct FutureLayout {
     args_start: usize,
     // `no_ty()` = pas de case résultat
     result_field: usize,
+    // case `i1` « résultat présent » (après les arguments), `no_ty()` sans
+    // résultat : vraie une fois le résultat écrit sans exception, remise à
+    // faux quand `poll` le prend
+    live_field: usize,
 }
 
 // ligne `fmt(template, args)` + saut de ligne dans `out`
@@ -40,9 +44,11 @@ impl Gen {
         let has_result = result_ty != l_void()
         let mut args_start: usize = 5
         let mut result_field = no_ty()
+        let mut live_field = no_ty()
         if has_result {
             args_start = 6
             result_field = 5
+            live_field = 6 + param_tys.len()
         }
         let layout = FutureLayout {
             state_ty: fmt("%nova_future_state_{}", s1(cp(&suffix))),
@@ -51,6 +57,7 @@ impl Gen {
             entry_name: fmt("nova_async_entry_{}", s1(cp(&suffix))),
             args_start: args_start,
             result_field: result_field,
+            live_field: live_field,
         }
         self.emit_future_constructor(llvm_name, params, param_tys, result_ty, &layout, out)
         self.emit_future_poll(result_ty, &layout, out)
@@ -85,6 +92,9 @@ impl Gen {
             let tmp4 = self.ll(*param_tys.get(i))
             fields.push_str(&tmp4)
             i += 1
+        }
+        if layout.live_field != no_ty() {
+            fields.push_str(", i1")
         }
         wl(out, "{} = type { {} }", s2(cp(st), fields.to_string()))
         out.push_str("define ptr @")
@@ -163,6 +173,8 @@ impl Gen {
             wl(out, "  %poll_result = load {}, ptr %poll_result_slot", s1(cp(&rl)))
             wl(out, "  store {} %poll_result, ptr %out", s1(cp(&rl)))
             wl(out, "  store {} zeroinitializer, ptr %poll_result_slot", s1(rl))
+            wl(out, "  %poll_live_slot = getelementptr {}, ptr %future, i32 0, i32 {}", s2(cp(st), num(layout.live_field)))
+            out.push_str("  store i1 false, ptr %poll_live_slot\n")
             out.push_str("  ret i1 true\nready_unread:\n  ret i1 true\n}\n\n")
         } else {
             out.push_str("  ret i1 true\n}\n\n")
@@ -197,13 +209,21 @@ impl Gen {
             wl(out, "  %entry_result = call {} @{}({})", s3(cp(&rl), cp(body_name), args.to_string()))
             wl(out, "  %entry_result_slot = getelementptr {}, ptr %future, i32 0, i32 {}", s2(cp(st), num(layout.result_field)))
             wl(out, "  store {} %entry_result, ptr %entry_result_slot", s1(rl))
+            // une exception laisse le résultat absent : la case reste à faux
+            wl(out, "  %entry_live_slot = getelementptr {}, ptr %future, i32 0, i32 {}", s2(cp(st), num(layout.live_field)))
+            out.push_str("  %entry_exc = load { ptr, i64 }, ptr %entry_exception_slot\n")
+            out.push_str("  %entry_exc_tag = extractvalue { ptr, i64 } %entry_exc, 0\n")
+            out.push_str("  %entry_ok = icmp eq ptr %entry_exc_tag, null\n")
+            out.push_str("  store i1 %entry_ok, ptr %entry_live_slot\n")
         }
         wl(out, "  %entry_done_slot = getelementptr {}, ptr %future, i32 0, i32 3", s1(cp(st)))
         out.push_str("  store i1 true, ptr %entry_done_slot\n  ret void\n}\n\n")
     }
 
-    // `emit_future_drop` : les destructions sont écrites par un état de
-    // fonction vierge (`drop_gen`), après les chargements
+    // `emit_future_drop` : la fibre est détruite, puis les arguments non
+    // copiables si le corps n'a jamais démarré (sinon ils lui appartiennent),
+    // et le résultat s'il est présent ; tout est écrit par un état de
+    // fonction vierge (`drop_gen`)
     fn emit_future_drop(&mut self, param_tys: &Vec<usize>, param_sem_tys: &Vec<usize>, result_sem: usize, result_ty: usize, layout: &FutureLayout, out: &mut StringBuilder) {
         let st = &layout.state_ty
         wl(out, "define internal void @{}(ptr %future) {", s1(cp(&layout.drop_name)))
@@ -213,30 +233,46 @@ impl Gen {
         out.push_str("  call void @nova_rt_fiber_destroy(ptr %drop_fiber)\n")
         let file = self.file
         self.reset_function(file, no_ty())
-        if layout.result_field != no_ty() {
+        let mut owned: Vec<usize> = Vec::new()
+        let mut i: usize = 0
+        while i < param_tys.len() {
+            if self.param_owned(param_sem_tys, i) {
+                owned.push(i)
+            }
+            i += 1
+        }
+        if owned.len() > 0 {
+            self.w("  %drop_unstarted = icmp eq ptr %drop_fiber, null\n")
+            self.w("  br i1 %drop_unstarted, label %drop_args, label %drop_args_done\ndrop_args:\n")
+            let mut k: usize = 0
+            while k < owned.len() {
+                let index = *owned.get(k)
+                let ty = *param_tys.get(index)
+                let tl = self.ll(ty)
+                let field = index + layout.args_start
+                self.wf("  %drop_arg_slot_{} = getelementptr {}, ptr %future, i32 0, i32 {}", s3(num(index), cp(st), num(field)))
+                self.wf("  %drop_arg_{} = load {}, ptr %drop_arg_slot_{}", s3(num(index), tl, num(index)))
+                let name = fmt("%drop_arg_{}", s1(num(index)))
+                self.emit_deep_free(*param_sem_tys.get(index), ty, &name)
+                if self.failed() {
+                    return
+                }
+                k += 1
+            }
+            self.w("  br label %drop_args_done\ndrop_args_done:\n")
+        }
+        if layout.result_field != no_ty() && !self.copyable(result_sem) {
+            self.wf("  %drop_live_slot = getelementptr {}, ptr %future, i32 0, i32 {}", s2(cp(st), num(layout.live_field)))
+            self.w("  %drop_live = load i1, ptr %drop_live_slot\n")
+            self.w("  br i1 %drop_live, label %drop_result_live, label %drop_result_done\ndrop_result_live:\n")
             let rl = self.ll(result_ty)
-            wl(out, "  %drop_result_slot = getelementptr {}, ptr %future, i32 0, i32 {}", s2(cp(st), num(layout.result_field)))
-            wl(out, "  %drop_result = load {}, ptr %drop_result_slot", s1(rl))
+            self.wf("  %drop_result_slot = getelementptr {}, ptr %future, i32 0, i32 {}", s2(cp(st), num(layout.result_field)))
+            self.wf("  %drop_result = load {}, ptr %drop_result_slot", s1(rl))
             self.emit_deep_free(result_sem, result_ty, "%drop_result")
             if self.failed() {
                 return
             }
-        }
-        let mut i: usize = 0
-        while i < param_tys.len() {
-            if self.param_owned(param_sem_tys, i) {
-                let ty = *param_tys.get(i)
-                let tl = self.ll(ty)
-                let field = i + layout.args_start
-                wl(out, "  %drop_arg_slot_{} = getelementptr {}, ptr %future, i32 0, i32 {}", s3(num(i), cp(st), num(field)))
-                wl(out, "  %drop_arg_{} = load {}, ptr %drop_arg_slot_{}", s3(num(i), tl, num(i)))
-                let name = fmt("%drop_arg_{}", s1(num(i)))
-                self.emit_deep_free(*param_sem_tys.get(i), ty, &name)
-                if self.failed() {
-                    return
-                }
-            }
-            i += 1
+            self.w("  br label %drop_result_done\ndrop_result_done:\n")
         }
         out.push_str(self.out.as_str())
         out.push_str("  call void @free(ptr %future)\n  ret void\n}\n\n")
