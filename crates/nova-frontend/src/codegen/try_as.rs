@@ -28,16 +28,14 @@ pub(super) fn emit_try_as(
     gen: &mut FnGen,
 ) -> Result<(LTy, String), CodegenError> {
     if args.len() != 1 {
-        return Err(CodegenError {
-            message: "try_as attend exactement 1 argument".into(),
-        });
+        return Err(CodegenError::new("try_as attend exactement 1 argument"));
     }
     let target_ty = match type_args.first() {
         Some(crate::ast::TypeArg::Type(t)) => gen.ty_of(t),
         _ => {
-            return Err(CodegenError {
-                message: "try_as exige un argument de type explicite".into(),
-            })
+            return Err(CodegenError::new(
+                "try_as exige un argument de type explicite",
+            ))
         }
     };
     let (src_lty, src_val) = eval_expr(&args[0], gen)?;
@@ -115,9 +113,9 @@ pub(super) fn emit_try_as(
         (Ty::Float { bits: sb }, Ty::Float { bits: db }) => {
             emit_try_as_float_float(&ta, *sb, *db, gen)
         }
-        _ => Err(CodegenError {
-            message: "try_as codegen: conversion numérique non supportée".into(),
-        }),
+        _ => Err(CodegenError::new(
+            "try_as codegen: conversion numérique non supportée",
+        )),
     }
 }
 
@@ -220,9 +218,9 @@ fn emit_try_as_int_int(
     gen: &mut FnGen,
 ) -> Result<(LTy, String), CodegenError> {
     if sb > 128 || db > 128 {
-        return Err(CodegenError {
-            message: "try_as codegen: entiers > 128 bits non supportés".into(),
-        });
+        return Err(CodegenError::new(
+            "try_as codegen: entiers > 128 bits non supportés",
+        ));
     }
     let wide_bits = sb.max(db).max(8);
     let wide = LTy::Int {
@@ -357,9 +355,9 @@ fn emit_try_as_int_float(
     gen: &mut FnGen,
 ) -> Result<(LTy, String), CodegenError> {
     if sb > 128 {
-        return Err(CodegenError {
-            message: "try_as codegen: entier->float > 128 bits non supporté".into(),
-        });
+        return Err(CodegenError::new(
+            "try_as codegen: entier->float > 128 bits non supporté",
+        ));
     }
     let fty = LTy::Float { bits: fb };
     let wide_bits = if sb > 64 { 128 } else { 64 };
@@ -478,9 +476,9 @@ fn emit_try_as_float_int(
     gen: &mut FnGen,
 ) -> Result<(LTy, String), CodegenError> {
     if db > 128 {
-        return Err(CodegenError {
-            message: "try_as codegen: float->entier > 128 bits non supporté".into(),
-        });
+        return Err(CodegenError::new(
+            "try_as codegen: float->entier > 128 bits non supporté",
+        ));
     }
     let wide_bits = if db > 64 { 128 } else { 64 };
     let ity = if wide_bits == 64 { "i64" } else { "i128" };

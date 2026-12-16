@@ -583,22 +583,18 @@ pub(super) fn extract_field(
         .program
         .structs
         .get(&adt_name)
-        .ok_or_else(|| CodegenError {
-            message: format!("champ '{}' sur un non-struct", field),
-        })?;
+        .ok_or_else(|| CodegenError::new(format!("champ '{}' sur un non-struct", field)))?;
     let idx = info
         .fields
         .iter()
         .position(|(n, _)| n == field)
-        .ok_or_else(|| CodegenError {
-            message: format!("champ '{}' inconnu sur '{}'", field, adt_name),
+        .ok_or_else(|| {
+            CodegenError::new(format!("champ '{}' inconnu sur '{}'", field, adt_name))
         })?;
     let field_ty = info.fields[idx].1.clone();
     let field_lt = ty_llvm(&field_ty, gen.program)?;
     let LTy::Struct(fields) = lty else {
-        return Err(CodegenError {
-            message: "extractvalue sur un non-struct".into(),
-        });
+        return Err(CodegenError::new("extractvalue sur un non-struct"));
     };
     let _ = fields;
     let t = gen.fresh_var("fld");

@@ -595,9 +595,9 @@ pub(super) fn monomorphize(
         }
         let (sig, _, _) = sig_of(&orig, program)?;
         let Some(template) = functions.iter().find(|f| f.name == orig).cloned() else {
-            return Err(CodegenError {
-                message: format!("gabarit MIR introuvable pour '{orig}'"),
-            });
+            return Err(CodegenError::new(format!(
+                "gabarit MIR introuvable pour '{orig}'"
+            )));
         };
         let mut inst_fn = template;
         inst_fn.name = mir_name.clone();
@@ -656,9 +656,9 @@ pub(super) fn sig_of<'a>(
             return Ok((sig, true, llvm_name));
         }
     }
-    Err(CodegenError {
-        message: format!("signature introuvable pour '{name}'"),
-    })
+    Err(CodegenError::new(format!(
+        "signature introuvable pour '{name}'"
+    )))
 }
 
 /// Symbole LLVM d'une fonction NOVA ordinaire. Le préfixe `nova.` (un `.`

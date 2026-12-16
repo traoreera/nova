@@ -276,6 +276,76 @@ bylen:
     );
 }
 
+/// `@nova_print_char(c)` : `print` d'un `char`, encodé en UTF-8 ici plutôt
+/// que par `%lc`, qui dépend de la locale (en locale C, un caractère non
+/// ASCII faisait échouer tout l'appel à `printf`).
+pub(super) fn emit_print_char(out: &mut String) {
+    out.push_str(
+        r#"define internal void @nova_print_char(i32 %c) {
+entry:
+  %buf = alloca [5 x i8]
+  %p1 = getelementptr inbounds [5 x i8], ptr %buf, i64 0, i64 1
+  %p2 = getelementptr inbounds [5 x i8], ptr %buf, i64 0, i64 2
+  %p3 = getelementptr inbounds [5 x i8], ptr %buf, i64 0, i64 3
+  %p4 = getelementptr inbounds [5 x i8], ptr %buf, i64 0, i64 4
+  %c6 = lshr i32 %c, 6
+  %c12 = lshr i32 %c, 12
+  %c18 = lshr i32 %c, 18
+  %k0a = and i32 %c, 63
+  %k0 = or i32 %k0a, 128
+  %k6a = and i32 %c6, 63
+  %k6 = or i32 %k6a, 128
+  %k12a = and i32 %c12, 63
+  %k12 = or i32 %k12a, 128
+  %t0 = trunc i32 %k0 to i8
+  %t6 = trunc i32 %k6 to i8
+  %t12 = trunc i32 %k12 to i8
+  %one = icmp ult i32 %c, 128
+  br i1 %one, label %b1, label %m2
+b1:
+  %u1 = trunc i32 %c to i8
+  store i8 %u1, ptr %buf
+  store i8 0, ptr %p1
+  br label %print
+m2:
+  %two = icmp ult i32 %c, 2048
+  br i1 %two, label %b2, label %m3
+b2:
+  %h2a = or i32 %c6, 192
+  %h2 = trunc i32 %h2a to i8
+  store i8 %h2, ptr %buf
+  store i8 %t0, ptr %p1
+  store i8 0, ptr %p2
+  br label %print
+m3:
+  %three = icmp ult i32 %c, 65536
+  br i1 %three, label %b3, label %b4
+b3:
+  %h3a = or i32 %c12, 224
+  %h3 = trunc i32 %h3a to i8
+  store i8 %h3, ptr %buf
+  store i8 %t6, ptr %p1
+  store i8 %t0, ptr %p2
+  store i8 0, ptr %p3
+  br label %print
+b4:
+  %h4a = or i32 %c18, 240
+  %h4 = trunc i32 %h4a to i8
+  store i8 %h4, ptr %buf
+  store i8 %t12, ptr %p1
+  store i8 %t6, ptr %p2
+  store i8 %t0, ptr %p3
+  store i8 0, ptr %p4
+  br label %print
+print:
+  call i32 (ptr, ...) @printf(ptr @.nova_fmt_s, ptr %buf)
+  ret void
+}
+
+"#,
+    );
+}
+
 /// Wrapper d'entrée C : `i32 @main(argc, argv)` confie les arguments au
 /// runtime (`std::env::args`), appelle `@nova_main` et retourne son code de
 /// sortie (void → 0).

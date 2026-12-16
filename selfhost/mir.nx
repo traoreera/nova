@@ -2450,6 +2450,9 @@ struct MirFn {
     blocks: Vec<MBlock>,
     flags: Vec<string>,
     file: usize,
+    // étendue du nom de la fonction : situe les erreurs du codegen
+    start: usize,
+    end: usize,
 }
 
 fn new_mir(o: Owner) -> Mir {
@@ -2537,7 +2540,7 @@ impl Mir {
             params.push(String.from(&p.name))
             i += 1
         }
-        return MirFn { name: String.from(&f.name), params: params, blocks: blocks, flags: copy_names(&self.flagged), file: file }
+        return MirFn { name: String.from(&f.name), params: params, blocks: blocks, flags: copy_names(&self.flagged), file: file, start: f.start, end: f.end }
     }
 
     // l'arène du fichier abaissé, nœuds synthétisés compris

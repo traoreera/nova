@@ -9,9 +9,9 @@ pub(super) fn emit_string_from(
     gen: &mut FnGen,
 ) -> Result<(LTy, String), CodegenError> {
     let [arg] = args else {
-        return Err(CodegenError {
-            message: "String.from attend exactement 1 argument".into(),
-        });
+        return Err(CodegenError::new(
+            "String.from attend exactement 1 argument",
+        ));
     };
     let (t, mut v) = eval_expr(arg, gen)?;
     // `&string` : pointeur vers la paire `{ptr, len}`, lue sur place (avant,
@@ -40,9 +40,7 @@ pub(super) fn emit_string_from(
         let _ = writeln!(gen.out, "  {} = call i64 @strlen(ptr {})", l, v);
         (v.clone(), l)
     } else {
-        return Err(CodegenError {
-            message: "String.from attend un &str".into(),
-        });
+        return Err(CodegenError::new("String.from attend un &str"));
     };
     let size = gen.fresh_var("ssz");
     let _ = writeln!(gen.out, "  {} = add i64 {}, 1", size, len);
@@ -160,9 +158,9 @@ pub(super) fn mem_elem_ty(
             &expr_ty(&args[0], gen),
         ));
     }
-    Err(CodegenError {
-        message: format!("mem.{name} exige un argument de type"),
-    })
+    Err(CodegenError::new(format!(
+        "mem.{name} exige un argument de type"
+    )))
 }
 
 /// Builtins `mem.*` (§4.4) : allocation, réallocation, libération et
@@ -203,9 +201,9 @@ pub(super) fn emit_mem_call(
         "is_null" => {
             let (t, v) = eval_expr(&args[0], gen)?;
             if !matches!(t, LTy::Ptr) {
-                return Err(CodegenError {
-                    message: "mem.is_null attend un pointeur brut fin (pas un objet dyn)".into(),
-                });
+                return Err(CodegenError::new(
+                    "mem.is_null attend un pointeur brut fin (pas un objet dyn)",
+                ));
             }
             let r = gen.fresh_var("isnull");
             let _ = writeln!(gen.out, "  {r} = icmp eq ptr {v}, null");
@@ -216,9 +214,7 @@ pub(super) fn emit_mem_call(
         "addr" | "read" | "write" | "drop_in_place" => {
             emit_mem_elem_access(name, args, type_args, gen)
         }
-        _ => Err(CodegenError {
-            message: format!("mem.{name} inconnu"),
-        }),
+        _ => Err(CodegenError::new(format!("mem.{name} inconnu"))),
     }
 }
 
@@ -350,9 +346,9 @@ fn emit_mem_str_part(
         let _ = writeln!(gen.out, "  {pair} = load {{ ptr, i64 }}, ptr {v}");
         v = pair;
     } else if !is_str_fat(&t) {
-        return Err(CodegenError {
-            message: format!("mem.{name} attend une chaîne (&str, string ou &string)"),
-        });
+        return Err(CodegenError::new(format!(
+            "mem.{name} attend une chaîne (&str, string ou &string)"
+        )));
     }
     let field = if name == "str_ptr" { 0 } else { 1 };
     let r = gen.fresh_var("mstr");
@@ -473,12 +469,10 @@ pub(super) fn emit_mem_dyn(
     gen: &mut FnGen,
 ) -> Result<(LTy, String), CodegenError> {
     if !matches!(name, "addr" | "drop_in_place") {
-        return Err(CodegenError {
-            message: format!(
-                "mem.{name}<{}> : un objet-interface n'a pas de taille connue",
-                elem.display()
-            ),
-        });
+        return Err(CodegenError::new(format!(
+            "mem.{name}<{}> : un objet-interface n'a pas de taille connue",
+            elem.display()
+        )));
     }
     let (_, fat) = eval_expr(&args[0], gen)?;
     // l'indice ne peut être que 0 : on l'évalue pour ses effets
@@ -509,13 +503,11 @@ pub(super) fn emit_mem_dyn(
 /// `mem.equal<K>` générique : le vérificateur n'a pu juger que les types
 /// concrets).
 pub(super) fn unhashable_error(ty: &Ty) -> CodegenError {
-    CodegenError {
-        message: format!(
-            "le type '{}' n'est pas hachable : clés admises = entiers, bool, char, chaînes \
+    CodegenError::new(format!(
+        "le type '{}' n'est pas hachable : clés admises = entiers, bool, char, chaînes \
              et agrégats de ces types (pas de flottants, références ni pointeurs)",
-            ty.display()
-        ),
-    }
+        ty.display()
+    ))
 }
 
 /// `LTy` d'un champ d'agrégat avec ses arguments de type instanciés.

@@ -8,6 +8,51 @@ pub(super) fn emit_block(block: &BasicBlock, gen: &mut FnGen) -> Result<(), Code
         return Ok(());
     }
     for stmt in &block.statements {
+        emit_statement(stmt, gen).map_err(|e| match statement_span(stmt) {
+            Some(span) => e.at(span),
+            None => e,
+        })?;
+    }
+    gen.unwind = block.terminator_unwind.clone();
+    emit_terminator(&block.terminator, gen).map_err(|e| match terminator_span(&block.terminator) {
+        Some(span) => e.at(span),
+        None => e,
+    })
+}
+
+/// Position d'une instruction MIR pour situer une erreur du codegen : la
+/// valeur d'un `let`, la cible et la valeur d'une affectation, l'expression
+/// évaluée ; `None` pour les instructions synthétisées (destructions, drop
+/// flags, extractions de variantes), situées par leur fonction.
+fn statement_span(stmt: &MirStatement) -> Option<Span> {
+    match stmt {
+        MirStatement::Let { value, .. }
+        | MirStatement::LetExc { value, .. }
+        | MirStatement::LetReturn { value, .. } => Some(value.span),
+        MirStatement::Assign { target, value } => Some(Span {
+            start: target.span.start,
+            end: value.span.end,
+            start_position: target.span.start_position,
+            end_position: value.span.end_position,
+        }),
+        MirStatement::Eval(expr) => Some(expr.span),
+        _ => None,
+    }
+}
+
+/// Position d'un terminateur : condition, valeur retournée ou levée,
+/// message de `panic`.
+fn terminator_span(term: &Terminator) -> Option<Span> {
+    match term {
+        Terminator::Branch { condition, .. } => Some(condition.span),
+        Terminator::Return { value: Some(value) } | Terminator::Raise { value } => Some(value.span),
+        Terminator::Panic { msg: Some(msg) } => Some(msg.span),
+        _ => None,
+    }
+}
+
+fn emit_statement(stmt: &MirStatement, gen: &mut FnGen) -> Result<(), CodegenError> {
+    {
         match stmt {
             MirStatement::Let { name, value } => {
                 emit_let(name, value, gen)?;
@@ -56,8 +101,7 @@ pub(super) fn emit_block(block: &BasicBlock, gen: &mut FnGen) -> Result<(), Code
             }
         }
     }
-    gen.unwind = block.terminator_unwind.clone();
-    emit_terminator(&block.terminator, gen)
+    Ok(())
 }
 
 /// Le sujet d'un `match` a remis tous ses champs non copiables à des
@@ -66,9 +110,10 @@ pub(super) fn emit_block(block: &BasicBlock, gen: &mut FnGen) -> Result<(), Code
 /// aucun destructeur sur ses champs désormais à zéro.
 pub(super) fn emit_forget_variant(subject: &str, gen: &mut FnGen) -> Result<(), CodegenError> {
     let Some((alloca, lty)) = gen.lookup(subject) else {
-        return Err(CodegenError {
-            message: format!("sujet de match '{}' inconnu", subject),
-        });
+        return Err(CodegenError::new(format!(
+            "sujet de match '{}' inconnu",
+            subject
+        )));
     };
     let tag_ptr = gen.fresh_var("forgettag");
     let _ = writeln!(
@@ -201,8 +246,8 @@ pub(super) fn emit_user_drop(
                 v.iter()
                     .all(|t| !t.is_error() && !types::contains_type_param(t))
             })
-            .ok_or_else(|| CodegenError {
-                message: format!("drop de '{name}' : arguments de type non inférés"),
+            .ok_or_else(|| {
+                CodegenError::new(format!("drop de '{name}' : arguments de type non inférés"))
             })?
     };
     let llvm_name = method_symbol(name, "drop", msig.is_export);
@@ -439,9 +484,8 @@ pub(super) fn emit_let(name: &str, value: &Expr, gen: &mut FnGen) -> Result<(), 
     } else {
         (vty, val)
     };
-    let val = coerce(&val, &vty, &target_lt, gen).map_err(|e| CodegenError {
-        message: format!("let {} : {}", name, e.message),
-    })?;
+    let val = coerce(&val, &vty, &target_lt, gen)
+        .map_err(|e| CodegenError::new(format!("let {} : {}", name, e.message)))?;
     let alloca = gen.fresh_var(name);
     let alignment = explicit_alignment(&sem, gen.program)
         .map(|value| format!(", align {value}"))
@@ -479,29 +523,30 @@ pub(super) fn emit_let_variant(
 ) -> Result<(), CodegenError> {
     let sty = gen.sem_ty(subject).unwrap_or(Ty::Error);
     let Some((ename, args)) = as_enum(&sty, gen.program) else {
-        return Err(CodegenError {
-            message: format!("motif de variante sur '{}' qui n'est pas un enum", subject),
-        });
+        return Err(CodegenError::new(format!(
+            "motif de variante sur '{}' qui n'est pas un enum",
+            subject
+        )));
     };
     let layout = enum_layout(&ename, &args, gen.program)?;
     let Some((_, _, slots)) = layout.variants.iter().find(|(_, vn, _)| vn == variant) else {
-        return Err(CodegenError {
-            message: format!("variante '{}.{}' inconnue", ename, variant),
-        });
+        return Err(CodegenError::new(format!(
+            "variante '{}.{}' inconnue",
+            ename, variant
+        )));
     };
     let Some((slot_idx, slot_lt, slot_ty)) = slots.get(field) else {
-        return Err(CodegenError {
-            message: format!(
-                "variante '{}.{}' : champ {} inexistant",
-                ename, variant, field
-            ),
-        });
+        return Err(CodegenError::new(format!(
+            "variante '{}.{}' : champ {} inexistant",
+            ename, variant, field
+        )));
     };
     let (slot_idx, slot_lt, slot_ty) = (*slot_idx, slot_lt.clone(), slot_ty.clone());
     let Some((salloca, slty)) = gen.lookup(subject) else {
-        return Err(CodegenError {
-            message: format!("sujet de match '{}' inconnu", subject),
-        });
+        return Err(CodegenError::new(format!(
+            "sujet de match '{}' inconnu",
+            subject
+        )));
     };
     let whole = gen.fresh_var("mval");
     let _ = writeln!(
@@ -576,17 +621,16 @@ pub(super) fn emit_let_variant_ref(
     gen: &mut FnGen,
 ) -> Result<(), CodegenError> {
     let Some(Ty::Ref { mutable, inner }) = gen.sem_ty(subject) else {
-        return Err(CodegenError {
-            message: format!(
-                "motif emprunté sur '{}' qui n'est pas une référence",
-                subject
-            ),
-        });
+        return Err(CodegenError::new(format!(
+            "motif emprunté sur '{}' qui n'est pas une référence",
+            subject
+        )));
     };
     let Some((ename, args)) = as_enum(&inner, gen.program) else {
-        return Err(CodegenError {
-            message: format!("motif de variante sur '{}' qui n'est pas un enum", subject),
-        });
+        return Err(CodegenError::new(format!(
+            "motif de variante sur '{}' qui n'est pas un enum",
+            subject
+        )));
     };
     let layout = enum_layout(&ename, &args, gen.program)?;
     let Some((slot_idx, _, slot_ty)) = layout
@@ -596,18 +640,17 @@ pub(super) fn emit_let_variant_ref(
         .and_then(|(_, _, slots)| slots.get(field))
         .cloned()
     else {
-        return Err(CodegenError {
-            message: format!(
-                "variante '{}.{}' : champ {} inexistant",
-                ename, variant, field
-            ),
-        });
+        return Err(CodegenError::new(format!(
+            "variante '{}.{}' : champ {} inexistant",
+            ename, variant, field
+        )));
     };
     let enum_lt = ty_llvm(&inner, gen.program)?;
     let Some((salloca, _)) = gen.lookup(subject) else {
-        return Err(CodegenError {
-            message: format!("sujet de match '{}' inconnu", subject),
-        });
+        return Err(CodegenError::new(format!(
+            "sujet de match '{}' inconnu",
+            subject
+        )));
     };
     let target = gen.fresh_var("mref");
     let _ = writeln!(gen.out, "  {} = load ptr, ptr {}", target, salloca);
@@ -728,9 +771,7 @@ pub(super) fn emit_panic_message(expr: &Expr, gen: &mut FnGen) -> Result<String,
         let _ = writeln!(gen.out, "  {} = call i64 @strlen(ptr {})", l, v);
         (v.clone(), l)
     } else {
-        return Err(CodegenError {
-            message: "panic attend un message &str ou string".into(),
-        });
+        return Err(CodegenError::new("panic attend un message &str ou string"));
     };
     let size = gen.fresh_var("psz");
     let _ = writeln!(gen.out, "  {} = add i64 {}, 1", size, len);
@@ -782,12 +823,10 @@ pub(super) fn to_i64(val: &str, ty: &LTy, gen: &mut FnGen) -> Result<String, Cod
             let _ = writeln!(gen.out, "  {} = bitcast double {} to i64", b, t);
             Ok(b)
         }
-        other => Err(CodegenError {
-            message: format!(
-                "raise d'un type non scalaire non supporté ({})",
-                other.llvm()
-            ),
-        }),
+        other => Err(CodegenError::new(format!(
+            "raise d'un type non scalaire non supporté ({})",
+            other.llvm()
+        ))),
     }
 }
 
@@ -885,9 +924,8 @@ fn emit_let_return(name: &str, value: &Expr, gen: &mut FnGen) -> Result<(), Code
     gen.expected = None;
     let (vty, val) = r?;
     let ret_ty = gen.ret_ty.clone();
-    let val = coerce(&val, &vty, &ret_ty, gen).map_err(|e| CodegenError {
-        message: format!("return : {}", e.message),
-    })?;
+    let val = coerce(&val, &vty, &ret_ty, gen)
+        .map_err(|e| CodegenError::new(format!("return : {}", e.message)))?;
     let alloca = gen.fresh_var(name);
     let _ = writeln!(gen.out, "  {} = alloca {}", alloca, ret_ty.llvm());
     let _ = writeln!(
@@ -911,9 +949,8 @@ fn emit_return(value: Option<&Expr>, gen: &mut FnGen) -> Result<(), CodegenError
             let r = eval_expr(expr, gen);
             gen.expected = None;
             let (vty, val) = r?;
-            let val = coerce(&val, &vty, &gen.ret_ty.clone(), gen).map_err(|e| CodegenError {
-                message: format!("return : {}", e.message),
-            })?;
+            let val = coerce(&val, &vty, &gen.ret_ty.clone(), gen)
+                .map_err(|e| CodegenError::new(format!("return : {}", e.message)))?;
             let _ = writeln!(gen.out, "  ret {} {}", gen.ret_ty.llvm(), val);
         }
         None => {
@@ -946,9 +983,9 @@ fn emit_store_exception_and_return(pair: &str, exception_out: &str, gen: &mut Fn
 fn emit_raise(value: &Expr, gen: &mut FnGen) -> Result<(), CodegenError> {
     let pair = eval_exception(value, gen)?;
     let Some(exception_out) = gen.exception_out.clone() else {
-        return Err(CodegenError {
-            message: "la propagation d'exception async exige un stockage de Future".into(),
-        });
+        return Err(CodegenError::new(
+            "la propagation d'exception async exige un stockage de Future",
+        ));
     };
     emit_store_exception_and_return(&pair, &exception_out, gen);
     Ok(())
@@ -983,9 +1020,7 @@ fn emit_panic(msg: Option<&Expr>, gen: &mut FnGen) -> Result<(), CodegenError> {
         pair, p0, payload
     );
     let Some(exception_out) = gen.exception_out.clone() else {
-        return Err(CodegenError {
-            message: "panic exige un stockage d'exception".into(),
-        });
+        return Err(CodegenError::new("panic exige un stockage d'exception"));
     };
     emit_store_exception_and_return(&pair, &exception_out, gen);
     Ok(())

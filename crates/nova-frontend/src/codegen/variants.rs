@@ -4,7 +4,7 @@ use super::*;
 
 /// Builtin `print(...)` : chaque argument suivi d'un espace, puis '\n'.
 /// Dispatch sur le type statique (TypeEnv) ; les flottants f32 sont
-/// promus en double pour `%g`, char en `wint_t` pour `%lc`.
+/// promus en double pour `%g`, un `char` passe par `@nova_print_char` (UTF-8).
 pub(super) fn emit_print(args: &[Expr], gen: &mut FnGen) -> Result<(LTy, String), CodegenError> {
     // tous les arguments sont évalués avant le premier affichage : un
     // argument qui écrit lui-même (processus enfant, `print` imbriqué dans
@@ -15,6 +15,7 @@ pub(super) fn emit_print(args: &[Expr], gen: &mut FnGen) -> Result<(LTy, String)
         values.push((t, v, expr_ty(arg, gen)));
     }
     for (t, v, ty) in values {
+        let (t, v, ty) = print_deref(t, v, ty, gen)?;
         match &ty {
             Ty::Bool => {
                 let sel = gen.fresh_var("pb");
@@ -32,11 +33,7 @@ pub(super) fn emit_print(args: &[Expr], gen: &mut FnGen) -> Result<(LTy, String)
             Ty::Char => {
                 let c32 = gen.fresh_var("pc");
                 let _ = writeln!(gen.out, "  {} = trunc i64 {} to i32", c32, v);
-                let _ = writeln!(
-                    gen.out,
-                    "  call i32 (ptr, ...) @printf(ptr @.nova_fmt_c, i32 {})",
-                    c32
-                );
+                let _ = writeln!(gen.out, "  call void @nova_print_char(i32 {})", c32);
             }
             Ty::Int { signed, .. } => {
                 let i64 = LTy::Int {
@@ -66,7 +63,8 @@ pub(super) fn emit_print(args: &[Expr], gen: &mut FnGen) -> Result<(LTy, String)
             }
             Ty::String | Ty::Str => emit_print_text(&v, &t, gen),
             Ty::Ref { inner, .. } => {
-                // &str → texte borné ; autres références → %p
+                // &str → texte borné ; référence vers une valeur qui ne
+                // s'affiche pas (structure, enum…) → son adresse
                 if matches!(&**inner, Ty::Str) {
                     emit_print_text(&v, &t, gen);
                 } else {
@@ -84,20 +82,50 @@ pub(super) fn emit_print(args: &[Expr], gen: &mut FnGen) -> Result<(LTy, String)
                     v
                 );
             }
-            Ty::Void => {
-                return Err(CodegenError {
-                    message: "print ne peut pas afficher void".into(),
-                })
-            }
+            Ty::Void => return Err(CodegenError::new("print ne peut pas afficher void")),
             other => {
-                return Err(CodegenError {
-                    message: format!("print ne supporte pas le type '{}'", other.display()),
-                })
+                return Err(CodegenError::new(format!(
+                    "print ne supporte pas le type '{}'",
+                    other.display()
+                )))
             }
         }
     }
     let _ = writeln!(gen.out, "  call i32 (ptr, ...) @printf(ptr @.nova_fmt_nl)");
     Ok((LTy::Void, String::new()))
+}
+
+/// Valeur affichée par `print` (`nova.md` §23.23) : une référence vers un
+/// scalaire ou un texte (`&i64`, `&mut bool`, `&string`, `&&f64`…) affiche
+/// la valeur pointée, chargée à travers chaque `&` ; `&str` reste une vue
+/// texte, et une référence vers un autre type garde son adresse.
+fn print_deref(
+    mut t: LTy,
+    mut v: String,
+    mut ty: Ty,
+    gen: &mut FnGen,
+) -> Result<(LTy, String, Ty), CodegenError> {
+    while let Ty::Ref { inner, .. } = &ty {
+        if !print_shows_through(inner) {
+            break;
+        }
+        let pointee = ty_llvm(inner, gen.program)?;
+        let loaded = gen.fresh_var("pderef");
+        let _ = writeln!(gen.out, "  {} = load {}, ptr {}", loaded, pointee.llvm(), v);
+        t = pointee;
+        v = loaded;
+        ty = (**inner).clone();
+    }
+    Ok((t, v, ty))
+}
+
+/// Le pointé d'une référence que `print` affiche par sa valeur.
+fn print_shows_through(pointee: &Ty) -> bool {
+    match pointee {
+        Ty::Bool | Ty::Char | Ty::Int { .. } | Ty::Float { .. } | Ty::String => true,
+        Ty::Ref { inner, .. } => print_shows_through(inner),
+        _ => false,
+    }
 }
 
 /// Résout un chemin vers une variante d'enum : `Some`, `Option::Some`,
@@ -144,26 +172,20 @@ pub(super) fn infer_variant_args(
         .program
         .enums
         .get(enum_name)
-        .ok_or_else(|| CodegenError {
-            message: format!("enum '{}' inconnu", enum_name),
-        })?;
+        .ok_or_else(|| CodegenError::new(format!("enum '{}' inconnu", enum_name)))?;
     let (_, payloads) = info
         .variants
         .iter()
         .find(|(v, _)| v == vname)
-        .ok_or_else(|| CodegenError {
-            message: format!("variante '{}.{}' inconnue", enum_name, vname),
-        })?;
+        .ok_or_else(|| CodegenError::new(format!("variante '{}.{}' inconnue", enum_name, vname)))?;
     if payloads.len() != arg_tys.len() {
-        return Err(CodegenError {
-            message: format!(
-                "la variante '{}.{}' attend {} argument(s), {} fourni(s)",
-                enum_name,
-                vname,
-                payloads.len(),
-                arg_tys.len()
-            ),
-        });
+        return Err(CodegenError::new(format!(
+            "la variante '{}.{}' attend {} argument(s), {} fourni(s)",
+            enum_name,
+            vname,
+            payloads.len(),
+            arg_tys.len()
+        )));
     }
     let mut map: HashMap<String, Ty> = HashMap::new();
     for (pty, aty) in payloads.iter().zip(arg_tys.iter()) {
@@ -189,17 +211,16 @@ pub(super) fn build_variant(
 ) -> Result<(LTy, String), CodegenError> {
     let layout = enum_layout(enum_name, args, gen.program)?;
     let Some((tag, _, slots)) = layout.variants.iter().find(|(_, n, _)| n == vname) else {
-        return Err(CodegenError {
-            message: format!("variante '{}.{}' inconnue", enum_name, vname),
-        });
+        return Err(CodegenError::new(format!(
+            "variante '{}.{}' inconnue",
+            enum_name, vname
+        )));
     };
     if slots.len() != vals.len() {
-        return Err(CodegenError {
-            message: format!(
-                "variante '{}.{}' : nombre de champs incorrect",
-                enum_name, vname
-            ),
-        });
+        return Err(CodegenError::new(format!(
+            "variante '{}.{}' : nombre de champs incorrect",
+            enum_name, vname
+        )));
     }
     let cur = gen.fresh_var("evar");
     let _ = writeln!(
@@ -241,27 +262,21 @@ pub(super) fn eval_variant_call(
         .enums
         .get(enum_name)
         .cloned()
-        .ok_or_else(|| CodegenError {
-            message: format!("enum '{}' inconnu", enum_name),
-        })?;
+        .ok_or_else(|| CodegenError::new(format!("enum '{}' inconnu", enum_name)))?;
     let payloads = info
         .variants
         .iter()
         .find(|(v, _)| v == vname)
         .map(|(_, p)| p.clone())
-        .ok_or_else(|| CodegenError {
-            message: format!("variante '{}.{}' inconnue", enum_name, vname),
-        })?;
+        .ok_or_else(|| CodegenError::new(format!("variante '{}.{}' inconnue", enum_name, vname)))?;
     if payloads.len() != args.len() {
-        return Err(CodegenError {
-            message: format!(
-                "la variante '{}.{}' attend {} argument(s), {} fourni(s)",
-                enum_name,
-                vname,
-                payloads.len(),
-                args.len()
-            ),
-        });
+        return Err(CodegenError::new(format!(
+            "la variante '{}.{}' attend {} argument(s), {} fourni(s)",
+            enum_name,
+            vname,
+            payloads.len(),
+            args.len()
+        )));
     }
     // arguments de type de l'enum : type attendu si le contexte fournit
     // déjà l'enum instancié, sinon inférence depuis les arguments
@@ -301,21 +316,18 @@ pub(super) fn eval_variant_path(
         .enums
         .get(enum_name)
         .cloned()
-        .ok_or_else(|| CodegenError {
-            message: format!("enum '{}' inconnu", enum_name),
-        })?;
+        .ok_or_else(|| CodegenError::new(format!("enum '{}' inconnu", enum_name)))?;
     let payloads = info
         .variants
         .iter()
         .find(|(v, _)| v == vname)
         .map(|(_, p)| p.clone())
-        .ok_or_else(|| CodegenError {
-            message: format!("variante '{}.{}' inconnue", enum_name, vname),
-        })?;
+        .ok_or_else(|| CodegenError::new(format!("variante '{}.{}' inconnue", enum_name, vname)))?;
     if !payloads.is_empty() {
-        return Err(CodegenError {
-            message: format!("la variante '{}.{}' attend des arguments", enum_name, vname),
-        });
+        return Err(CodegenError::new(format!(
+            "la variante '{}.{}' attend des arguments",
+            enum_name, vname
+        )));
     }
     let args_ty: Vec<Ty> = match gen.expected.take() {
         Some(Ty::Adt { name, args }) if name == *enum_name => args,
@@ -331,17 +343,18 @@ pub(super) fn eval_question(inner: &Expr, gen: &mut FnGen) -> Result<(LTy, Strin
     let _ = vty;
     let sty = expr_ty(inner, gen);
     let Some((ename, args)) = as_enum(&sty, gen.program) else {
-        return Err(CodegenError {
-            message: "'?' sur une valeur qui n'est pas un enum".into(),
-        });
+        return Err(CodegenError::new(
+            "'?' sur une valeur qui n'est pas un enum",
+        ));
     };
     let (ok_name, err_name) = match ename.as_str() {
         "Option" => ("Some", "None"),
         "Result" => ("Ok", "Err"),
         _ => {
-            return Err(CodegenError {
-                message: format!("'?' non défini pour '{}'", ename),
-            })
+            return Err(CodegenError::new(format!(
+                "'?' non défini pour '{}'",
+                ename
+            )))
         }
     };
     let layout = enum_layout(&ename, &args, gen.program)?;
@@ -353,19 +366,21 @@ pub(super) fn eval_question(inner: &Expr, gen: &mut FnGen) -> Result<(LTy, Strin
             .map(|(t, _, s)| (*t, s.clone()))
     };
     let Some((ok_tag, ok_slots)) = find(ok_name) else {
-        return Err(CodegenError {
-            message: format!("variante '{}.{}' manquante", ename, ok_name),
-        });
+        return Err(CodegenError::new(format!(
+            "variante '{}.{}' manquante",
+            ename, ok_name
+        )));
     };
     let Some((err_tag, _)) = find(err_name) else {
-        return Err(CodegenError {
-            message: format!("variante '{}.{}' manquante", ename, err_name),
-        });
+        return Err(CodegenError::new(format!(
+            "variante '{}.{}' manquante",
+            ename, err_name
+        )));
     };
     if ok_slots.len() != 1 {
-        return Err(CodegenError {
-            message: "'?' exige une variante de succès à un seul champ".into(),
-        });
+        return Err(CodegenError::new(
+            "'?' exige une variante de succès à un seul champ",
+        ));
     }
     let (ok_slot_idx, ok_slot_lt, _) = ok_slots[0].clone();
 
@@ -422,14 +437,15 @@ fn emit_question_early_return(
     gen: &mut FnGen,
 ) -> Result<(), CodegenError> {
     let Some((rename, rargs)) = as_enum(&gen.ret_sem, gen.program) else {
-        return Err(CodegenError {
-            message: "'?' exige un type de retour Option/Result".into(),
-        });
+        return Err(CodegenError::new(
+            "'?' exige un type de retour Option/Result",
+        ));
     };
     if rename != ename {
-        return Err(CodegenError {
-            message: format!("'?' : retour '{}' incompatible avec '{}'", rename, ename),
-        });
+        return Err(CodegenError::new(format!(
+            "'?' : retour '{}' incompatible avec '{}'",
+            rename, ename
+        )));
     }
     let rlayout = enum_layout(&rename, &rargs, gen.program)?;
     let Some((ret_err_tag, ret_err_slots)) = rlayout
@@ -438,9 +454,10 @@ fn emit_question_early_return(
         .find(|(_, vn, _)| vn == err_name)
         .map(|(t, _, s)| (*t, s.clone()))
     else {
-        return Err(CodegenError {
-            message: format!("variante retour '{}.{}' manquante", rename, err_name),
-        });
+        return Err(CodegenError::new(format!(
+            "variante retour '{}.{}' manquante",
+            rename, err_name
+        )));
     };
     let inner_err_slots = layout
         .variants
@@ -449,9 +466,9 @@ fn emit_question_early_return(
         .map(|(_, _, s)| s.clone())
         .unwrap_or_default();
     if inner_err_slots.len() != ret_err_slots.len() {
-        return Err(CodegenError {
-            message: "'?' : payload d'erreur incompatible avec le retour".into(),
-        });
+        return Err(CodegenError::new(
+            "'?' : payload d'erreur incompatible avec le retour",
+        ));
     }
     let rcur = gen.fresh_var("rqret");
     let _ = writeln!(

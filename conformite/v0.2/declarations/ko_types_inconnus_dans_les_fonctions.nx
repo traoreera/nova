@@ -1,0 +1,20 @@
+// §23.24 — types inconnus dans une signature, une annotation de `let` ou
+// un `except` (sans diagnostic en cascade sur les valeurs).
+// erreur: 7:9: semantic error: type inconnu 'Inconnu'
+// erreur: 7:21: semantic error: type inconnu 'Autre'
+// erreur: 8:12: semantic error: type inconnu 'Troisieme'
+// erreur: 12:12: semantic error: type inconnu 'Cinq'
+fn f(x: Inconnu) -> Autre {
+    let z: Troisieme = 3
+    try {
+        print(1)
+    }
+    except Cinq as e {
+        print(2)
+    }
+    return x
+}
+
+fn main() -> i32 {
+    return 0
+}

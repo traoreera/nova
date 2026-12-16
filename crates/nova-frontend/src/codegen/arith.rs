@@ -21,9 +21,8 @@ pub(super) fn literal_val(lit: &Literal, gen: &mut FnGen) -> Result<(LTy, String
                 _ => literal_ty(lit),
             };
             let lty = ty_llvm(&ty, gen.program)?;
-            let digits = int_literal_decimal(text).ok_or_else(|| CodegenError {
-                message: format!("littéral entier invalide '{}'", text),
-            })?;
+            let digits = int_literal_decimal(text)
+                .ok_or_else(|| CodegenError::new(format!("littéral entier invalide '{}'", text)))?;
             Ok((lty, digits.to_string()))
         }
         Literal::Float { text, .. } => {
@@ -228,9 +227,11 @@ pub(super) fn coerce(
             format!("{} = inttoptr i64 {} to ptr", t, val)
         }
         _ => {
-            return Err(CodegenError {
-                message: format!("conversion {} → {} non supportée", from.llvm(), to.llvm()),
-            })
+            return Err(CodegenError::new(format!(
+                "conversion {} → {} non supportée",
+                from.llvm(),
+                to.llvm()
+            )))
         }
     };
     let _ = writeln!(gen.out, "  {}", instr);

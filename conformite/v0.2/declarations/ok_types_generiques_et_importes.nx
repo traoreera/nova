@@ -1,0 +1,25 @@
+// §23.24 — paramètres de type, types de la std importés ou qualifiés et
+// pointeurs de fonction sont des noms connus.
+// sortie: 3 true
+use std::collections::vec::Vec;
+
+struct Paire<T> {
+    a: T,
+    b: Option<T>,
+    suite: std::collections::vec::Vec<T>,
+}
+
+fn premier<T>(p: &Paire<T>, f: fn(&T) -> i64) -> i64 {
+    return f(&p.a)
+}
+
+fn lire(x: &i64) -> i64 {
+    return *x
+}
+
+fn main() -> i32 {
+    let v: Vec<i64> = Vec::new()
+    let p = Paire { a: 3i64, b: Some(4i64), suite: v }
+    print(premier(&p, lire), p.b.is_some())
+    return 0
+}

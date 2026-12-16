@@ -1919,3 +1919,18 @@ radix_digits(b)     = [ "_" ], digit(b), { [ "_" ], digit(b) } ;
 - Le littéral désigne la même valeur que son écriture décimale et suit les mêmes règles de typage (§22.6 : `i32` sans suffixe ni type attendu, type attendu sinon), de signe (`-0x10`) et d'emploi, motifs et plages compris (`0x00..0x80`).
 - Il n'y a pas de flottant hexadécimal. Diagnostics lexicaux : préfixe sans chiffre (`0x`, « littéral hexadécimal sans chiffre ») ; chiffre décimal hors de la base, ou lettre juste après le préfixe (`0b102`, `0o8`, `0xZ`, « chiffre invalide dans un littéral … », le mot entier formant le littéral fautif) ; toute autre lettre après les chiffres est un suffixe, invalide s'il n'est pas un type entier (`0x1G`).
 
+
+### **23.23 `print` des références et des caractères**
+
+- `print(r)` avec `r` de type `&T` ou `&mut T` (références imbriquées comprises) affiche la valeur désignée quand `T` est un scalaire (`bool`, `char`, entier, flottant) ou `string` : `print(v.get(0))` et `print(&s)` affichent l'élément et le texte, sans `*` explicite. `&str` reste une vue de texte affichée telle quelle ; toute autre référence (structure, enum, tableau…) affiche l'adresse.
+- Un `char` est affiché encodé en UTF-8, indépendamment de la locale du processus (`print('é')` écrit les deux octets de `é`), comme une chaîne d'un caractère.
+
+### **23.24 Noms de types inconnus**
+
+- Tout nom de type écrit dans le programme doit désigner une structure, un enum, un type primitif ou un paramètre de type en portée (de la déclaration, de la fonction, ou de l'`impl`) ; sinon le diagnostic « type inconnu 'Nom' » (aide : déclarer la structure ou l'enum, ou l'importer avec `use`) est émis à la position du type. Sont vérifiés : les champs de structure et les charges d'enum (au typage des déclarations), les paramètres et le type de retour des fonctions et méthodes, les annotations de `let`, et le type d'un `except`. Les arguments de types génériques, les types pointés et les composants de tableaux, de pointeurs de fonction et de `dyn I<A>` le sont aussi.
+- Le type inconnu est remplacé par un type d'erreur : les expressions qui en dépendent ne produisent pas de diagnostic en cascade.
+
+### **23.25 Position des erreurs du codegen**
+
+- Une construction refusée seulement par la génération de code (par exemple `print` d'un tableau, ou une clé `HashMap` non hachable découverte à l'instanciation) est signalée dans le fichier de la fonction en cause, à la position de l'instruction MIR qui la provoque : valeur d'un `let`, cible et valeur d'une affectation, expression évaluée, condition d'un branchement, valeur retournée ou levée, message d'un `panic` ; à défaut (destruction, extraction de variante synthétisée), au nom de la fonction. Une erreur hors de toute fonction reste en 1:1 du fichier racine.
+- Dans une instance générique, la position est celle du gabarit (le corps de la fonction générique, éventuellement dans la std), non celle de l'appel qui l'a instanciée.

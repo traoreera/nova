@@ -149,12 +149,10 @@ impl FnGen<'_> {
         dyn_ty: &Ty,
     ) -> Result<String, CodegenError> {
         let Ty::Dyn { interface, args } = dyn_ty else {
-            return Err(CodegenError {
-                message: format!(
-                    "vtable : '{}' n'est pas un objet-interface",
-                    dyn_ty.display()
-                ),
-            });
+            return Err(CodegenError::new(format!(
+                "vtable : '{}' n'est pas un objet-interface",
+                dyn_ty.display()
+            )));
         };
         let key = format!("{}|{}", source.display(), dyn_ty.display());
         if let Some(name) = self.shared.vtables.get(&key) {
@@ -287,17 +285,13 @@ pub(super) fn vtable_methods(
     let info = program
         .interfaces
         .get(interface)
-        .ok_or_else(|| CodegenError {
-            message: format!("interface '{interface}' inconnue"),
-        })?;
-    let imp = program
-        .find_impl(source, interface, args)
-        .ok_or_else(|| CodegenError {
-            message: format!(
-                "'{}' n'implémente pas '{interface}' : vtable impossible",
-                source.display()
-            ),
-        })?;
+        .ok_or_else(|| CodegenError::new(format!("interface '{interface}' inconnue")))?;
+    let imp = program.find_impl(source, interface, args).ok_or_else(|| {
+        CodegenError::new(format!(
+            "'{}' n'implémente pas '{interface}' : vtable impossible",
+            source.display()
+        ))
+    })?;
     let type_key = types::method_owner_key(source);
     let mut out = Vec::new();
     for (name, sig, _) in &info.methods {
@@ -308,11 +302,11 @@ pub(super) fn vtable_methods(
         let msig = program
             .methods
             .get(&(type_key.clone(), slot.clone()))
-            .ok_or_else(|| CodegenError {
-                message: format!(
+            .ok_or_else(|| {
+                CodegenError::new(format!(
                     "méthode '{name}' de '{interface}' introuvable pour '{}'",
                     source.display()
-                ),
+                ))
             })?;
         let llvm_name = method_symbol(&type_key, &slot, msig.is_export);
         let (inst_args, symbol) = if msig.type_params.is_empty() {
@@ -328,11 +322,11 @@ pub(super) fn vtable_methods(
                     v.iter()
                         .all(|t| !t.is_error() && !types::contains_type_param(t))
                 })
-                .ok_or_else(|| CodegenError {
-                    message: format!(
+                .ok_or_else(|| {
+                    CodegenError::new(format!(
                         "arguments de type de '{name}' non inférés pour la vtable de '{}'",
                         source.display()
-                    ),
+                    ))
                 })?;
             let symbol = instance_symbol(&llvm_name, &inst);
             (inst, symbol)

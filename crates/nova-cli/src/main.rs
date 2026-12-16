@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -211,8 +212,14 @@ fn frontend_ir(
     let mut hir_file = hir::HirFile {
         functions: Vec::new(),
     };
-    for file in &project.files {
-        hir_file.functions.extend(hir::lower(&file.ast).functions);
+    // fichier de chaque fonction : situe les erreurs du codegen
+    let mut owner: HashMap<String, usize> = HashMap::new();
+    for (index, file) in project.files.iter().enumerate() {
+        let functions = hir::lower(&file.ast).functions;
+        for function in &functions {
+            owner.entry(function.name.clone()).or_insert(index);
+        }
+        hir_file.functions.extend(functions);
     }
     let module = mir::lower(&hir_file, &env, &program);
     let options = codegen::CodegenOptions {
@@ -222,13 +229,23 @@ fn frontend_ir(
     match codegen::generate_with_options(&module, &program, &env, &options) {
         Ok(ir) => Ok((ir, extras)),
         Err(error) => {
-            let source = project.files[0].source.clone();
-            let span = Span {
-                start: 0,
-                end: 0,
-                start_position: Position { line: 1, column: 1 },
-                end_position: Position { line: 1, column: 1 },
-            };
+            // erreur située dans une fonction : son fichier ; sinon le
+            // fichier racine, en 1:1
+            let located = error
+                .function
+                .as_ref()
+                .and_then(|name| owner.get(name).copied())
+                .zip(error.span);
+            let (file, span) = located.unwrap_or((
+                0,
+                Span {
+                    start: 0,
+                    end: 0,
+                    start_position: Position { line: 1, column: 1 },
+                    end_position: Position { line: 1, column: 1 },
+                },
+            ));
+            let source = project.files[file].source.clone();
             Err(vec![LocatedDiagnostic {
                 source,
                 diagnostic: Diagnostic::new(DiagnosticPhase::Semantic, span, error.message),

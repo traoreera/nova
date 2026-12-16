@@ -121,21 +121,21 @@ pub(super) fn emit_function(
 /// async `-> Future<T>`, après les contrôles propres aux fonctions async.
 fn body_return_ty(sig: &FnSig, sig_name: &str, function_name: &str) -> Result<Ty, CodegenError> {
     if sig.is_async && function_name == "main" {
-        return Err(CodegenError {
-            message: "la fonction d'entrée main ne peut pas être async".into(),
-        });
+        return Err(CodegenError::new(
+            "la fonction d'entrée main ne peut pas être async",
+        ));
     }
     if sig.is_async && (sig.is_extern || sig.is_export) {
-        return Err(CodegenError {
-            message: "une fonction async ne peut pas franchir l'ABI C".into(),
-        });
+        return Err(CodegenError::new(
+            "une fonction async ne peut pas franchir l'ABI C",
+        ));
     }
     if sig.is_async {
-        sig.ret.as_future().cloned().ok_or_else(|| CodegenError {
-            message: format!(
+        sig.ret.as_future().cloned().ok_or_else(|| {
+            CodegenError::new(format!(
                 "la signature async '{}' ne retourne pas Future<T>",
                 sig_name
-            ),
+            ))
         })
     } else {
         Ok(sig.ret.clone())

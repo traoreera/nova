@@ -1,5 +1,6 @@
 // V2.6 — `spawn` exige `T: Send` : une référence ne traverse pas les threads.
 // erreur: le type '&i64' n'implémente pas l'interface 'std::threading::Send'
+// erreur: Send est vérifié sur la structure du type
 use std::threading;
 use std::threading::Thread;
 

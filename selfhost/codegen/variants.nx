@@ -49,9 +49,23 @@ impl Gen {
         }
         let mut k: usize = 0
         while k < vals.len() {
-            let t = *ltys.get(k)
-            let v = cp(vals.get(k))
-            let ty = *tys.get(k)
+            let mut t = *ltys.get(k)
+            let mut v = cp(vals.get(k))
+            let mut ty = *tys.get(k)
+            // `print_deref` : une référence vers un scalaire ou un texte
+            // affiche la valeur pointée
+            while self.kind(ty) == 7 && self.print_shows_through(self.tkid(ty, 0)) {
+                let pointee_sem = self.tkid(ty, 0)
+                let pointee = self.ty_llvm(pointee_sem)
+                if self.failed() {
+                    return
+                }
+                let loaded = self.fresh_var("pderef")
+                self.wf("  {} = load {}, ptr {}", s3(cp(&loaded), self.ll(pointee), v))
+                t = pointee
+                v = loaded
+                ty = pointee_sem
+            }
             let kind = self.kind(ty)
             if kind == 1 {
                 let sel = self.fresh_var("pb")
@@ -60,7 +74,7 @@ impl Gen {
             } else if kind == 2 {
                 let c32 = self.fresh_var("pc")
                 self.wf("  {} = trunc i64 {} to i32", s2(cp(&c32), v))
-                self.wf("  call i32 (ptr, ...) @printf(ptr @.nova_fmt_c, i32 {})", s1(c32))
+                self.wf("  call void @nova_print_char(i32 {})", s1(c32))
             } else if kind == 3 {
                 let signed = self.tflag(ty)
                 let i64t = self.lt_int(64, signed)
@@ -101,6 +115,20 @@ impl Gen {
             k += 1
         }
         self.w("  call i32 (ptr, ...) @printf(ptr @.nova_fmt_nl)\n")
+    }
+
+    // `print_shows_through` : le pointé d'une référence que `print` affiche
+    // par sa valeur (bool, char, entier, flottant, string, ou une référence
+    // vers l'un d'eux)
+    fn print_shows_through(&self, pointee: usize) -> bool {
+        let k = self.kind(pointee)
+        if k >= 1 && k <= 5 {
+            return true
+        }
+        if k == 7 {
+            return self.print_shows_through(self.tkid(pointee, 0))
+        }
+        return false
     }
 
     // `variant_ref` : `path` nœud `Path`

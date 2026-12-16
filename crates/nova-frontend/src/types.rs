@@ -433,6 +433,73 @@ pub(crate) fn is_boxed_dyn(ty: &Ty) -> bool {
     )
 }
 
+/// Premier nom de type inconnu dans `ty` : ni structure, ni enum du
+/// programme, ni paramètre de type de `params` (un paramètre déjà substitué
+/// est un `Ty::TypeParam`). Les interfaces de `dyn` relèvent de `dyn_problem`.
+pub(crate) fn unknown_type_name(ty: &Ty, program: &Program, params: &[String]) -> Option<String> {
+    match ty {
+        Ty::Adt { name, args } => {
+            if args.is_empty() && params.iter().any(|p| p == name) {
+                return None;
+            }
+            if !program.structs.contains_key(name) && !program.enums.contains_key(name) {
+                return Some(name.clone());
+            }
+            args.iter()
+                .find_map(|a| unknown_type_name(a, program, params))
+        }
+        Ty::Dyn { args, .. } => args
+            .iter()
+            .find_map(|a| unknown_type_name(a, program, params)),
+        Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } | Ty::Future(inner) => {
+            unknown_type_name(inner, program, params)
+        }
+        Ty::Array { elem, .. } => unknown_type_name(elem, program, params),
+        Ty::FnPtr {
+            params: ps, ret, ..
+        } => ps
+            .iter()
+            .find_map(|p| unknown_type_name(p, program, params))
+            .or_else(|| unknown_type_name(ret, program, params)),
+        _ => None,
+    }
+}
+
+/// Diagnostic d'un nom de type inconnu.
+fn unknown_type_diagnostic(name: &str, span: Span) -> Diagnostic {
+    Diagnostic::new(
+        DiagnosticPhase::Semantic,
+        span,
+        format!("type inconnu '{name}'"),
+    )
+    .with_help("déclarer la structure ou l'enum, ou l'importer avec `use`")
+}
+
+/// Champs de structure et charges d'enum dont un type est inconnu.
+fn check_unknown_field_types(file: &AstFile, program: &Program, diagnostics: &mut Vec<Diagnostic>) {
+    for item in &file.items {
+        let (params, types): (Vec<String>, Vec<&Type>) = match item {
+            TopLevelItem::Struct(decl) => (
+                crate::resolve::type_param_names(&decl.type_params),
+                decl.fields.iter().map(|f| &f.ty).collect(),
+            ),
+            TopLevelItem::Enum(decl) => (
+                crate::resolve::type_param_names(&decl.type_params),
+                decl.variants
+                    .iter()
+                    .flat_map(|v| v.fields.iter().flatten())
+                    .collect(),
+            ),
+            _ => continue,
+        };
+        for ty in types {
+            if let Some(name) = unknown_type_name(&ty_of(ty), program, &params) {
+                diagnostics.push(unknown_type_diagnostic(&name, ty.span()));
+            }
+        }
+    }
+}
+
 /// Nom qualifié de `Box` dans la std.
 pub(crate) const BOX_NAME: &str = "std::boxed::Box";
 
@@ -687,6 +754,7 @@ pub fn check_declarations(file: &AstFile, program: &Program) -> Vec<Diagnostic> 
 fn check_file(file: &AstFile, program: &Program, bodies: bool) -> (Vec<Diagnostic>, TypeEnv) {
     let mut diagnostics = Vec::new();
     check_value_recursion(file, program, &mut diagnostics);
+    check_unknown_field_types(file, program, &mut diagnostics);
     let mut env = TypeEnv::new();
     for item in &file.items {
         match item {
@@ -828,6 +896,16 @@ fn local_bounds(
 /// elles-mêmes satisfaites (`impl<T: Show> Show for Vec<T>`).
 /// Interface marqueur des types transférables entre threads.
 pub(crate) const SEND_INTERFACE: &str = "std::threading::Send";
+
+/// Aide du diagnostic « n'implémente pas l'interface » : `Send` se vérifie
+/// sur la structure du type, il n'y a pas d'`impl` à écrire.
+fn implements_help(interface: &str) -> &'static str {
+    if interface == SEND_INTERFACE {
+        "Send est vérifié sur la structure du type : aucune référence ne doit y apparaître (passer une valeur possédée, ou partager par `Shared<T>`)"
+    } else {
+        "écrire `impl Interface for Type { … }`"
+    }
+}
 
 /// Type sans référence à aucun niveau (champs, payloads, arguments de type,
 /// pointés des pointeurs bruts) ni objet-interface : il peut passer d'un
@@ -1317,7 +1395,9 @@ fn check_function(
     };
     if let Some(return_type) = &function.return_type {
         let rty = checker.ret_ty.clone();
-        checker.check_sized(&rty, return_type.span());
+        if !checker.check_sized(&rty, return_type.span()) {
+            checker.ret_ty = Ty::Error;
+        }
     }
     // paramètres
     for param in &function.params {
@@ -1341,8 +1421,10 @@ fn check_function(
                 checker.recorded.insert("self".to_string(), ty);
             }
             ParamKind::Named { name, ty } => {
-                let pty = substitute_params(substitute_self(ty_of(ty), self_ty), type_params);
-                checker.check_sized(&pty, ty.span());
+                let mut pty = substitute_params(substitute_self(ty_of(ty), self_ty), type_params);
+                if !checker.check_sized(&pty, ty.span()) {
+                    pty = Ty::Error;
+                }
                 checker.scopes[0].insert(
                     name.name.clone(),
                     Binding {
@@ -1727,9 +1809,11 @@ impl<'a> FnChecker<'a> {
     /// Instruction `let` : type annoncé (ou inféré), adoption des littéraux,
     /// coercion `dyn` enregistrée, puis déclaration de la liaison.
     fn let_stmt(&mut self, name: &crate::ast::Identifier, ty: Option<&Type>, value: &Expr) {
-        let expected = ty.map(|t| substitute_params(ty_of(t), &self.type_params));
+        let mut expected = ty.map(|t| substitute_params(ty_of(t), &self.type_params));
         if let (Some(e), Some(t)) = (&expected, ty) {
-            self.check_sized(e, t.span());
+            if !self.check_sized(e, t.span()) {
+                expected = Some(Ty::Error);
+            }
         }
         let value_ty = self.infer(value, expected.as_ref());
         let final_ty = match (&expected, value_ty) {
@@ -1786,7 +1870,10 @@ impl<'a> FnChecker<'a> {
                 if let Some(ty) = &handler.ty {
                     let hty =
                         substitute_params(substitute_self(ty_of(ty), None), &this.type_params);
-                    if hty.is_void() || hty.is_error() {
+                    if let Some(name) = unknown_type_name(&hty, this.program, &[]) {
+                        this.diagnostics
+                            .push(unknown_type_diagnostic(&name, ty.span()));
+                    } else if hty.is_void() || hty.is_error() {
                         this.diagnostic(handler.span, "type d'exception invalide", None);
                     }
                     if let Some(binding) = &handler.binding {
@@ -3628,7 +3715,7 @@ impl<'a> FnChecker<'a> {
                             bound.interface,
                             param
                         ),
-                        Some("écrire `impl Interface for Type { … }`"),
+                        Some(implements_help(&bound.interface)),
                     );
                 }
             }
@@ -4794,14 +4881,18 @@ impl<'a> FnChecker<'a> {
 
     /// Un type de valeur (paramètre, retour, `let`, champ) ne peut pas être un
     /// `dyn I` nu : il n'a pas de taille.
-    fn check_sized(&mut self, ty: &Ty, span: Span) {
+    fn check_sized(&mut self, ty: &Ty, span: Span) -> bool {
+        if let Some(name) = unknown_type_name(ty, self.program, &[]) {
+            self.diagnostics.push(unknown_type_diagnostic(&name, span));
+            return false;
+        }
         if let Some(problem) = dyn_problem(ty, self.program) {
             self.diagnostic(
                 span,
                 problem,
                 Some("déclarer `interface Nom { … }` ou l'importer"),
             );
-            return;
+            return true;
         }
         if unsized_by_value(ty) {
             self.diagnostic(
@@ -4810,6 +4901,7 @@ impl<'a> FnChecker<'a> {
                 Some("un objet-interface se manipule derrière une référence : `&dyn I`, `&mut dyn I`"),
             );
         }
+        true
     }
 
     /// Coercion d'une référence vers un objet-interface. `true` si elle a eu
@@ -4847,7 +4939,7 @@ impl<'a> FnChecker<'a> {
                                 source.display(),
                                 expected.display()
                             ),
-                            Some("écrire `impl Interface for Type { … }`"),
+                            Some(implements_help(interface)),
                         );
                         return true;
                     }
@@ -4905,7 +4997,7 @@ impl<'a> FnChecker<'a> {
                     source.display(),
                     target.display()
                 ),
-                Some("écrire `impl Interface for Type { … }`"),
+                Some(implements_help(interface)),
             );
             return true;
         }

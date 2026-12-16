@@ -117,6 +117,15 @@ struct Checker {
 // ----- petites aides -----
 
 // position du `@` qui force l'interface (`less@std.cmp.Ord`), sinon la longueur
+// Aide du diagnostic « n'implémente pas l'interface » (`types::implements_help`) :
+// `Send` se vérifie sur la structure du type, il n'y a pas d'`impl` à écrire.
+fn implements_help(iface: &str) -> string {
+    if iface == "std::threading::Send" {
+        return String.from("Send est vérifié sur la structure du type : aucune référence ne doit y apparaître (passer une valeur possédée, ou partager par `Shared<T>`)")
+    }
+    return String.from("écrire `impl Interface for Type { … }`")
+}
+
 fn at_position(method: &str) -> usize {
     let n = mem.str_len(method)
     let mut i: usize = 0
@@ -1135,7 +1144,9 @@ impl Checker {
         if ty_node != 0 {
             let raw = self.r.ty_of(nodes, ty_node)
             expected = self.subst(raw)
-            self.check_sized(expected, resolve::type_start(nodes, ty_node), resolve::type_end(nodes, ty_node))
+            if !self.check_sized(expected, resolve::type_start(nodes, ty_node), resolve::type_end(nodes, ty_node)) {
+                expected = self.error_ty()
+            }
         }
         let value_ty = self.infer(nodes, value, expected)
         let binding = text_of(nodes, name)
@@ -1194,7 +1205,18 @@ impl Checker {
             if ty_node != 0 {
                 let raw = self.r.ty_of(nodes, ty_node)
                 let hty = self.subst(raw)
-                if self.is_void(hty) || self.is_error(hty) {
+                let none: Vec<string> = Vec::new()
+                let mut unknown = false
+                match types::unknown_type_name(&self.r, hty, &none) {
+                    Some(name) => {
+                        unknown = true
+                        let cause = resolve::quoted("type inconnu '", &name, "'")
+                        self.diag(resolve::type_start(nodes, ty_node), resolve::type_end(nodes, ty_node), cause, Some(types::unknown_type_help()))
+                    },
+                    None => {
+                    },
+                }
+                if !unknown && (self.is_void(hty) || self.is_error(hty)) {
                     self.diag(start_of(nodes, handler), end_of(nodes, handler), String.from("type d'exception invalide"), None)
                 }
                 let binding = kid(nodes, handler, 1)
@@ -1228,12 +1250,23 @@ impl Checker {
         }
     }
 
-    // `check_sized` : pas de `dyn I` nu par valeur
-    fn check_sized(&mut self, ty: usize, start: usize, end: usize) {
+    // `check_sized` : pas de type inconnu (faux : l'appelant prend le type
+    // erreur), pas de `dyn I` nu par valeur
+    fn check_sized(&mut self, ty: usize, start: usize, end: usize) -> bool {
+        let none: Vec<string> = Vec::new()
+        match types::unknown_type_name(&self.r, ty, &none) {
+            Some(name) => {
+                let cause = resolve::quoted("type inconnu '", &name, "'")
+                self.diag(start, end, cause, Some(types::unknown_type_help()))
+                return false
+            },
+            None => {
+            },
+        }
         match types::dyn_problem(&self.r, ty) {
             Some(problem) => {
                 self.diag(start, end, problem, Some(String.from("déclarer `interface Nom { … }` ou l'importer")))
-                return
+                return true
             },
             None => {
             },
@@ -1243,6 +1276,7 @@ impl Checker {
             let cause = resolve::quoted("le type '", &tmp8, "' n'a pas de taille connue")
             self.diag(start, end, cause, Some(String.from("un objet-interface se manipule derrière une référence : `&dyn I`, `&mut dyn I`")))
         }
+        return true
     }
 }
 
@@ -3369,7 +3403,7 @@ impl Checker {
                                 out.push_str("' exigée par le paramètre '")
                                 out.push_str(&entry.param)
                                 out.push_str("'")
-                                self.diag(s, t, out.to_string(), Some(String.from("écrire `impl Interface for Type { … }`")))
+                                self.diag(s, t, out.to_string(), Some(implements_help(&bound.iface)))
                             }
                             j += 1
                         }
@@ -4407,7 +4441,7 @@ impl Checker {
             let tmp2 = self.show(shown)
             out.push_str(&tmp2)
             out.push_str("' impossible")
-            self.diag(s, t, out.to_string(), Some(String.from("écrire `impl Interface for Type { … }`")))
+            self.diag(s, t, out.to_string(), Some(implements_help(&iface)))
             return false
         }
         return true
@@ -5246,7 +5280,9 @@ impl Checker {
             let with_self = self.self_form(raw, has_self, self_ty)
             self.ret_ty = self.subst(with_self)
             let rty = self.ret_ty
-            self.check_sized(rty, resolve::type_start(nodes, ret_node), resolve::type_end(nodes, ret_node))
+            if !self.check_sized(rty, resolve::type_start(nodes, ret_node), resolve::type_end(nodes, ret_node)) {
+                self.ret_ty = self.error_ty()
+            }
         }
         // paramètres
         let params = kid(nodes, function, 3)
@@ -5263,8 +5299,10 @@ impl Checker {
                 let ty_node = kid(nodes, param, 1)
                 let raw = self.r.ty_of(nodes, ty_node)
                 let with_self = self.self_form(raw, has_self, self_ty)
-                let pty = self.subst(with_self)
-                self.check_sized(pty, resolve::type_start(nodes, ty_node), resolve::type_end(nodes, ty_node))
+                let mut pty = self.subst(with_self)
+                if !self.check_sized(pty, resolve::type_start(nodes, ty_node), resolve::type_end(nodes, ty_node)) {
+                    pty = self.error_ty()
+                }
                 let name = text_of(nodes, first)
                 self.insert_binding(0, &name, pty, true)
                 self.record(&name, pty)
@@ -5324,6 +5362,7 @@ impl Checker {
     fn check_file(&mut self, nodes: &Vec<Node>, root: usize) {
         let mut local = Checks { diagnostics: Vec::new() }
         types::check_value_recursion(&mut self.r, nodes, root, &mut local)
+        types::check_unknown_field_types(&mut self.r, nodes, root, &mut local)
         self.absorb(local)
         let mut i: usize = 0
         while i < kid_count(nodes, root) {

@@ -29,6 +29,9 @@ pub struct MirModule {
 #[derive(Clone, Debug)]
 pub struct MirFunction {
     pub name: String,
+    /// position du nom de la fonction : à défaut d'instruction, celle des
+    /// erreurs du codegen
+    pub span: Span,
     pub params: Vec<String>,
     pub blocks: Vec<BasicBlock>,
     /// liaisons à *drop flag* : déplacées sur certains chemins seulement.
@@ -220,6 +223,7 @@ fn lower_function<'a>(
     }
     MirFunction {
         name: function.name.clone(),
+        span: function.span,
         params: function.params.iter().map(|p| p.name.clone()).collect(),
         blocks,
         drop_flags: flagged,

@@ -2416,3 +2416,42 @@ fn f(n: i64, c: char, s: &str) {
         ]
     );
 }
+
+#[test]
+fn types_inconnus_refuses_sans_diagnostic_en_cascade() {
+    let errors = check(
+        r#"
+struct S<T> {
+    a: T,
+    b: Absent,
+}
+
+enum E {
+    A(Manque),
+}
+
+fn f<U>(x: Inconnu, u: U) -> Autre {
+    let z: Troisieme = 3
+    let ok: Option<U> = None
+    try {
+        print(1)
+    }
+    except Cinq as e {
+        print(2)
+    }
+    return x
+}
+"#,
+    );
+    assert_eq!(
+        errors,
+        vec![
+            "type inconnu 'Absent'",
+            "type inconnu 'Manque'",
+            "type inconnu 'Autre'",
+            "type inconnu 'Inconnu'",
+            "type inconnu 'Troisieme'",
+            "type inconnu 'Cinq'",
+        ]
+    );
+}

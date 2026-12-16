@@ -166,6 +166,18 @@ struct Gen {
     layout_at: HashMap<string, usize>,
     ty_err: string,
     err: string,
+    // position courante (fonction, instruction ou terminateur en cours) et
+    // celle de la première erreur : `CodegenError.span`/`function`
+    cur_located: bool,
+    cur_file: usize,
+    cur_start: usize,
+    cur_end: usize,
+    fn_start: usize,
+    fn_end: usize,
+    err_located: bool,
+    err_file: usize,
+    err_start: usize,
+    err_end: usize,
     // ----- état partagé par tout le module (`GenShared`) -----
     label: usize,
     str_lits: HashMap<string, string>,
@@ -420,8 +432,6 @@ fn push_print_formats(out: &mut StringBuilder) {
     values.push(cp("%llu "))
     names.push(cp(".nova_fmt_f"))
     values.push(cp("%g "))
-    names.push(cp(".nova_fmt_c"))
-    values.push(cp("%lc "))
     names.push(cp(".nova_fmt_p"))
     values.push(cp("%p "))
     names.push(cp(".nova_fmt_true"))
@@ -655,6 +665,16 @@ fn new_gen(m: Mir, arenas: Vec<Vec<Node>>, fns: Vec<MirFn>) -> Gen {
         layout_at: HashMap::new(),
         ty_err: String.from(""),
         err: String.from(""),
+        cur_located: false,
+        cur_file: 0,
+        cur_start: 0,
+        cur_end: 0,
+        fn_start: 0,
+        fn_end: 0,
+        err_located: false,
+        err_file: 0,
+        err_start: 0,
+        err_end: 0,
         label: 0,
         str_lits: HashMap::new(),
         exc_tags: HashMap::new(),
@@ -745,6 +765,10 @@ impl Gen {
     fn fail(&mut self, message: string) {
         if self.err == "" {
             self.err = message
+            self.err_located = self.cur_located
+            self.err_file = self.cur_file
+            self.err_start = self.cur_start
+            self.err_end = self.cur_end
         }
     }
 
@@ -1591,6 +1615,7 @@ impl Gen {
         out.push_str("\n")
         push_runtime(&mut out)
         prelude::push_str_cmp(&mut out)
+        prelude::push_print_char(&mut out)
         // monomorphisation : une instance par combinaison d'arguments de
         // type réellement appelée
         let insts = self.monomorphize()
@@ -1621,12 +1646,14 @@ impl Gen {
             }
             if !skip {
                 self.emit_function(f, no_ty(), &insts, &mut out, &mut globals)
+                self.cur_located = false
             }
             f += 1
         }
         let mut i: usize = 0
         while i < insts.len() && !self.failed() {
             self.emit_function(no_ty(), i, &insts, &mut out, &mut globals)
+            self.cur_located = false
             i += 1
         }
         if self.failed() {
@@ -1782,9 +1809,19 @@ fn compile(root: &str) -> Result<Compiled, string> {
             let mut gen = new_gen(m, arenas, fns)
             let ir = gen.generate()
             if gen.failed() {
-                let file = project.files.get(0)
+                // fichier de la fonction fautive (`main.rs::frontend_ir`), sinon
+                // le fichier racine en 1:1
+                let mut at: usize = 0
+                let mut start: usize = 0
+                let mut end: usize = 0
+                if gen.err_located {
+                    at = gen.err_file
+                    start = gen.err_start
+                    end = gen.err_end
+                }
+                let file = project.files.get(at)
                 let mut failure: Vec<Located> = Vec::new()
-                failure.push(Located { path: String.from(&file.path), diagnostic: Diagnostic { start: 0, end: 0, cause: String.from(&gen.err), expected: None, found: None, help: None } })
+                failure.push(Located { path: String.from(&file.path), diagnostic: Diagnostic { start: start, end: end, cause: String.from(&gen.err), expected: None, found: None, help: None } })
                 project::push_diagnostics(&mut out, &failure)
                 return Ok(failed_with(out))
             }

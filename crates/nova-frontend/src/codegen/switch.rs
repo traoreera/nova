@@ -9,9 +9,10 @@ pub(super) fn emit_switch(
     gen: &mut FnGen,
 ) -> Result<(), CodegenError> {
     let Some((alloca, ty)) = gen.lookup(subject) else {
-        return Err(CodegenError {
-            message: format!("sujet de match '{}' inconnu", subject),
-        });
+        return Err(CodegenError::new(format!(
+            "sujet de match '{}' inconnu",
+            subject
+        )));
     };
     let t = gen.fresh_var("sw");
     let _ = writeln!(
@@ -63,9 +64,7 @@ pub(super) fn emit_switch(
             match pattern {
                 Pattern::Literal { literal, .. } => {
                     let Some(val) = literal_case(literal, &ty) else {
-                        return Err(CodegenError {
-                            message: "motif de match non supporté".into(),
-                        });
+                        return Err(CodegenError::new("motif de match non supporté"));
                     };
                     if seen.insert(val.clone()) {
                         cases.push((val, *target));
@@ -78,9 +77,9 @@ pub(super) fn emit_switch(
                     }
                 }
                 _ => {
-                    return Err(CodegenError {
-                        message: "motif de match non supporté (variante/chemin)".into(),
-                    });
+                    return Err(CodegenError::new(
+                        "motif de match non supporté (variante/chemin)",
+                    ));
                 }
             }
         }
@@ -132,9 +131,10 @@ pub(super) fn emit_match_chain(
     gen: &mut FnGen,
 ) -> Result<(), CodegenError> {
     let Some((alloca, _)) = gen.lookup(subject) else {
-        return Err(CodegenError {
-            message: format!("sujet de match '{}' inconnu", subject),
-        });
+        return Err(CodegenError::new(format!(
+            "sujet de match '{}' inconnu",
+            subject
+        )));
     };
     // chk_i teste le bras i ; à défaut → chk_{i+1} ; fin → otherwise.
     // Wildcard/binding → branche directe et fin de chaîne.
@@ -197,9 +197,9 @@ pub(super) fn emit_match_chain(
                 break; // les bras suivants sont inaccessibles
             }
             _ => {
-                return Err(CodegenError {
-                    message: "motif de match non supporté (variante/chemin)".into(),
-                });
+                return Err(CodegenError::new(
+                    "motif de match non supporté (variante/chemin)",
+                ));
             }
         }
         gen.deferred.push(d);
@@ -267,9 +267,7 @@ fn emit_chain_literal(
         // entier, char ou bool mêlé à des plages : égalité
         Literal::Integer { .. } | Literal::Char { .. } | Literal::Bool { .. } if ty.is_int() => {
             let Some(value) = literal_case(literal, ty) else {
-                return Err(CodegenError {
-                    message: "motif de match non supporté".into(),
-                });
+                return Err(CodegenError::new("motif de match non supporté"));
             };
             let eq = gen.fresh_var("meq");
             let _ = writeln!(d, "  {} = icmp eq {} {}, {}", eq, ty.llvm(), ld, value);
@@ -280,13 +278,11 @@ fn emit_chain_literal(
             emit_chain_str_test(d, step, &ld, &glob, text.len() as i64);
         }
         _ => {
-            return Err(CodegenError {
-                message: format!(
-                    "motif de match {:?} non supporté sur {}",
-                    std::mem::discriminant(literal),
-                    ty.llvm()
-                ),
-            });
+            return Err(CodegenError::new(format!(
+                "motif de match {:?} non supporté sur {}",
+                std::mem::discriminant(literal),
+                ty.llvm()
+            )));
         }
     }
     Ok(())
@@ -316,14 +312,13 @@ fn emit_chain_range(
         crate::types::literal_bound(bounds.start),
         crate::types::literal_bound(bounds.end),
     ) else {
-        return Err(CodegenError {
-            message: "bornes de plage non supportées".into(),
-        });
+        return Err(CodegenError::new("bornes de plage non supportées"));
     };
     if !ty.is_int() {
-        return Err(CodegenError {
-            message: format!("motif de plage non supporté sur {}", ty.llvm()),
-        });
+        return Err(CodegenError::new(format!(
+            "motif de plage non supporté sur {}",
+            ty.llvm()
+        )));
     }
     let sign = if bounds.signed { "s" } else { "u" };
     let upper = if bounds.inclusive { "le" } else { "lt" };
@@ -410,9 +405,9 @@ pub(super) fn emit_switch_enum(
             Pattern::TupleVariant { path, args, .. } => {
                 for a in args {
                     if !matches!(a, Pattern::Binding { .. } | Pattern::Wildcard { .. }) {
-                        return Err(CodegenError {
-                            message: "motif imbriqué dans une variante non supporté (v0.1)".into(),
-                        });
+                        return Err(CodegenError::new(
+                            "motif imbriqué dans une variante non supporté (v0.1)",
+                        ));
                     }
                 }
                 let vname = path.segments.last().map(|s| s.name.as_str()).unwrap_or("");
@@ -422,9 +417,10 @@ pub(super) fn emit_switch_enum(
                     .find(|(_, vn, _)| vn == vname)
                     .map(|(t, vn, s)| (*t, vn.clone(), s.clone()))
                 else {
-                    return Err(CodegenError {
-                        message: format!("variante '{}.{}' inconnue", ename, vname),
-                    });
+                    return Err(CodegenError::new(format!(
+                        "variante '{}.{}' inconnue",
+                        ename, vname
+                    )));
                 };
                 let cmp = gen.fresh_var("mvcmp");
                 let next = if i + 1 < n {
@@ -441,9 +437,7 @@ pub(super) fn emit_switch_enum(
                 break; // les bras suivants sont inaccessibles
             }
             _ => {
-                return Err(CodegenError {
-                    message: "motif de match non supporté sur un enum".into(),
-                });
+                return Err(CodegenError::new("motif de match non supporté sur un enum"));
             }
         }
         gen.deferred.push(d);
@@ -494,9 +488,7 @@ pub(super) fn emit_switch_type(
         }
     };
     if ty != LTy::ExcPair {
-        return Err(CodegenError {
-            message: "SwitchType sur une valeur non exception".into(),
-        });
+        return Err(CodegenError::new("SwitchType sur une valeur non exception"));
     }
     // charge la paire, extrait le tag, le stocke dans un alloca
     // (les blocs différés ne peuvent pas réutiliser les valeurs SSA)

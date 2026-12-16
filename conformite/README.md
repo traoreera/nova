@@ -38,25 +38,29 @@ lanceur le vérifie).
 | `v2_7_interfaces` | interfaces, défauts, bornes, `where`, fonctions associées, ambiguïté, `dyn`, `Box<dyn>` |
 | `v2_8_math_crypto` | `std::math` (libm), SHA-256 et HMAC (vecteurs FIPS/RFC) |
 | `motifs` | §23.1 motifs empruntés, §23.8 imbriqués/structures/gardes, §23.18 plages |
-| `texte_litteraux` | §23.5 comparaisons de textes, §23.22 littéraux préfixés, §22.5/§22.6 entiers |
+| `declarations` | §23.24 types inconnus, §23.25 position des erreurs du codegen |
+| `texte_litteraux` | §23.5 comparaisons de textes, §23.22 littéraux préfixés, §23.23 `print`, §22.5/§22.6 entiers |
 
 ## Écarts relevés en écrivant le corpus
 
-Corrigé :
+Corrigés :
 
 - une exception qu'aucun `except` d'un `try` n'accepte (autre type, ou
   `panic`) quittait la fonction sans détruire les locaux déclarés avant le
   `try` (`mir.rs`, bloc de propagation ; test
   `exceptions.rs::exception_non_appariee_detruit_les_locaux_d_avant_le_try`).
-
-Ouverts (hors corpus tant qu'ils ne sont pas tranchés) :
-
-- `print` d'une référence (`print(v.get(0))`, `print(&s)`) affiche l'adresse,
-  pas la valeur : il faut écrire `*r`. Non spécifié.
-- un nom de type inconnu n'est pas toujours refusé par le typage :
-  `fn f(x: Inconnu)` est accepté, et `except Inconnu` n'échoue qu'au codegen
-  (« type 'Inconnu' non supporté par le codegen »).
-- les erreurs émises par le codegen n'ont pas de position (`1:1`), par
-  exemple `print` d'un tableau.
+- `print` d'une référence affichait l'adresse, et un `char` non ASCII
+  n'était pas affiché (`%lc` sans locale) : §23.23
+  (`texte_litteraux/ok_print_references_et_caracteres.nx`).
+- un nom de type inconnu n'était pas toujours refusé par le typage
+  (`fn f(x: Inconnu)` accepté, `except Inconnu` refusé au seul codegen) :
+  §23.24 (`declarations/`).
+- les erreurs émises par le codegen n'avaient pas de position (`1:1`) :
+  §23.25 (`declarations/ko_erreur_du_codegen_situee.nx`).
 - l'aide du diagnostic `Send` (« écrire `impl Interface for Type` ») ne
-  convient pas à une interface structurelle.
+  convenait pas à une interface structurelle : elle explique maintenant la
+  règle (aucune référence dans le type).
+
+Limite restante : une erreur du codegen dans une instance générique est
+située dans le gabarit (souvent la std, par exemple `hash_map.nx` pour une
+clé `f64`), pas à l'appel qui l'a instanciée.

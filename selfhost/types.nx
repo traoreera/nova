@@ -392,6 +392,94 @@ fn check_value_recursion(r: &mut Resolver, nodes: &Vec<Node>, root: usize, check
     }
 }
 
+// `unknown_type_name` : premier nom de type ni structure, ni enum, ni
+// paramètre de `params` (un paramètre substitué est de genre 15)
+fn unknown_type_name(r: &Resolver, ty: usize, params: &Vec<string>) -> Option<string> {
+    let kind = kind_of(&*r, ty)
+    let kids = kids_of_ty(&*r, ty)
+    if kind == 10 {
+        let name = name_of(&*r, ty)
+        if kids.len() == 0 {
+            let mut p: usize = 0
+            while p < params.len() {
+                if params.get(p) == &name {
+                    return None
+                }
+                p += 1
+            }
+        }
+        if r.struct_index(&name).is_none() && r.enum_index(&name).is_none() {
+            return Some(name)
+        }
+    }
+    if kind == 10 || kind == 13 || kind == 7 || kind == 8 || kind == 9 || kind == 11 || kind == 12 {
+        let mut i: usize = 0
+        while i < kids.len() {
+            match unknown_type_name(&*r, *kids.get(i), params) {
+                Some(name) => {
+                    return Some(name)
+                }
+                None => {}
+            }
+            i += 1
+        }
+    }
+    return None
+}
+
+fn unknown_type_help() -> string {
+    return String.from("déclarer la structure ou l'enum, ou l'importer avec `use`")
+}
+
+// `check_unknown_field_types` : champs de structure et charges d'enum dont
+// un type est inconnu
+fn check_unknown_field_types(r: &mut Resolver, nodes: &Vec<Node>, root: usize, checks: &mut Checks) {
+    let mut i: usize = 0
+    while i < kid_count(nodes, root) {
+        let item = kid(nodes, root, i)
+        let mut params: Vec<string> = Vec::new()
+        let mut types: Vec<usize> = Vec::new()
+        if is(nodes, item, "Struct") {
+            params = r.type_param_names(nodes, kid(nodes, item, 2))
+            let list = kid(nodes, item, 3)
+            let mut f: usize = 0
+            while f < kid_count(nodes, list) {
+                types.push(kid(nodes, kid(nodes, list, f), 1))
+                f += 1
+            }
+        } else if is(nodes, item, "Enum") {
+            params = r.type_param_names(nodes, kid(nodes, item, 1))
+            let variants = kid(nodes, item, 2)
+            let mut v: usize = 0
+            while v < kid_count(nodes, variants) {
+                let payload = kid(nodes, kid(nodes, variants, v), 1)
+                if payload != 0 {
+                    let mut p: usize = 0
+                    while p < kid_count(nodes, payload) {
+                        types.push(kid(nodes, payload, p))
+                        p += 1
+                    }
+                }
+                v += 1
+            }
+        }
+        let mut t: usize = 0
+        while t < types.len() {
+            let node = *types.get(t)
+            let ty = r.ty_of(nodes, node)
+            match unknown_type_name(&*r, ty, &params) {
+                Some(name) => {
+                    let cause = resolve::quoted("type inconnu '", &name, "'")
+                    checks.add(resolve::type_start(nodes, node), resolve::type_end(nodes, node), cause, Some(unknown_type_help()))
+                }
+                None => {}
+            }
+            t += 1
+        }
+        i += 1
+    }
+}
+
 // ----- objets-interfaces et layout C -----
 
 fn is_boxed_dyn(r: &Resolver, ty: usize) -> bool {
@@ -941,6 +1029,7 @@ fn check_interface_impl(r: &mut Resolver, nodes: &Vec<Node>, imp: usize, checks:
 fn check_declarations(r: &mut Resolver, nodes: &Vec<Node>, root: usize) -> Vec<Diagnostic> {
     let mut checks = Checks { diagnostics: Vec::new() }
     check_value_recursion(r, nodes, root, &mut checks)
+    check_unknown_field_types(r, nodes, root, &mut checks)
     let mut i: usize = 0
     while i < kid_count(nodes, root) {
         let item = kid(nodes, root, i)

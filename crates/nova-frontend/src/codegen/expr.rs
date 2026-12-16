@@ -32,13 +32,11 @@ pub(super) fn coerce_box_to_dyn(
     gen: &mut FnGen,
 ) -> Result<(LTy, String), CodegenError> {
     if lty != LTy::Struct(vec![LTy::Ptr]) {
-        return Err(CodegenError {
-            message: format!(
-                "coercion vers 'Box<{}>' : la représentation de 'Box<{}>' est inattendue",
-                dyn_ty.display(),
-                source.display()
-            ),
-        });
+        return Err(CodegenError::new(format!(
+            "coercion vers 'Box<{}>' : la représentation de 'Box<{}>' est inattendue",
+            dyn_ty.display(),
+            source.display()
+        )));
     }
     let vtable = gen.vtable_global(source, dyn_ty)?;
     let thin = gen.fresh_var("box_ptr");
@@ -69,13 +67,11 @@ pub(super) fn coerce_to_dyn(
     gen: &mut FnGen,
 ) -> Result<(LTy, String), CodegenError> {
     if lty != LTy::Ptr {
-        return Err(CodegenError {
-            message: format!(
-                "coercion vers '{}' : '{}' n'est pas une référence mince",
-                dyn_ty.display(),
-                source.display()
-            ),
-        });
+        return Err(CodegenError::new(format!(
+            "coercion vers '{}' : '{}' n'est pas une référence mince",
+            dyn_ty.display(),
+            source.display()
+        )));
     }
     let vtable = gen.vtable_global(source, dyn_ty)?;
     let first = gen.fresh_var("dyn_data");
@@ -143,16 +139,14 @@ fn eval_path_value(
             if sig.type_params.is_empty() {
                 return Ok((LTy::Ptr, format!("@{llvm_name}")));
             }
-            let inst = function_value_instance(path, sig, gen).ok_or_else(|| CodegenError {
-                message: format!(
+            let inst = function_value_instance(path, sig, gen).ok_or_else(|| {
+                CodegenError::new(format!(
                     "fonction générique '{joined}' prise comme valeur : instance inconnue"
-                ),
+                ))
             })?;
             return Ok((LTy::Ptr, format!("@{}", instance_symbol(&llvm_name, &inst))));
         }
-        return Err(CodegenError {
-            message: format!("variable '{}' inconnue", name),
-        });
+        return Err(CodegenError::new(format!("variable '{}' inconnue", name)));
     };
     let t = gen.fresh_var("ld");
     let _ = writeln!(
@@ -175,12 +169,10 @@ fn eval_path_value(
         while let Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } = &cur_sty {
             let pointee = ty_llvm(inner, gen.program)?;
             if matches!(pointee, LTy::Ptr) || matches!(inner.as_ref(), Ty::Str) {
-                return Err(CodegenError {
-                    message: format!(
-                        "accès à un champ à travers '{}' non supporté",
-                        inner.display()
-                    ),
-                });
+                return Err(CodegenError::new(format!(
+                    "accès à un champ à travers '{}' non supporté",
+                    inner.display()
+                )));
             }
             let dl = gen.fresh_var("dref");
             let _ = writeln!(
@@ -296,9 +288,7 @@ pub(super) fn eval_unary(
         }
         UnaryOp::BitNot => {
             if !matches!(ty, LTy::Int { .. }) {
-                return Err(CodegenError {
-                    message: "'~' exige un entier".into(),
-                });
+                return Err(CodegenError::new("'~' exige un entier"));
             }
             let _ = writeln!(gen.out, "  {} = xor {} {}, -1", t, ty.llvm(), val);
             Ok((ty, t))
@@ -310,9 +300,9 @@ pub(super) fn eval_unary(
                 _ => Ty::Error,
             };
             if ty != LTy::Ptr || matches!(pointee_sem, Ty::Str | Ty::Void) {
-                return Err(CodegenError {
-                    message: "déréférencement non supporté pour ce type".into(),
-                });
+                return Err(CodegenError::new(
+                    "déréférencement non supporté pour ce type",
+                ));
             }
             let pointee = ty_llvm(&pointee_sem, gen.program)?;
             let _ = writeln!(gen.out, "  {} = load {}, ptr {}", t, pointee.llvm(), val);
@@ -465,12 +455,10 @@ fn text_pair(operand: &TextOperand, gen: &mut FnGen) -> Result<String, CodegenEr
         );
         return Ok(pair);
     }
-    Err(CodegenError {
-        message: format!(
-            "comparaison de texte sur une représentation inattendue ({})",
-            operand.lty.llvm()
-        ),
-    })
+    Err(CodegenError::new(format!(
+        "comparaison de texte sur une représentation inattendue ({})",
+        operand.lty.llvm()
+    )))
 }
 
 /// `a == b`, `a < b`… sur deux textes : ordre des octets (`@nova_str_cmp`),
@@ -589,9 +577,7 @@ fn arith_logic_instr(
         }
         BinaryOp::Rem => {
             if is_float {
-                return Err(CodegenError {
-                    message: "'%' sur flottant non supporté".into(),
-                });
+                return Err(CodegenError::new("'%' sur flottant non supporté"));
             }
             emit_div_check(lval, rval, common, gen)?;
             let op = if int_signed(common) { "srem" } else { "urem" };

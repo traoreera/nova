@@ -168,6 +168,18 @@ impl Gen {
                 return
             },
         }
+        // les erreurs de la fonction sont situées à son nom, ou plus finement
+        // à l'instruction en cours (`emit_block`)
+        let located = self.fns.get(f)
+        let located_file = located.file
+        let located_start = located.start
+        let located_end = located.end
+        self.cur_located = true
+        self.cur_file = located_file
+        self.fn_start = located_start
+        self.fn_end = located_end
+        self.cur_start = located_start
+        self.cur_end = located_end
         // `main` NOVA devient `nova_main` ; un wrapper C `i32 @main` est émis
         // par `generate`
         let mut llvm_name = String.from("")

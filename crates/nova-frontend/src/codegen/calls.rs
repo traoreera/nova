@@ -111,13 +111,11 @@ fn eval_field_method_call(
         return emit_dyn_method_call(base, &recv_ty, method, args, gen);
     }
     let Some((type_name, slot, msig)) = resolve_method(gen, callee.span, &recv_ty, method) else {
-        return Err(CodegenError {
-            message: format!(
-                "méthode '{}' introuvable sur '{}'",
-                method,
-                recv_ty.display()
-            ),
-        });
+        return Err(CodegenError::new(format!(
+            "méthode '{}' introuvable sur '{}'",
+            method,
+            recv_ty.display()
+        )));
     };
     let call = MethodCall {
         recv_expr: base,
@@ -133,20 +131,16 @@ fn eval_field_method_call(
 /// Builtin `spawn(future)` : confie la future au runtime et rend son handle.
 fn emit_spawn(args: &[Expr], gen: &mut FnGen) -> Result<(LTy, String), CodegenError> {
     let Some(future) = args.first() else {
-        return Err(CodegenError {
-            message: "spawn exige une Future<T>".into(),
-        });
+        return Err(CodegenError::new("spawn exige une Future<T>"));
     };
     if args.len() != 1 {
-        return Err(CodegenError {
-            message: "spawn attend exactement 1 argument".into(),
-        });
+        return Err(CodegenError::new("spawn attend exactement 1 argument"));
     }
     let (future_ty, future_value) = eval_expr(future, gen)?;
     if future_ty != LTy::Ptr {
-        return Err(CodegenError {
-            message: "la représentation d'une future doit être un pointeur".into(),
-        });
+        return Err(CodegenError::new(
+            "la représentation d'une future doit être un pointeur",
+        ));
     }
     let handle = gen.fresh_var("spawned_future");
     let _ = writeln!(
@@ -161,14 +155,10 @@ fn emit_spawn(args: &[Expr], gen: &mut FnGen) -> Result<(LTy, String), CodegenEr
 /// Builtin `block_on(future)` : attend la future jusqu'à son résultat.
 fn emit_block_on(args: &[Expr], gen: &mut FnGen) -> Result<(LTy, String), CodegenError> {
     let Some(future) = args.first() else {
-        return Err(CodegenError {
-            message: "block_on exige une Future<T>".into(),
-        });
+        return Err(CodegenError::new("block_on exige une Future<T>"));
     };
     if args.len() != 1 {
-        return Err(CodegenError {
-            message: "block_on attend exactement 1 argument".into(),
-        });
+        return Err(CodegenError::new("block_on attend exactement 1 argument"));
     }
     eval_future_wait(future, gen)
 }
@@ -249,9 +239,9 @@ pub(super) fn emit_indirect_call(
     gen: &mut FnGen,
 ) -> Result<(LTy, String), CodegenError> {
     let Ty::FnPtr { params, ret, c_abi } = expr_ty(callee, gen) else {
-        return Err(CodegenError {
-            message: "appel indirect : le callee n'est pas un pointeur de fonction".into(),
-        });
+        return Err(CodegenError::new(
+            "appel indirect : le callee n'est pas un pointeur de fonction",
+        ));
     };
     let (_, target) = eval_expr(callee, gen)?;
     let mut arg_strs = Vec::new();
@@ -426,18 +416,16 @@ pub(super) fn emit_dyn_method_call(
     gen: &mut FnGen,
 ) -> Result<(LTy, String), CodegenError> {
     let Some((interface, iface_args, depth)) = dyn_target(recv_ty) else {
-        return Err(CodegenError {
-            message: format!(
-                "appel de '{method}' : receveur '{}' non supporté pour un objet-interface",
-                recv_ty.display()
-            ),
-        });
+        return Err(CodegenError::new(format!(
+            "appel de '{method}' : receveur '{}' non supporté pour un objet-interface",
+            recv_ty.display()
+        )));
     };
     let method = types::split_forced(method).0;
     let Some((index, sig)) = dyn_method_sig(gen.program, &interface, &iface_args, method) else {
-        return Err(CodegenError {
-            message: format!("méthode '{method}' introuvable sur 'dyn {interface}'"),
-        });
+        return Err(CodegenError::new(format!(
+            "méthode '{method}' introuvable sur 'dyn {interface}'"
+        )));
     };
     let (_, mut fat) = eval_expr(recv_expr, gen)?;
     // `&&dyn I` : la valeur est l'adresse du pointeur gras, que l'on charge
@@ -532,11 +520,11 @@ pub(super) fn emit_method_call(
     } else {
         let pre = impl_pre_bound(msig, recv_ty);
         let arg_tys = call_arg_tys(args, gen);
-        instance_args(msig, type_args, &arg_tys, &pre, gen, site).ok_or_else(|| CodegenError {
-            message: format!(
+        instance_args(msig, type_args, &arg_tys, &pre, gen, site).ok_or_else(|| {
+            CodegenError::new(format!(
                 "arguments de type non inférés pour '{}.{}'",
                 type_name, method
-            ),
+            ))
         })?
     };
     let self_sem = self_sem_ty(msig, type_name, &inst_args);
@@ -687,18 +675,18 @@ pub(super) fn eval_future_wait(
     gen: &mut FnGen,
 ) -> Result<(LTy, String), CodegenError> {
     let future_sem = expr_ty(future, gen);
-    let result_sem = future_sem
-        .as_future()
-        .cloned()
-        .ok_or_else(|| CodegenError {
-            message: format!("poll attend Future<T>, reçu '{}'", future_sem.display()),
-        })?;
+    let result_sem = future_sem.as_future().cloned().ok_or_else(|| {
+        CodegenError::new(format!(
+            "poll attend Future<T>, reçu '{}'",
+            future_sem.display()
+        ))
+    })?;
     let result_ty = ty_llvm(&result_sem, gen.program)?;
     let (future_ty, future_val) = eval_expr(future, gen)?;
     if future_ty != LTy::Ptr {
-        return Err(CodegenError {
-            message: "la représentation d'une future doit être un pointeur".into(),
-        });
+        return Err(CodegenError::new(
+            "la représentation d'une future doit être un pointeur",
+        ));
     }
     null_moved_string(future, gen);
 
@@ -810,9 +798,10 @@ pub(super) fn finish_exception_out_call(slot: &str, gen: &mut FnGen) -> Result<(
     let drops = gen.unwind.drops.clone();
     if let Some((name, block)) = target {
         let Some((alloca, LTy::ExcPair)) = gen.lookup(&name) else {
-            return Err(CodegenError {
-                message: format!("slot d'exception '{}' introuvable", name),
-            });
+            return Err(CodegenError::new(format!(
+                "slot d'exception '{}' introuvable",
+                name
+            )));
         };
         let _ = writeln!(gen.out, "  store {{ ptr, i64 }} {}, ptr {}", pair, alloca);
         for drop in &drops {
@@ -824,9 +813,9 @@ pub(super) fn finish_exception_out_call(slot: &str, gen: &mut FnGen) -> Result<(
             emit_drop_local(drop, gen)?;
         }
         let Some(exception_out) = gen.exception_out.clone() else {
-            return Err(CodegenError {
-                message: "aucune sortie d'exception pour une fonction NOVA".into(),
-            });
+            return Err(CodegenError::new(
+                "aucune sortie d'exception pour une fonction NOVA",
+            ));
         };
         let _ = writeln!(
             gen.out,
@@ -871,9 +860,7 @@ pub(super) fn emit_free_call_bound(
     } else {
         let arg_tys = call_arg_tys(args, gen);
         instance_args(sig, type_args, &arg_tys, pre_bound, gen, site).ok_or_else(|| {
-            CodegenError {
-                message: format!("arguments de type non inférés pour '{name}'"),
-            }
+            CodegenError::new(format!("arguments de type non inférés pour '{name}'"))
         })?
     };
     let call_name = if sig.type_params.is_empty() {

@@ -6,9 +6,10 @@ pub(super) fn struct_info<'a>(
     name: &str,
     program: &'a Program,
 ) -> Result<&'a crate::resolve::StructInfo, CodegenError> {
-    program.structs.get(name).ok_or_else(|| CodegenError {
-        message: format!("struct '{}' introuvable", name),
-    })
+    program
+        .structs
+        .get(name)
+        .ok_or_else(|| CodegenError::new(format!("struct '{}' introuvable", name)))
 }
 
 /// Littéral `[e0, e1, …]` : `[N x T]` construit par insertvalue.
@@ -17,9 +18,9 @@ pub(super) fn eval_array_literal(
     gen: &mut FnGen,
 ) -> Result<(LTy, String), CodegenError> {
     if elements.is_empty() {
-        return Err(CodegenError {
-            message: "tableau vide : annotation de type requise".into(),
-        });
+        return Err(CodegenError::new(
+            "tableau vide : annotation de type requise",
+        ));
     }
     let n = elements.len() as u64;
     // indice de type attendu : `[Option<i64>; 2]` → chaque élément Option<i64>
@@ -80,9 +81,7 @@ pub(super) fn eval_index(
 ) -> Result<(LTy, String), CodegenError> {
     let (ptr, arr) = array_place(base, gen)?;
     let LTy::Array(n, ref elem) = arr else {
-        return Err(CodegenError {
-            message: "indexation sur un non-tableau".into(),
-        });
+        return Err(CodegenError::new("indexation sur un non-tableau"));
     };
     let (ity, ival) = eval_expr(index, gen)?;
     let i64t = LTy::Int {
@@ -132,9 +131,7 @@ pub(super) fn array_place(base: &Expr, gen: &mut FnGen) -> Result<(String, LTy),
     }
     let (t, v) = eval_expr(base, gen)?;
     if !matches!(t, LTy::Array(..)) {
-        return Err(CodegenError {
-            message: "indexation sur un non-tableau".into(),
-        });
+        return Err(CodegenError::new("indexation sur un non-tableau"));
     }
     let alloca = gen.fresh_var("arrtmp");
     let _ = writeln!(gen.out, "  {} = alloca {}", alloca, t.llvm());
@@ -172,12 +169,10 @@ pub(super) fn place_field_step(
         };
         let pointee = ty_llvm(&inner, gen.program)?;
         if matches!(inner, Ty::Str) {
-            return Err(CodegenError {
-                message: format!(
-                    "accès à un champ à travers '{}' non supporté",
-                    inner.display()
-                ),
-            });
+            return Err(CodegenError::new(format!(
+                "accès à un champ à travers '{}' non supporté",
+                inner.display()
+            )));
         }
         // charger la référence : la valeur stockée EST l'adresse
         // de l'objet — c'est elle qu'on veut pour le GEP suivant
@@ -190,30 +185,30 @@ pub(super) fn place_field_step(
     let adt = match sem {
         Ty::Adt { name, .. } => name.clone(),
         _ => {
-            return Err(CodegenError {
-                message: format!("champ '{}' sur un non-struct", field),
-            })
+            return Err(CodegenError::new(format!(
+                "champ '{}' sur un non-struct",
+                field
+            )))
         }
     };
-    let info = gen.program.structs.get(&adt).ok_or_else(|| CodegenError {
-        message: format!("type '{}' inconnu", adt),
-    })?;
+    let info = gen
+        .program
+        .structs
+        .get(&adt)
+        .ok_or_else(|| CodegenError::new(format!("type '{}' inconnu", adt)))?;
     let idx = info
         .fields
         .iter()
         .position(|(n, _)| n == field)
-        .ok_or_else(|| CodegenError {
-            message: format!("champ '{}' inconnu sur '{}'", field, adt),
-        })?;
+        .ok_or_else(|| CodegenError::new(format!("champ '{}' inconnu sur '{}'", field, adt)))?;
     let container = lty.llvm();
     let LTy::Struct(fields) = &*lty else {
-        return Err(CodegenError {
-            message: "accès à un champ sur un non-struct".into(),
-        });
+        return Err(CodegenError::new("accès à un champ sur un non-struct"));
     };
-    let next_lty = fields.get(idx).cloned().ok_or_else(|| CodegenError {
-        message: "index de champ hors limites".into(),
-    })?;
+    let next_lty = fields
+        .get(idx)
+        .cloned()
+        .ok_or_else(|| CodegenError::new("index de champ hors limites"))?;
     let next_sem = info.fields[idx].1.clone();
     let slot = gen.fresh_var("pfld");
     let _ = writeln!(
@@ -236,9 +231,7 @@ pub(super) fn place_ptr(expr: &Expr, gen: &mut FnGen) -> Result<(LTy, String, Ty
         ExprKind::Path(path) => {
             let name = &path.segments[0].name;
             let Some((alloca, lty)) = gen.lookup(name) else {
-                return Err(CodegenError {
-                    message: format!("emplacement '{}' inconnu", name),
-                });
+                return Err(CodegenError::new(format!("emplacement '{}' inconnu", name)));
             };
             let mut sem = gen.sem_ty(name).unwrap_or(Ty::Error);
             let mut cur_lty = lty;
@@ -267,9 +260,7 @@ pub(super) fn place_ptr(expr: &Expr, gen: &mut FnGen) -> Result<(LTy, String, Ty
                 sem = (**inner).clone();
             }
             let LTy::Array(n, ref elem) = lty else {
-                return Err(CodegenError {
-                    message: "indexation sur un non-tableau".into(),
-                });
+                return Err(CodegenError::new("indexation sur un non-tableau"));
             };
             let (ity, ival) = eval_expr(index, gen)?;
             let i64t = LTy::Int {
@@ -304,9 +295,9 @@ pub(super) fn place_ptr(expr: &Expr, gen: &mut FnGen) -> Result<(LTy, String, Ty
         } => {
             let (ty, val) = eval_expr(inner, gen)?;
             if ty != LTy::Ptr {
-                return Err(CodegenError {
-                    message: "déréférencement d'une valeur non pointeur".into(),
-                });
+                return Err(CodegenError::new(
+                    "déréférencement d'une valeur non pointeur",
+                ));
             }
             let pointee_sem = match expr_ty(inner, gen) {
                 Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => *inner,
@@ -315,9 +306,7 @@ pub(super) fn place_ptr(expr: &Expr, gen: &mut FnGen) -> Result<(LTy, String, Ty
             let pointee = ty_llvm(&pointee_sem, gen.program)?;
             Ok((pointee, val, pointee_sem))
         }
-        _ => Err(CodegenError {
-            message: "emplacement invalide pour une référence".into(),
-        }),
+        _ => Err(CodegenError::new("emplacement invalide pour une référence")),
     }
 }
 
@@ -344,8 +333,8 @@ pub(super) fn eval_struct_literal(
             .fields
             .iter()
             .position(|(n, _)| n == &f.name.name)
-            .ok_or_else(|| CodegenError {
-                message: format!("champ '{}' inconnu sur '{}'", f.name.name, name),
+            .ok_or_else(|| {
+                CodegenError::new(format!("champ '{}' inconnu sur '{}'", f.name.name, name))
             })?;
         let fty = types::instantiate(&info.fields[idx].1, &info.type_params, &sargs);
         gen.expected = Some(fty);
@@ -359,9 +348,10 @@ pub(super) fn eval_struct_literal(
     let mut result: Option<String> = None;
     for (i, slot) in vals.iter().enumerate() {
         let Some((_, t, v)) = slot else {
-            return Err(CodegenError {
-                message: format!("champ manquant dans le littéral '{}'", name),
-            });
+            return Err(CodegenError::new(format!(
+                "champ manquant dans le littéral '{}'",
+                name
+            )));
         };
         let field_lt = match &lty {
             LTy::Struct(fs) => fs[i].clone(),
@@ -419,9 +409,7 @@ pub(super) fn eval_field_access(
     let base_sem = expr_ty(base, gen);
     let (bty, bval) = load_through_refs(bty, bval, base_sem.clone(), gen)?;
     let LTy::Struct(fields) = &bty else {
-        return Err(CodegenError {
-            message: "accès à un champ sur un non-struct".into(),
-        });
+        return Err(CodegenError::new("accès à un champ sur un non-struct"));
     };
     // retrouver l'index du champ via le Ty ADT (à travers les refs)
     let mut adt_sem = gen.env_ty(base);
@@ -437,12 +425,11 @@ pub(super) fn eval_field_access(
         .structs
         .get(&adt_name)
         .and_then(|info| info.fields.iter().position(|(n, _)| n == field))
-        .ok_or_else(|| CodegenError {
-            message: format!("champ '{}' inconnu", field),
-        })?;
-    let field_ty = fields.get(idx).cloned().ok_or_else(|| CodegenError {
-        message: "index de champ hors limites".into(),
-    })?;
+        .ok_or_else(|| CodegenError::new(format!("champ '{}' inconnu", field)))?;
+    let field_ty = fields
+        .get(idx)
+        .cloned()
+        .ok_or_else(|| CodegenError::new("index de champ hors limites"))?;
     let t = gen.fresh_var("fld");
     let _ = writeln!(
         gen.out,

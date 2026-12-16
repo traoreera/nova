@@ -40,7 +40,9 @@ impl Gen {
         let mut i: usize = 0
         while i < n {
             let st = self.stmt_at(f, b, i)
+            self.locate_statement(&st)
             self.emit_statement(&st)
+            self.locate_function()
             if self.failed() {
                 return
             }
@@ -48,7 +50,42 @@ impl Gen {
         }
         self.unwind = self.term_unwind_at(f, b)
         let term = self.term_at(f, b)
+        self.locate_terminator(&term)
         self.emit_terminator(&term)
+        self.locate_function()
+    }
+
+    // retour à la position de la fonction
+    fn locate_function(&mut self) {
+        self.cur_start = self.fn_start
+        self.cur_end = self.fn_end
+    }
+
+    fn locate_node(&mut self, start: usize, end: usize) {
+        let s0 = tree::start_of(self.nodes(), start)
+        let e0 = tree::end_of(self.nodes(), end)
+        self.cur_start = s0
+        self.cur_end = e0
+    }
+
+    // `statement_span` : valeur d'un let, cible et valeur d'une
+    // affectation, expression évaluée ; sinon la fonction
+    fn locate_statement(&mut self, st: &MStmt) {
+        let k = st.kind
+        if k == 1 || k == 5 || k == 9 || k == 3 {
+            self.locate_node(st.a, st.a)
+        } else if k == 2 {
+            self.locate_node(st.a, st.b)
+        }
+    }
+
+    // `terminator_span` : condition, valeur retournée ou levée, message
+    // de `panic`
+    fn locate_terminator(&mut self, term: &Term) {
+        let k = term.kind
+        if (k == 2 || k == 3 || k == 4 || k == 7) && term.expr != 0 {
+            self.locate_node(term.expr, term.expr)
+        }
     }
 
     // genres : 0 unwind, 1 let, 2 assign, 3 eval, 4 drop, 5 letexc,

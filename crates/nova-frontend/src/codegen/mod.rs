@@ -26,10 +26,34 @@ use std::fmt::Write as _;
 use crate::ast::{BinaryOp, Expr, ExprKind, Literal, Pattern, UnaryOp};
 use crate::mir::{BasicBlock, MirFunction, MirModule, MirStatement, Terminator, UnwindContext};
 use crate::resolve::{FnSig, Program};
+use crate::source::Span;
 use crate::types::{self, Ty, TypeEnv};
 
 pub struct CodegenError {
     pub message: String,
+    /// instruction MIR en cours d'émission (à défaut, le nom de la fonction) ;
+    /// `None` hors de toute fonction
+    pub span: Option<Span>,
+    /// fonction source (nom HIR, gabarit pour une instance générique) : son
+    /// fichier situe `span`
+    pub function: Option<String>,
+}
+
+impl CodegenError {
+    pub(crate) fn new(message: impl Into<String>) -> CodegenError {
+        CodegenError {
+            message: message.into(),
+            span: None,
+            function: None,
+        }
+    }
+
+    /// Situe l'erreur, si elle ne l'est pas déjà (l'instruction la plus
+    /// intérieure gagne).
+    fn at(mut self, span: Span) -> CodegenError {
+        self.span.get_or_insert(span);
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -162,7 +186,6 @@ const PRINT_FORMATS: &[(&str, &str)] = &[
     (".nova_fmt_i", "%lld "),
     (".nova_fmt_u", "%llu "),
     (".nova_fmt_f", "%g "),
-    (".nova_fmt_c", "%lc "),
     (".nova_fmt_p", "%p "),
     (".nova_fmt_true", "true"),
     (".nova_fmt_false", "false"),
@@ -292,6 +315,7 @@ pub fn generate_with_options(
     out.push('\n');
     emit_runtime(&mut out);
     emit_str_cmp(&mut out);
+    emit_print_char(&mut out);
     // monomorphisation : duplique les fonctions génériques pour
     // chaque combinaison d'arguments de type réellement appelée
     let mut functions = module.functions.clone();
@@ -322,7 +346,12 @@ pub fn generate_with_options(
             &mut shared,
             &mut out,
             inst,
-        )?;
+        )
+        .map_err(|e| {
+            let mut e = e.at(function.span);
+            e.function.get_or_insert_with(|| sig_name.to_string());
+            e
+        })?;
     }
     if let Some(ret) = main_ret {
         emit_main_wrapper(&ret, &mut out);
@@ -377,13 +406,15 @@ fn ty_llvm(ty: &Ty, program: &Program) -> Result<LTy, CodegenError> {
                 }
                 return Ok(LTy::Struct(fields));
             }
-            Err(CodegenError {
-                message: format!("type '{}' non supporté par le codegen", name),
-            })
+            Err(CodegenError::new(format!(
+                "type '{}' non supporté par le codegen",
+                name
+            )))
         }
-        other => Err(CodegenError {
-            message: format!("type non supporté par le codegen : {}", other.display()),
-        }),
+        other => Err(CodegenError::new(format!(
+            "type non supporté par le codegen : {}",
+            other.display()
+        ))),
     }
 }
 
@@ -409,9 +440,7 @@ struct EnumLayout {
 /// Calcule le layout LLVM d'un enum instancié (`Option<i64>`…).
 fn enum_layout(name: &str, args: &[Ty], program: &Program) -> Result<EnumLayout, CodegenError> {
     let Some(info) = program.enums.get(name) else {
-        return Err(CodegenError {
-            message: format!("enum '{}' inconnu", name),
-        });
+        return Err(CodegenError::new(format!("enum '{}' inconnu", name)));
     };
     let mut fields: Vec<LTy> = vec![LTy::Int {
         bits: 64,
