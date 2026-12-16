@@ -320,7 +320,20 @@ impl Server {
                         ]),
                     ),
                 ]);
-                self.respond(output, id, capabilities)
+                self.respond(
+                    output,
+                    id,
+                    json::object(vec![
+                        ("capabilities", capabilities),
+                        (
+                            "serverInfo",
+                            json::object(vec![
+                                ("name", json::string("novalsp")),
+                                ("version", json::string(env!("CARGO_PKG_VERSION"))),
+                            ]),
+                        ),
+                    ]),
+                )
             }
             "shutdown" => self.respond(output, id, Json::Null),
             "textDocument/hover" => self.text_document_request(output, id, params, ide::hover),

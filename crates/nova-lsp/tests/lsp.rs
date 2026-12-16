@@ -107,6 +107,10 @@ fn did_open_sur_un_fichier_casse_publie_des_diagnostics() {
         if !initialized {
             let message = server.recv();
             if message.contains("\"id\":1") {
+                assert!(
+                    message.contains("\"capabilities\""),
+                    "la réponse initialize doit contenir result.capabilities : {message}"
+                );
                 initialized = true;
                 server.send(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#);
             }
