@@ -6,6 +6,10 @@ avec les chantiers V2.1 à V2.7 de `V0.2.md`.
 
 ## Verdict
 
+**Fait (décembre 2026)** : le compilateur NOVA écrit en NOVA (`selfhost/`)
+se compile lui-même et atteint un point fixe, voir l'étape 6. L'évaluation
+initiale suit.
+
 **Pas encore, mais c'est atteignable.** Le langage sait déjà exprimer
 l'essentiel d'un compilateur : enums récursifs via `Box`, `Vec`, `HashMap`,
 `StringBuilder`, génériques, interfaces, exceptions, FFI vers C. La seule
@@ -231,9 +235,23 @@ jusqu'au bout :
    `&temporaire` est refusé (d'où `fmt(modèle, Vec<string>)` par valeur et
    des `let` intermédiaires), et `self.a.f(self.b…)` emprunte `self` en
    entier.
-6. **Amorçage** : le compilateur NOVA, compilé par le compilateur Rust, se
-   compile lui-même ; la seconde génération doit produire un binaire identique
-   à la première. Le code Rust passe alors en maintenance.
+6. **Amorçage** (`selfhost/driver.nx`) — **fait**. `selfhost build
+   <racine.nx> <sortie>` enchaîne comme `nova build` : IR, `llvm-as`, `llc`,
+   puis `cc` pour chaque unité C compagnon du projet (nova.md §23.20) et pour
+   la liaison avec les bibliothèques `@link`. Le runtime des futures est
+   devenu le compagnon de `std/mod.nx` (`std/mod.c`), si bien que les deux
+   pilotes le trouvent par la même règle, sans copie embarquée. Les
+   intermédiaires portent le nom du source (`main.ll`) dans un répertoire
+   privé : llvm-as inscrit ce nom dans l'objet, et le binaire ne dépend plus
+   du nom de la sortie. Résultat : la génération 1 (le compilateur NOVA
+   construit par le compilateur Rust), la génération 2 (construite par la
+   génération 1) et la génération 3 sont **identiques à l'octet près**
+   (environ 7,7 Mo, une quarantaine de secondes par génération). Le test
+   `selfhost.rs::amorcage_point_fixe` vérifie le point fixe, puis fait
+   construire par la génération 1 un programme avec compagnon C, libm et
+   `async`, et un programme invalide. Le compilateur Rust reste la référence
+   de chaque étape (les comparaisons `nova tokens` … `nova ir`) ; il peut
+   passer en maintenance.
 
 Chaque étape apporte une valeur même si la suite est reportée : l'étape 2 à
 elle seule est le meilleur banc d'essai du langage sur un vrai programme.

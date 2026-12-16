@@ -13,7 +13,7 @@ mod sys;
 use std::collections::vec::Vec;
 use std::io;
 
-// ----- fonctions C du runtime lié à chaque binaire (`runtime/async.c`) -----
+// ----- fonctions C du runtime lié à chaque binaire (`std/mod.c`) -----
 
 @extern("C")
 fn nova_rt_arg_count() -> i64

@@ -1654,25 +1654,52 @@ fn is_std_file(module: &Vec<string>) -> bool {
 // Le texte de `nova ir` : chargement, résolution, typage et possession de
 // tous les fichiers (std comprise) ; puis HIR et MIR de toutes les fonctions,
 // et codegen.
+// Résultat d'une compilation : l'IR (ou, si `ok` est faux, le texte des
+// diagnostics de la première étape qui échoue), les chemins des fichiers du
+// projet (pour leurs compagnons C, nova.md §23.20) et les bibliothèques
+// `@link`, comme `nova build` (`main.rs::frontend_ir`).
+struct Compiled {
+    text: string,
+    ok: bool,
+    paths: Vec<string>,
+    libraries: Vec<string>,
+}
+
+fn failed_with(out: StringBuilder) -> Compiled {
+    return Compiled { text: out.to_string(), ok: false, paths: Vec::new(), libraries: Vec::new() }
+}
+
+// Texte de `nova ir` : l'IR, ou les diagnostics.
 fn render(root: &str) -> Result<string, string> {
+    match compile(root) {
+        Ok(compiled) => {
+            return Ok(String.from(&compiled.text))
+        }
+        Err(message) => {
+            return Err(message)
+        }
+    }
+}
+
+fn compile(root: &str) -> Result<Compiled, string> {
     match project::load(root) {
         Ok(loaded) => {
             let mut project = loaded
             let mut out = StringBuilder::new()
             if project.diagnostics.len() > 0 {
                 project::push_diagnostics(&mut out, &project.diagnostics)
-                return Ok(out.to_string())
+                return Ok(failed_with(out))
             }
             let imports = project::resolve_imports(&mut project)
             if imports.len() > 0 {
                 project::push_diagnostics(&mut out, &imports)
-                return Ok(out.to_string())
+                return Ok(failed_with(out))
             }
             let mut located: Vec<Located> = Vec::new()
             let global = types::collect_project(&project, &mut located)
             if located.len() > 0 {
                 project::push_diagnostics(&mut out, &located)
-                return Ok(out.to_string())
+                return Ok(failed_with(out))
             }
             let mut c = check::new_checker(global)
             let mut type_checks: Vec<Located> = Vec::new()
@@ -1687,7 +1714,7 @@ fn render(root: &str) -> Result<string, string> {
             }
             if type_checks.len() > 0 {
                 project::push_diagnostics(&mut out, &type_checks)
-                return Ok(out.to_string())
+                return Ok(failed_with(out))
             }
             let mut env_index: HashMap<string, usize> = HashMap::new()
             let mut e: usize = 0
@@ -1722,7 +1749,7 @@ fn render(root: &str) -> Result<string, string> {
             }
             if checks.len() > 0 {
                 project::push_diagnostics(&mut out, &checks)
-                return Ok(out.to_string())
+                return Ok(failed_with(out))
             }
             let mut m = mir::new_mir(o)
             let mut arenas: Vec<Vec<Node>> = Vec::new()
@@ -1743,6 +1770,15 @@ fn render(root: &str) -> Result<string, string> {
                 arenas.push(m.take_nodes())
                 k += 1
             }
+            let mut paths: Vec<string> = Vec::new()
+            let mut libraries: Vec<string> = Vec::new()
+            let mut p: usize = 0
+            while p < project.files.len() {
+                let file = project.files.get(p)
+                paths.push(String.from(&file.path))
+                link_libraries(&file.parsed.parser.nodes, &mut libraries)
+                p += 1
+            }
             let mut gen = new_gen(m, arenas, fns)
             let ir = gen.generate()
             if gen.failed() {
@@ -1750,12 +1786,39 @@ fn render(root: &str) -> Result<string, string> {
                 let mut failure: Vec<Located> = Vec::new()
                 failure.push(Located { path: String.from(&file.path), diagnostic: Diagnostic { start: 0, end: 0, cause: String.from(&gen.err), expected: None, found: None, help: None } })
                 project::push_diagnostics(&mut out, &failure)
-                return Ok(out.to_string())
+                return Ok(failed_with(out))
             }
-            return Ok(ir)
+            return Ok(Compiled { text: ir, ok: true, paths: paths, libraries: libraries })
         }
         Err(message) => {
             return Err(message)
         }
+    }
+}
+
+// Bibliothèques `@link("…")` d'un fichier, dans l'ordre du source, sans
+// doublon (`main.rs::link_libraries`) : un attribut `link` n'est accepté que
+// sur une fonction, `resolve` l'a vérifié.
+fn link_libraries(nodes: &Vec<Node>, out: &mut Vec<string>) {
+    let mut i: usize = 0
+    while i < nodes.len() {
+        if tree::is(nodes, i, "Attr") && tree::text_of(nodes, tree::kid(nodes, i, 0)) == "link" {
+            let args = tree::kid(nodes, i, 1)
+            if tree::kid_count(nodes, args) == 1 {
+                let library = tree::text_of(nodes, tree::kid(nodes, args, 0))
+                let mut seen = false
+                let mut j: usize = 0
+                while j < out.len() {
+                    if out.get(j) == library {
+                        seen = true
+                    }
+                    j += 1
+                }
+                if !seen {
+                    out.push(library)
+                }
+            }
+        }
+        i += 1
     }
 }

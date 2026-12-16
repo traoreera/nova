@@ -22,7 +22,9 @@
 //           terminateurs, drop flags), au format de `nova mir` (voir
 //           `hir.nx` et `mir.nx`) ;
 //   ir      l'IR LLVM textuel du programme, au format de `nova ir` (voir
-//           `codegen/`).
+//           `codegen/`) ;
+//   build   l'exécutable du programme, comme `nova build` : `sortie` est le
+//           binaire (voir `driver.nx` ; la std vient de `NOVA_STDLIB`).
 
 mod lexer;
 mod parser;
@@ -38,6 +40,7 @@ mod hir;
 mod mir;
 mod prelude;
 mod codegen;
+mod driver;
 
 use std::env;
 use std::filesystem;
@@ -80,10 +83,13 @@ fn write_output(path: &str, text: &string) -> i32 {
 fn main() -> i32 {
     let args = env::args()
     if args.len() != 4 {
-        print("usage : selfhost <tokens|ast|parsed|resolve|project|decls|typed|owned|mir|ir> <entrée.nx> <sortie>")
+        print("usage : selfhost <tokens|ast|parsed|resolve|project|decls|typed|owned|mir|ir|build> <entrée.nx> <sortie>")
         return 2
     }
     let mode = args.get(1)
+    if mode == "build" {
+        return driver::build(args.get(2), args.get(3))
+    }
     if mode == "project" || mode == "decls" || mode == "typed" || mode == "owned" || mode == "mir" || mode == "ir" {
         let mut rendered: Result<string, string> = Err(String.from(""))
         if mode == "project" {
@@ -116,7 +122,7 @@ fn main() -> i32 {
                     return write_output(args.get(3), &dumped)
                 }
                 None => {
-                    print("mode inconnu : tokens, ast, parsed, resolve, project, decls, typed, owned, mir ou ir")
+                    print("mode inconnu : tokens, ast, parsed, resolve, project, decls, typed, owned, mir, ir ou build")
                     return 2
                 }
             }

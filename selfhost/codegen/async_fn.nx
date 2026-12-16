@@ -1,5 +1,5 @@
 // Fonctions `async` : future paresseuse, callbacks poll/drop et fibre
-// (disposition partagée avec `runtime/async.c`) : port de `codegen/async_fn.rs`.
+// (disposition partagée avec le runtime `std/mod.c`) : port de `codegen/async_fn.rs`.
 
 use std::collections::vec::Vec;
 use std::collections::hash_map::HashMap;

@@ -1854,3 +1854,83 @@ fn ir_nova_identique_au_rust() {
     cas.extend_from_slice(IR_CAS);
     comparer("ir", &cas, true);
 }
+
+/// Amorçage (docs/auto-hebergement.md, étape 6) : le compilateur NOVA,
+/// compilé par le compilateur Rust (génération 1), se compile lui-même
+/// (génération 2) ; les deux binaires doivent être identiques à l'octet près,
+/// ce qui fait de la génération 2 un point fixe. La génération 1 construit
+/// aussi un programme qui lie un compagnon C, la libm (`@link`) et le runtime,
+/// et rend les diagnostics d'un programme invalide.
+#[test]
+fn amorcage_point_fixe() {
+    let racine = racine();
+    let bac = Bac::nouveau();
+    let generation1 = construire(&racine, &bac);
+    let nova_build = |compilateur: &Path, source: &Path, sortie: &Path| {
+        Command::new(compilateur)
+            .current_dir(&racine)
+            .env("NOVA_STDLIB", racine.join("std"))
+            .arg("build")
+            .arg(source)
+            .arg(sortie)
+            .output()
+            .expect("lancement du compilateur NOVA")
+    };
+
+    let generation2 = bac.0.join("generation2");
+    let build = nova_build(&generation1, &racine.join("selfhost/main.nx"), &generation2);
+    assert!(
+        build.status.success(),
+        "la génération 1 doit compiler selfhost/main.nx :\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let un = fs::read(&generation1).expect("lecture de la génération 1");
+    let deux = fs::read(&generation2).expect("lecture de la génération 2");
+    assert!(un == deux, "les générations 1 et 2 diffèrent");
+    let restes: Vec<_> = fs::read_dir(&bac.0)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|nom| nom.ends_with(".nova.d"))
+        .collect();
+    assert!(restes.is_empty(), "intermédiaires laissés : {restes:?}");
+
+    // programme avec compagnon C, libm et `async` (runtime `std/mod.c`)
+    let projet = bac.0.join("projet");
+    fs::create_dir_all(&projet).unwrap();
+    fs::write(
+        projet.join("main.nx"),
+        "use std::math;\n\n@extern(\"C\")\nfn compagnon_c() -> i32\n\nasync fn sept() -> i64 {\n    return 7\n}\n\nasync fn principal() -> i64 {\n    let v = await sept()\n    return v\n}\n\nfn main() -> i32 {\n    let mut c: i32 = 0\n    unsafe { c = compagnon_c() }\n    let r = block_on(principal())\n    print(c, r, math::sqrt(16.0))\n    return 0\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        projet.join("main.c"),
+        "int compagnon_c(void) { return 5; }\n",
+    )
+    .unwrap();
+    let programme = bac.0.join("programme");
+    let build = nova_build(&generation1, &projet.join("main.nx"), &programme);
+    assert!(
+        build.status.success(),
+        "construction du programme :\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&programme)
+        .output()
+        .expect("exécution du programme");
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "5 7 4 \n");
+
+    // programme invalide : diagnostics et code 1, aucun binaire
+    fs::write(
+        projet.join("faux.nx"),
+        "fn main() -> i32 {\n    return true\n}\n",
+    )
+    .unwrap();
+    let faux = bac.0.join("faux");
+    let build = nova_build(&generation1, &projet.join("faux.nx"), &faux);
+    assert_eq!(build.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&build.stdout).contains("faux.nx"));
+    assert!(!faux.exists());
+}

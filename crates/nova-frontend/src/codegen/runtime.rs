@@ -228,7 +228,7 @@ no:
 "#,
     );
     // destruction d'une future quelconque : appel de son callback `drop`
-    // (en-tête partagé avec `async.c`, voir `abi`)
+    // (en-tête partagé avec `std/mod.c`, voir `abi`)
     out.push_str(&format!(
         r#"define internal void @nova_future_drop(ptr %future) {{
 entry:

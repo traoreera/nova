@@ -94,7 +94,7 @@ int main(void) {
 "#;
     fs::write(
         &source,
-        format!("{}\n{harness}", include_str!("../runtime/async.c")),
+        format!("{}\n{harness}", include_str!("../../../std/mod.c")),
     )
     .expect("write fiber runtime harness");
 
@@ -247,7 +247,7 @@ int main(void) {
 "#;
     fs::write(
         &source,
-        format!("{}\n{harness}", include_str!("../runtime/async.c")),
+        format!("{}\n{harness}", include_str!("../../../std/mod.c")),
     )
     .expect("write worker pool harness");
 

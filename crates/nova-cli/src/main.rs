@@ -1,9 +1,8 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{ExitCode, Stdio};
+use std::process::ExitCode;
 
 use nova_frontend::ast::{
     AstFile, AttributeArg, FunctionDecl, ParamKind, ReceiverKind, TopLevelItem, Type,
@@ -17,8 +16,6 @@ use nova_frontend::project::{self, LocatedDiagnostic};
 use nova_frontend::resolve;
 use nova_frontend::source::{Position, SourceFile, Span};
 use nova_frontend::types;
-
-const ASYNC_RUNTIME: &str = include_str!("../runtime/async.c");
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().collect();
@@ -1205,6 +1202,7 @@ fn build(
                 }
             }
             let plan = LinkPlan::new(
+                path,
                 &out_path,
                 &inputs,
                 &extras.libraries,
@@ -1270,13 +1268,15 @@ fn run_tool(cmd: &str, args: &[OsString]) -> Result<(), String> {
 }
 
 /// Fichiers intermédiaires et options d'une édition de liens :
-/// `.ll` → `.bc` (llvm-as) → `.o` (llc), runtime async et unités C
-/// compilés par `cc`, puis liaison finale par `cc`.
+/// `.ll` → `.bc` (llvm-as) → `.o` (llc), unités C (compagnons des modules,
+/// dont le runtime `std/mod.c`, puis `--link`) compilées par `cc`, puis
+/// liaison finale par `cc`.
 struct LinkPlan<'a> {
+    /// répertoire privé des fichiers intermédiaires
+    dir: PathBuf,
     ll: PathBuf,
     bc: PathBuf,
     obj: PathBuf,
-    fiber_obj: PathBuf,
     /// un objet par entrée `--link` (utilisé seulement pour les `.c`)
     c_objects: Vec<PathBuf>,
     link_inputs: &'a [PathBuf],
@@ -1291,25 +1291,32 @@ struct LinkPlan<'a> {
 
 impl<'a> LinkPlan<'a> {
     fn new(
+        source: &Path,
         out_path: &Path,
         link_inputs: &'a [PathBuf],
         libraries: &'a [String],
         target: Option<&'a str>,
         cc: &'a str,
     ) -> Self {
-        let tmp = env::temp_dir().join(format!(
+        // Les intermédiaires vivent dans un répertoire privé et portent le
+        // nom du source (`main.nx` → `main.ll`) : llvm-as inscrit ce nom dans
+        // l'objet (symbole FILE), le binaire ne dépend donc pas du nom de la
+        // sortie (amorçage, docs/auto-hebergement.md étape 6).
+        let dir = env::temp_dir().join(format!(
             "nova_{}_{}",
             std::process::id(),
             out_path.file_name().unwrap_or_default().to_string_lossy()
         ));
+        let stem = source.file_stem().unwrap_or_default().to_string_lossy();
+        let tmp = dir.join(stem.as_ref());
         LinkPlan {
             ll: tmp.with_extension("ll"),
             bc: tmp.with_extension("bc"),
             obj: tmp.with_extension("o"),
-            fiber_obj: tmp.with_extension("fiber.o"),
             c_objects: (0..link_inputs.len())
-                .map(|index| tmp.with_extension(format!("link{index}.o")))
+                .map(|index| dir.join(format!("link{index}.o")))
                 .collect(),
+            dir,
             link_inputs,
             libraries,
             target,
@@ -1331,6 +1338,8 @@ impl<'a> LinkPlan<'a> {
 
     /// IR textuel → bitcode → objet natif.
     fn assemble(&self, ir: &str) -> Result<(), String> {
+        fs::create_dir_all(&self.dir)
+            .map_err(|e| format!("création de {} : {e}", self.dir.display()))?;
         fs::write(&self.ll, ir).map_err(|e| format!("écriture {} : {e}", self.ll.display()))?;
         run_tool(
             "llvm-as",
@@ -1353,41 +1362,6 @@ impl<'a> LinkPlan<'a> {
             self.obj.as_os_str().to_os_string(),
         ]);
         run_tool("llc", &llc_args)
-    }
-
-    /// Compile le runtime async embarqué (`runtime/async.c`), transmis à cc
-    /// sur l'entrée standard.
-    fn compile_async_runtime(&self) -> Result<(), String> {
-        let mut args = self.cc_base_args();
-        args.extend([
-            OsString::from("-x"),
-            OsString::from("c"),
-            OsString::from("-c"),
-            OsString::from("-o"),
-            self.fiber_obj.as_os_str().to_os_string(),
-            OsString::from("-"),
-        ]);
-        let mut compiler = std::process::Command::new(self.cc)
-            .args(args)
-            .stdin(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("{} introuvable : {e}", self.cc))?;
-        {
-            let mut stdin = compiler
-                .stdin
-                .take()
-                .ok_or_else(|| "entrée du compilateur C indisponible".to_string())?;
-            stdin
-                .write_all(ASYNC_RUNTIME.as_bytes())
-                .map_err(|e| format!("transmission du runtime async à cc : {e}"))?;
-        }
-        let status = compiler
-            .wait()
-            .map_err(|e| format!("attente de cc : {e}"))?;
-        if !status.success() {
-            return Err(format!("compilation du runtime async échouée ({status})"));
-        }
-        Ok(())
     }
 
     /// Entrées `--link` : chaque `.c` compilé en objet ; `.o`/`.a` tels quels.
@@ -1414,11 +1388,10 @@ impl<'a> LinkPlan<'a> {
         Ok(())
     }
 
-    /// Liaison finale : objet NOVA, runtime async, entrées `--link`.
+    /// Liaison finale : objet NOVA, compagnons C (runtime compris), entrées `--link`.
     fn link(&self, out_path: &Path) -> Result<(), String> {
         let mut args = self.cc_base_args();
         args.push(self.obj.as_os_str().to_os_string());
-        args.push(self.fiber_obj.as_os_str().to_os_string());
         for (input, c_object, is_c) in self.link_objects() {
             let object = if is_c { c_object } else { input };
             args.push(object.as_os_str().to_os_string());
@@ -1433,19 +1406,19 @@ impl<'a> LinkPlan<'a> {
     }
 
     fn remove_temporaries(&self) {
-        for file in [&self.ll, &self.bc, &self.obj, &self.fiber_obj]
+        for file in [&self.ll, &self.bc, &self.obj]
             .into_iter()
             .chain(&self.c_objects)
         {
             let _ = fs::remove_file(file);
         }
+        let _ = fs::remove_dir(&self.dir);
     }
 }
 
 fn link_binary(path: &Path, ir: &str, out_path: &Path, plan: &LinkPlan) -> ExitCode {
     let result = plan
         .assemble(ir)
-        .and_then(|()| plan.compile_async_runtime())
         .and_then(|()| plan.compile_c_inputs())
         .and_then(|()| plan.link(out_path));
     plan.remove_temporaries();

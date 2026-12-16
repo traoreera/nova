@@ -1,3 +1,10 @@
+/* Runtime lié à chaque binaire NOVA : fibres, ordonnanceur des futures,
+ * arguments de la ligne de commande. C'est l'unité C compagnon de
+ * `std/mod.nx` (nova.md §23.20) : `nova build` (et le pilote NOVA
+ * `selfhost/driver.nx`) la compilent et la lient comme toute autre. Son
+ * contrat avec le code généré est `codegen::abi`, vérifié par
+ * `nova-cli/tests/async_abi.rs`. */
+
 #define _XOPEN_SOURCE 700
 /* `ucontext` (makecontext/swapcontext) relève de X/Open */
 #define _DEFAULT_SOURCE

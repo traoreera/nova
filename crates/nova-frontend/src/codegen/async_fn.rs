@@ -1,4 +1,4 @@
-//! Fonctions `async` : future paresseuse, callbacks poll/drop et fibre (disposition partagée avec `runtime/async.c`).
+//! Fonctions `async` : future paresseuse, callbacks poll/drop et fibre (disposition partagée avec le runtime `std/mod.c`).
 
 use super::*;
 

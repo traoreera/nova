@@ -167,7 +167,7 @@ Limites connues (v0.1) : analyse conservative (résumés d'appels approximatifs,
 - `await` attend une future (et cède au runtime selon le modèle de fibres).
 - `spawn(future)` planifie une future.
 - `block_on(future)` exécute jusqu'à complétion.
-- Le runtime async (fibres, ordonnanceur, arguments) est fourni par `crates/nova-cli/runtime/async.c` et lié aux binaires.
+- Le runtime async (fibres, ordonnanceur, arguments) est fourni par `std/mod.c`, compagnon C de `std/mod.nx`, et lié aux binaires.
 
 ## 10. FFI C et interop
 

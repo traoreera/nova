@@ -1,11 +1,11 @@
-//! Le code généré et `runtime/async.c` partagent un contrat ABI
+//! Le code généré et `std/mod.c` partagent un contrat ABI
 //! (`nova_frontend::codegen::abi`) : fonctions `nova_rt_*`, en-tête
 //! `{poll, drop}` des futures et signatures des callbacks. Ce test relit la
 //! source C et échoue dès qu'un des deux côtés change sans l'autre.
 
 use nova_frontend::codegen::abi;
 
-const ASYNC_C: &str = include_str!("../runtime/async.c");
+const ASYNC_C: &str = include_str!("../../../std/mod.c");
 
 /// Type C → type LLVM tel que le codegen le déclare.
 fn llvm_of(c: &str) -> String {
@@ -64,7 +64,7 @@ fn param_type(param: &str) -> String {
 
 /// Signature LLVM `(retour, paramètres)` de la fonction C non statique `name`.
 fn c_signature(name: &str) -> (String, Vec<String>) {
-    c_signature_in(ASYNC_C, "async.c", name)
+    c_signature_in(ASYNC_C, "std/mod.c", name)
 }
 
 /// Comme `c_signature`, dans la source C `source` (nommée `file`).
@@ -140,7 +140,7 @@ fn toute_fonction_publique_d_async_c_est_dans_le_contrat() {
     for name in exported_functions(ASYNC_C) {
         assert!(
             abi::ASYNC_RUNTIME_IMPORTS.iter().any(|i| i.name == name),
-            "{name} est exporté par async.c mais absent de codegen::abi"
+            "{name} est exporté par std/mod.c mais absent de codegen::abi"
         );
     }
 }
@@ -215,13 +215,17 @@ fn nova_externs(source: &str) -> Vec<(String, String, Vec<String>)> {
 /// Chaque fonction d'un compagnon `std/<m>/mod.c` est déclarée, avec la même
 /// signature, par le `std/<m>/mod.nx` voisin ; chaque `nova_rt_*` déclaré dans
 /// un module de la std est défini par son compagnon (ou, pour les arguments
-/// de `std::env`, par `async.c`).
+/// de `std::env`, par le runtime `std/mod.c`).
 #[test]
 fn compagnons_c_de_la_std_concordent_avec_leur_module() {
     let companions = std_companions();
     assert!(!companions.is_empty(), "aucune unité C compagnon dans std/");
     let mut defined = exported_functions(ASYNC_C);
     for (file, source) in &companions {
+        // `std/mod.c` est le runtime lui-même, vérifié contre `codegen::abi`
+        if file == "mod.c" {
+            continue;
+        }
         let nx = file.strip_suffix(".c").unwrap().to_string() + ".nx";
         let module = std::fs::read_to_string(std_dir().join(&nx))
             .unwrap_or_else(|_| panic!("{file} n'a pas de module {nx}"));
@@ -241,11 +245,11 @@ fn compagnons_c_de_la_std_concordent_avec_leur_module() {
             assert!(
                 exported_functions(source).contains(name)
                     || exported_functions(ASYNC_C).contains(name),
-                "{name} est déclaré dans {nx} mais n'est défini ni par {file} ni par async.c"
+                "{name} est déclaré dans {nx} mais n'est défini ni par {file} ni par std/mod.c"
             );
         }
     }
-    // les modules sans compagnon ne déclarent que des fonctions d'`async.c`
+    // les modules sans compagnon ne déclarent que des fonctions du runtime `std/mod.c`
     let env = std::fs::read_to_string(std_dir().join("env/mod.nx")).expect("std/env/mod.nx");
     for (name, ret, params) in nova_externs(&env) {
         let (c_ret, c_params) = c_signature(&name);
@@ -253,7 +257,7 @@ fn compagnons_c_de_la_std_concordent_avec_leur_module() {
     }
 }
 
-/// Champs, dans l'ordre, du `typedef struct { … } name;` de `async.c`.
+/// Champs, dans l'ordre, du `typedef struct { … } name;` du runtime.
 fn struct_fields(name: &str) -> Vec<String> {
     let end = ASYNC_C
         .find(&format!("}} {name};"))
