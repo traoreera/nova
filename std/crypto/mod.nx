@@ -1,5 +1,535 @@
-// Cryptographie — REPORTÉ (hors périmètre v0.1).
+// Cryptographie : SHA-2 (FIPS 180-4 : SHA-224, SHA-256, SHA-384, SHA-512)
+// et HMAC (RFC 2104), en NOVA pur (nova.md §23.21).
 //
-// Aucune primitive crypto en v0.1. Une implémentation future pourrait
-// être du NOVA pur (SHA-256, etc.) ou des déclarations `extern` vers
-// une bibliothèque — non tranché.
+// Ce ne sont que des primitives de hachage et d'authentification de
+// message : pas de chiffrement, pas de gestion de clés ni de secrets, et le
+// code n'a pas été audité contre les canaux auxiliaires (seule la
+// comparaison `equal` est à temps constant). Les textes sont des octets
+// quelconques (non validés en UTF-8).
+//
+// Usage :
+//   use std::crypto;
+//   let empreinte = crypto::sha256("abc")
+//   print(crypto::to_hex(&empreinte))
+//   let mut h = crypto::Sha512::new()
+//   h.update("ab")
+//   h.update("c")
+//   let fin = h.finish()
+
+use std::collections::vec::Vec;
+use std::text;
+use std::text::StringBuilder;
+
+// Octet de poids faible.
+fn low_byte_u64(value: u64) -> u8 {
+    return try_as<u8>(value & 255).unwrap()
+}
+
+// ----- Sha256 -----
+
+// Constantes de tour de Sha256 (FIPS 180-4 §4.2) : parties fractionnaires des
+// racines cubiques des 64 premiers nombres premiers, en décimal (NOVA n'a
+// pas de littéral hexadécimal).
+fn sha256_k() -> [u32; 64] {
+    return [
+        1116352408, 1899447441, 3049323471, 3921009573,
+        961987163, 1508970993, 2453635748, 2870763221,
+        3624381080, 310598401, 607225278, 1426881987,
+        1925078388, 2162078206, 2614888103, 3248222580,
+        3835390401, 4022224774, 264347078, 604807628,
+        770255983, 1249150122, 1555081692, 1996064986,
+        2554220882, 2821834349, 2952996808, 3210313671,
+        3336571891, 3584528711, 113926993, 338241895,
+        666307205, 773529912, 1294757372, 1396182291,
+        1695183700, 1986661051, 2177026350, 2456956037,
+        2730485921, 2820302411, 3259730800, 3345764771,
+        3516065817, 3600352804, 4094571909, 275423344,
+        430227734, 506948616, 659060556, 883997877,
+        958139571, 1322822218, 1537002063, 1747873779,
+        1955562222, 2024104815, 2227730452, 2361852424,
+        2428436474, 2756734187, 3204031479, 3329325298,
+    ]
+}
+
+fn rotr_u32(x: u32, n: u32) -> u32 {
+    return (x >> n) | (x << (32 - n))
+}
+
+// État d'un calcul Sha256 incrémental : `update` autant de fois que voulu,
+// puis `finish` une seule fois.
+struct Sha256 {
+    state: [u32; 8],
+    k: [u32; 64],
+    block: [u8; 64],
+    filled: usize,
+    // octets déjà reçus
+    length: u64,
+    // octets de l'empreinte rendue
+    size: usize,
+}
+
+impl Sha256 {
+    // SHA-256
+    fn new() -> Sha256 {
+        return Sha256 {
+            state: [
+                1779033703, 3144134277, 1013904242, 2773480762,
+                1359893119, 2600822924, 528734635, 1541459225,
+            ],
+            k: sha256_k(),
+            block: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            filled: 0,
+            length: 0,
+            size: 32,
+        }
+    }
+
+    // SHA-224 : autre état initial, empreinte tronquée à 28 octets
+    fn new_224() -> Sha256 {
+        return Sha256 {
+            state: [
+                3238371032, 914150663, 812702999, 4144912697,
+                4290775857, 1750603025, 1694076839, 3204075428,
+            ],
+            k: sha256_k(),
+            block: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            filled: 0,
+            length: 0,
+            size: 28,
+        }
+    }
+
+    // Ajoute les octets de `data` (texte quelconque, non validé en UTF-8).
+    fn update(&mut self, data: &str) {
+        let count = mem.str_len(data)
+        let mut i: usize = 0
+        while i < count {
+            self.update_byte(text::byte_at(data, i))
+            i += 1
+        }
+    }
+
+    fn update_bytes(&mut self, data: &Vec<u8>) {
+        let mut i: usize = 0
+        while i < data.len() {
+            self.update_byte(*data.get(i))
+            i += 1
+        }
+    }
+
+    fn update_byte(&mut self, byte: u8) {
+        self.block[self.filled] = byte
+        self.filled += 1
+        self.length += 1
+        if self.filled == 64 {
+            self.compress()
+            self.filled = 0
+        }
+    }
+
+    // Traite le bloc plein (FIPS 180-4 §6).
+    fn compress(&mut self) {
+        let mut w: [u32; 64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let mut t: usize = 0
+        while t < 16 {
+            let mut value: u32 = 0
+            let mut j: usize = 0
+            while j < 4 {
+                value = (value << 8) | (self.block[t * 4 + j] as u32)
+                j += 1
+            }
+            w[t] = value
+            t += 1
+        }
+        while t < 64 {
+            let x = w[t - 15]
+            let y = w[t - 2]
+            let low0 = rotr_u32(x, 7) ^ rotr_u32(x, 18) ^ (x >> 3)
+            let low1 = rotr_u32(y, 17) ^ rotr_u32(y, 19) ^ (y >> 10)
+            w[t] = w[t - 16] + low0 + w[t - 7] + low1
+            t += 1
+        }
+        let mut a = self.state[0]
+        let mut b = self.state[1]
+        let mut c = self.state[2]
+        let mut d = self.state[3]
+        let mut e = self.state[4]
+        let mut f = self.state[5]
+        let mut g = self.state[6]
+        let mut h = self.state[7]
+        t = 0
+        while t < 64 {
+            let big1 = rotr_u32(e, 6) ^ rotr_u32(e, 11) ^ rotr_u32(e, 25)
+            let choice = (e & f) ^ (~e & g)
+            let temp1 = h + big1 + choice + self.k[t] + w[t]
+            let big0 = rotr_u32(a, 2) ^ rotr_u32(a, 13) ^ rotr_u32(a, 22)
+            let majority = (a & b) ^ (a & c) ^ (b & c)
+            let temp2 = big0 + majority
+            h = g
+            g = f
+            f = e
+            e = d + temp1
+            d = c
+            c = b
+            b = a
+            a = temp1 + temp2
+            t += 1
+        }
+        self.state[0] = self.state[0] + a
+        self.state[1] = self.state[1] + b
+        self.state[2] = self.state[2] + c
+        self.state[3] = self.state[3] + d
+        self.state[4] = self.state[4] + e
+        self.state[5] = self.state[5] + f
+        self.state[6] = self.state[6] + g
+        self.state[7] = self.state[7] + h
+    }
+
+    // Termine le calcul : remplissage (un octet 0x80, des zéros, la longueur
+    // en bits sur 8 octets gros-boutistes) puis l'empreinte,
+    // gros-boutiste, tronquée à `size` octets.
+    fn finish(&mut self) -> Vec<u8> {
+        let bits: u64 = self.length * 8
+        self.update_byte(128)
+        while self.filled != 56 {
+            self.update_byte(0)
+        }
+        let mut z: usize = 0
+        while z < 0 {
+            self.update_byte(0)
+            z += 1
+        }
+        let mut shift: u64 = 64
+        while shift > 0 {
+            shift -= 8
+            self.update_byte(low_byte_u64(bits >> shift))
+        }
+        let mut out: Vec<u8> = Vec::with_capacity(self.size)
+        let mut i: usize = 0
+        while out.len() < self.size {
+            let word = self.state[i / 4]
+            let offset: u32 = try_as<u32>(i % 4).unwrap()
+            out.push(low_byte_u64((word >> (32 - 8 - offset * 8)) as u64))
+            i += 1
+        }
+        return out
+    }
+}
+
+// ----- Sha512 -----
+
+// Constantes de tour de Sha512 (FIPS 180-4 §4.2) : parties fractionnaires des
+// racines cubiques des 80 premiers nombres premiers, en décimal (NOVA n'a
+// pas de littéral hexadécimal).
+fn sha512_k() -> [u64; 80] {
+    return [
+        4794697086780616226, 8158064640168781261, 13096744586834688815, 16840607885511220156,
+        4131703408338449720, 6480981068601479193, 10538285296894168987, 12329834152419229976,
+        15566598209576043074, 1334009975649890238, 2608012711638119052, 6128411473006802146,
+        8268148722764581231, 9286055187155687089, 11230858885718282805, 13951009754708518548,
+        16472876342353939154, 17275323862435702243, 1135362057144423861, 2597628984639134821,
+        3308224258029322869, 5365058923640841347, 6679025012923562964, 8573033837759648693,
+        10970295158949994411, 12119686244451234320, 12683024718118986047, 13788192230050041572,
+        14330467153632333762, 15395433587784984357, 489312712824947311, 1452737877330783856,
+        2861767655752347644, 3322285676063803686, 5560940570517711597, 5996557281743188959,
+        7280758554555802590, 8532644243296465576, 9350256976987008742, 10552545826968843579,
+        11727347734174303076, 12113106623233404929, 14000437183269869457, 14369950271660146224,
+        15101387698204529176, 15463397548674623760, 17586052441742319658, 1182934255886127544,
+        1847814050463011016, 2177327727835720531, 2830643537854262169, 3796741975233480872,
+        4115178125766777443, 5681478168544905931, 6601373596472566643, 7507060721942968483,
+        8399075790359081724, 8693463985226723168, 9568029438360202098, 10144078919501101548,
+        10430055236837252648, 11840083180663258601, 13761210420658862357, 14299343276471374635,
+        14566680578165727644, 15097957966210449927, 16922976911328602910, 17689382322260857208,
+        500013540394364858, 748580250866718886, 1242879168328830382, 1977374033974150939,
+        2944078676154940804, 3659926193048069267, 4368137639120453308, 4836135668995329356,
+        5532061633213252278, 6448918945643986474, 6902733635092675308, 7801388544844847127,
+    ]
+}
+
+fn rotr_u64(x: u64, n: u64) -> u64 {
+    return (x >> n) | (x << (64 - n))
+}
+
+// État d'un calcul Sha512 incrémental : `update` autant de fois que voulu,
+// puis `finish` une seule fois.
+struct Sha512 {
+    state: [u64; 8],
+    k: [u64; 80],
+    block: [u8; 128],
+    filled: usize,
+    // octets déjà reçus
+    length: u64,
+    // octets de l'empreinte rendue
+    size: usize,
+}
+
+impl Sha512 {
+    // SHA-512
+    fn new() -> Sha512 {
+        return Sha512 {
+            state: [
+                7640891576956012808, 13503953896175478587, 4354685564936845355, 11912009170470909681,
+                5840696475078001361, 11170449401992604703, 2270897969802886507, 6620516959819538809,
+            ],
+            k: sha512_k(),
+            block: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            filled: 0,
+            length: 0,
+            size: 64,
+        }
+    }
+
+    // SHA-384 : autre état initial, empreinte tronquée à 48 octets
+    fn new_384() -> Sha512 {
+        return Sha512 {
+            state: [
+                14680500436340154072, 7105036623409894663, 10473403895298186519, 1526699215303891257,
+                7436329637833083697, 10282925794625328401, 15784041429090275239, 5167115440072839076,
+            ],
+            k: sha512_k(),
+            block: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            filled: 0,
+            length: 0,
+            size: 48,
+        }
+    }
+
+    // Ajoute les octets de `data` (texte quelconque, non validé en UTF-8).
+    fn update(&mut self, data: &str) {
+        let count = mem.str_len(data)
+        let mut i: usize = 0
+        while i < count {
+            self.update_byte(text::byte_at(data, i))
+            i += 1
+        }
+    }
+
+    fn update_bytes(&mut self, data: &Vec<u8>) {
+        let mut i: usize = 0
+        while i < data.len() {
+            self.update_byte(*data.get(i))
+            i += 1
+        }
+    }
+
+    fn update_byte(&mut self, byte: u8) {
+        self.block[self.filled] = byte
+        self.filled += 1
+        self.length += 1
+        if self.filled == 128 {
+            self.compress()
+            self.filled = 0
+        }
+    }
+
+    // Traite le bloc plein (FIPS 180-4 §6).
+    fn compress(&mut self) {
+        let mut w: [u64; 80] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let mut t: usize = 0
+        while t < 16 {
+            let mut value: u64 = 0
+            let mut j: usize = 0
+            while j < 8 {
+                value = (value << 8) | (self.block[t * 8 + j] as u64)
+                j += 1
+            }
+            w[t] = value
+            t += 1
+        }
+        while t < 80 {
+            let x = w[t - 15]
+            let y = w[t - 2]
+            let low0 = rotr_u64(x, 1) ^ rotr_u64(x, 8) ^ (x >> 7)
+            let low1 = rotr_u64(y, 19) ^ rotr_u64(y, 61) ^ (y >> 6)
+            w[t] = w[t - 16] + low0 + w[t - 7] + low1
+            t += 1
+        }
+        let mut a = self.state[0]
+        let mut b = self.state[1]
+        let mut c = self.state[2]
+        let mut d = self.state[3]
+        let mut e = self.state[4]
+        let mut f = self.state[5]
+        let mut g = self.state[6]
+        let mut h = self.state[7]
+        t = 0
+        while t < 80 {
+            let big1 = rotr_u64(e, 14) ^ rotr_u64(e, 18) ^ rotr_u64(e, 41)
+            let choice = (e & f) ^ (~e & g)
+            let temp1 = h + big1 + choice + self.k[t] + w[t]
+            let big0 = rotr_u64(a, 28) ^ rotr_u64(a, 34) ^ rotr_u64(a, 39)
+            let majority = (a & b) ^ (a & c) ^ (b & c)
+            let temp2 = big0 + majority
+            h = g
+            g = f
+            f = e
+            e = d + temp1
+            d = c
+            c = b
+            b = a
+            a = temp1 + temp2
+            t += 1
+        }
+        self.state[0] = self.state[0] + a
+        self.state[1] = self.state[1] + b
+        self.state[2] = self.state[2] + c
+        self.state[3] = self.state[3] + d
+        self.state[4] = self.state[4] + e
+        self.state[5] = self.state[5] + f
+        self.state[6] = self.state[6] + g
+        self.state[7] = self.state[7] + h
+    }
+
+    // Termine le calcul : remplissage (un octet 0x80, des zéros, la longueur
+    // en bits sur 16 octets gros-boutistes) puis l'empreinte,
+    // gros-boutiste, tronquée à `size` octets.
+    fn finish(&mut self) -> Vec<u8> {
+        let bits: u64 = self.length * 8
+        self.update_byte(128)
+        while self.filled != 112 {
+            self.update_byte(0)
+        }
+        let mut z: usize = 0
+        while z < 8 {
+            self.update_byte(0)
+            z += 1
+        }
+        let mut shift: u64 = 64
+        while shift > 0 {
+            shift -= 8
+            self.update_byte(low_byte_u64(bits >> shift))
+        }
+        let mut out: Vec<u8> = Vec::with_capacity(self.size)
+        let mut i: usize = 0
+        while out.len() < self.size {
+            let word = self.state[i / 8]
+            let offset: u64 = try_as<u64>(i % 8).unwrap()
+            out.push(low_byte_u64((word >> (64 - 8 - offset * 8)) as u64))
+            i += 1
+        }
+        return out
+    }
+}
+
+// ----- fonctions d'une traite -----
+
+fn sha224(data: &str) -> Vec<u8> {
+    let mut h = Sha256::new_224()
+    h.update(data)
+    return h.finish()
+}
+
+fn sha256(data: &str) -> Vec<u8> {
+    let mut h = Sha256::new()
+    h.update(data)
+    return h.finish()
+}
+
+fn sha384(data: &str) -> Vec<u8> {
+    let mut h = Sha512::new_384()
+    h.update(data)
+    return h.finish()
+}
+
+fn sha512(data: &str) -> Vec<u8> {
+    let mut h = Sha512::new()
+    h.update(data)
+    return h.finish()
+}
+
+// ----- HMAC (RFC 2104) -----
+
+// Clé ramenée à un bloc : hachée si elle est plus longue, complétée de zéros.
+fn hmac_key(key: &str, block: usize, wide: bool) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(block)
+    if mem.str_len(key) > block {
+        if wide {
+            out = sha512(key)
+        } else {
+            out = sha256(key)
+        }
+    } else {
+        let mut i: usize = 0
+        while i < mem.str_len(key) {
+            out.push(text::byte_at(key, i))
+            i += 1
+        }
+    }
+    while out.len() < block {
+        out.push(0)
+    }
+    return out
+}
+
+// HMAC-SHA-256 de `message` sous `key` (32 octets).
+fn hmac_sha256(key: &str, message: &str) -> Vec<u8> {
+    let padded = hmac_key(key, 64, false)
+    let mut inner = Sha256::new()
+    let mut outer = Sha256::new()
+    let mut i: usize = 0
+    while i < 64 {
+        let byte = *padded.get(i)
+        inner.update_byte(byte ^ 54)
+        outer.update_byte(byte ^ 92)
+        i += 1
+    }
+    inner.update(message)
+    let digest = inner.finish()
+    outer.update_bytes(&digest)
+    return outer.finish()
+}
+
+// HMAC-SHA-512 de `message` sous `key` (64 octets).
+fn hmac_sha512(key: &str, message: &str) -> Vec<u8> {
+    let padded = hmac_key(key, 128, true)
+    let mut inner = Sha512::new()
+    let mut outer = Sha512::new()
+    let mut i: usize = 0
+    while i < 128 {
+        let byte = *padded.get(i)
+        inner.update_byte(byte ^ 54)
+        outer.update_byte(byte ^ 92)
+        i += 1
+    }
+    inner.update(message)
+    let digest = inner.finish()
+    outer.update_bytes(&digest)
+    return outer.finish()
+}
+
+// ----- utilitaires -----
+
+// Écriture hexadécimale en minuscules (`[0x0a, 0xff]` → `0aff`).
+fn to_hex(bytes: &Vec<u8>) -> string {
+    let mut out = StringBuilder::with_capacity(bytes.len() * 2)
+    let mut i: usize = 0
+    while i < bytes.len() {
+        let byte = *bytes.get(i)
+        out.push_byte(hex_digit(byte >> 4))
+        out.push_byte(hex_digit(byte & 15))
+        i += 1
+    }
+    return out.to_string()
+}
+
+fn hex_digit(value: u8) -> u8 {
+    if value < 10 {
+        return 48 + value
+    }
+    return 87 + value
+}
+
+// Égalité de deux empreintes en temps constant pour une longueur donnée
+// (vérifier un HMAC sans révéler la position du premier écart).
+fn equal(a: &Vec<u8>, b: &Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let mut diff: u8 = 0
+    let mut i: usize = 0
+    while i < a.len() {
+        diff = diff | (*a.get(i) ^ *b.get(i))
+        i += 1
+    }
+    return diff == 0
+}

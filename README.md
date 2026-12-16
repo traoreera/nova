@@ -79,10 +79,9 @@ std/
 ├── io/           IoError, Done, read_line, read_all — entrée standard et erreurs
 ├── filesystem/   exists, read_to_string, write, append, create_dir, read_dir… (POSIX)
 ├── process/      Command (status, output, current_dir, env), exit — lancer des programmes
-├── sys/          interne : déclarations libc et runtime pour env/filesystem
 ├── networking/   TcpListener, TcpStream, UdpSocket, SocketAddr — sockets bloquants
 ├── threading/    threads système : spawn/join, Send, Shared, Mutex, Condition, AtomicI64, Channel
-├── crypto/       vide — primitives hors v0.1
+├── crypto/       SHA-224/256/384/512, HMAC-SHA-256/512, to_hex, equal — NOVA pur
 └── text/         StringBuilder — chaîne UTF-8 extensible
 ```
 

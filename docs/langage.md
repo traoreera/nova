@@ -184,7 +184,7 @@ Limites connues (v0.1) : analyse conservative (résumés d'appels approximatifs,
 - `std::core` : `assert`, `assert_msg`.
 - `std::math` : fonctions numériques de base (`abs`, `min`, `max`, `clamp`, `sqrt`, `powi`).
 - `panic(msg)` : builtin.
-- Modules `collections`, `filesystem`, `networking`, `threading`, `crypto` : coquilles/limités selon disponibilité v0.1.
+- Modules `collections`, `filesystem`, `networking`, `threading` : implémentés (voir nova.md §23) ; `crypto` : SHA-2 et HMAC en NOVA pur (§23.21).
 
 Exemple (`examples/std.nx`, extrait) :
 ```nova

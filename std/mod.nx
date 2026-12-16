@@ -10,8 +10,7 @@
 // passent par la libc, déclarée dans leur sous-module interne `sys`
 // (`<module>/sys.nx`), et par leur unité C compagnon (`<module>/mod.c`,
 // nova.md §23.20, compilée et liée par `nova build`), déclarée dans leur
-// propre `mod.nx`. `crypto` est une
-// coquille vide.
+// propre `mod.nx`. `crypto` (SHA-2, HMAC, nova.md §23.21) est en NOVA pur.
 
 mod core;
 mod cmp;

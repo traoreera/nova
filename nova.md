@@ -1894,3 +1894,12 @@ Une liaison de type `&mut T` n'est pas copiable : en v0.1, la passer en argument
 - Le module déclare ce que son compagnon définit par des fonctions `@extern("C")` (§22.9) ; rien d'autre ne relie les deux côtés. Un `--link` qui désigne un fichier déjà lié comme compagnon n'est lié qu'une fois.
 - `nova check`, `nova ir` et la sortie `.ll` ignorent les compagnons, qui ne concernent que l'édition de liens.
 - Chaque module de la bibliothèque standard qui a besoin de C le place dans son compagnon et déclare ses fonctions `@extern("C")` dans son propre `mod.nx` : `std/io/mod.c` (classement de `errno`, entrée standard et tampons), `std/filesystem/mod.c`, `std/process/mod.c`, `std/threading/mod.c` et `std/networking/mod.c`. Les fonctions de la libc et de la libm qu'il emploie sont déclarées dans son sous-module interne `sys` (`std/<module>/sys.nx`, par exemple `std::math::sys::sqrt`), à part parce que leurs noms C (`sqrt`, `rename`, `exit`) rencontreraient ceux du module ; le module global `std::sys` n'existe plus. Le runtime lié à chaque binaire ne garde que les fibres, l'ordonnanceur des futures et les arguments de la ligne de commande (déclarés par `std::env`) ; c'est lui-même le compagnon de la racine de la bibliothèque standard, `std/mod.c`, lié par la même règle.
+
+### **23.21 Hachage cryptographique (`std::crypto`)**
+
+- `std::crypto` fournit SHA-224, SHA-256, SHA-384 et SHA-512 (FIPS 180-4) et HMAC-SHA-256/HMAC-SHA-512 (RFC 2104), écrits en NOVA pur : aucune dépendance C. Les données sont des textes d'octets quelconques (`&str`, non validés en UTF-8) ; une empreinte est un `Vec<u8>` gros-boutiste.
+- Fonctions d'une traite : `sha224`, `sha256`, `sha384`, `sha512(data: &str) -> Vec<u8>` ; `hmac_sha256`, `hmac_sha512(key: &str, message: &str) -> Vec<u8>` (une clé plus longue qu'un bloc est d'abord hachée).
+- Calcul incrémental : `Sha256::new()`/`new_224()`, `Sha512::new()`/`new_384()`, puis `update(&str)`, `update_bytes(&Vec<u8>)`, `update_byte(u8)` autant de fois que voulu, et `finish() -> Vec<u8>` une seule fois.
+- `to_hex(&Vec<u8>) -> string` écrit en hexadécimal minuscule ; `equal(&Vec<u8>, &Vec<u8>) -> bool` compare en temps constant pour une longueur donnée (vérification d'un HMAC).
+- Ce sont des primitives de hachage et d'authentification seulement : pas de chiffrement ni de gestion de clés, et seul `equal` est conçu contre les canaux auxiliaires temporels. Les constantes sont écrites en décimal, NOVA n'ayant pas de littéral hexadécimal.
+
