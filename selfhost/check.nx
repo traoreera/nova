@@ -5459,6 +5459,29 @@ fn sorted_order_entries(entries: &Vec<Entry>) -> Vec<usize> {
     return order
 }
 
+// vérificateur vierge sur le programme fusionné `r`
+fn new_checker(r: Resolver) -> Checker {
+    return Checker {
+        r: r,
+        checks: Checks { diagnostics: Vec::new() },
+        env: Vec::new(),
+        scopes: Vec::new(),
+        recorded: Vec::new(),
+        ret_ty: 0,
+        is_async: false,
+        in_unsafe: 0,
+        type_params: Vec::new(),
+        has_callee: false,
+        callee_start: 0,
+        callee_end: 0,
+        bounds: Vec::new(),
+        visible: Vec::new(),
+        all_visible: false,
+        literal_defaulted: Vec::new(),
+        defaulted_uses: Vec::new(),
+    }
+}
+
 fn render(root: &str) -> Result<string, string> {
     match project::load(root) {
         Ok(loaded) => {
@@ -5479,25 +5502,7 @@ fn render(root: &str) -> Result<string, string> {
                 project::push_diagnostics(&mut out, &located)
                 return Ok(out.to_string())
             }
-            let mut c = Checker {
-                r: global,
-                checks: Checks { diagnostics: Vec::new() },
-                env: Vec::new(),
-                scopes: Vec::new(),
-                recorded: Vec::new(),
-                ret_ty: 0,
-                is_async: false,
-                in_unsafe: 0,
-                type_params: Vec::new(),
-                has_callee: false,
-                callee_start: 0,
-                callee_end: 0,
-                bounds: Vec::new(),
-                visible: Vec::new(),
-                all_visible: false,
-                literal_defaulted: Vec::new(),
-                defaulted_uses: Vec::new(),
-            }
+            let mut c = new_checker(global)
             let mut checks: Vec<Located> = Vec::new()
             let mut f: usize = 0
             while f < project.files.len() {

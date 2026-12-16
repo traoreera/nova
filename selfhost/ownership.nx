@@ -1,0 +1,4476 @@
+// Analyse de possession et d'emprunts, écrite en NOVA : port de
+// `crates/nova-frontend/src/ownership.rs`, suite de l'étape 4 de
+// docs/auto-hebergement.md.
+//
+// `render` écrit le texte de `nova owned` : si le typage des fichiers hors
+// `std` échoue, ses seuls diagnostics ; sinon, pour chaque fichier hors
+// `std`, ses résumés d'origine d'appel triés (`origine clé …`) et ses sites
+// de destruction (`drop début fin noms…`), puis tous les diagnostics
+// d'ownership.
+//
+// Les types sont ceux de l'arène du `Resolver` global, via le `Checker` de
+// `check.nx` qui a produit le `TypeEnv` de chaque fonction. Une valeur
+// absente (`None` côté Rust) est `no_ty()` pour un type ou un uid.
+
+use std::collections::vec::Vec;
+use std::collections::hash_map::HashMap;
+use std::text;
+use std::text::StringBuilder;
+use parser::Node;
+use resolve::FnSig;
+use resolve::ParamBounds;
+use project::Located;
+use check::Checker;
+use check::Entry;
+use check::FnEnv;
+use tree::kid;
+use tree::kid_count;
+use tree::is;
+use tree::text_of;
+use tree::start_of;
+use tree::end_of;
+use types::Checks;
+
+fn no_ty() -> usize {
+    return 18446744073709551615
+}
+
+// ----- provenance des références -----
+
+// 0 paramètre (`name`), 1 local (`name`), 2 statique, 3 inconnue
+struct Origin {
+    kind: i64,
+    name: string,
+}
+
+fn origin(kind: i64, name: &str) -> Origin {
+    return Origin { kind: kind, name: String.from(name) }
+}
+
+fn one_origin(kind: i64, name: &str) -> Vec<Origin> {
+    let mut out: Vec<Origin> = Vec::new()
+    out.push(origin(kind, name))
+    return out
+}
+
+fn copy_origins(v: &Vec<Origin>) -> Vec<Origin> {
+    let mut out: Vec<Origin> = Vec::new()
+    let mut i: usize = 0
+    while i < v.len() {
+        let o = v.get(i)
+        out.push(Origin { kind: o.kind, name: String.from(&o.name) })
+        i += 1
+    }
+    return out
+}
+
+fn has_origin(v: &Vec<Origin>, kind: i64, name: &str) -> bool {
+    let mut i: usize = 0
+    while i < v.len() {
+        let o = v.get(i)
+        if o.kind == kind && o.name == name {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn has_kind(v: &Vec<Origin>, kind: i64) -> bool {
+    let mut i: usize = 0
+    while i < v.len() {
+        let o = v.get(i)
+        if o.kind == kind {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn extend_unique(target: &mut Vec<Origin>, additions: &Vec<Origin>) {
+    let mut i: usize = 0
+    while i < additions.len() {
+        let o = additions.get(i)
+        if !has_origin(&*target, o.kind, &o.name) {
+            target.push(Origin { kind: o.kind, name: String.from(&o.name) })
+        }
+        i += 1
+    }
+}
+
+// ----- environnement des liaisons -----
+
+// état : 0 non initialisée, 1 initialisée, 2 déplacée, 3 peut-être déplacée ;
+// `ref_kind` : 0 aucun, 1 partagé, 2 mutable
+struct OwnBinding {
+    name: string,
+    uid: usize,
+    mutable: bool,
+    copyable: bool,
+    state: i64,
+    depth: usize,
+    ref_kind: i64,
+    origins: Vec<Origin>,
+}
+
+// `kind` : 1 partagé, 2 mutable
+struct Borrow {
+    target: string,
+    kind: i64,
+    temp: bool,
+    depth: usize,
+    carriers: Vec<usize>,
+}
+
+struct Env {
+    scopes: Vec<Vec<OwnBinding>>,
+    borrows: Vec<Borrow>,
+    depth: usize,
+    next_uid: usize,
+}
+
+struct Loc {
+    found: bool,
+    scope: usize,
+    index: usize,
+}
+
+fn copy_binding(b: &OwnBinding) -> OwnBinding {
+    return OwnBinding { name: String.from(&b.name), uid: b.uid, mutable: b.mutable, copyable: b.copyable, state: b.state, depth: b.depth, ref_kind: b.ref_kind, origins: copy_origins(&b.origins) }
+}
+
+fn copy_scopes(scopes: &Vec<Vec<OwnBinding>>) -> Vec<Vec<OwnBinding>> {
+    let mut out: Vec<Vec<OwnBinding>> = Vec::new()
+    let mut s: usize = 0
+    while s < scopes.len() {
+        let scope = scopes.get(s)
+        let mut copy: Vec<OwnBinding> = Vec::new()
+        let mut i: usize = 0
+        while i < scope.len() {
+            copy.push(copy_binding(scope.get(i)))
+            i += 1
+        }
+        out.push(copy)
+        s += 1
+    }
+    return out
+}
+
+fn position_in_scope(scope: &Vec<OwnBinding>, name: &str) -> usize {
+    let mut i: usize = 0
+    while i < scope.len() {
+        let b = scope.get(i)
+        if b.name == name {
+            return i
+        }
+        i += 1
+    }
+    return no_ty()
+}
+
+fn find_in(scopes: &Vec<Vec<OwnBinding>>, name: &str) -> Loc {
+    let mut s = scopes.len()
+    while s > 0 {
+        s -= 1
+        let scope = scopes.get(s)
+        let mut i: usize = 0
+        while i < scope.len() {
+            let b = scope.get(i)
+            if b.name == name {
+                return Loc { found: true, scope: s, index: i }
+            }
+            i += 1
+        }
+    }
+    return Loc { found: false, scope: 0, index: 0 }
+}
+
+fn contains_usize(v: &Vec<usize>, x: usize) -> bool {
+    let mut i: usize = 0
+    while i < v.len() {
+        if *v.get(i) == x {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn contains_str(v: &Vec<string>, x: &str) -> bool {
+    let mut i: usize = 0
+    while i < v.len() {
+        if v.get(i) == x {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn push_unique(v: &mut Vec<string>, x: &str) {
+    if !contains_str(&*v, x) {
+        v.push(String.from(x))
+    }
+}
+
+// ----- résumés d'origine d'appel -----
+
+struct Summary {
+    key: string,
+    args: Vec<usize>,
+    returns_static: bool,
+    known: bool,
+    stored: Vec<usize>,
+}
+
+fn copy_summary(s: &Summary) -> Summary {
+    return Summary { key: String.from(&s.key), args: resolve::copy_usizes(&s.args), returns_static: s.returns_static, known: s.known, stored: resolve::copy_usizes(&s.stored) }
+}
+
+fn push_list(out: &mut StringBuilder, v: &Vec<usize>) {
+    let mut i: usize = 0
+    while i < v.len() {
+        if i > 0 {
+            out.push_str(",")
+        }
+        tree::push_usize(out, *v.get(i))
+        i += 1
+    }
+}
+
+// `CallOriginSummary::describe`
+fn describe(s: &Summary) -> string {
+    let mut out = StringBuilder::new()
+    if s.known {
+        out.push_str("connu ")
+    } else {
+        out.push_str("inconnu ")
+    }
+    if s.returns_static {
+        out.push_str("statique")
+    } else {
+        out.push_str("-")
+    }
+    out.push_str(" args[")
+    push_list(&mut out, &s.args)
+    out.push_str("] stockés[")
+    push_list(&mut out, &s.stored)
+    out.push_str("]")
+    return out.to_string()
+}
+
+// table de résumés indexée par clé (`HashMap::insert` : le dernier gagne)
+struct Summaries {
+    list: Vec<Summary>,
+    index: HashMap<string, usize>,
+}
+
+fn new_summaries() -> Summaries {
+    return Summaries { list: Vec::new(), index: HashMap::new() }
+}
+
+impl Summaries {
+    fn put(&mut self, s: Summary) {
+        let key = String.from(&s.key)
+        match self.index.get(&key) {
+            Some(i) => {
+                let at = *i
+                self.list.set(at, s)
+            },
+            None => {
+                let at = self.list.len()
+                self.list.push(s)
+                self.index.insert(key, at)
+            },
+        }
+    }
+
+    fn find(&self, key: &str) -> Option<Summary> {
+        let k = String.from(key)
+        match self.index.get(&k) {
+            Some(i) => {
+                return Some(copy_summary(self.list.get(*i)))
+            },
+            None => { return None },
+        }
+    }
+}
+
+// paramètres de type et durées de vie d'un `impl` (ou d'une interface, avec
+// `Self` implicite)
+struct ImplParams {
+    names: Vec<string>,
+    lifetimes: Vec<string>,
+}
+
+fn no_impl_params() -> ImplParams {
+    return ImplParams { names: Vec::new(), lifetimes: Vec::new() }
+}
+
+fn impl_params_of(nodes: &Vec<Node>, list: usize) -> ImplParams {
+    let mut out = no_impl_params()
+    if list == 0 {
+        return out
+    }
+    let mut i: usize = 0
+    while i < kid_count(nodes, list) {
+        let param = kid(nodes, list, i)
+        if is(nodes, param, "TParam") {
+            out.names.push(text_of(nodes, kid(nodes, param, 0)))
+        } else if is(nodes, param, "Lifetime") {
+            out.lifetimes.push(text_of(nodes, param))
+        }
+        i += 1
+    }
+    return out
+}
+
+// ----- types syntaxiques -----
+
+// `collect_reference_lifetimes` : "" pour une durée de vie élidée
+fn collect_reference_lifetimes(nodes: &Vec<Node>, ty: usize, out: &mut Vec<string>) {
+    if ty == 0 {
+        return
+    }
+    if is(nodes, ty, "Ref") {
+        let lt = kid(nodes, ty, 0)
+        if lt == 0 {
+            out.push(String.from(""))
+        } else {
+            out.push(text_of(nodes, lt))
+        }
+        collect_reference_lifetimes(nodes, kid(nodes, ty, 1), out)
+    } else if is(nodes, ty, "Array") {
+        collect_reference_lifetimes(nodes, kid(nodes, ty, 0), out)
+    } else if is(nodes, ty, "TPath") {
+        let args = kid(nodes, ty, 1)
+        let mut i: usize = 0
+        while i < kid_count(nodes, args) {
+            let arg = kid(nodes, args, i)
+            if is(nodes, arg, "Lifetime") {
+                out.push(text_of(nodes, arg))
+            } else {
+                collect_reference_lifetimes(nodes, arg, out)
+            }
+            i += 1
+        }
+    }
+}
+
+fn lifetimes_of(nodes: &Vec<Node>, ty: usize) -> Vec<string> {
+    let mut out: Vec<string> = Vec::new()
+    collect_reference_lifetimes(nodes, ty, &mut out)
+    return out
+}
+
+fn ast_type_cannot_carry_reference(nodes: &Vec<Node>, ty: usize) -> bool {
+    if is(nodes, ty, "Void") || is(nodes, ty, "Bool") || is(nodes, ty, "Char") || is(nodes, ty, "Int") || is(nodes, ty, "Float") || is(nodes, ty, "String") || is(nodes, ty, "RawPtr") {
+        return true
+    }
+    if is(nodes, ty, "Array") {
+        return ast_type_cannot_carry_reference(nodes, kid(nodes, ty, 0))
+    }
+    return false
+}
+
+fn ast_type_contains_reference(nodes: &Vec<Node>, ty: usize) -> bool {
+    if is(nodes, ty, "Ref") {
+        return true
+    }
+    if is(nodes, ty, "Array") {
+        return ast_type_contains_reference(nodes, kid(nodes, ty, 0))
+    }
+    if is(nodes, ty, "TPath") {
+        let args = kid(nodes, ty, 1)
+        let mut i: usize = 0
+        while i < kid_count(nodes, args) {
+            let arg = kid(nodes, args, i)
+            if is(nodes, arg, "Lifetime") || ast_type_contains_reference(nodes, arg) {
+                return true
+            }
+            i += 1
+        }
+    }
+    return false
+}
+
+fn last_segment_in(nodes: &Vec<Node>, ty: usize, names: &Vec<string>) -> bool {
+    let path = kid(nodes, ty, 0)
+    let n = kid_count(nodes, path)
+    if n == 0 {
+        return false
+    }
+    let last = text_of(nodes, kid(nodes, path, n - 1))
+    return contains_str(names, &last)
+}
+
+fn ast_type_mentions_type_param_by_value(nodes: &Vec<Node>, ty: usize, names: &Vec<string>) -> bool {
+    if is(nodes, ty, "TPath") {
+        if last_segment_in(nodes, ty, names) {
+            return true
+        }
+        let args = kid(nodes, ty, 1)
+        let mut i: usize = 0
+        while i < kid_count(nodes, args) {
+            let arg = kid(nodes, args, i)
+            if !is(nodes, arg, "Lifetime") && ast_type_mentions_type_param_by_value(nodes, arg, names) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if is(nodes, ty, "Array") {
+        return ast_type_mentions_type_param_by_value(nodes, kid(nodes, ty, 0), names)
+    }
+    if is(nodes, ty, "SelfType") {
+        return contains_str(names, "Self")
+    }
+    return false
+}
+
+fn ast_type_mentions_any_type_param(nodes: &Vec<Node>, ty: usize, names: &Vec<string>) -> bool {
+    if is(nodes, ty, "TPath") {
+        if last_segment_in(nodes, ty, names) {
+            return true
+        }
+        let args = kid(nodes, ty, 1)
+        let mut i: usize = 0
+        while i < kid_count(nodes, args) {
+            let arg = kid(nodes, args, i)
+            if !is(nodes, arg, "Lifetime") && ast_type_mentions_any_type_param(nodes, arg, names) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if is(nodes, ty, "Ref") {
+        return ast_type_mentions_any_type_param(nodes, kid(nodes, ty, 1), names)
+    }
+    if is(nodes, ty, "RawPtr") || is(nodes, ty, "Array") {
+        return ast_type_mentions_any_type_param(nodes, kid(nodes, ty, 0), names)
+    }
+    if is(nodes, ty, "SelfType") {
+        return contains_str(names, "Self")
+    }
+    return false
+}
+
+// `type_param_names` : paramètres de la fonction puis de l'`impl`
+fn type_param_names(nodes: &Vec<Node>, function: usize, ip: &ImplParams) -> Vec<string> {
+    let mut out: Vec<string> = Vec::new()
+    let list = kid(nodes, function, 2)
+    let mut i: usize = 0
+    while i < kid_count(nodes, list) {
+        let param = kid(nodes, list, i)
+        if is(nodes, param, "TParam") {
+            let own_t40 = text_of(nodes, kid(nodes, param, 0))
+            push_unique(&mut out, &own_t40)
+        }
+        i += 1
+    }
+    let mut j: usize = 0
+    while j < ip.names.len() {
+        push_unique(&mut out, ip.names.get(j))
+        j += 1
+    }
+    return out
+}
+
+fn param_count(nodes: &Vec<Node>, function: usize) -> usize {
+    return kid_count(nodes, kid(nodes, function, 3))
+}
+
+fn param_at(nodes: &Vec<Node>, function: usize, i: usize) -> usize {
+    return kid(nodes, kid(nodes, function, 3), i)
+}
+
+fn is_receiver(nodes: &Vec<Node>, param: usize) -> bool {
+    return is(nodes, kid(nodes, param, 0), "Receiver")
+}
+
+fn receiver_is_ref(nodes: &Vec<Node>, receiver: usize) -> bool {
+    return resolve::atoms_are(nodes, receiver, " ref") || resolve::atoms_are(nodes, receiver, " refmut")
+}
+
+// `stored_argument_indices`
+fn stored_argument_indices(nodes: &Vec<Node>, function: usize, ip: &ImplParams) -> Vec<usize> {
+    let mut stored: Vec<usize> = Vec::new()
+    let mut mutable_receiver = false
+    let mut p: usize = 0
+    while p < param_count(nodes, function) {
+        let param = param_at(nodes, function, p)
+        if is_receiver(nodes, param) && resolve::atoms_are(nodes, kid(nodes, param, 0), " refmut") {
+            mutable_receiver = true
+        }
+        p += 1
+    }
+    if !mutable_receiver {
+        return stored
+    }
+    let type_params = type_param_names(nodes, function, ip)
+    let mut index: usize = 0
+    let mut i: usize = 0
+    while i < param_count(nodes, function) {
+        let param = param_at(nodes, function, i)
+        if is_receiver(nodes, param) {
+            index += 1
+        } else {
+            let ty = kid(nodes, param, 1)
+            let lifetimes = lifetimes_of(nodes, ty)
+            let mut holds = false
+            let mut l: usize = 0
+            while l < lifetimes.len() {
+                let lt = lifetimes.get(l)
+                if lt != "" && contains_str(&ip.lifetimes, lt) {
+                    holds = true
+                }
+                l += 1
+            }
+            if ast_type_mentions_type_param_by_value(nodes, ty, &type_params) || holds {
+                stored.push(index)
+            }
+            index += 1
+        }
+        i += 1
+    }
+    return stored
+}
+
+// `call_origin_summary_for`
+fn call_origin_summary_for(nodes: &Vec<Node>, function: usize, ip: &ImplParams, key: string) -> Summary {
+    let stored = stored_argument_indices(nodes, function, ip)
+    let output = kid(nodes, function, 4)
+    if output == 0 {
+        return Summary { key: key, args: Vec::new(), returns_static: false, known: false, stored: stored }
+    }
+    let output_lifetimes = lifetimes_of(nodes, output)
+    let generic_params = type_param_names(nodes, function, ip)
+    let generic_output = ast_type_mentions_type_param_by_value(nodes, output, &generic_params)
+    if output_lifetimes.len() == 0 && !generic_output {
+        return Summary { key: key, args: Vec::new(), returns_static: false, known: false, stored: stored }
+    }
+    let mut output_names: Vec<string> = Vec::new()
+    let mut has_elided = false
+    let mut o: usize = 0
+    while o < output_lifetimes.len() {
+        let lt = output_lifetimes.get(o)
+        if lt == "" {
+            has_elided = true
+        } else {
+            push_unique(&mut output_names, lt)
+        }
+        o += 1
+    }
+    let returns_static = contains_str(&output_names, "static")
+    let mut args: Vec<usize> = Vec::new()
+    let mut argument_index: usize = 0
+    let mut i: usize = 0
+    while i < param_count(nodes, function) {
+        let param = param_at(nodes, function, i)
+        let first = kid(nodes, param, 0)
+        if is(nodes, first, "Receiver") {
+            let lt = kid(nodes, first, 0)
+            let mut tied = generic_output
+            let own_t39 = text_of(nodes, lt)
+            if lt != 0 && contains_str(&output_names, &own_t39) {
+                tied = true
+            }
+            if lt == 0 && has_elided {
+                tied = true
+            }
+            if tied {
+                args.push(argument_index)
+            }
+        } else {
+            let ty = kid(nodes, param, 1)
+            let input = lifetimes_of(nodes, ty)
+            let mut linked = generic_output && !ast_type_cannot_carry_reference(nodes, ty)
+            let mut l: usize = 0
+            while l < input.len() {
+                let lt = input.get(l)
+                if lt != "" && contains_str(&output_names, lt) {
+                    linked = true
+                }
+                l += 1
+            }
+            if linked {
+                args.push(argument_index)
+            }
+        }
+        argument_index += 1
+        i += 1
+    }
+    let mut fresh_generic = generic_output && output_lifetimes.len() == 0
+    let mut p: usize = 0
+    while p < param_count(nodes, function) {
+        let param = param_at(nodes, function, p)
+        if is_receiver(nodes, param) || !ast_type_cannot_carry_reference(nodes, kid(nodes, param, 1)) {
+            fresh_generic = false
+        }
+        p += 1
+    }
+    let mut known = true
+    if args.len() == 0 && !returns_static && !fresh_generic {
+        known = false
+    }
+    return Summary { key: key, args: args, returns_static: returns_static, known: known, stored: stored }
+}
+
+fn join_key(owner: &str, slot: &str) -> string {
+    let mut out = StringBuilder::new()
+    out.push_str(owner)
+    out.push_str("::")
+    out.push_str(slot)
+    return out.to_string()
+}
+
+// `(type, slot)` à partir de `Type::slot` : coupé au DERNIER `::`
+fn last_colons(key: &str) -> usize {
+    let n = mem.str_len(key)
+    let mut i = n
+    while i >= 2 {
+        if text::byte_at(key, i - 1) == 58 && text::byte_at(key, i - 2) == 58 {
+            return i - 2
+        }
+        i -= 1
+    }
+    return n
+}
+
+// ----- sous-expressions -----
+
+// `expr_children`
+fn expr_children(nodes: &Vec<Node>, e: usize) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new()
+    if is(nodes, e, "Call") {
+        out.push(kid(nodes, e, 0))
+        let args = kid(nodes, e, 2)
+        let mut i: usize = 0
+        while i < kid_count(nodes, args) {
+            out.push(kid(nodes, args, i))
+            i += 1
+        }
+    } else if is(nodes, e, "Member") || is(nodes, e, "Question") || is(nodes, e, "Await") || is(nodes, e, "Paren") || is(nodes, e, "Unary") || is(nodes, e, "Borrow") || is(nodes, e, "Cast") {
+        out.push(kid(nodes, e, 0))
+    } else if is(nodes, e, "Index") || is(nodes, e, "Binary") {
+        out.push(kid(nodes, e, 0))
+        out.push(kid(nodes, e, 1))
+    } else if is(nodes, e, "StructLit") {
+        let fields = kid(nodes, e, 1)
+        let mut i: usize = 0
+        while i < kid_count(nodes, fields) {
+            out.push(kid(nodes, kid(nodes, fields, i), 1))
+            i += 1
+        }
+    } else if is(nodes, e, "ArrayLit") {
+        let elements = kid(nodes, e, 0)
+        let mut i: usize = 0
+        while i < kid_count(nodes, elements) {
+            out.push(kid(nodes, elements, i))
+            i += 1
+        }
+    }
+    return out
+}
+
+fn list_kids(nodes: &Vec<Node>, list: usize) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new()
+    let mut i: usize = 0
+    while i < kid_count(nodes, list) {
+        out.push(kid(nodes, list, i))
+        i += 1
+    }
+    return out
+}
+
+fn strip_parens(nodes: &Vec<Node>, e: usize) -> usize {
+    let mut cur = e
+    while is(nodes, cur, "Paren") {
+        cur = kid(nodes, cur, 0)
+    }
+    return cur
+}
+
+fn is_deref(nodes: &Vec<Node>, e: usize) -> bool {
+    return is(nodes, e, "Unary") && check::atom_word(nodes, e) == "Deref"
+}
+
+fn path_node(nodes: &Vec<Node>, e: usize) -> usize {
+    return kid(nodes, e, 0)
+}
+
+fn seg_count(nodes: &Vec<Node>, e: usize) -> usize {
+    return kid_count(nodes, path_node(nodes, e))
+}
+
+fn seg_text(nodes: &Vec<Node>, e: usize, i: usize) -> string {
+    return text_of(nodes, kid(nodes, path_node(nodes, e), i))
+}
+
+fn seg_node(nodes: &Vec<Node>, e: usize, i: usize) -> usize {
+    return kid(nodes, path_node(nodes, e), i)
+}
+
+fn single_name(nodes: &Vec<Node>, e: usize) -> Option<string> {
+    if is(nodes, e, "EPath") && seg_count(nodes, e) == 1 {
+        return Some(seg_text(nodes, e, 0))
+    }
+    return None
+}
+
+// étendue écrite en dernier atome (`" mut 12:13"` → 12, 13)
+struct Span {
+    start: usize,
+    end: usize,
+}
+
+fn atom_span(nodes: &Vec<Node>, node: usize) -> Span {
+    let n = nodes.get(node)
+    let atoms = &n.atoms
+    let len = mem.str_len(atoms)
+    let mut begin = len
+    while begin > 0 && text::byte_at(atoms, begin - 1) != 32 {
+        begin -= 1
+    }
+    let mut start: usize = 0
+    let mut end: usize = 0
+    let mut seen_colon = false
+    let mut i = begin
+    while i < len {
+        let b = text::byte_at(atoms, i)
+        if b == 58 {
+            seen_colon = true
+        } else {
+            let digit: usize = try_as<usize>(b - 48).unwrap()
+            if seen_colon {
+                end = end * 10 + digit
+            } else {
+                start = start * 10 + digit
+            }
+        }
+        i += 1
+    }
+    return Span { start: start, end: end }
+}
+
+fn is_comparison(nodes: &Vec<Node>, e: usize) -> bool {
+    let op = check::atom_word(nodes, e)
+    return op == "Eq" || op == "NotEq" || op == "Less" || op == "LessEq" || op == "Greater" || op == "GreaterEq"
+}
+
+// `is_builtin_borrow_call`
+fn is_builtin_borrow_call(nodes: &Vec<Node>, callee: usize) -> bool {
+    if !is(nodes, callee, "EPath") {
+        return false
+    }
+    let n = seg_count(nodes, callee)
+    if n == 1 {
+        return seg_text(nodes, callee, 0) == "print"
+    }
+    if n == 2 {
+        let a = seg_text(nodes, callee, 0)
+        let b = seg_text(nodes, callee, 1)
+        return (a == "String" && b == "from") || (a == "mem" && (b == "str_ptr" || b == "str_len"))
+    }
+    return false
+}
+
+// `borrow_kind_of` : 0 aucun, 1 partagé, 2 mutable
+fn borrow_kind_of(nodes: &Vec<Node>, e: usize) -> i64 {
+    if is(nodes, e, "Paren") {
+        return borrow_kind_of(nodes, kid(nodes, e, 0))
+    }
+    if is(nodes, e, "Borrow") {
+        if borrow_is_mut(nodes, e) {
+            return 2
+        }
+        return 1
+    }
+    return 0
+}
+
+fn borrow_is_mut(nodes: &Vec<Node>, e: usize) -> bool {
+    let n = nodes.get(e)
+    return resolve::starts_with(&n.atoms, " mut")
+}
+
+fn contains_borrow_expr(nodes: &Vec<Node>, e: usize) -> bool {
+    if is(nodes, e, "Borrow") {
+        return true
+    }
+    let children = expr_children(nodes, e)
+    let mut i: usize = 0
+    while i < children.len() {
+        if contains_borrow_expr(nodes, *children.get(i)) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// ----- mentions d'un nom -----
+
+fn block_mentions(nodes: &Vec<Node>, block: usize, name: &str) -> bool {
+    let mut i: usize = 0
+    while i < kid_count(nodes, block) {
+        if statement_mentions(nodes, kid(nodes, block, i), name) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn arm_body_mentions(nodes: &Vec<Node>, body: usize, name: &str) -> bool {
+    if is(nodes, body, "Block") {
+        return block_mentions(nodes, body, name)
+    }
+    return expr_mentions(nodes, body, name)
+}
+
+fn statement_mentions(nodes: &Vec<Node>, s: usize, name: &str) -> bool {
+    if is(nodes, s, "Let") {
+        return expr_mentions(nodes, kid(nodes, s, 2), name)
+    }
+    if is(nodes, s, "Assign") {
+        return expr_mentions(nodes, kid(nodes, s, 0), name) || expr_mentions(nodes, kid(nodes, s, 1), name)
+    }
+    if is(nodes, s, "Return") {
+        let value = kid(nodes, s, 0)
+        return value != 0 && expr_mentions(nodes, value, name)
+    }
+    if is(nodes, s, "If") {
+        if expr_mentions(nodes, kid(nodes, s, 0), name) || block_mentions(nodes, kid(nodes, s, 1), name) {
+            return true
+        }
+        let other = kid(nodes, s, 2)
+        if other == 0 {
+            return false
+        }
+        if is(nodes, other, "Block") {
+            return block_mentions(nodes, other, name)
+        }
+        return statement_mentions(nodes, other, name)
+    }
+    if is(nodes, s, "While") {
+        return expr_mentions(nodes, kid(nodes, s, 0), name) || block_mentions(nodes, kid(nodes, s, 1), name)
+    }
+    if is(nodes, s, "For") {
+        return expr_mentions(nodes, kid(nodes, s, 1), name) || expr_mentions(nodes, kid(nodes, s, 2), name) || block_mentions(nodes, kid(nodes, s, 3), name)
+    }
+    if is(nodes, s, "Match") {
+        if expr_mentions(nodes, kid(nodes, s, 0), name) {
+            return true
+        }
+        let arms = kid(nodes, s, 1)
+        let mut i: usize = 0
+        while i < kid_count(nodes, arms) {
+            let guard = kid(nodes, kid(nodes, arms, i), 1)
+            if guard != 0 && expr_mentions(nodes, guard, name) {
+                return true
+            }
+            i += 1
+        }
+        let mut j: usize = 0
+        while j < kid_count(nodes, arms) {
+            if arm_body_mentions(nodes, kid(nodes, kid(nodes, arms, j), 2), name) {
+                return true
+            }
+            j += 1
+        }
+        return false
+    }
+    if is(nodes, s, "Unsafe") {
+        return block_mentions(nodes, kid(nodes, s, 0), name)
+    }
+    if is(nodes, s, "Try") {
+        if block_mentions(nodes, kid(nodes, s, 0), name) {
+            return true
+        }
+        let handlers = kid(nodes, s, 1)
+        let mut i: usize = 0
+        while i < kid_count(nodes, handlers) {
+            if block_mentions(nodes, kid(nodes, kid(nodes, handlers, i), 2), name) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if is(nodes, s, "Raise") || is(nodes, s, "ExprStmt") {
+        return expr_mentions(nodes, kid(nodes, s, 0), name)
+    }
+    return false
+}
+
+fn expr_mentions(nodes: &Vec<Node>, e: usize, name: &str) -> bool {
+    if is(nodes, e, "EPath") && seg_count(nodes, e) > 0 && seg_text(nodes, e, 0) == name {
+        return true
+    }
+    let children = expr_children(nodes, e)
+    let mut i: usize = 0
+    while i < children.len() {
+        if expr_mentions(nodes, *children.get(i), name) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// `pattern_bindings` : nom et nœud `Ident` de chaque liaison de motif
+fn pattern_bindings(nodes: &Vec<Node>, pattern: usize, out: &mut Vec<string>) {
+    if is(nodes, pattern, "PBind") {
+        out.push(text_of(nodes, kid(nodes, pattern, 0)))
+    } else if is(nodes, pattern, "PTuple") {
+        let args = kid(nodes, pattern, 1)
+        let mut i: usize = 0
+        while i < kid_count(nodes, args) {
+            pattern_bindings(nodes, kid(nodes, args, i), out)
+            i += 1
+        }
+    } else if is(nodes, pattern, "PStruct") {
+        let fields = kid(nodes, pattern, 1)
+        let mut i: usize = 0
+        while i < kid_count(nodes, fields) {
+            pattern_bindings(nodes, kid(nodes, kid(nodes, fields, i), 1), out)
+            i += 1
+        }
+    }
+}
+
+fn bindings_of(nodes: &Vec<Node>, pattern: usize) -> Vec<string> {
+    let mut out: Vec<string> = Vec::new()
+    pattern_bindings(nodes, pattern, &mut out)
+    return out
+}
+
+fn starts_uppercase(name: &str) -> bool {
+    if mem.str_len(name) == 0 {
+        return false
+    }
+    let b = text::byte_at(name, 0)
+    return b >= 65 && b <= 90
+}
+
+// `merge_bind_states`
+fn merge_bind_states(states: &Vec<i64>) -> i64 {
+    if states.len() == 0 {
+        return 1
+    }
+    let first = *states.get(0)
+    let mut all_same = true
+    let mut all_init = true
+    let mut all_moved = true
+    let mut i: usize = 0
+    while i < states.len() {
+        let s = *states.get(i)
+        if s != first {
+            all_same = false
+        }
+        if s != 1 && s != 0 {
+            all_init = false
+        }
+        if s != 2 {
+            all_moved = false
+        }
+        i += 1
+    }
+    if all_same {
+        return first
+    }
+    if all_init {
+        return 1
+    }
+    if all_moved {
+        return 2
+    }
+    return 3
+}
+
+// ----- dernier usage des liaisons (NLL) -----
+
+struct LastUse {
+    scopes: Vec<Vec<Entry>>,
+    next_uid: usize,
+    last: Vec<usize>,
+    used: Vec<bool>,
+    cursor: usize,
+    stmt_idx: usize,
+    in_loop: bool,
+}
+
+impl LastUse {
+    fn declare(&mut self, name: &str) {
+        let uid = self.next_uid
+        self.next_uid += 1
+        self.last.push(0)
+        self.used.push(false)
+        let at = self.scopes.len() - 1
+        let scope = self.scopes.get_mut(at)
+        let mut i: usize = 0
+        while i < scope.len() {
+            let e = scope.get_mut(i)
+            if e.name == name {
+                e.ty = uid
+                return
+            }
+            i += 1
+        }
+        scope.push(Entry { name: String.from(name), ty: uid })
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(Vec::new())
+    }
+
+    fn pop_scope(&mut self) {
+        let ignored = self.scopes.pop()
+    }
+
+    fn block(&mut self, nodes: &Vec<Node>, block: usize) {
+        self.push_scope()
+        let mut i: usize = 0
+        while i < kid_count(nodes, block) {
+            self.stmt(nodes, kid(nodes, block, i))
+            i += 1
+        }
+        self.pop_scope()
+    }
+
+    fn stmt(&mut self, nodes: &Vec<Node>, s: usize) {
+        let index = self.cursor
+        self.cursor += 1
+        let saved = self.stmt_idx
+        self.stmt_idx = index
+        if is(nodes, s, "Let") {
+            self.expr(nodes, kid(nodes, s, 2))
+            let own_t38 = text_of(nodes, kid(nodes, s, 0))
+            self.declare(&own_t38)
+        } else if is(nodes, s, "Assign") {
+            self.expr(nodes, kid(nodes, s, 0))
+            self.expr(nodes, kid(nodes, s, 1))
+        } else if is(nodes, s, "Return") {
+            let value = kid(nodes, s, 0)
+            if value != 0 {
+                self.expr(nodes, value)
+            }
+        } else if is(nodes, s, "ExprStmt") || is(nodes, s, "Raise") {
+            self.expr(nodes, kid(nodes, s, 0))
+        } else if is(nodes, s, "If") {
+            self.expr(nodes, kid(nodes, s, 0))
+            self.block(nodes, kid(nodes, s, 1))
+            let other = kid(nodes, s, 2)
+            if other != 0 {
+                if is(nodes, other, "Block") {
+                    self.block(nodes, other)
+                } else {
+                    self.stmt(nodes, other)
+                }
+            }
+        } else if is(nodes, s, "While") {
+            self.expr(nodes, kid(nodes, s, 0))
+            let saved_loop = self.in_loop
+            self.in_loop = true
+            self.block(nodes, kid(nodes, s, 1))
+            self.in_loop = saved_loop
+        } else if is(nodes, s, "For") {
+            self.expr(nodes, kid(nodes, s, 1))
+            self.expr(nodes, kid(nodes, s, 2))
+            self.push_scope()
+            let own_t37 = text_of(nodes, kid(nodes, s, 0))
+            self.declare(&own_t37)
+            let saved_loop = self.in_loop
+            self.in_loop = true
+            self.block(nodes, kid(nodes, s, 3))
+            self.in_loop = saved_loop
+            self.pop_scope()
+        } else if is(nodes, s, "Match") {
+            self.expr(nodes, kid(nodes, s, 0))
+            let arms = kid(nodes, s, 1)
+            let mut a: usize = 0
+            while a < kid_count(nodes, arms) {
+                let arm = kid(nodes, arms, a)
+                self.push_scope()
+                let names = bindings_of(nodes, kid(nodes, arm, 0))
+                let mut i: usize = 0
+                while i < names.len() {
+                    self.declare(names.get(i))
+                    i += 1
+                }
+                let guard = kid(nodes, arm, 1)
+                if guard != 0 {
+                    self.expr(nodes, guard)
+                }
+                let body = kid(nodes, arm, 2)
+                if is(nodes, body, "Block") {
+                    self.block(nodes, body)
+                } else {
+                    self.expr(nodes, body)
+                }
+                self.pop_scope()
+                a += 1
+            }
+        } else if is(nodes, s, "Unsafe") {
+            self.block(nodes, kid(nodes, s, 0))
+        } else if is(nodes, s, "Try") {
+            self.block(nodes, kid(nodes, s, 0))
+            let handlers = kid(nodes, s, 1)
+            let mut h: usize = 0
+            while h < kid_count(nodes, handlers) {
+                let handler = kid(nodes, handlers, h)
+                self.push_scope()
+                let binding = kid(nodes, handler, 1)
+                if binding != 0 {
+                    let own_t36 = text_of(nodes, binding)
+                    self.declare(&own_t36)
+                }
+                self.block(nodes, kid(nodes, handler, 2))
+                self.pop_scope()
+                h += 1
+            }
+        }
+        self.stmt_idx = saved
+    }
+
+    fn expr(&mut self, nodes: &Vec<Node>, e: usize) {
+        if is(nodes, e, "EPath") {
+            if seg_count(nodes, e) > 0 {
+                let own_t35 = seg_text(nodes, e, 0)
+                self.use_name(&own_t35)
+            }
+            return
+        }
+        let children = expr_children(nodes, e)
+        let mut i: usize = 0
+        while i < children.len() {
+            self.expr(nodes, *children.get(i))
+            i += 1
+        }
+    }
+
+    fn use_name(&mut self, name: &str) {
+        let mut uid = no_ty()
+        let mut s = self.scopes.len()
+        while s > 0 && uid == no_ty() {
+            s -= 1
+            let scope = self.scopes.get(s)
+            let mut i: usize = 0
+            while i < scope.len() {
+                let e = scope.get(i)
+                if e.name == name {
+                    uid = e.ty
+                }
+                i += 1
+            }
+        }
+        if uid == no_ty() {
+            return
+        }
+        if self.in_loop {
+            self.last.set(uid, no_ty())
+        } else if !*self.used.get(uid) {
+            self.last.set(uid, self.stmt_idx)
+        } else if *self.last.get(uid) < self.stmt_idx {
+            self.last.set(uid, self.stmt_idx)
+        }
+        self.used.set(uid, true)
+    }
+}
+
+// ----- analyseur -----
+
+struct DropSite {
+    start: usize,
+    end: usize,
+    names: Vec<string>,
+}
+
+// racine d'un emplacement ; `deref` : l'accès passe par un déréférencement
+struct Root {
+    found: bool,
+    name: string,
+    deref: bool,
+}
+
+fn no_root() -> Root {
+    return Root { found: false, name: String.from(""), deref: false }
+}
+
+// méthode résolue : propriétaire (type ou interface) et slot
+struct Resolved {
+    found: bool,
+    owner: string,
+    slot: string,
+}
+
+fn not_resolved() -> Resolved {
+    return Resolved { found: false, owner: String.from(""), slot: String.from("") }
+}
+
+fn resolved(owner: &str, slot: &str) -> Resolved {
+    return Resolved { found: true, owner: String.from(owner), slot: String.from(slot) }
+}
+
+// receveur d'un appel de méthode : racine et `self_ref` (0 par valeur, 1
+// `&self`, 2 `&mut self`)
+struct RecvInfo {
+    found: bool,
+    root: string,
+    self_ref: i64,
+}
+
+fn no_recv() -> RecvInfo {
+    return RecvInfo { found: false, root: String.from(""), self_ref: 0 }
+}
+
+struct MethodRecv {
+    found: bool,
+    has_root: bool,
+    root: string,
+    recv_mut: bool,
+    owner: string,
+    slot: string,
+}
+
+fn no_method_recv() -> MethodRecv {
+    return MethodRecv { found: false, has_root: false, root: String.from(""), recv_mut: false, owner: String.from(""), slot: String.from("") }
+}
+
+struct Owner {
+    c: Checker,
+    checks: Checks,
+    drops: Vec<DropSite>,
+    drop_stack: Vec<Vec<string>>,
+    // TypeEnv fusionné des fichiers hors `std`, indexé par clé de fonction
+    env_index: HashMap<string, usize>,
+    fn_env: HashMap<string, usize>,
+    returns_reference: bool,
+    return_lifetimes: Vec<string>,
+    allowed_return_params: Vec<string>,
+    local: Summaries,
+    global: Summaries,
+    dead: Vec<bool>,
+    pinned: Vec<usize>,
+    stmt_cursor: usize,
+    current_stmt: usize,
+    last: Vec<usize>,
+    used: Vec<bool>,
+    // index de statement → uids dont c'est le dernier usage
+    dies: Vec<Vec<usize>>,
+    bounds: Vec<ParamBounds>,
+    phantom: usize,
+    env: Env,
+}
+
+impl Owner {
+    // ----- types -----
+
+    fn fty(&self, name: &str) -> usize {
+        let key = String.from(name)
+        match self.fn_env.get(&key) {
+            Some(t) => { return *t },
+            None => { return no_ty() },
+        }
+    }
+
+    fn kind(&self, ty: usize) -> i64 {
+        return self.c.kind(ty)
+    }
+
+    fn kid_ty(&self, ty: usize, i: usize) -> usize {
+        return self.c.kid_ty(ty, i)
+    }
+
+    fn is_ref(&self, ty: usize) -> bool {
+        return ty != no_ty() && self.kind(ty) == 7
+    }
+
+    fn is_ref_or_raw(&self, ty: usize) -> bool {
+        return ty != no_ty() && (self.kind(ty) == 7 || self.kind(ty) == 8)
+    }
+
+    fn strip_refs(&self, ty: usize) -> usize {
+        let mut cur = ty
+        while self.is_ref_or_raw(cur) {
+            cur = self.kid_ty(cur, 0)
+        }
+        return cur
+    }
+
+    fn copyable(&self, ty: usize) -> bool {
+        return self.c.is_copyable(ty)
+    }
+
+    fn copyable_or(&self, name: &str, default: bool) -> bool {
+        let ty = self.fty(name)
+        if ty == no_ty() {
+            return default
+        }
+        return self.copyable(ty)
+    }
+
+    // `semantic_ty_contains_reference`
+    fn contains_ref(&self, ty: usize) -> bool {
+        let mut visiting: Vec<string> = Vec::new()
+        return self.contains_ref_in(ty, &mut visiting)
+    }
+
+    fn contains_ref_in(&self, ty: usize, visiting: &mut Vec<string>) -> bool {
+        let k = self.kind(ty)
+        if k == 7 || k == 15 || k == 16 {
+            return true
+        }
+        if k == 9 || k == 11 {
+            return self.contains_ref_in(self.kid_ty(ty, 0), visiting)
+        }
+        if k != 10 {
+            return false
+        }
+        let args = self.c.kids(ty)
+        let mut a: usize = 0
+        while a < args.len() {
+            if self.contains_ref_in(*args.get(a), visiting) {
+                return true
+            }
+            a += 1
+        }
+        let name = self.c.name(ty)
+        if contains_str(&*visiting, &name) {
+            return false
+        }
+        visiting.push(String.from(&name))
+        let mut fields: Vec<usize> = Vec::new()
+        match self.c.r.struct_index(&name) {
+            Some(s) => {
+                let info = self.c.r.program.structs.get(s)
+                let mut f: usize = 0
+                while f < info.fields.len() {
+                    let field = info.fields.get(f)
+                    fields.push(field.ty)
+                    f += 1
+                }
+            },
+            None => {
+            },
+        }
+        match self.c.r.enum_index(&name) {
+            Some(e) => {
+                let info = self.c.r.program.enums.get(e)
+                let mut v: usize = 0
+                while v < info.variants.len() {
+                    let variant = info.variants.get(v)
+                    let mut p: usize = 0
+                    while p < variant.payload.len() {
+                        fields.push(*variant.payload.get(p))
+                        p += 1
+                    }
+                    v += 1
+                }
+            },
+            None => {
+            },
+        }
+        let mut contains = false
+        let mut f: usize = 0
+        while f < fields.len() && !contains {
+            if self.contains_ref_in(*fields.get(f), visiting) {
+                contains = true
+            }
+            f += 1
+        }
+        let mut kept: Vec<string> = Vec::new()
+        let mut j: usize = 0
+        while j < visiting.len() {
+            if visiting.get(j) != &name {
+                kept.push(String.from(visiting.get(j)))
+            }
+            j += 1
+        }
+        *visiting = kept
+        return contains
+    }
+
+    fn known_without_reference(&self, name: &str) -> bool {
+        let ty = self.fty(name)
+        return ty != no_ty() && !self.contains_ref(ty)
+    }
+
+    fn may_contain_reference(&self, name: &str) -> bool {
+        let ty = self.fty(name)
+        return ty != no_ty() && self.contains_ref(ty)
+    }
+
+    fn has_function(&self, name: &str) -> bool {
+        match self.c.r.function_index(name) {
+            Some(_) => { return true },
+            None => { return false },
+        }
+    }
+
+    fn function_ret(&self, name: &str) -> usize {
+        match self.c.r.function_index(name) {
+            Some(i) => {
+                let entry = self.c.r.program.functions.get(i)
+                return entry.sig.ret
+            },
+            None => { return no_ty() },
+        }
+    }
+
+    fn method_ret(&self, owner: &str, slot: &str) -> usize {
+        match self.c.r.method_position(owner, slot) {
+            Some(m) => {
+                let entry = self.c.r.program.methods.get(m)
+                return entry.sig.ret
+            },
+            None => { return no_ty() },
+        }
+    }
+
+    // `lookup_method_sig` : méthode du type, ou de l'interface `type_name`
+    fn lookup_method_sig(&self, type_name: &str, method: &str) -> Option<FnSig> {
+        match self.c.r.method_position(type_name, method) {
+            Some(m) => {
+                let entry = self.c.r.program.methods.get(m)
+                return Some(check::copy_sig(&entry.sig))
+            },
+            None => {
+            },
+        }
+        match self.c.r.interface_index(type_name) {
+            Some(i) => {
+                let info = self.c.r.program.interfaces.get(i)
+                let mut j: usize = 0
+                while j < info.methods.len() {
+                    let m = info.methods.get(j)
+                    if m.name == method {
+                        return Some(check::copy_sig(&m.sig))
+                    }
+                    j += 1
+                }
+                return None
+            },
+            None => { return None },
+        }
+    }
+
+    // `Program::lookup_method` : inhérente, sinon l'unique slot
+    fn lookup_slot(&self, owner: &str, plain: &str) -> Option<string> {
+        let mut slots: Vec<string> = Vec::new()
+        match self.c.r.index_position(owner, plain) {
+            Some(i) => {
+                let entry = self.c.r.program.index.get(i)
+                slots = resolve::copy_strings(&entry.slots)
+            },
+            None => {
+            },
+        }
+        let mut chosen: Option<string> = None
+        let mut i: usize = 0
+        while i < slots.len() && chosen.is_none() {
+            let slot = slots.get(i)
+            if !tree::contains_byte(slot, 64) {
+                chosen = Some(String.from(slot))
+            }
+            i += 1
+        }
+        if chosen.is_none() && slots.len() == 1 {
+            chosen = Some(String.from(slots.get(0)))
+        }
+        match chosen {
+            Some(slot) => {
+                match self.c.r.method_position(owner, &slot) {
+                    Some(_) => { return Some(slot) },
+                    None => { return None },
+                }
+            },
+            None => { return None },
+        }
+    }
+
+    fn struct_field_ty(&self, name: &str, field: &str) -> usize {
+        match self.c.r.struct_index(name) {
+            Some(s) => {
+                let info = self.c.r.program.structs.get(s)
+                let mut f: usize = 0
+                while f < info.fields.len() {
+                    let entry = info.fields.get(f)
+                    if entry.name == field {
+                        return entry.ty
+                    }
+                    f += 1
+                }
+                return no_ty()
+            },
+            None => { return no_ty() },
+        }
+    }
+
+    fn enum_has_variant(&self, e: usize, variant: &str) -> bool {
+        let info = self.c.r.program.enums.get(e)
+        let mut v: usize = 0
+        while v < info.variants.len() {
+            let entry = info.variants.get(v)
+            if entry.name == variant {
+                return true
+            }
+            v += 1
+        }
+        return false
+    }
+
+    fn any_enum_has_variant(&self, variant: &str) -> bool {
+        let mut e: usize = 0
+        while e < self.c.r.program.enums.len() {
+            if self.enum_has_variant(e, variant) {
+                return true
+            }
+            e += 1
+        }
+        return false
+    }
+
+    // `@slot`/`@bound` enregistré pour l'appel d'étendue `s..t` : nom du
+    // premier argument (`slot` ou interface), "" sinon
+    fn recorded_choice(&self, prefix: &str, s: usize, t: usize) -> string {
+        let own_t34 = check::span_key("@slot:", s, t)
+        let ty = self.fty(&own_t34)
+        if ty == no_ty() || self.kind(ty) != 10 || self.c.name(ty) != prefix {
+            return String.from("")
+        }
+        let kids = self.c.kids(ty)
+        if kids.len() == 0 {
+            return String.from("")
+        }
+        let first = *kids.get(0)
+        if self.kind(first) != 10 {
+            return String.from("")
+        }
+        return self.c.name(first)
+    }
+
+    fn diag(&mut self, start: usize, end: usize, cause: string, help: Option<string>) {
+        self.checks.add(start, end, cause, help)
+    }
+
+    fn diag_node(&mut self, nodes: &Vec<Node>, node: usize, cause: string, help: &str) {
+        self.checks.add(start_of(nodes, node), end_of(nodes, node), cause, Some(String.from(help)))
+    }
+
+    // ----- environnement -----
+
+    fn find(&self, name: &str) -> Loc {
+        return find_in(&self.env.scopes, name)
+    }
+
+    fn at(&self, loc: &Loc) -> &OwnBinding {
+        let scope = self.env.scopes.get(loc.scope)
+        return scope.get(loc.index)
+    }
+
+    fn set_state(&mut self, loc: &Loc, state: i64) {
+        let scope = self.env.scopes.get_mut(loc.scope)
+        let b = scope.get_mut(loc.index)
+        b.state = state
+    }
+
+    fn set_ref_kind(&mut self, loc: &Loc, kind: i64) {
+        let scope = self.env.scopes.get_mut(loc.scope)
+        let b = scope.get_mut(loc.index)
+        b.ref_kind = kind
+    }
+
+    fn set_origins(&mut self, loc: &Loc, origins: Vec<Origin>) {
+        let scope = self.env.scopes.get_mut(loc.scope)
+        let b = scope.get_mut(loc.index)
+        b.origins = origins
+    }
+
+    fn add_origins(&mut self, loc: &Loc, more: &Vec<Origin>) {
+        let current = self.at(loc)
+        let mut merged = copy_origins(&current.origins)
+        extend_unique(&mut merged, more)
+        self.set_origins(loc, merged)
+    }
+
+    fn declare_full(&mut self, name: &str, mutable: bool, copyable: bool, origins: Vec<Origin>, scope_at: usize) {
+        let uid = self.env.next_uid
+        self.env.next_uid += 1
+        let depth = self.env.depth
+        let binding = OwnBinding { name: String.from(name), uid: uid, mutable: mutable, copyable: copyable, state: 1, depth: depth, ref_kind: 0, origins: origins }
+        let position = position_in_scope(self.env.scopes.get(scope_at), name)
+        let scope = self.env.scopes.get_mut(scope_at)
+        if position != no_ty() {
+            scope.set(position, binding)
+        } else {
+            scope.push(binding)
+        }
+    }
+
+    fn declare(&mut self, name: &str, mutable: bool, copyable: bool) {
+        let at = self.env.scopes.len() - 1
+        self.declare_full(name, mutable, copyable, Vec::new(), at)
+    }
+
+    fn has_uid(&self, uid: usize) -> bool {
+        let mut s: usize = 0
+        while s < self.env.scopes.len() {
+            let scope = self.env.scopes.get(s)
+            let mut i: usize = 0
+            while i < scope.len() {
+                let b = scope.get(i)
+                if b.uid == uid {
+                    return true
+                }
+                i += 1
+            }
+            s += 1
+        }
+        return false
+    }
+
+    fn is_dead(&self, uid: usize) -> bool {
+        return uid < self.dead.len() && *self.dead.get(uid)
+    }
+
+    fn kill(&mut self, uid: usize) {
+        while self.dead.len() <= uid {
+            self.dead.push(false)
+        }
+        self.dead.set(uid, true)
+    }
+
+    fn is_used(&self, uid: usize) -> bool {
+        return uid < self.used.len() && *self.used.get(uid)
+    }
+
+    fn carrier_alive(&self, uid: usize) -> bool {
+        return self.has_uid(uid) && !self.is_dead(uid)
+    }
+
+    fn pinned_alive(&self) -> bool {
+        let mut i: usize = 0
+        while i < self.pinned.len() {
+            if self.has_uid(*self.pinned.get(i)) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    fn borrow_is_live(&self, b: usize) -> bool {
+        let borrow = self.env.borrows.get(b)
+        if borrow.temp {
+            return true
+        }
+        if self.pinned_alive() {
+            return true
+        }
+        let mut i: usize = 0
+        while i < borrow.carriers.len() {
+            if self.carrier_alive(*borrow.carriers.get(i)) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    fn has_mut_borrow(&self, name: &str) -> bool {
+        let mut b: usize = 0
+        while b < self.env.borrows.len() {
+            let borrow = self.env.borrows.get(b)
+            if borrow.target == name && borrow.kind == 2 && self.borrow_is_live(b) {
+                return true
+            }
+            b += 1
+        }
+        return false
+    }
+
+    fn has_any_borrow(&self, name: &str) -> bool {
+        let mut b: usize = 0
+        while b < self.env.borrows.len() {
+            let borrow = self.env.borrows.get(b)
+            if borrow.target == name && self.borrow_is_live(b) {
+                return true
+            }
+            b += 1
+        }
+        return false
+    }
+
+    fn retain_borrows(&mut self, drop_temp: bool, max_depth: usize) {
+        let mut kept: Vec<Borrow> = Vec::new()
+        while self.env.borrows.len() > 0 {
+            match self.env.borrows.pop() {
+                Some(b) => { kept.push(b) },
+                None => {
+                },
+            }
+        }
+        while kept.len() > 0 {
+            match kept.pop() {
+                Some(b) => {
+                    let keep = if_keep(&b, drop_temp, max_depth)
+                    if keep {
+                        self.env.borrows.push(b)
+                    }
+                },
+                None => {
+                },
+            }
+        }
+    }
+
+    fn clear_temp_borrows(&mut self) {
+        self.retain_borrows(true, no_ty())
+    }
+
+    fn push_scope(&mut self) {
+        self.env.scopes.push(Vec::new())
+        self.env.depth += 1
+    }
+
+    fn pop_scope(&mut self) {
+        self.env.depth -= 1
+        let ignored = self.env.scopes.pop()
+        let depth = self.env.depth
+        self.retain_borrows(false, depth)
+    }
+
+    fn push_borrow(&mut self, target: &str, kind: i64) {
+        let depth = self.env.depth
+        self.env.borrows.push(Borrow { target: String.from(target), kind: kind, temp: true, depth: depth, carriers: Vec::new() })
+    }
+
+    // dernier emprunt temporaire de `root` de nature `kind`
+    fn last_temp_borrow(&self, root: &str, kind: i64) -> usize {
+        let mut b = self.env.borrows.len()
+        while b > 0 {
+            b -= 1
+            let borrow = self.env.borrows.get(b)
+            if borrow.temp && borrow.target == root && borrow.kind == kind {
+                return b
+            }
+        }
+        return no_ty()
+    }
+}
+
+// `retain` : temporaires retirés (`drop_temp`), ou emprunts plus profonds
+// que `max_depth` retirés (les temporaires restent)
+fn if_keep(b: &Borrow, drop_temp: bool, max_depth: usize) -> bool {
+    if drop_temp {
+        return !b.temp
+    }
+    return b.depth <= max_depth || b.temp
+}
+
+// ----- types des expressions -----
+
+impl Owner {
+    // `place_ty`
+    fn place_ty(&mut self, nodes: &Vec<Node>, e: usize) -> usize {
+        if is(nodes, e, "EPath") {
+            if seg_count(nodes, e) == 1 {
+                let own_t33 = seg_text(nodes, e, 0)
+                return self.fty(&own_t33)
+            }
+            return no_ty()
+        }
+        if is(nodes, e, "Paren") {
+            return self.place_ty(nodes, kid(nodes, e, 0))
+        }
+        if is(nodes, e, "Member") {
+            let base = kid(nodes, e, 0)
+            let mut base_ty = self.place_ty(nodes, base)
+            if base_ty == no_ty() {
+                base_ty = self.expr_ty(nodes, base)
+            }
+            if base_ty == no_ty() {
+                return no_ty()
+            }
+            let stripped = self.strip_refs(base_ty)
+            if self.kind(stripped) != 10 {
+                return no_ty()
+            }
+            let name = self.c.name(stripped)
+            let own_t32 = text_of(nodes, kid(nodes, e, 1))
+            return self.struct_field_ty(&name, &own_t32)
+        }
+        if is(nodes, e, "Index") {
+            let base_ty = self.place_ty(nodes, kid(nodes, e, 0))
+            if base_ty == no_ty() {
+                return no_ty()
+            }
+            let stripped = self.strip_refs(base_ty)
+            if self.kind(stripped) == 9 {
+                return self.kid_ty(stripped, 0)
+            }
+            return no_ty()
+        }
+        if is_deref(nodes, e) {
+            let inner = self.place_ty(nodes, kid(nodes, e, 0))
+            if self.is_ref_or_raw(inner) {
+                return self.kid_ty(inner, 0)
+            }
+            return no_ty()
+        }
+        return no_ty()
+    }
+
+    // `expr_ty`
+    fn expr_ty(&mut self, nodes: &Vec<Node>, e: usize) -> usize {
+        if is(nodes, e, "EPath") {
+            if seg_count(nodes, e) == 1 {
+                let own_t31 = seg_text(nodes, e, 0)
+                return self.fty(&own_t31)
+            }
+            return self.place_ty(nodes, e)
+        }
+        if is(nodes, e, "Paren") {
+            return self.expr_ty(nodes, kid(nodes, e, 0))
+        }
+        if is(nodes, e, "Question") {
+            let inner = self.expr_ty(nodes, kid(nodes, e, 0))
+            if inner == no_ty() || self.kind(inner) != 10 {
+                return no_ty()
+            }
+            let name = self.c.name(inner)
+            let tail = text::substring(&name, last_colons_tail(&name), mem.str_len(&name))
+            if (tail == "Result" || tail == "Option") && self.c.kids(inner).len() > 0 {
+                return self.kid_ty(inner, 0)
+            }
+            return no_ty()
+        }
+        if is(nodes, e, "Call") {
+            let callee = kid(nodes, e, 0)
+            let s = start_of(nodes, callee)
+            let t = end_of(nodes, callee)
+            if is(nodes, callee, "EPath") {
+                let n = seg_count(nodes, callee)
+                if n == 2 {
+                    let own_t30 = seg_text(nodes, callee, 0)
+                    let recv_ty = self.fty(&own_t30)
+                    if recv_ty != no_ty() {
+                        let own_t29 = seg_text(nodes, callee, 1)
+                        let res = self.resolved_method(s, t, recv_ty, &own_t29)
+                        if !res.found {
+                            return no_ty()
+                        }
+                        return self.method_ret(&res.owner, &res.slot)
+                    }
+                }
+                let own_t28 = check::segments(nodes, path_node(nodes, callee))
+                let full = check::join(&own_t28, "::")
+                let direct = self.function_ret(&full)
+                if direct != no_ty() {
+                    return direct
+                }
+                if n == 0 {
+                    return no_ty()
+                }
+                let own_t27 = seg_text(nodes, callee, n - 1)
+                return self.function_ret(&own_t27)
+            }
+            if is(nodes, callee, "Member") {
+                let base = kid(nodes, callee, 0)
+                let mut type_name = String.from("")
+                let mut found = false
+                let recv_ty = self.expr_ty(nodes, base)
+                if recv_ty != no_ty() {
+                    if self.kind(recv_ty) == 10 {
+                        type_name = self.c.name(recv_ty)
+                        found = true
+                    } else if self.kind(recv_ty) == 7 {
+                        let inner = self.kid_ty(recv_ty, 0)
+                        if self.kind(inner) == 10 {
+                            type_name = self.c.name(inner)
+                            found = true
+                        }
+                    }
+                }
+                if !found && is(nodes, base, "EPath") {
+                    let n = seg_count(nodes, base)
+                    if n > 0 {
+                        type_name = seg_text(nodes, base, n - 1)
+                        found = true
+                    }
+                }
+                if !found {
+                    return no_ty()
+                }
+                let own_t26 = text_of(nodes, kid(nodes, callee, 1))
+                let res = self.resolved_method_for_owner(s, t, &type_name, &own_t26)
+                return self.method_ret(&res.owner, &res.slot)
+            }
+            return no_ty()
+        }
+        if is(nodes, e, "Borrow") {
+            let inner = self.expr_ty(nodes, kid(nodes, e, 0))
+            if inner == no_ty() {
+                return no_ty()
+            }
+            return self.c.ref_ty(borrow_is_mut(nodes, e), inner)
+        }
+        if is_deref(nodes, e) {
+            let inner = self.expr_ty(nodes, kid(nodes, e, 0))
+            if self.is_ref_or_raw(inner) {
+                return self.kid_ty(inner, 0)
+            }
+            return no_ty()
+        }
+        return self.place_ty(nodes, e)
+    }
+
+    fn reject_partial_move(&mut self, nodes: &Vec<Node>, e: usize, consume: bool) -> bool {
+        let ty = self.place_ty(nodes, e)
+        let copyable = ty != no_ty() && self.copyable(ty)
+        if consume && !copyable {
+            self.diag_node(nodes, e, String.from("déplacement partiel depuis un champ ou un indice interdit"), "emprunter la valeur ou déplacer l'objet entier")
+        }
+        return copyable
+    }
+
+    // ----- méthodes résolues -----
+
+    // `resolved_method`
+    fn resolved_method(&mut self, s: usize, t: usize, ty: usize, method: &str) -> Resolved {
+        let mut cur = self.strip_refs(ty)
+        let own_t25 = check::span_key("@autoderef:", s, t)
+        if self.fty(&own_t25) != no_ty() {
+            let inner = self.c.box_inner(cur)
+            if inner != no_ty() {
+                cur = self.strip_refs(inner)
+            }
+        }
+        let plain = check::plain_of(method)
+        if self.kind(cur) == 13 {
+            let own_t24 = self.c.name(cur)
+            return resolved(&own_t24, &plain)
+        }
+        if self.kind(cur) == 15 {
+            let iface = self.recorded_choice("@bound", s, t)
+            if iface != "" {
+                return resolved(&iface, &plain)
+            }
+            let param = self.c.name(cur)
+            let ifaces = self.bound_interfaces(&param)
+            if ifaces.is_none() {
+                return not_resolved()
+            }
+            let list = ifaces.unwrap()
+            let mut i: usize = 0
+            while i < list.len() {
+                match self.c.r.interface_index(list.get(i)) {
+                    Some(x) => {
+                        let info = self.c.r.program.interfaces.get(x)
+                        let mut j: usize = 0
+                        while j < info.methods.len() {
+                            let m = info.methods.get(j)
+                            if m.name == plain {
+                                return resolved(&info.name, &plain)
+                            }
+                            j += 1
+                        }
+                    },
+                    None => {
+                    },
+                }
+                i += 1
+            }
+            return not_resolved()
+        }
+        let key = self.c.r.method_owner_key(cur)
+        if key == "" {
+            return not_resolved()
+        }
+        return self.resolved_method_for_owner(s, t, &key, method)
+    }
+
+    // interfaces bornant `param` (la dernière déclaration gagne), `None`
+    // s'il n'a pas de borne
+    fn bound_interfaces(&self, param: &str) -> Option<Vec<string>> {
+        let mut out: Option<Vec<string>> = None
+        let mut i: usize = 0
+        while i < self.bounds.len() {
+            let entry = self.bounds.get(i)
+            if entry.param == param {
+                let mut list: Vec<string> = Vec::new()
+                let mut j: usize = 0
+                while j < entry.bounds.len() {
+                    let b = entry.bounds.get(j)
+                    list.push(String.from(&b.iface))
+                    j += 1
+                }
+                out = Some(list)
+            }
+            i += 1
+        }
+        return out
+    }
+
+    fn resolved_method_for_owner(&self, s: usize, t: usize, owner: &str, method: &str) -> Resolved {
+        let plain = check::plain_of(method)
+        let slot = self.recorded_choice("@slot", s, t)
+        if slot != "" {
+            return resolved(owner, &slot)
+        }
+        match self.lookup_slot(owner, &plain) {
+            Some(found) => { return resolved(owner, &found) },
+            None => { return resolved(owner, &plain) },
+        }
+    }
+
+    // `receiver_path_call` : `recv.méthode(..)` écrit `[recv, méthode]`
+    fn receiver_path_call(&mut self, nodes: &Vec<Node>, callee: usize) -> Resolved {
+        if seg_count(nodes, callee) != 2 {
+            return not_resolved()
+        }
+        let recv = seg_text(nodes, callee, 0)
+        let ty = self.fty(&recv)
+        if ty == no_ty() {
+            return not_resolved()
+        }
+        let own_t23 = seg_text(nodes, callee, 1)
+        let res = self.resolved_method(start_of(nodes, callee), end_of(nodes, callee), ty, &own_t23)
+        if !res.found {
+            return not_resolved()
+        }
+        // `owner` : la racine ; `slot` : la clé `Type::slot`
+        let own_t22 = join_key(&res.owner, &res.slot)
+        return resolved(&recv, &own_t22)
+    }
+
+    fn summary_for_key(&self, key: &str) -> Option<Summary> {
+        let local = self.local.find(key)
+        if local.is_some() {
+            return local
+        }
+        return self.global.find(key)
+    }
+
+    // `call_origin_summary`
+    fn call_origin_summary(&mut self, nodes: &Vec<Node>, callee: usize) -> Option<Summary> {
+        if is(nodes, callee, "EPath") {
+            let rp = self.receiver_path_call(nodes, callee)
+            if rp.found {
+                return self.summary_for_key(&rp.slot)
+            }
+            let n = seg_count(nodes, callee)
+            if n == 2 {
+                let head = seg_text(nodes, callee, 0)
+                let tail = seg_text(nodes, callee, 1)
+                let s = start_of(nodes, callee)
+                let t = end_of(nodes, callee)
+                let iface = self.recorded_choice("@bound", s, t)
+                let slot = self.recorded_choice("@slot", s, t)
+                let mut key = String.from("")
+                if iface != "" {
+                    key = join_key(&iface, &tail)
+                } else if slot != "" {
+                    key = join_key(&head, &slot)
+                }
+                if key != "" {
+                    let found = self.summary_for_key(&key)
+                    if found.is_some() {
+                        return found
+                    }
+                }
+                let own_t21 = join_key(&head, &tail)
+                let direct = self.summary_for_key(&own_t21)
+                if direct.is_some() {
+                    return direct
+                }
+            }
+            if n == 0 {
+                return None
+            }
+            let own_t20 = seg_text(nodes, callee, n - 1)
+            return self.summary_for_key(&own_t20)
+        }
+        if is(nodes, callee, "Member") {
+            let mut ty = self.expr_ty(nodes, kid(nodes, callee, 0))
+            if ty == no_ty() {
+                return None
+            }
+            if self.kind(ty) == 7 {
+                ty = self.kid_ty(ty, 0)
+            }
+            let own_t19 = text_of(nodes, kid(nodes, callee, 1))
+            let res = self.resolved_method(start_of(nodes, callee), end_of(nodes, callee), ty, &own_t19)
+            if !res.found {
+                return None
+            }
+            let own_t18 = join_key(&res.owner, &res.slot)
+            return self.summary_for_key(&own_t18)
+        }
+        return None
+    }
+
+    // `method_receiver_info`
+    fn method_receiver_info(&mut self, nodes: &Vec<Node>, callee: usize) -> RecvInfo {
+        if is(nodes, callee, "EPath") {
+            let rp = self.receiver_path_call(nodes, callee)
+            if !rp.found {
+                return no_recv()
+            }
+            let cut = last_colons(&rp.slot)
+            if cut >= mem.str_len(&rp.slot) {
+                return no_recv()
+            }
+            let type_name = text::substring(&rp.slot, 0, cut)
+            let method = text::substring(&rp.slot, cut + 2, mem.str_len(&rp.slot))
+            match self.lookup_method_sig(&type_name, &method) {
+                Some(sig) => { return RecvInfo { found: true, root: String.from(&rp.owner), self_ref: sig.self_ref } },
+                None => { return no_recv() },
+            }
+        }
+        if is(nodes, callee, "Member") {
+            let own_t17 = text_of(nodes, kid(nodes, callee, 1))
+            let mr = self.resolve_method_receiver(nodes, kid(nodes, callee, 0), &own_t17, start_of(nodes, callee), end_of(nodes, callee))
+            if !mr.found {
+                return no_recv()
+            }
+            match self.lookup_method_sig(&mr.owner, &mr.slot) {
+                Some(sig) => {
+                    if !mr.has_root {
+                        return no_recv()
+                    }
+                    return RecvInfo { found: true, root: String.from(&mr.root), self_ref: sig.self_ref }
+                },
+                None => { return no_recv() },
+            }
+        }
+        return no_recv()
+    }
+
+    // `place_ref_access` : 0 aucune référence traversée, 1 partagée, 2 `&mut`
+    fn place_ref_access(&mut self, nodes: &Vec<Node>, e: usize) -> i64 {
+        let mut shared = false
+        let mut mutable = false
+        let mut cur = e
+        let mut going = true
+        while going {
+            let ty = self.place_ty(nodes, cur)
+            if self.is_ref_or_raw(ty) {
+                if self.c.flag(ty) {
+                    mutable = true
+                } else {
+                    shared = true
+                }
+            }
+            if is(nodes, cur, "Member") || is(nodes, cur, "Index") || is(nodes, cur, "Paren") || is_deref(nodes, cur) {
+                cur = kid(nodes, cur, 0)
+            } else {
+                going = false
+            }
+        }
+        if shared {
+            return 1
+        }
+        if mutable {
+            return 2
+        }
+        return 0
+    }
+
+    // `resolve_method_receiver`
+    fn resolve_method_receiver(&mut self, nodes: &Vec<Node>, base: usize, method: &str, s: usize, t: usize) -> MethodRecv {
+        let mut ty = self.expr_ty(nodes, base)
+        if ty == no_ty() {
+            return no_method_recv()
+        }
+        let mut own_mut = false
+        if self.is_ref_or_raw(ty) {
+            own_mut = self.c.flag(ty)
+            ty = self.kid_ty(ty, 0)
+        }
+        let recv_mut = own_mut || self.place_ref_access(nodes, base) == 2
+        let res = self.resolved_method(s, t, ty, method)
+        if !res.found {
+            return no_method_recv()
+        }
+        let root = self.place_root(nodes, base)
+        return MethodRecv { found: true, has_root: root.found, root: String.from(&root.name), recv_mut: recv_mut, owner: String.from(&res.owner), slot: String.from(&res.slot) }
+    }
+
+    // `place_root`
+    fn place_root(&self, nodes: &Vec<Node>, e: usize) -> Root {
+        if is(nodes, e, "EPath") {
+            if seg_count(nodes, e) == 0 {
+                return no_root()
+            }
+            return Root { found: true, name: seg_text(nodes, e, 0), deref: false }
+        }
+        if is(nodes, e, "Member") || is(nodes, e, "Index") || is(nodes, e, "Paren") || is(nodes, e, "Borrow") {
+            return self.place_root(nodes, kid(nodes, e, 0))
+        }
+        if is_deref(nodes, e) {
+            let inner = self.place_root(nodes, kid(nodes, e, 0))
+            if !inner.found {
+                return inner
+            }
+            return Root { found: true, name: String.from(&inner.name), deref: true }
+        }
+        return no_root()
+    }
+
+    // ----- provenance -----
+
+    fn reference_origins(&mut self, nodes: &Vec<Node>, e: usize) -> Vec<Origin> {
+        if is(nodes, e, "Lit") {
+            if is(nodes, kid(nodes, e, 0), "LStr") {
+                return one_origin(2, "")
+            }
+            return Vec::new()
+        }
+        if is(nodes, e, "EPath") {
+            let mut segs: Vec<string> = Vec::new()
+            let n = seg_count(nodes, e)
+            let mut i: usize = 0
+            while i < n {
+                segs.push(seg_text(nodes, e, i))
+                i += 1
+            }
+            return self.path_reference_origins(&segs)
+        }
+        if is(nodes, e, "Borrow") {
+            return self.borrow_reference_origins(nodes, kid(nodes, e, 0))
+        }
+        if is(nodes, e, "Member") || is(nodes, e, "Index") || is(nodes, e, "Paren") || is(nodes, e, "Question") || is(nodes, e, "Await") || is_deref(nodes, e) {
+            return self.reference_origins(nodes, kid(nodes, e, 0))
+        }
+        if is(nodes, e, "StructLit") || is(nodes, e, "ArrayLit") {
+            let mut origins: Vec<Origin> = Vec::new()
+            let children = expr_children(nodes, e)
+            let mut i: usize = 0
+            while i < children.len() {
+                let more = self.reference_origins(nodes, *children.get(i))
+                extend_unique(&mut origins, &more)
+                i += 1
+            }
+            return origins
+        }
+        if is(nodes, e, "Call") {
+            return self.call_reference_origins(nodes, e)
+        }
+        return Vec::new()
+    }
+
+    fn path_reference_origins(&self, segs: &Vec<string>) -> Vec<Origin> {
+        if segs.len() == 1 {
+            let name = segs.get(0)
+            let loc = self.find(name)
+            if loc.found {
+                let b = self.at(&loc)
+                if b.origins.len() == 0 && self.may_contain_reference(name) {
+                    return one_origin(3, "")
+                }
+                return copy_origins(&b.origins)
+            }
+        }
+        if self.is_variant_path(segs) {
+            return one_origin(2, "")
+        }
+        return Vec::new()
+    }
+
+    fn is_variant_path(&self, segs: &Vec<string>) -> bool {
+        if segs.len() == 0 {
+            return false
+        }
+        let last = segs.get(segs.len() - 1)
+        if segs.len() == 1 {
+            return self.any_enum_has_variant(last)
+        }
+        if segs.len() == 2 {
+            match self.c.r.enum_index(segs.get(0)) {
+                Some(e) => { return self.enum_has_variant(e, last) },
+                None => { return false },
+            }
+        }
+        return false
+    }
+
+    fn is_variant_call(&self, nodes: &Vec<Node>, callee: usize) -> bool {
+        if !is(nodes, callee, "EPath") {
+            return false
+        }
+        let n = seg_count(nodes, callee)
+        if n == 0 {
+            return false
+        }
+        let last = seg_text(nodes, callee, n - 1)
+        if n == 1 && self.has_function(&last) {
+            return false
+        }
+        let mut segs: Vec<string> = Vec::new()
+        let mut i: usize = 0
+        while i < n {
+            segs.push(seg_text(nodes, callee, i))
+            i += 1
+        }
+        return self.is_variant_path(&segs)
+    }
+
+    fn borrow_reference_origins(&mut self, nodes: &Vec<Node>, inner: usize) -> Vec<Origin> {
+        let target = strip_parens(nodes, inner)
+        if is_deref(nodes, target) && self.is_mem_builtin_call(nodes, kid(nodes, target, 0)) {
+            return one_origin(2, "")
+        }
+        let root = self.place_root(nodes, inner)
+        if !root.found {
+            return one_origin(3, "")
+        }
+        let selects = root.deref || is(nodes, inner, "Member") || is(nodes, inner, "Index")
+        let loc = self.find(&root.name)
+        let mut root_is_reference = self.is_ref(self.fty(&root.name))
+        if loc.found {
+            let b = self.at(&loc)
+            if b.origins.len() > 0 {
+                root_is_reference = true
+            }
+        }
+        if selects && root_is_reference {
+            if !loc.found {
+                return one_origin(3, "")
+            }
+            let b = self.at(&loc)
+            if b.origins.len() == 0 {
+                return one_origin(3, "")
+            }
+            return copy_origins(&b.origins)
+        }
+        return one_origin(1, &root.name)
+    }
+
+    // origines d'un argument, ou de sa racine si elles sont vides
+    fn argument_origins(&mut self, nodes: &Vec<Node>, arg: usize) -> Vec<Origin> {
+        let mut origins = self.reference_origins(nodes, arg)
+        if origins.len() == 0 {
+            let root = self.place_root(nodes, arg)
+            if root.found {
+                origins.push(origin(1, &root.name))
+            }
+        }
+        return origins
+    }
+
+    fn call_reference_origins(&mut self, nodes: &Vec<Node>, e: usize) -> Vec<Origin> {
+        if self.is_mem_builtin_call(nodes, e) {
+            return one_origin(2, "")
+        }
+        let callee = kid(nodes, e, 0)
+        let args = list_kids(nodes, kid(nodes, e, 2))
+        if self.is_indirect_call(nodes, callee) {
+            let mut origins: Vec<Origin> = Vec::new()
+            let mut i: usize = 0
+            while i < args.len() {
+                let more = self.argument_origins(nodes, *args.get(i))
+                extend_unique(&mut origins, &more)
+                i += 1
+            }
+            if origins.len() == 0 {
+                origins.push(origin(2, ""))
+            }
+            return origins
+        }
+        let found = self.call_origin_summary(nodes, callee)
+        if found.is_none() {
+            if self.is_variant_call(nodes, callee) {
+                let mut origins: Vec<Origin> = Vec::new()
+                let mut i: usize = 0
+                while i < args.len() {
+                    let more = self.reference_origins(nodes, *args.get(i))
+                    extend_unique(&mut origins, &more)
+                    i += 1
+                }
+                if origins.len() == 0 {
+                    origins.push(origin(2, ""))
+                }
+                return origins
+            }
+            return one_origin(3, "")
+        }
+        let summary = found.unwrap()
+        if !summary.known {
+            return one_origin(3, "")
+        }
+        let mut origins: Vec<Origin> = Vec::new()
+        if summary.returns_static {
+            origins.push(origin(2, ""))
+        }
+        let mut path_receiver = String.from("")
+        let mut has_path_receiver = false
+        if is(nodes, callee, "EPath") {
+            let rp = self.receiver_path_call(nodes, callee)
+            if rp.found {
+                has_path_receiver = true
+                path_receiver = String.from(&rp.owner)
+            }
+        }
+        let is_member = is(nodes, callee, "Member")
+        let has_receiver = has_path_receiver || is_member
+        let mut k: usize = 0
+        while k < summary.args.len() {
+            let index = *summary.args.get(k)
+            if has_receiver && index == 0 && !is_member {
+                // receveur synthétique `recv`
+                let mut segs: Vec<string> = Vec::new()
+                segs.push(String.from(&path_receiver))
+                let mut more = self.path_reference_origins(&segs)
+                if more.len() == 0 {
+                    more.push(origin(1, &path_receiver))
+                }
+                extend_unique(&mut origins, &more)
+            } else {
+                let mut argument = no_ty()
+                if has_receiver {
+                    if index == 0 {
+                        argument = kid(nodes, callee, 0)
+                    } else if index - 1 < args.len() {
+                        argument = *args.get(index - 1)
+                    }
+                } else if index < args.len() {
+                    argument = *args.get(index)
+                }
+                if argument == no_ty() {
+                    return one_origin(3, "")
+                }
+                let more = self.argument_origins(nodes, argument)
+                extend_unique(&mut origins, &more)
+            }
+            k += 1
+        }
+        if origins.len() == 0 {
+            origins.push(origin(2, ""))
+        }
+        return origins
+    }
+
+    // `cannot_carry_reference`
+    fn cannot_carry_reference(&self, nodes: &Vec<Node>, e: usize) -> bool {
+        if is(nodes, e, "Lit") {
+            return !is(nodes, kid(nodes, e, 0), "LStr")
+        }
+        if is(nodes, e, "Paren") {
+            return self.cannot_carry_reference(nodes, kid(nodes, e, 0))
+        }
+        if is(nodes, e, "StructLit") || is(nodes, e, "ArrayLit") {
+            let children = expr_children(nodes, e)
+            let mut i: usize = 0
+            while i < children.len() {
+                if !self.cannot_carry_reference(nodes, *children.get(i)) {
+                    return false
+                }
+                i += 1
+            }
+            return true
+        }
+        if is(nodes, e, "EPath") && seg_count(nodes, e) == 1 {
+            let own_t16 = seg_text(nodes, e, 0)
+            let ty = self.fty(&own_t16)
+            return ty != no_ty() && !self.contains_ref(ty)
+        }
+        return false
+    }
+
+    // `is_indirect_call`
+    fn is_indirect_call(&self, nodes: &Vec<Node>, callee: usize) -> bool {
+        if is(nodes, callee, "EPath") {
+            if seg_count(nodes, callee) == 1 {
+                let own_t15 = seg_text(nodes, callee, 0)
+                let ty = self.fty(&own_t15)
+                return ty != no_ty() && self.kind(ty) == 12
+            }
+            return false
+        }
+        if is(nodes, callee, "Member") {
+            return false
+        }
+        return true
+    }
+
+    // `is_mem_builtin_call`
+    fn is_mem_builtin_call(&self, nodes: &Vec<Node>, e: usize) -> bool {
+        let call = strip_parens(nodes, e)
+        if !is(nodes, call, "Call") {
+            return false
+        }
+        let callee = kid(nodes, call, 0)
+        if !is(nodes, callee, "EPath") {
+            return false
+        }
+        return seg_count(nodes, callee) == 2 && seg_text(nodes, callee, 0) == "mem" && !self.has_function("mem::alloc")
+    }
+
+    fn check_return_borrow(&mut self, nodes: &Vec<Node>, e: usize) {
+        if !self.returns_reference {
+            return
+        }
+        let mut origins = self.reference_origins(nodes, e)
+        if origins.len() == 0 {
+            if self.cannot_carry_reference(nodes, e) {
+                return
+            }
+            origins.push(origin(3, ""))
+        }
+        let mut bad = false
+        let mut i: usize = 0
+        while i < origins.len() {
+            let o = origins.get(i)
+            if o.kind == 0 {
+                if !contains_str(&self.allowed_return_params, &o.name) {
+                    bad = true
+                }
+            } else if o.kind == 1 || o.kind == 3 {
+                bad = true
+            }
+            i += 1
+        }
+        if bad {
+            self.diag_node(nodes, e, String.from("la référence retournée ne provient pas d'une durée de vie liée à la signature"), "retourner une référence issue du paramètre qui porte la même durée de vie")
+        }
+    }
+
+    fn check_reference_origin_escape(&mut self, origins: &Vec<Origin>, target_depth: usize, s: usize, t: usize) {
+        let mut i: usize = 0
+        while i < origins.len() {
+            let o = origins.get(i)
+            if o.kind == 1 {
+                let loc = self.find(&o.name)
+                if loc.found {
+                    let depth = self.at(&loc).depth
+                    if depth > target_depth {
+                        let cause = resolve::quoted("la référence vers '", &o.name, "' sort de sa portée propriétaire")
+                        self.diag(s, t, cause, Some(String.from("ne pas stocker cette référence dans une liaison de portée plus longue")))
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+}
+
+// début du dernier segment d'un nom qualifié (`a::b::C` → indice de `C`)
+fn last_colons_tail(name: &str) -> usize {
+    let cut = last_colons(name)
+    if cut >= mem.str_len(name) {
+        return 0
+    }
+    return cut + 2
+}
+
+// ----- évaluation des expressions -----
+
+impl Owner {
+    fn eval_value(&mut self, nodes: &Vec<Node>, e: usize) -> bool {
+        return self.eval_expr(nodes, e, true)
+    }
+
+    fn eval_place(&mut self, nodes: &Vec<Node>, e: usize) -> bool {
+        return self.eval_expr(nodes, e, false)
+    }
+
+    fn eval_expr(&mut self, nodes: &Vec<Node>, e: usize, consume: bool) -> bool {
+        if is(nodes, e, "Lit") {
+            return true
+        }
+        if is(nodes, e, "EPath") {
+            let n = seg_count(nodes, e)
+            if n == 0 {
+                return false
+            }
+            let root = seg_text(nodes, e, 0)
+            let seg = seg_node(nodes, e, 0)
+            if n == 1 {
+                let loc = self.find(&root)
+                let mut copyable = false
+                if loc.found {
+                    copyable = self.at(&loc).copyable
+                }
+                self.use_binding(&root, start_of(nodes, seg), end_of(nodes, seg), consume)
+                return copyable
+            }
+            self.check_binding_state(&root, start_of(nodes, seg), end_of(nodes, seg))
+            return false
+        }
+        if is(nodes, e, "Call") {
+            let callee = kid(nodes, e, 0)
+            let args = list_kids(nodes, kid(nodes, e, 2))
+            let borrows = is_builtin_borrow_call(nodes, callee)
+            let reborrowed = self.reborrowed_args(nodes, e, callee, &args)
+            let mut i: usize = 0
+            while i < args.len() {
+                if borrows || *reborrowed.get(i) {
+                    let ignored = self.eval_expr(nodes, *args.get(i), false)
+                } else {
+                    let ignored = self.eval_value(nodes, *args.get(i))
+                }
+                i += 1
+            }
+            self.eval_callee(nodes, callee)
+            self.store_into_receiver(nodes, callee, &args)
+            self.release_receiver_borrow(nodes, callee)
+            return false
+        }
+        if is(nodes, e, "Member") {
+            let copyable = self.reject_partial_move(nodes, e, consume)
+            let ignored = self.eval_place(nodes, kid(nodes, e, 0))
+            return copyable
+        }
+        if is(nodes, e, "Index") {
+            let copyable = self.reject_partial_move(nodes, e, consume)
+            let a = self.eval_place(nodes, kid(nodes, e, 0))
+            let b = self.eval_value(nodes, kid(nodes, e, 1))
+            return copyable
+        }
+        if is(nodes, e, "Question") || is(nodes, e, "Await") {
+            return self.eval_value(nodes, kid(nodes, e, 0))
+        }
+        if is_deref(nodes, e) {
+            return self.eval_deref(nodes, e, kid(nodes, e, 0), consume)
+        }
+        if is(nodes, e, "Unary") {
+            return self.eval_value(nodes, kid(nodes, e, 0))
+        }
+        if is(nodes, e, "Borrow") {
+            let mutable = borrow_is_mut(nodes, e)
+            let amp = atom_span(nodes, e)
+            self.eval_borrow(nodes, mutable, kid(nodes, e, 0), amp.start, amp.end)
+            return !mutable
+        }
+        if is(nodes, e, "Binary") {
+            if is_comparison(nodes, e) {
+                let a = self.eval_expr(nodes, kid(nodes, e, 0), false)
+                let b = self.eval_expr(nodes, kid(nodes, e, 1), false)
+                return false
+            }
+            let a = self.eval_value(nodes, kid(nodes, e, 0))
+            let b = self.eval_value(nodes, kid(nodes, e, 1))
+            return false
+        }
+        if is(nodes, e, "Cast") {
+            let ignored = self.eval_value(nodes, kid(nodes, e, 0))
+            return false
+        }
+        if is(nodes, e, "StructLit") {
+            let children = expr_children(nodes, e)
+            let mut i: usize = 0
+            while i < children.len() {
+                let ignored = self.eval_value(nodes, *children.get(i))
+                i += 1
+            }
+            return false
+        }
+        if is(nodes, e, "ArrayLit") {
+            let children = expr_children(nodes, e)
+            let mut all_copy = children.len() > 0
+            let mut i: usize = 0
+            while i < children.len() {
+                let copy = self.eval_value(nodes, *children.get(i))
+                all_copy = all_copy && copy
+                i += 1
+            }
+            return all_copy
+        }
+        if is(nodes, e, "Paren") {
+            return self.eval_expr(nodes, kid(nodes, e, 0), consume)
+        }
+        return false
+    }
+
+    fn eval_deref(&mut self, nodes: &Vec<Node>, e: usize, inner: usize, consume: bool) -> bool {
+        let ok = self.eval_place(nodes, inner)
+        if consume {
+            let operand = strip_parens(nodes, inner)
+            if is(nodes, operand, "EPath") && seg_count(nodes, operand) == 1 {
+                let own_t14 = seg_text(nodes, operand, 0)
+                let ty = self.fty(&own_t14)
+                if self.is_ref_or_raw(ty) && !self.copyable(self.kid_ty(ty, 0)) {
+                    self.diag_node(nodes, e, String.from("déplacement à travers une référence"), "emprunter ou utiliser un type copiable")
+                }
+            }
+        }
+        return ok
+    }
+
+    fn release_receiver_borrow(&mut self, nodes: &Vec<Node>, callee: usize) {
+        let info = self.method_receiver_info(nodes, callee)
+        if !info.found || info.self_ref == 0 {
+            return
+        }
+        if self.call_result_may_hold_reference(nodes, callee) {
+            return
+        }
+        let mut kind: i64 = 1
+        if info.self_ref == 2 {
+            kind = 2
+        }
+        let at = self.last_temp_borrow(&info.root, kind)
+        if at != no_ty() {
+            self.remove_borrow(at)
+        }
+    }
+
+    fn remove_borrow(&mut self, at: usize) {
+        let mut kept: Vec<Borrow> = Vec::new()
+        while self.env.borrows.len() > 0 {
+            match self.env.borrows.pop() {
+                Some(b) => { kept.push(b) },
+                None => {
+                },
+            }
+        }
+        let mut i: usize = 0
+        while kept.len() > 0 {
+            match kept.pop() {
+                Some(b) => {
+                    if i != at {
+                        self.env.borrows.push(b)
+                    }
+                },
+                None => {
+                },
+            }
+            i += 1
+        }
+    }
+
+    fn call_result_may_hold_reference(&mut self, nodes: &Vec<Node>, callee: usize) -> bool {
+        let mut receiver_ty = no_ty()
+        let mut method = String.from("")
+        if is(nodes, callee, "EPath") {
+            let n = seg_count(nodes, callee)
+            if n > 0 {
+                let own_t13 = seg_text(nodes, callee, 0)
+                receiver_ty = self.fty(&own_t13)
+                method = seg_text(nodes, callee, n - 1)
+            }
+        } else if is(nodes, callee, "Member") {
+            receiver_ty = self.expr_ty(nodes, kid(nodes, callee, 0))
+            method = text_of(nodes, kid(nodes, callee, 1))
+        }
+        if receiver_ty == no_ty() {
+            return true
+        }
+        receiver_ty = self.strip_refs(receiver_ty)
+        if self.kind(receiver_ty) != 10 {
+            return true
+        }
+        let name = self.c.name(receiver_ty)
+        let res = self.resolved_method_for_owner(start_of(nodes, callee), end_of(nodes, callee), &name, &method)
+        let found = self.lookup_method_sig(&res.owner, &res.slot)
+        if found.is_none() {
+            return true
+        }
+        let sig = found.unwrap()
+        let mut impl_count = sig.impl_param_count
+        if impl_count > sig.type_params.len() {
+            impl_count = sig.type_params.len()
+        }
+        let mut bound: Vec<Entry> = Vec::new()
+        if sig.has_form {
+            let mut impl_params: Vec<string> = Vec::new()
+            let mut i: usize = 0
+            while i < impl_count {
+                impl_params.push(String.from(sig.type_params.get(i)))
+                i += 1
+            }
+            let form = types::substitute_params(&mut self.c.r, sig.self_form, &impl_params)
+            self.c.collect_type_params(form, receiver_ty, &mut bound)
+        }
+        let mut args: Vec<usize> = Vec::new()
+        let mut p: usize = 0
+        while p < sig.type_params.len() {
+            let ty = check::entry_ty(&bound, sig.type_params.get(p))
+            if ty == no_ty() {
+                args.push(self.c.error_ty())
+            } else {
+                args.push(ty)
+            }
+            p += 1
+        }
+        let ret = self.c.instantiate(sig.ret, &sig.type_params, &args)
+        return self.contains_ref(ret)
+    }
+
+    // `reborrowed_args`
+    fn reborrowed_args(&mut self, nodes: &Vec<Node>, call: usize, callee: usize, args: &Vec<usize>) -> Vec<bool> {
+        let mut none: Vec<bool> = Vec::new()
+        let mut i: usize = 0
+        while i < args.len() {
+            none.push(false)
+            i += 1
+        }
+        let ret = self.expr_ty(nodes, call)
+        if ret == no_ty() {
+            return none
+        }
+        if self.c.is_error(ret) || self.contains_ref(ret) {
+            return none
+        }
+        let mut stored: Vec<usize> = Vec::new()
+        match self.call_origin_summary(nodes, callee) {
+            Some(summary) => { stored = resolve::copy_usizes(&summary.stored) },
+            None => {
+            },
+        }
+        let mut callee_root = String.from("")
+        let mut has_root = false
+        if is(nodes, callee, "EPath") && seg_count(nodes, callee) > 0 {
+            callee_root = seg_text(nodes, callee, 0)
+            has_root = true
+        }
+        let mut out: Vec<bool> = Vec::new()
+        let mut index: usize = 0
+        while index < args.len() {
+            let mut keep = false
+            match single_name(nodes, *args.get(index)) {
+                Some(name) => {
+                    let ty = self.fty(&name)
+                    let mutable_ref = self.is_ref(ty) && self.c.flag(ty)
+                    let mut count: usize = 0
+                    let mut j: usize = 0
+                    while j < args.len() {
+                        match single_name(nodes, *args.get(j)) {
+                            Some(other) => {
+                                if other == name {
+                                    count += 1
+                                }
+                            },
+                            None => {
+                            },
+                        }
+                        j += 1
+                    }
+                    keep = mutable_ref && !contains_usize(&stored, index + 1) && !(has_root && callee_root == name) && count == 1
+                },
+                None => {
+                },
+            }
+            out.push(keep)
+            index += 1
+        }
+        return out
+    }
+
+    fn store_into_receiver(&mut self, nodes: &Vec<Node>, callee: usize, args: &Vec<usize>) {
+        let found = self.call_origin_summary(nodes, callee)
+        if found.is_none() {
+            return
+        }
+        let summary = found.unwrap()
+        if summary.stored.len() == 0 {
+            return
+        }
+        let info = self.method_receiver_info(nodes, callee)
+        if !info.found || info.self_ref != 2 {
+            return
+        }
+        if self.known_without_reference(&info.root) {
+            return
+        }
+        let loc = self.find(&info.root)
+        if !loc.found {
+            return
+        }
+        let b = self.at(&loc)
+        let uid = b.uid
+        let depth = b.depth
+        let mut k: usize = 0
+        while k < summary.stored.len() {
+            let index = *summary.stored.get(k)
+            if index >= 1 && index - 1 < args.len() {
+                let arg = *args.get(index - 1)
+                let all = self.reference_origins(nodes, arg)
+                let mut origins: Vec<Origin> = Vec::new()
+                let mut i: usize = 0
+                while i < all.len() {
+                    let o = all.get(i)
+                    if o.kind != 2 {
+                        origins.push(Origin { kind: o.kind, name: String.from(&o.name) })
+                    }
+                    i += 1
+                }
+                if origins.len() > 0 {
+                    self.check_reference_origin_escape(&origins, depth, start_of(nodes, arg), end_of(nodes, arg))
+                    let again = self.find(&info.root)
+                    if again.found {
+                        self.add_origins(&again, &origins)
+                    }
+                    let persisted = self.persist_borrows(nodes, arg, uid, depth)
+                    let copied = self.copy_carriers_from(nodes, arg, uid)
+                }
+            }
+            k += 1
+        }
+    }
+
+    fn eval_callee(&mut self, nodes: &Vec<Node>, callee: usize) {
+        if is(nodes, callee, "EPath") {
+            let n = seg_count(nodes, callee)
+            if n == 2 {
+                let recv = seg_text(nodes, callee, 0)
+                let method = seg_text(nodes, callee, 1)
+                let ty = self.fty(&recv)
+                if ty != no_ty() {
+                    let mut recv_is_mut_ref = false
+                    let mut pointee = ty
+                    if self.is_ref_or_raw(ty) {
+                        recv_is_mut_ref = self.c.flag(ty)
+                        pointee = self.kid_ty(ty, 0)
+                    }
+                    let res = self.resolved_method(start_of(nodes, callee), end_of(nodes, callee), pointee, &method)
+                    if res.found {
+                        match self.lookup_method_sig(&res.owner, &res.slot) {
+                            Some(sig) => {
+                                let seg = seg_node(nodes, callee, 1)
+                                let own_t12 = resolve::plain_method_name(&method)
+                                self.check_method_receiver(&recv, recv_is_mut_ref, sig.self_ref, start_of(nodes, seg), end_of(nodes, seg), &own_t12)
+                                return
+                            },
+                            None => {
+                            },
+                        }
+                    }
+                }
+            }
+            if n > 0 {
+                let seg = seg_node(nodes, callee, 0)
+                let own_t11 = seg_text(nodes, callee, 0)
+                self.check_binding_state(&own_t11, start_of(nodes, seg), end_of(nodes, seg))
+            }
+            return
+        }
+        if is(nodes, callee, "Member") {
+            let base = kid(nodes, callee, 0)
+            let field = kid(nodes, callee, 1)
+            let field_name = text_of(nodes, field)
+            let mr = self.resolve_method_receiver(nodes, base, &field_name, start_of(nodes, callee), end_of(nodes, callee))
+            if mr.found {
+                match self.lookup_method_sig(&mr.owner, &mr.slot) {
+                    Some(sig) => {
+                        let is_part = !is(nodes, base, "EPath")
+                        if sig.self_ref == 0 && is_part && mr.has_root && self.place_ty(nodes, base) != no_ty() {
+                            let a = self.reject_partial_move(nodes, base, true)
+                            let b = self.eval_place(nodes, base)
+                            return
+                        }
+                        if mr.has_root {
+                            self.check_method_receiver(&mr.root, mr.recv_mut, sig.self_ref, start_of(nodes, field), end_of(nodes, field), &field_name)
+                        } else {
+                            let ignored = self.eval_place(nodes, base)
+                        }
+                        return
+                    },
+                    None => {
+                    },
+                }
+            }
+            let ignored = self.eval_place(nodes, base)
+            return
+        }
+        let ignored = self.eval_place(nodes, callee)
+    }
+
+    fn check_method_receiver(&mut self, recv: &str, recv_is_mut_ref: bool, self_ref: i64, s: usize, t: usize, method: &str) {
+        let loc = self.find(recv)
+        if !loc.found {
+            return
+        }
+        let b = self.at(&loc)
+        let state = b.state
+        let mutable = b.mutable
+        let copyable = b.copyable
+        if state != 1 {
+            self.check_binding_state(recv, s, t)
+            return
+        }
+        if self_ref == 2 {
+            if !recv_is_mut_ref && !mutable {
+                let mut cause = StringBuilder::new()
+                cause.push_str("appel de '")
+                cause.push_str(method)
+                cause.push_str("' (&mut self) sur '")
+                cause.push_str(recv)
+                cause.push_str("' non mutable")
+                self.diag(s, t, cause.to_string(), Some(String.from("déclarer la variable avec 'let mut' ou passer une référence mutable")))
+            }
+            if self.has_any_borrow(recv) {
+                let mut cause = StringBuilder::new()
+                cause.push_str("'")
+                cause.push_str(recv)
+                cause.push_str("' est déjà emprunté pour l'appel de '")
+                cause.push_str(method)
+                cause.push_str("'")
+                self.diag(s, t, cause.to_string(), Some(String.from("attendre la fin de l'emprunt")))
+            } else {
+                self.push_borrow(recv, 2)
+            }
+        } else if self_ref == 1 {
+            if self.has_mut_borrow(recv) {
+                let mut cause = StringBuilder::new()
+                cause.push_str("'")
+                cause.push_str(recv)
+                cause.push_str("' est mutablement emprunté pendant l'appel de '")
+                cause.push_str(method)
+                cause.push_str("'")
+                self.diag(s, t, cause.to_string(), Some(String.from("attendre la fin de l'emprunt mutable")))
+            } else {
+                self.push_borrow(recv, 1)
+            }
+        } else if !copyable {
+            if self.has_any_borrow(recv) {
+                let mut cause = StringBuilder::new()
+                cause.push_str("'")
+                cause.push_str(recv)
+                cause.push_str("' est emprunté pendant un appel par valeur de '")
+                cause.push_str(method)
+                cause.push_str("'")
+                self.diag(s, t, cause.to_string(), Some(String.from("attendre la fin de l'emprunt")))
+                return
+            }
+            self.set_state(&loc, 2)
+        }
+    }
+
+    fn check_binding_state(&mut self, name: &str, s: usize, t: usize) {
+        let loc = self.find(name)
+        if !loc.found {
+            return
+        }
+        let state = self.at(&loc).state
+        if state == 2 {
+            let cause = resolve::quoted("utilisation de '", name, "' après son déplacement")
+            self.diag(s, t, cause, Some(String.from("déplacer la valeur une seule fois")))
+        } else if state == 3 {
+            let cause = resolve::quoted("'", name, "' peut avoir été déplacé selon le chemin d'exécution")
+            self.diag(s, t, cause, Some(String.from("initialiser à nouveau avant utilisation")))
+        } else if state == 0 {
+            let cause = resolve::quoted("utilisation de '", name, "' avant son initialisation")
+            self.diag(s, t, cause, None)
+        }
+        if self.has_mut_borrow(name) {
+            let cause = resolve::quoted("'", name, "' est mutablement emprunté")
+            self.diag(s, t, cause, Some(String.from("attendre la fin de l'emprunt")))
+        }
+    }
+
+    fn use_binding(&mut self, name: &str, s: usize, t: usize, consume: bool) {
+        let loc = self.find(name)
+        if !loc.found {
+            return
+        }
+        let copyable = self.at(&loc).copyable
+        self.check_binding_state(name, s, t)
+        if consume && !copyable {
+            if self.has_any_borrow(name) {
+                let cause = resolve::quoted("déplacement de '", name, "' pendant qu'il est emprunté")
+                self.diag(s, t, cause, Some(String.from("attendre la fin de l'emprunt")))
+                return
+            }
+            let again = self.find(name)
+            if self.at(&again).state == 1 {
+                self.set_state(&again, 2)
+            }
+        }
+    }
+
+    fn eval_borrow(&mut self, nodes: &Vec<Node>, mutable: bool, inner: usize, s: usize, t: usize) {
+        let root = self.place_root(nodes, inner)
+        if !root.found {
+            let ignored = self.eval_place(nodes, inner)
+            return
+        }
+        let ignored = self.eval_place(nodes, inner)
+        let loc = self.find(&root.name)
+        if !loc.found {
+            return
+        }
+        let b = self.at(&loc)
+        let state = b.state
+        let is_mutable = b.mutable
+        if state != 1 {
+            let cause = resolve::quoted("emprunt de '", &root.name, "' dont la valeur n'est pas dans un état initialisé")
+            self.diag(s, t, cause, None)
+            return
+        }
+        if mutable {
+            if !is_mutable {
+                let cause = resolve::quoted("emprunt mutable de '", &root.name, "' qui n'est pas déclaré 'mut'")
+                self.diag(s, t, cause, Some(String.from("déclarer la variable avec 'let mut'")))
+                return
+            }
+            if self.has_any_borrow(&root.name) {
+                let cause = resolve::quoted("'", &root.name, "' est déjà emprunté")
+                self.diag(s, t, cause, Some(String.from("un seul emprunt mutable à la fois")))
+                return
+            }
+        } else if self.has_mut_borrow(&root.name) {
+            let cause = resolve::quoted("emprunt partagé de '", &root.name, "' pendant un emprunt mutable")
+            self.diag(s, t, cause, Some(String.from("attendre la fin de l'emprunt mutable")))
+            return
+        }
+        let mut kind: i64 = 1
+        if mutable {
+            kind = 2
+        }
+        self.push_borrow(&root.name, kind)
+    }
+
+    // ----- persistance et porteurs des emprunts -----
+
+    fn persist_borrows(&mut self, nodes: &Vec<Node>, value: usize, carrier: usize, depth: usize) -> usize {
+        let mut count: usize = 0
+        self.persist_borrows_walk(nodes, value, carrier, depth, &mut count)
+        return count
+    }
+
+    // rend persistant le dernier emprunt temporaire de `root`
+    fn persist_temp(&mut self, root: &str, kind: i64, carrier: usize, depth: usize) -> bool {
+        let at = self.last_temp_borrow(root, kind)
+        if at == no_ty() {
+            return false
+        }
+        let borrow = self.env.borrows.get_mut(at)
+        borrow.temp = false
+        borrow.depth = depth
+        if !contains_usize(&borrow.carriers, carrier) {
+            borrow.carriers.push(carrier)
+        }
+        return true
+    }
+
+    fn persist_borrows_walk(&mut self, nodes: &Vec<Node>, e: usize, carrier: usize, depth: usize, count: &mut usize) {
+        if is(nodes, e, "Call") {
+            let callee = kid(nodes, e, 0)
+            match self.call_origin_summary(nodes, callee) {
+                Some(summary) => {
+                    if summary.known {
+                        let receiver = self.method_receiver_info(nodes, callee)
+                        let is_field_call = is(nodes, callee, "Member")
+                        if contains_usize(&summary.args, 0) {
+                            if receiver.found && receiver.self_ref != 0 {
+                                let mut kind: i64 = 1
+                                if receiver.self_ref == 2 {
+                                    kind = 2
+                                }
+                                if self.persist_temp(&receiver.root, kind, carrier, depth) {
+                                    *count += 1
+                                }
+                            }
+                            if is_field_call {
+                                self.persist_borrows_walk(nodes, kid(nodes, callee, 0), carrier, depth, count)
+                            }
+                        }
+                        let mut offset: usize = 0
+                        if receiver.found || is_field_call {
+                            offset = 1
+                        }
+                        let args = list_kids(nodes, kid(nodes, e, 2))
+                        let mut i: usize = 0
+                        while i < args.len() {
+                            if contains_usize(&summary.args, i + offset) {
+                                self.persist_borrows_walk(nodes, *args.get(i), carrier, depth, count)
+                            }
+                            i += 1
+                        }
+                        return
+                    }
+                },
+                None => {
+                },
+            }
+        }
+        if is(nodes, e, "Borrow") {
+            let root = self.place_root(nodes, kid(nodes, e, 0))
+            if root.found {
+                let mut kind: i64 = 1
+                if borrow_is_mut(nodes, e) {
+                    kind = 2
+                }
+                if self.persist_temp(&root.name, kind, carrier, depth) {
+                    *count += 1
+                }
+            }
+        }
+        let children = expr_children(nodes, e)
+        let mut i: usize = 0
+        while i < children.len() {
+            self.persist_borrows_walk(nodes, *children.get(i), carrier, depth, count)
+            i += 1
+        }
+    }
+
+    fn release_carrier(&mut self, uid: usize) {
+        let mut b: usize = 0
+        while b < self.env.borrows.len() {
+            let borrow = self.env.borrows.get_mut(b)
+            let mut kept: Vec<usize> = Vec::new()
+            let mut i: usize = 0
+            while i < borrow.carriers.len() {
+                let c = *borrow.carriers.get(i)
+                if c != uid {
+                    kept.push(c)
+                }
+                i += 1
+            }
+            borrow.carriers = kept
+            b += 1
+        }
+    }
+
+    fn copy_carriers(&mut self, from_uid: usize, to_uid: usize) -> bool {
+        let mut found = false
+        let mut b: usize = 0
+        while b < self.env.borrows.len() {
+            let borrow = self.env.borrows.get_mut(b)
+            if contains_usize(&borrow.carriers, from_uid) {
+                if !contains_usize(&borrow.carriers, to_uid) {
+                    borrow.carriers.push(to_uid)
+                }
+                found = true
+            }
+            b += 1
+        }
+        return found
+    }
+
+    fn propagate_ref_value(&mut self, nodes: &Vec<Node>, value: usize, carrier: usize, origins: &Vec<Origin>, persisted: usize) {
+        let ty = self.expr_ty(nodes, value)
+        if ty != no_ty() && !self.contains_ref(ty) {
+            return
+        }
+        let copied = self.copy_carriers_from(nodes, value, carrier)
+        let traced = persisted > 0 && !has_kind(origins, 3)
+        if !copied && !traced && !contains_borrow_expr(nodes, value) && (has_kind(origins, 1) || has_kind(origins, 3)) {
+            if !contains_usize(&self.pinned, carrier) {
+                self.pinned.push(carrier)
+            }
+        }
+    }
+
+    fn copy_carriers_from(&mut self, nodes: &Vec<Node>, e: usize, carrier: usize) -> bool {
+        let mut copied = false
+        if is(nodes, e, "Call") {
+            let callee = kid(nodes, e, 0)
+            let args = list_kids(nodes, kid(nodes, e, 2))
+            let is_member = is(nodes, callee, "Member")
+            let found = self.call_origin_summary(nodes, callee)
+            let mut known = false
+            match found {
+                Some(summary) => {
+                    if summary.known {
+                        known = true
+                        let mut k: usize = 0
+                        while k < summary.args.len() {
+                            let index = *summary.args.get(k)
+                            let mut argument = no_ty()
+                            if is_member {
+                                if index == 0 {
+                                    argument = kid(nodes, callee, 0)
+                                } else if index - 1 < args.len() {
+                                    argument = *args.get(index - 1)
+                                }
+                            } else if index < args.len() {
+                                argument = *args.get(index)
+                            }
+                            if argument != no_ty() {
+                                let c = self.copy_carriers_from(nodes, argument, carrier)
+                                copied = copied || c
+                            }
+                            k += 1
+                        }
+                    }
+                },
+                None => {
+                },
+            }
+            if !known {
+                if is_member {
+                    let c = self.copy_carriers_from(nodes, kid(nodes, callee, 0), carrier)
+                    copied = copied || c
+                }
+                let mut i: usize = 0
+                while i < args.len() {
+                    let c = self.copy_carriers_from(nodes, *args.get(i), carrier)
+                    copied = copied || c
+                    i += 1
+                }
+            }
+            return copied
+        }
+        if is(nodes, e, "EPath") {
+            if seg_count(nodes, e) > 0 {
+                let own_t10 = seg_text(nodes, e, 0)
+                let loc = self.find(&own_t10)
+                if loc.found {
+                    let from = self.at(&loc).uid
+                    copied = self.copy_carriers(from, carrier)
+                }
+            }
+            return copied
+        }
+        if is(nodes, e, "Member") || is(nodes, e, "Index") || is(nodes, e, "Borrow") || is(nodes, e, "Paren") || is(nodes, e, "Question") || is(nodes, e, "Await") || is(nodes, e, "Cast") || is(nodes, e, "Unary") {
+            copied = self.copy_carriers_from(nodes, kid(nodes, e, 0), carrier)
+            if is(nodes, e, "Index") {
+                let c = self.copy_carriers_from(nodes, kid(nodes, e, 1), carrier)
+                copied = copied || c
+            }
+            return copied
+        }
+        if is(nodes, e, "StructLit") || is(nodes, e, "ArrayLit") {
+            let children = expr_children(nodes, e)
+            let mut i: usize = 0
+            while i < children.len() {
+                let c = self.copy_carriers_from(nodes, *children.get(i), carrier)
+                copied = copied || c
+                i += 1
+            }
+        }
+        return copied
+    }
+}
+
+// ----- instructions -----
+
+impl Owner {
+    fn analyze_block(&mut self, nodes: &Vec<Node>, block: usize) {
+        self.drop_stack.push(Vec::new())
+        self.push_scope()
+        let mut i: usize = 0
+        while i < kid_count(nodes, block) {
+            self.analyze_statement(nodes, kid(nodes, block, i))
+            self.clear_temp_borrows()
+            i += 1
+        }
+        self.pop_scope()
+        match self.drop_stack.pop() {
+            Some(names) => {
+                if names.len() > 0 {
+                    let mut reversed: Vec<string> = Vec::new()
+                    let mut j = names.len()
+                    while j > 0 {
+                        j -= 1
+                        reversed.push(String.from(names.get(j)))
+                    }
+                    self.drops.push(DropSite { start: start_of(nodes, block), end: end_of(nodes, block), names: reversed })
+                }
+            },
+            None => {
+            },
+        }
+    }
+
+    // `scrutinee_carrier` : `no_ty()` pour le comportement prudent
+    fn scrutinee_carrier(&mut self, nodes: &Vec<Node>, scrutinee: usize, arms: usize, match_stmt: usize) -> usize {
+        let ty = self.expr_ty(nodes, scrutinee)
+        if ty != no_ty() && !self.contains_ref(ty) {
+            return no_ty()
+        }
+        let inner = strip_parens(nodes, scrutinee)
+        if is(nodes, inner, "EPath") {
+            if seg_count(nodes, inner) != 1 {
+                return no_ty()
+            }
+            let name = seg_text(nodes, inner, 0)
+            let loc = self.find(&name)
+            if !loc.found {
+                return no_ty()
+            }
+            let uid = self.at(&loc).uid
+            let last_use_here = self.is_used(uid) && *self.last.get(uid) == match_stmt
+            let mut cited = false
+            let mut a: usize = 0
+            while a < kid_count(nodes, arms) {
+                let arm = kid(nodes, arms, a)
+                let guard = kid(nodes, arm, 1)
+                if guard != 0 && expr_mentions(nodes, guard, &name) {
+                    cited = true
+                }
+                if arm_body_mentions(nodes, kid(nodes, arm, 2), &name) {
+                    cited = true
+                }
+                a += 1
+            }
+            if last_use_here && !cited {
+                self.kill(uid)
+                return uid
+            }
+            return no_ty()
+        }
+        self.phantom += 1
+        let phantom = no_ty() - self.phantom
+        let depth = self.env.depth
+        let persisted = self.persist_borrows(nodes, scrutinee, phantom, depth)
+        if persisted > 0 {
+            return phantom
+        }
+        return no_ty()
+    }
+
+    fn analyze_statement(&mut self, nodes: &Vec<Node>, s: usize) {
+        let index = self.stmt_cursor
+        self.stmt_cursor += 1
+        self.current_stmt = index
+        self.analyze_statement_inner(nodes, s)
+        if index < self.dies.len() {
+            let uids = resolve::copy_usizes(self.dies.get(index))
+            let mut i: usize = 0
+            while i < uids.len() {
+                self.kill(*uids.get(i))
+                i += 1
+            }
+        }
+    }
+
+    fn analyze_statement_inner(&mut self, nodes: &Vec<Node>, s: usize) {
+        if is(nodes, s, "Let") {
+            self.analyze_let(nodes, s)
+        } else if is(nodes, s, "Assign") {
+            self.analyze_assignment(nodes, kid(nodes, s, 0), kid(nodes, s, 1))
+        } else if is(nodes, s, "Return") {
+            let value = kid(nodes, s, 0)
+            if value != 0 {
+                self.check_return_borrow(nodes, value)
+                let ignored = self.eval_value(nodes, value)
+            }
+        } else if is(nodes, s, "ExprStmt") || is(nodes, s, "Raise") {
+            let ignored = self.eval_value(nodes, kid(nodes, s, 0))
+        } else if is(nodes, s, "If") {
+            self.analyze_if(nodes, s)
+        } else if is(nodes, s, "While") {
+            let ignored = self.eval_value(nodes, kid(nodes, s, 0))
+            self.clear_temp_borrows()
+            let entry = copy_scopes(&self.env.scopes)
+            self.analyze_block(nodes, kid(nodes, s, 1))
+            let exit = copy_scopes(&self.env.scopes)
+            let restored = copy_scopes(&entry)
+            self.env.scopes = restored
+            let mut exits: Vec<Vec<Vec<OwnBinding>>> = Vec::new()
+            exits.push(entry)
+            exits.push(exit)
+            self.merge_states(&exits)
+        } else if is(nodes, s, "For") {
+            let a = self.eval_value(nodes, kid(nodes, s, 1))
+            let b = self.eval_value(nodes, kid(nodes, s, 2))
+            self.clear_temp_borrows()
+            let entry = copy_scopes(&self.env.scopes)
+            self.push_scope()
+            let name = text_of(nodes, kid(nodes, s, 0))
+            let copyable = self.copyable_or(&name, true)
+            self.declare(&name, false, copyable)
+            self.analyze_block(nodes, kid(nodes, s, 3))
+            self.pop_scope()
+            let exit = copy_scopes(&self.env.scopes)
+            let restored = copy_scopes(&entry)
+            self.env.scopes = restored
+            let mut exits: Vec<Vec<Vec<OwnBinding>>> = Vec::new()
+            exits.push(entry)
+            exits.push(exit)
+            self.merge_states(&exits)
+        } else if is(nodes, s, "Match") {
+            self.analyze_match(nodes, s)
+        } else if is(nodes, s, "Unsafe") {
+            self.analyze_block(nodes, kid(nodes, s, 0))
+        } else if is(nodes, s, "Try") {
+            self.analyze_try(nodes, s)
+        }
+    }
+
+    fn analyze_let(&mut self, nodes: &Vec<Node>, s: usize) {
+        let mutable = resolve::atoms_are(nodes, s, " mut")
+        let name = text_of(nodes, kid(nodes, s, 0))
+        let ty = kid(nodes, s, 1)
+        let value = kid(nodes, s, 2)
+        let mut origins = self.reference_origins(nodes, value)
+        let heuristic = self.eval_value(nodes, value)
+        let copyable = self.copyable_or(&name, heuristic)
+        self.declare(&name, mutable, copyable)
+        let ty_has_reference = ty != 0 && ast_type_contains_reference(nodes, ty)
+        if ty_has_reference || self.may_contain_reference(&name) {
+            if origins.len() == 0 {
+                origins.push(origin(3, ""))
+            }
+            if has_kind(&origins, 3) {
+                self.diag_node(nodes, value, String.from("la provenance de la référence retournée par cet appel est inconnue"), "utiliser une référence dont la durée de vie peut être suivie")
+            }
+            let depth = self.env.depth
+            self.check_reference_origin_escape(&origins, depth, start_of(nodes, value), end_of(nodes, value))
+            let loc = self.find(&name)
+            if loc.found {
+                self.set_origins(&loc, copy_origins(&origins))
+            }
+        }
+        let kind = borrow_kind_of(nodes, value)
+        if kind != 0 {
+            let loc = self.find(&name)
+            if loc.found {
+                self.set_ref_kind(&loc, kind)
+            }
+        }
+        let may_carry = ty_has_reference || !self.known_without_reference(&name)
+        if may_carry {
+            let loc = self.find(&name)
+            if loc.found {
+                let b = self.at(&loc)
+                let uid = b.uid
+                let depth = b.depth
+                let persisted = self.persist_borrows(nodes, value, uid, depth)
+                self.propagate_ref_value(nodes, value, uid, &origins, persisted)
+            }
+        }
+        if !copyable && self.drop_stack.len() > 0 {
+            let at = self.drop_stack.len() - 1
+            let drops = self.drop_stack.get_mut(at)
+            drops.push(name)
+        }
+    }
+
+    fn analyze_assignment(&mut self, nodes: &Vec<Node>, target: usize, value: usize) {
+        let root = self.place_root(nodes, target)
+        if root.found {
+            let mut via_mut_ref = false
+            let shaped = is(nodes, target, "Member") || is(nodes, target, "Index") || (is(nodes, target, "EPath") && seg_count(nodes, target) > 1)
+            if !root.deref && shaped {
+                let loc = self.find(&root.name)
+                if loc.found && self.at(&loc).ref_kind == 2 {
+                    via_mut_ref = true
+                }
+                let ty = self.fty(&root.name)
+                if self.is_ref_or_raw(ty) && self.c.flag(ty) {
+                    via_mut_ref = true
+                }
+            }
+            self.check_assignable(&root.name, start_of(nodes, target), end_of(nodes, target), root.deref || via_mut_ref)
+        } else {
+            self.diag_node(nodes, target, String.from("cible d'affectation non résoluble"), "variable, champ ou indice")
+        }
+        let simple_rebind = is(nodes, target, "EPath") && seg_count(nodes, target) == 1
+        if !simple_rebind {
+            let ignored = self.eval_place(nodes, target)
+        }
+        let mut value_origins = self.reference_origins(nodes, value)
+        let target_ty = self.place_ty(nodes, target)
+        let target_contains_reference = target_ty != no_ty() && self.contains_ref(target_ty)
+        if root.found && target_contains_reference {
+            if value_origins.len() == 0 {
+                value_origins.push(origin(3, ""))
+            }
+            if has_kind(&value_origins, 3) {
+                self.diag_node(nodes, value, String.from("la provenance de la référence retournée par cet appel est inconnue"), "utiliser une référence dont la durée de vie peut être suivie")
+            }
+            let mut target_depth = self.env.depth
+            let loc = self.find(&root.name)
+            if loc.found {
+                target_depth = self.at(&loc).depth
+            }
+            self.check_reference_origin_escape(&value_origins, target_depth, start_of(nodes, value), end_of(nodes, value))
+        }
+        let ignored = self.eval_value(nodes, value)
+        if root.found {
+            let loc = self.find(&root.name)
+            if loc.found {
+                let b = self.at(&loc)
+                let uid = b.uid
+                let depth = b.depth
+                if simple_rebind {
+                    self.release_carrier(uid)
+                }
+                if !self.known_without_reference(&root.name) {
+                    let persisted = self.persist_borrows(nodes, value, uid, depth)
+                    self.propagate_ref_value(nodes, value, uid, &value_origins, persisted)
+                }
+            }
+            let again = self.find(&root.name)
+            if again.found {
+                let may = self.may_contain_reference(&root.name)
+                let kind = borrow_kind_of(nodes, value)
+                self.set_state(&again, 1)
+                if may {
+                    if simple_rebind {
+                        if value_origins.len() == 0 {
+                            self.set_origins(&again, one_origin(3, ""))
+                        } else {
+                            self.set_origins(&again, copy_origins(&value_origins))
+                        }
+                    } else {
+                        self.add_origins(&again, &value_origins)
+                    }
+                } else if simple_rebind {
+                    self.set_origins(&again, Vec::new())
+                }
+                if kind != 0 {
+                    self.set_ref_kind(&again, kind)
+                }
+            }
+        }
+    }
+
+    fn analyze_if(&mut self, nodes: &Vec<Node>, s: usize) {
+        let ignored = self.eval_value(nodes, kid(nodes, s, 0))
+        self.clear_temp_borrows()
+        let entry = copy_scopes(&self.env.scopes)
+        let mut exits: Vec<Vec<Vec<OwnBinding>>> = Vec::new()
+        let then_branch = kid(nodes, s, 1)
+        self.analyze_block(nodes, then_branch)
+        if !self.block_leaves_function(nodes, then_branch) {
+            exits.push(copy_scopes(&self.env.scopes))
+        }
+        let restored = copy_scopes(&entry)
+        self.env.scopes = restored
+        let other = kid(nodes, s, 2)
+        if other == 0 {
+            exits.push(copy_scopes(&entry))
+        } else if is(nodes, other, "Block") {
+            self.analyze_block(nodes, other)
+            if !self.block_leaves_function(nodes, other) {
+                exits.push(copy_scopes(&self.env.scopes))
+            }
+        } else {
+            self.analyze_statement(nodes, other)
+            if !self.statement_leaves_function(nodes, other) {
+                exits.push(copy_scopes(&self.env.scopes))
+            }
+        }
+        self.env.scopes = entry
+        self.merge_states(&exits)
+    }
+
+    fn block_leaves_function(&self, nodes: &Vec<Node>, block: usize) -> bool {
+        let n = kid_count(nodes, block)
+        return n > 0 && self.statement_leaves_function(nodes, kid(nodes, block, n - 1))
+    }
+
+    fn statement_leaves_function(&self, nodes: &Vec<Node>, s: usize) -> bool {
+        if is(nodes, s, "Return") || is(nodes, s, "Raise") {
+            return true
+        }
+        if is(nodes, s, "ExprStmt") {
+            return self.is_panic_call(nodes, kid(nodes, s, 0))
+        }
+        if is(nodes, s, "Unsafe") {
+            return self.block_leaves_function(nodes, kid(nodes, s, 0))
+        }
+        if is(nodes, s, "If") {
+            let other = kid(nodes, s, 2)
+            if other == 0 {
+                return false
+            }
+            if !self.block_leaves_function(nodes, kid(nodes, s, 1)) {
+                return false
+            }
+            if is(nodes, other, "Block") {
+                return self.block_leaves_function(nodes, other)
+            }
+            return self.statement_leaves_function(nodes, other)
+        }
+        return false
+    }
+
+    fn is_panic_call(&self, nodes: &Vec<Node>, e: usize) -> bool {
+        if !is(nodes, e, "Call") {
+            return false
+        }
+        let callee = kid(nodes, e, 0)
+        if !is(nodes, callee, "EPath") {
+            return false
+        }
+        return seg_count(nodes, callee) == 1 && seg_text(nodes, callee, 0) == "panic" && !self.has_function("panic")
+    }
+
+    fn analyze_match(&mut self, nodes: &Vec<Node>, s: usize) {
+        let match_stmt = self.current_stmt
+        let scrutinee = kid(nodes, s, 0)
+        let arms = kid(nodes, s, 1)
+        let ignored = self.eval_value(nodes, scrutinee)
+        let ty = self.expr_ty(nodes, scrutinee)
+        if ty != no_ty() && !self.contains_ref(ty) {
+            self.clear_temp_borrows()
+        }
+        let scrutinee_origins = self.reference_origins(nodes, scrutinee)
+        let source = self.scrutinee_carrier(nodes, scrutinee, arms, match_stmt)
+        let entry = copy_scopes(&self.env.scopes)
+        let mut exits: Vec<Vec<Vec<OwnBinding>>> = Vec::new()
+        let mut a: usize = 0
+        while a < kid_count(nodes, arms) {
+            let arm = kid(nodes, arms, a)
+            let restored = copy_scopes(&entry)
+            self.env.scopes = restored
+            self.push_scope()
+            let names = bindings_of(nodes, kid(nodes, arm, 0))
+            let mut i: usize = 0
+            while i < names.len() {
+                let name = names.get(i)
+                let copyable = self.copyable_or(name, true)
+                self.declare(name, false, copyable)
+                let carries = !self.known_without_reference(name)
+                if scrutinee_origins.len() > 0 && carries {
+                    let loc = self.find(name)
+                    if loc.found {
+                        self.set_origins(&loc, copy_origins(&scrutinee_origins))
+                    }
+                }
+                if source != no_ty() && !starts_uppercase(name) && carries {
+                    let loc = self.find(name)
+                    if loc.found {
+                        let uid = self.at(&loc).uid
+                        let copied = self.copy_carriers(source, uid)
+                        if !self.is_used(uid) {
+                            self.kill(uid)
+                        }
+                    }
+                }
+                i += 1
+            }
+            let guard = kid(nodes, arm, 1)
+            if guard != 0 {
+                self.analyze_guard(nodes, guard)
+            }
+            let body = kid(nodes, arm, 2)
+            if is(nodes, body, "Block") {
+                self.analyze_block(nodes, body)
+            } else {
+                let ignored2 = self.eval_value(nodes, body)
+            }
+            self.pop_scope()
+            self.clear_temp_borrows()
+            let mut leaves = false
+            if is(nodes, body, "Block") {
+                leaves = self.block_leaves_function(nodes, body)
+            } else {
+                leaves = self.is_panic_call(nodes, body)
+            }
+            if !leaves {
+                exits.push(copy_scopes(&self.env.scopes))
+            }
+            a += 1
+        }
+        let restored = copy_scopes(&entry)
+        self.env.scopes = restored
+        exits.push(entry)
+        self.merge_states(&exits)
+    }
+
+    fn analyze_guard(&mut self, nodes: &Vec<Node>, guard: usize) {
+        let mut before: Vec<string> = Vec::new()
+        let mut s: usize = 0
+        while s < self.env.scopes.len() {
+            let scope = self.env.scopes.get(s)
+            let mut i: usize = 0
+            while i < scope.len() {
+                let b = scope.get(i)
+                if b.state == 1 {
+                    before.push(String.from(&b.name))
+                }
+                i += 1
+            }
+            s += 1
+        }
+        let ignored = self.eval_value(nodes, guard)
+        self.clear_temp_borrows()
+        let mut k: usize = 0
+        while k < before.len() {
+            let name = before.get(k)
+            let loc = self.find(name)
+            if loc.found {
+                let state = self.at(&loc).state
+                if state == 2 || state == 3 {
+                    let cause = resolve::quoted("la garde d'un bras ne peut pas déplacer '", name, "'")
+                    self.diag_node(nodes, guard, cause, "une garde ne fait que lire : emprunter la valeur (`&x`) ou la tester dans le corps du bras")
+                    self.set_state(&loc, 1)
+                }
+            }
+            k += 1
+        }
+    }
+
+    fn analyze_try(&mut self, nodes: &Vec<Node>, s: usize) {
+        let entry = copy_scopes(&self.env.scopes)
+        self.analyze_block(nodes, kid(nodes, s, 0))
+        let mut exits: Vec<Vec<Vec<OwnBinding>>> = Vec::new()
+        exits.push(copy_scopes(&self.env.scopes))
+        let handlers = kid(nodes, s, 1)
+        let mut h: usize = 0
+        while h < kid_count(nodes, handlers) {
+            let handler = kid(nodes, handlers, h)
+            let restored = copy_scopes(&entry)
+            self.env.scopes = restored
+            self.push_scope()
+            let binding = kid(nodes, handler, 1)
+            if binding != 0 {
+                let name = text_of(nodes, binding)
+                let copyable = self.copyable_or(&name, false)
+                self.declare(&name, false, copyable)
+            }
+            self.analyze_block(nodes, kid(nodes, handler, 2))
+            self.pop_scope()
+            exits.push(copy_scopes(&self.env.scopes))
+            h += 1
+        }
+        self.env.scopes = entry
+        self.merge_states(&exits)
+    }
+
+    fn check_assignable(&mut self, name: &str, s: usize, t: usize, skip_mut_check: bool) {
+        let loc = self.find(name)
+        if !loc.found {
+            return
+        }
+        let b = self.at(&loc)
+        let mutable = b.mutable
+        let state = b.state
+        if !mutable && !skip_mut_check {
+            let cause = resolve::quoted("affectation de '", name, "' qui n'est pas déclaré 'mut'")
+            self.diag(s, t, cause, Some(String.from("déclarer la variable avec 'let mut'")))
+        }
+        if state == 0 {
+            let cause = resolve::quoted("affectation de '", name, "' avant son initialisation")
+            self.diag(s, t, cause, None)
+        }
+        if self.has_any_borrow(name) {
+            let cause = resolve::quoted("affectation de '", name, "' pendant qu'il est emprunté")
+            self.diag(s, t, cause, Some(String.from("attendre la fin de l'emprunt")))
+        }
+    }
+
+    fn merge_states(&mut self, exits: &Vec<Vec<Vec<OwnBinding>>>) {
+        let mut names: Vec<string> = Vec::new()
+        let mut e: usize = 0
+        while e < exits.len() {
+            let scopes = exits.get(e)
+            let mut s: usize = 0
+            while s < scopes.len() {
+                let scope = scopes.get(s)
+                let mut i: usize = 0
+                while i < scope.len() {
+                    let b = scope.get(i)
+                    push_unique(&mut names, &b.name)
+                    i += 1
+                }
+                s += 1
+            }
+            e += 1
+        }
+        let mut n: usize = 0
+        while n < names.len() {
+            let name = names.get(n)
+            let mut states: Vec<i64> = Vec::new()
+            let mut origins: Vec<Origin> = Vec::new()
+            let mut x: usize = 0
+            while x < exits.len() {
+                let exit = exits.get(x)
+                let loc = find_in(exit, name)
+                if loc.found {
+                    let scope = exit.get(loc.scope)
+                    let b = scope.get(loc.index)
+                    states.push(b.state)
+                    extend_unique(&mut origins, &b.origins)
+                }
+                x += 1
+            }
+            if states.len() > 0 {
+                let merged = merge_bind_states(&states)
+                let loc = self.find(name)
+                if loc.found {
+                    self.set_state(&loc, merged)
+                    self.set_origins(&loc, origins)
+                }
+            }
+            n += 1
+        }
+    }
+}
+
+// ----- fonctions -----
+
+fn fn_lifetimes(nodes: &Vec<Node>, function: usize, ip: &ImplParams) -> Vec<string> {
+    let mut out: Vec<string> = Vec::new()
+    let list = kid(nodes, function, 2)
+    let mut i: usize = 0
+    while i < kid_count(nodes, list) {
+        let param = kid(nodes, list, i)
+        if is(nodes, param, "Lifetime") {
+            let own_t9 = text_of(nodes, param)
+            push_unique(&mut out, &own_t9)
+        }
+        i += 1
+    }
+    let mut j: usize = 0
+    while j < ip.lifetimes.len() {
+        push_unique(&mut out, ip.lifetimes.get(j))
+        j += 1
+    }
+    return out
+}
+
+// `lifetimes_back_output`
+fn lifetimes_back_output(input: &Vec<string>, output: &Vec<string>, output_is_static: bool) -> bool {
+    let mut can_back = false
+    let mut all_static = true
+    let mut i: usize = 0
+    while i < input.len() {
+        let lt = input.get(i)
+        if lt == "static" {
+            can_back = true
+        } else if lt != "" && contains_str(output, lt) {
+            can_back = true
+            all_static = false
+        } else {
+            return false
+        }
+        i += 1
+    }
+    return can_back && (!output_is_static || all_static)
+}
+
+impl Owner {
+    fn prepare_return_lifetimes(&mut self, nodes: &Vec<Node>, function: usize, ip: &ImplParams) {
+        self.returns_reference = false
+        self.return_lifetimes = Vec::new()
+        self.allowed_return_params = Vec::new()
+        let ret = kid(nodes, function, 4)
+        if ret == 0 {
+            return
+        }
+        let output = lifetimes_of(nodes, ret)
+        let generic_params = type_param_names(nodes, function, ip)
+        let generic_return = ast_type_mentions_any_type_param(nodes, ret, &generic_params)
+        if output.len() == 0 && !generic_return {
+            return
+        }
+        self.returns_reference = true
+        let declared = fn_lifetimes(nodes, function, ip)
+        // `input_lifetimes`
+        let mut input: Vec<string> = Vec::new()
+        let mut invalid = false
+        let mut p: usize = 0
+        while p < param_count(nodes, function) {
+            let param = param_at(nodes, function, p)
+            let first = kid(nodes, param, 0)
+            if is(nodes, first, "Receiver") {
+                let lt = kid(nodes, first, 0)
+                if lt != 0 {
+                    let name = text_of(nodes, lt)
+                    if name != "static" && !contains_str(&declared, &name) {
+                        invalid = true
+                    }
+                    push_unique(&mut input, &name)
+                }
+            } else {
+                let lifetimes = lifetimes_of(nodes, kid(nodes, param, 1))
+                let mut l: usize = 0
+                while l < lifetimes.len() {
+                    let name = lifetimes.get(l)
+                    if name != "" {
+                        if name != "static" && !contains_str(&declared, name) {
+                            invalid = true
+                        }
+                        push_unique(&mut input, name)
+                    }
+                    l += 1
+                }
+            }
+            p += 1
+        }
+        let mut returns_static = false
+        let mut o: usize = 0
+        while o < output.len() {
+            let name = output.get(o)
+            if name == "static" {
+                returns_static = true
+            } else if name != "" {
+                push_unique(&mut self.return_lifetimes, name)
+                if !contains_str(&declared, name) || !contains_str(&input, name) {
+                    invalid = true
+                }
+            } else {
+                let mut self_elision = false
+                let mut q: usize = 0
+                while q < param_count(nodes, function) {
+                    let param = param_at(nodes, function, q)
+                    let first = kid(nodes, param, 0)
+                    if is(nodes, first, "Receiver") && receiver_is_ref(nodes, first) {
+                        self_elision = true
+                    }
+                    q += 1
+                }
+                if self_elision {
+                    push_unique(&mut self.allowed_return_params, "self")
+                } else {
+                    invalid = true
+                }
+            }
+            o += 1
+        }
+        let only_static = returns_static && self.return_lifetimes.len() == 0
+        let mut i: usize = 0
+        while i < param_count(nodes, function) {
+            let param = param_at(nodes, function, i)
+            let first = kid(nodes, param, 0)
+            if is(nodes, first, "Receiver") {
+                let lt = kid(nodes, first, 0)
+                if lt != 0 {
+                    let name = text_of(nodes, lt)
+                    if contains_str(&self.return_lifetimes, &name) || name == "static" {
+                        push_unique(&mut self.allowed_return_params, "self")
+                    }
+                }
+            } else {
+                let lifetimes = lifetimes_of(nodes, kid(nodes, param, 1))
+                let back = lifetimes_back_output(&lifetimes, &self.return_lifetimes, only_static)
+                if back {
+                    let own_t8 = text_of(nodes, first)
+                    push_unique(&mut self.allowed_return_params, &own_t8)
+                }
+            }
+            i += 1
+        }
+        if generic_return && self.return_lifetimes.len() == 0 {
+            let mut j: usize = 0
+            while j < param_count(nodes, function) {
+                let param = param_at(nodes, function, j)
+                let first = kid(nodes, param, 0)
+                if is(nodes, first, "Receiver") {
+                    push_unique(&mut self.allowed_return_params, "self")
+                } else {
+                    let own_t7 = text_of(nodes, first)
+                    push_unique(&mut self.allowed_return_params, &own_t7)
+                }
+                j += 1
+            }
+        }
+        if invalid {
+            self.diag(resolve::type_start(nodes, ret), resolve::type_end(nodes, ret), String.from("durée de vie de retour absente, non déclarée ou non liée à un paramètre emprunté"), Some(String.from("déclarer une durée de vie nommée et la lier au paramètre retourné")))
+        }
+    }
+
+    fn analyze_function(&mut self, nodes: &Vec<Node>, function: usize, key: &str, ip: &ImplParams, impl_list: usize) {
+        self.fn_env = HashMap::new()
+        let k = String.from(key)
+        let mut position = no_ty()
+        match self.env_index.get(&k) {
+            Some(i) => { position = *i },
+            None => {
+            },
+        }
+        if position != no_ty() {
+            let map = env_map(self.c.env.get(position))
+            self.fn_env = map
+        }
+        self.prepare_return_lifetimes(nodes, function, ip)
+        self.bounds = self.c.r.bounds_of(nodes, kid(nodes, function, 2))
+        if impl_list != 0 {
+            let more = self.c.r.bounds_of(nodes, impl_list)
+            let mut copy = resolve::copy_bounds(&more)
+            let mut tail: Vec<ParamBounds> = Vec::new()
+            while copy.len() > 0 {
+                match copy.pop() {
+                    Some(entry) => { tail.push(entry) },
+                    None => {
+                    },
+                }
+            }
+            while tail.len() > 0 {
+                match tail.pop() {
+                    Some(entry) => { self.bounds.push(entry) },
+                    None => {
+                    },
+                }
+            }
+        }
+        let mut scopes: Vec<Vec<OwnBinding>> = Vec::new()
+        scopes.push(Vec::new())
+        self.env = Env { scopes: scopes, borrows: Vec::new(), depth: 1, next_uid: 0 }
+        self.dead = Vec::new()
+        self.pinned = Vec::new()
+        self.stmt_cursor = 0
+        self.dies = Vec::new()
+        let self_ty = self.fty("self")
+        let self_may = self_ty != no_ty() && self.contains_ref(self_ty)
+        let generic_params = type_param_names(nodes, function, ip)
+        let mut p: usize = 0
+        while p < param_count(nodes, function) {
+            let param = param_at(nodes, function, p)
+            let first = kid(nodes, param, 0)
+            if is(nodes, first, "Receiver") {
+                self.declare_self_param(nodes, first, key, self_may)
+            } else {
+                let name = text_of(nodes, first)
+                let ty = kid(nodes, param, 1)
+                let copyable = self.copyable_or(&name, true)
+                let contains = ast_type_contains_reference(nodes, ty) || ast_type_mentions_any_type_param(nodes, ty, &generic_params) || self.may_contain_reference(&name)
+                let mut origins: Vec<Origin> = Vec::new()
+                if contains {
+                    origins.push(origin(0, &name))
+                }
+                let at = self.env.scopes.len() - 1
+                self.declare_full(&name, false, copyable, origins, at)
+            }
+            p += 1
+        }
+        let body = kid(nodes, function, 5)
+        if body != 0 {
+            let mut lu = LastUse { scopes: Vec::new(), next_uid: 0, last: Vec::new(), used: Vec::new(), cursor: 0, stmt_idx: 0, in_loop: false }
+            lu.push_scope()
+            let mut q: usize = 0
+            while q < param_count(nodes, function) {
+                let param = param_at(nodes, function, q)
+                let first = kid(nodes, param, 0)
+                if is(nodes, first, "Receiver") {
+                    lu.declare("self")
+                } else {
+                    let own_t6 = text_of(nodes, first)
+                    lu.declare(&own_t6)
+                }
+                q += 1
+            }
+            lu.block(nodes, body)
+            self.last = resolve::copy_usizes(&lu.last)
+            self.used = copy_bools(&lu.used)
+            self.dies = dies_of(&lu.last, &lu.used)
+            self.analyze_block(nodes, body)
+        }
+    }
+
+    fn declare_self_param(&mut self, nodes: &Vec<Node>, receiver: usize, key: &str, self_may: bool) {
+        let mut sig_self_ref: i64 = 0
+        let ty = self.fty("self")
+        if ty != no_ty() {
+            let mut type_name = String.from("")
+            if self.kind(ty) == 7 {
+                let inner = self.kid_ty(ty, 0)
+                if self.kind(inner) == 10 {
+                    type_name = self.c.name(inner)
+                }
+            } else if self.kind(ty) == 10 {
+                type_name = self.c.name(ty)
+            }
+            if type_name != "" {
+                let cut = last_colons(key)
+                let mut slot = String.from(key)
+                if cut < mem.str_len(key) {
+                    slot = text::substring(key, cut + 2, mem.str_len(key))
+                }
+                match self.c.r.method_position(&type_name, &slot) {
+                    Some(m) => {
+                        let entry = self.c.r.program.methods.get(m)
+                        sig_self_ref = entry.sig.self_ref
+                    },
+                    None => {
+                    },
+                }
+            }
+        }
+        let mut receiver_kind = sig_self_ref
+        if receiver_kind == 0 {
+            if resolve::atoms_are(nodes, receiver, " refmut") {
+                receiver_kind = 2
+            } else if resolve::atoms_are(nodes, receiver, " ref") {
+                receiver_kind = 1
+            }
+        }
+        let copyable = self.copyable_or("self", receiver_kind != 0)
+        let mut origins: Vec<Origin> = Vec::new()
+        if receiver_kind != 0 || self_may {
+            origins.push(origin(0, "self"))
+        }
+        self.declare_full("self", receiver_kind == 2, copyable, origins, 0)
+    }
+
+    // `collect_call_origin_summaries` d'un fichier
+    fn collect_summaries(&mut self, nodes: &Vec<Node>, root: usize) -> Summaries {
+        let mut out = new_summaries()
+        let mut i: usize = 0
+        while i < kid_count(nodes, root) {
+            let item = kid(nodes, root, i)
+            if is(nodes, item, "Fn") {
+                let ip = no_impl_params()
+                let key = text_of(nodes, kid(nodes, item, 1))
+                out.put(call_origin_summary_for(nodes, item, &ip, key))
+            } else if is(nodes, item, "Interface") {
+                let mut ip = impl_params_of(nodes, kid(nodes, item, 1))
+                ip.names.push(String.from("Self"))
+                let iface = text_of(nodes, kid(nodes, item, 0))
+                let methods = kid(nodes, item, 2)
+                let mut m: usize = 0
+                while m < kid_count(nodes, methods) {
+                    let method = kid(nodes, methods, m)
+                    let own_t5 = text_of(nodes, kid(nodes, method, 1))
+                    let key = join_key(&iface, &own_t5)
+                    out.put(call_origin_summary_for(nodes, method, &ip, key))
+                    m += 1
+                }
+            } else if is(nodes, item, "Impl") {
+                let type_name = self.impl_key(nodes, item)
+                let suffix = self.slot_suffix(nodes, item)
+                let ip = impl_params_of(nodes, kid(nodes, item, 0))
+                let methods = kid(nodes, item, 3)
+                let mut m: usize = 0
+                while m < kid_count(nodes, methods) {
+                    let method = kid(nodes, methods, m)
+                    let own_t4 = text_of(nodes, kid(nodes, method, 1))
+                    let slot = resolve::quoted("", &own_t4, &suffix)
+                    out.put(call_origin_summary_for(nodes, method, &ip, join_key(&type_name, &slot)))
+                    m += 1
+                }
+            }
+            i += 1
+        }
+        return out
+    }
+
+    // `impl_key` : nom du type, `<impl>` s'il n'en a pas
+    fn impl_key(&mut self, nodes: &Vec<Node>, item: usize) -> string {
+        let key = self.c.r.impl_type_name(nodes, kid(nodes, item, 2))
+        if key == "" {
+            return String.from("<impl>")
+        }
+        return key
+    }
+
+    // `@Interface<args>` d'une `impl Interface for …`, "" sinon
+    fn slot_suffix(&mut self, nodes: &Vec<Node>, item: usize) -> string {
+        let iface_node = kid(nodes, item, 1)
+        if iface_node == 0 {
+            return String.from("")
+        }
+        match self.c.r.bound_ref_of(nodes, iface_node) {
+            Some(bound) => {
+                let id = self.c.r.iface_slot_id(&bound.iface, &bound.args)
+                return resolve::quoted("@", &id, "")
+            },
+            None => { return String.from("") },
+        }
+    }
+
+    // `analyze` d'un fichier
+    fn analyze_file(&mut self, nodes: &Vec<Node>, root: usize) {
+        self.phantom = 0
+        let mut i: usize = 0
+        while i < kid_count(nodes, root) {
+            let item = kid(nodes, root, i)
+            if is(nodes, item, "Fn") {
+                let ip = no_impl_params()
+                let key = text_of(nodes, kid(nodes, item, 1))
+                self.analyze_function(nodes, item, &key, &ip, 0)
+            } else if is(nodes, item, "Impl") {
+                let type_name = self.impl_key(nodes, item)
+                let suffix = self.slot_suffix(nodes, item)
+                let ip = impl_params_of(nodes, kid(nodes, item, 0))
+                let methods = kid(nodes, item, 3)
+                let mut m: usize = 0
+                while m < kid_count(nodes, methods) {
+                    let method = kid(nodes, methods, m)
+                    let own_t3 = text_of(nodes, kid(nodes, method, 1))
+                    let slot = resolve::quoted("", &own_t3, &suffix)
+                    let key = join_key(&type_name, &slot)
+                    self.analyze_function(nodes, method, &key, &ip, kid(nodes, item, 0))
+                    m += 1
+                }
+            }
+            i += 1
+        }
+    }
+}
+
+fn env_map(fn_env: &FnEnv) -> HashMap<string, usize> {
+    let mut out: HashMap<string, usize> = HashMap::new()
+    let mut e: usize = 0
+    while e < fn_env.entries.len() {
+        let entry = fn_env.entries.get(e)
+        let ty = entry.ty
+        let ignored = out.insert(String.from(&entry.name), ty)
+        e += 1
+    }
+    return out
+}
+
+fn copy_bools(v: &Vec<bool>) -> Vec<bool> {
+    let mut out: Vec<bool> = Vec::new()
+    let mut i: usize = 0
+    while i < v.len() {
+        out.push(*v.get(i))
+        i += 1
+    }
+    return out
+}
+
+// index de statement → uids dont c'est le dernier usage (hors boucle)
+fn dies_of(last: &Vec<usize>, used: &Vec<bool>) -> Vec<Vec<usize>> {
+    let mut dies: Vec<Vec<usize>> = Vec::new()
+    let mut uid: usize = 0
+    while uid < used.len() {
+        let index = *last.get(uid)
+        if *used.get(uid) && index != no_ty() {
+            while dies.len() <= index {
+                dies.push(Vec::new())
+            }
+            let list = dies.get_mut(index)
+            list.push(uid)
+        }
+        uid += 1
+    }
+    return dies
+}
+
+// ----- texte de `nova owned` -----
+
+fn sorted_summaries(list: &Vec<Summary>) -> Vec<usize> {
+    let mut order: Vec<usize> = Vec::new()
+    let mut i: usize = 0
+    while i < list.len() {
+        order.push(i)
+        let mut at = order.len() - 1
+        while at > 0 && list.get(*order.get(at)).key < list.get(*order.get(at - 1)).key {
+            let previous = *order.get(at - 1)
+            let current = *order.get(at)
+            order.set(at - 1, current)
+            order.set(at, previous)
+            at -= 1
+        }
+        i += 1
+    }
+    return order
+}
+
+fn is_std_file(module: &Vec<string>) -> bool {
+    return module.len() > 0 && module.get(0) == "std"
+}
+
+fn render(root: &str) -> Result<string, string> {
+    match project::load(root) {
+        Ok(loaded) => {
+            let mut project = loaded
+            let mut out = StringBuilder::new()
+            if project.diagnostics.len() > 0 {
+                project::push_diagnostics(&mut out, &project.diagnostics)
+                return Ok(out.to_string())
+            }
+            let imports = project::resolve_imports(&mut project)
+            if imports.len() > 0 {
+                project::push_diagnostics(&mut out, &imports)
+                return Ok(out.to_string())
+            }
+            let mut located: Vec<Located> = Vec::new()
+            let global = types::collect_project(&project, &mut located)
+            if located.len() > 0 {
+                project::push_diagnostics(&mut out, &located)
+                return Ok(out.to_string())
+            }
+            let mut c = check::new_checker(global)
+            let mut type_checks: Vec<Located> = Vec::new()
+            let mut f: usize = 0
+            while f < project.files.len() {
+                let file = project.files.get(f)
+                if !is_std_file(&file.module) {
+                    c.visible = resolve::copy_strings(&file.visible)
+                    c.check_file(&file.parsed.parser.nodes, file.parsed.root)
+                    types::locate(&mut type_checks, &file.path, &c.checks.diagnostics)
+                    c.checks.diagnostics = Vec::new()
+                }
+                f += 1
+            }
+            if type_checks.len() > 0 {
+                project::push_diagnostics(&mut out, &type_checks)
+                return Ok(out.to_string())
+            }
+            let mut env_index: HashMap<string, usize> = HashMap::new()
+            let mut e: usize = 0
+            while e < c.env.len() {
+                let fn_env = c.env.get(e)
+                let ignored = env_index.insert(String.from(&fn_env.key), e)
+                e += 1
+            }
+            let mut o = Owner {
+                c: c,
+                checks: Checks { diagnostics: Vec::new() },
+                drops: Vec::new(),
+                drop_stack: Vec::new(),
+                env_index: env_index,
+                fn_env: HashMap::new(),
+                returns_reference: false,
+                return_lifetimes: Vec::new(),
+                allowed_return_params: Vec::new(),
+                local: new_summaries(),
+                global: new_summaries(),
+                dead: Vec::new(),
+                pinned: Vec::new(),
+                stmt_cursor: 0,
+                current_stmt: 0,
+                last: Vec::new(),
+                used: Vec::new(),
+                dies: Vec::new(),
+                bounds: Vec::new(),
+                phantom: 0,
+                env: Env { scopes: Vec::new(), borrows: Vec::new(), depth: 0, next_uid: 0 },
+            }
+            // résumés de tous les fichiers, `std` compris (`Program::call_origins`)
+            let mut g: usize = 0
+            while g < project.files.len() {
+                let file = project.files.get(g)
+                let mut summaries = o.collect_summaries(&file.parsed.parser.nodes, file.parsed.root)
+                while summaries.list.len() > 0 {
+                    match summaries.list.pop() {
+                        Some(s) => { o.global.put(s) },
+                        None => {
+                        },
+                    }
+                }
+                g += 1
+            }
+            let mut checks: Vec<Located> = Vec::new()
+            let mut h: usize = 0
+            while h < project.files.len() {
+                let file = project.files.get(h)
+                if !is_std_file(&file.module) {
+                    o.local = o.collect_summaries(&file.parsed.parser.nodes, file.parsed.root)
+                    let order = sorted_summaries(&o.local.list)
+                    let mut k: usize = 0
+                    while k < order.len() {
+                        let s = o.local.list.get(*order.get(k))
+                        out.push_str("origine ")
+                        out.push_str(&s.key)
+                        out.push_str(" ")
+                        let own_t2 = describe(s)
+                        out.push_str(&own_t2)
+                        out.push_str("\n")
+                        k += 1
+                    }
+                    o.drops = Vec::new()
+                    o.analyze_file(&file.parsed.parser.nodes, file.parsed.root)
+                    let mut d: usize = 0
+                    while d < o.drops.len() {
+                        let site = o.drops.get(d)
+                        out.push_str("drop ")
+                        tree::push_usize(&mut out, site.start)
+                        out.push_str(" ")
+                        tree::push_usize(&mut out, site.end)
+                        out.push_str(" ")
+                        let own_t1 = check::join(&site.names, " ")
+                        out.push_str(&own_t1)
+                        out.push_str("\n")
+                        d += 1
+                    }
+                    types::locate(&mut checks, &file.path, &o.checks.diagnostics)
+                    o.checks.diagnostics = Vec::new()
+                }
+                h += 1
+            }
+            project::push_diagnostics(&mut out, &checks)
+            return Ok(out.to_string())
+        }
+        Err(message) => {
+            return Err(message)
+        }
+    }
+}

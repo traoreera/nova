@@ -14,7 +14,10 @@
 //   decls   le programme fusionné du projet et les diagnostics de ses
 //           déclarations, au format de `nova decls` (voir `types.nx`) ;
 //   typed   le typage des corps de fonctions hors `std` (liaisons, clés
-//           `@…`, diagnostics), au format de `nova typed` (voir `check.nx`).
+//           `@…`, diagnostics), au format de `nova typed` (voir `check.nx`) ;
+//   owned   l'analyse de possession des fichiers hors `std` (résumés
+//           d'origine, destructions, diagnostics), au format de `nova owned`
+//           (voir `ownership.nx`).
 
 mod lexer;
 mod parser;
@@ -25,6 +28,7 @@ mod interfaces;
 mod project;
 mod types;
 mod check;
+mod ownership;
 
 use std::env;
 use std::filesystem;
@@ -67,15 +71,17 @@ fn write_output(path: &str, text: &string) -> i32 {
 fn main() -> i32 {
     let args = env::args()
     if args.len() != 4 {
-        print("usage : selfhost <tokens|ast|parsed|resolve|project|decls|typed> <entrée.nx> <sortie>")
+        print("usage : selfhost <tokens|ast|parsed|resolve|project|decls|typed|owned> <entrée.nx> <sortie>")
         return 2
     }
-    if args.get(1) == "project" || args.get(1) == "decls" || args.get(1) == "typed" {
+    if args.get(1) == "project" || args.get(1) == "decls" || args.get(1) == "typed" || args.get(1) == "owned" {
         let mut rendered = project::render(args.get(2))
         if args.get(1) == "decls" {
             rendered = types::render(args.get(2))
         } else if args.get(1) == "typed" {
             rendered = check::render(args.get(2))
+        } else if args.get(1) == "owned" {
+            rendered = ownership::render(args.get(2))
         }
         match rendered {
             Ok(text) => {
@@ -94,7 +100,7 @@ fn main() -> i32 {
                     return write_output(args.get(3), &dumped)
                 }
                 None => {
-                    print("mode inconnu : tokens, ast, parsed, resolve, project, decls ou typed")
+                    print("mode inconnu : tokens, ast, parsed, resolve, project, decls, typed ou owned")
                     return 2
                 }
             }

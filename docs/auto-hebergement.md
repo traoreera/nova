@@ -172,6 +172,26 @@ jusqu'au bout :
      pile grandissait à chaque tour jusqu'au débordement (`hoist_allocas`
      les remonte tous dans le bloc d'entrée) ; et `parser.nx` ne gardait pas
      le texte des littéraux, si bien que `1i64` était typé `i32`.
+   - **`ownership`** (`selfhost/ownership.nx`, environ 4 400 lignes) —
+     **fait**. `nova owned <racine>` type d'abord chaque fichier hors `std`
+     (s'il y a des diagnostics de types, il n'écrit qu'eux, comme
+     `analyze_project` qui s'arrête à cette étape), puis écrit pour chacun
+     ses résumés d'origine d'appel triés (`origine clé connu|inconnu
+     statique|- args[..] stockés[..]`), ses sites de destruction (`drop
+     début fin noms…`, dans l'ordre de destruction) et enfin tous les
+     diagnostics d'ownership. Le port reprend l'analyseur complet : états
+     des liaisons et leur fusion entre branches, emprunts temporaires et
+     persistés avec leurs porteurs (NLL, pré-passe du dernier usage,
+     porteurs factices des sujets de `match`), provenance des références
+     (paramètre, local, statique, inconnue) et durées de vie de retour,
+     résumés d'appel de tous les fichiers (`std` comprise, comme
+     `Program::call_origins`), réemprunt implicite, rangement d'un argument
+     dans le receveur, gardes et `try`. Les types viennent du `TypeEnv`
+     produit par `check.nx`, dont le `Checker` est réutilisé
+     (`check::new_checker`). Le test compare `std/`, `examples/`,
+     `selfhost/`, les extraits des tests Rust (tout le corpus négatif
+     d'ownership compris) et `OWNED_CAS` ; il est passé sans écart, sans
+     révéler de bug du compilateur Rust.
 5. **Codegen** : critère « IR LLVM identique à l'octet près », la méthode déjà
    utilisée pour valider les refactorisations.
 6. **Amorçage** : le compilateur NOVA, compilé par le compilateur Rust, se

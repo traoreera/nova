@@ -1404,3 +1404,148 @@ fn typed_nova_identique_au_rust() {
     }
     comparer("typed", &cas, true);
 }
+
+/// Analyse de possession (`nova owned`, `selfhost/ownership.nx`) : résumés
+/// d'origine d'appel, sites de destruction et diagnostics d'ownership.
+/// Comparée comme les autres étapes sur `std/`, `examples/`, `selfhost/`,
+/// les extraits des tests Rust (dont tout le corpus négatif de
+/// `ownership.rs`) et ces cas : déplacements et états fusionnés, emprunts
+/// et porteurs (NLL), réemprunt implicite, durées de vie de retour,
+/// conteneurs de références, `match` (porteur du sujet, gardes) et `try`.
+const OWNED_CAS: &[(&str, &str)] = &[
+    (
+        "owned_deplacements",
+        r#"struct R {
+    s: string,
+}
+
+fn prendre(r: R) -> i64 {
+    return 1
+}
+
+fn main() -> i32 {
+    let a = R { s: String.from("x") }
+    let b = a
+    let c = a
+    let mut d = R { s: String.from("y") }
+    if true {
+        let e = prendre(d)
+    }
+    let f = d
+    let mut g = R { s: String.from("z") }
+    while false {
+        let h = prendre(g)
+    }
+    g = R { s: String.from("w") }
+    let i = g.s
+    return 0
+}
+"#,
+    ),
+    (
+        "owned_emprunts",
+        r#"use std::collections::vec::Vec;
+
+struct Boite<'a> {
+    r: &'a i64,
+}
+
+fn premier<'a>(a: &'a i64, b: &i64) -> &'a i64 {
+    return a
+}
+
+fn mauvais<'a>(a: &'a i64, b: &i64) -> &'a i64 {
+    return b
+}
+
+fn sans_duree(a: &i64, b: &i64) -> &i64 {
+    return a
+}
+
+fn ajouter(v: &mut Vec<i64>, x: i64) {
+    v.push(x)
+}
+
+fn main() -> i32 {
+    let mut x: i64 = 1
+    let r = &x
+    x = 2
+    let mut y: i64 = 3
+    let m = &mut y
+    let n = &y
+    *m = 4
+    let mut v: Vec<usize> = Vec::new()
+    v.push(v.len())
+    let mut u: Vec<i64> = Vec::new()
+    let w = &mut u
+    ajouter(w, 5)
+    ajouter(w, 6)
+    let mut refs: Vec<&i64> = Vec::new()
+    let z: i64 = 7
+    refs.push(&z)
+    let b = Boite { r: &z }
+    let p = premier(&x, &y)
+    print(*p, *b.r)
+    return 0
+}
+"#,
+    ),
+    (
+        "owned_match",
+        r#"use std::collections::hash_map::HashMap;
+
+enum Forme {
+    Cercle(string),
+    Carre(i64),
+}
+
+fn nom(f: &Forme) -> i64 {
+    match f {
+        Forme::Cercle(s) => { return 1 },
+        Forme::Carre(n) => { return *n },
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    let f = Forme::Cercle(String.from("c"))
+    match f {
+        Forme::Cercle(s) if s == "c" => { print(s) },
+        Forme::Cercle(s) => { print(s) },
+        Forme::Carre(n) => { print(n) },
+    }
+    let g = Forme::Carre(2)
+    let mut m: HashMap<i64, i64> = HashMap::new()
+    match m.get_mut(&1) {
+        Some(c) => { *c = 3 },
+        None => {
+            let ignored = m.insert(1, 2)
+        },
+    }
+    let o: Option<string> = Some(String.from("o"))
+    match o {
+        Some(t) if prendre(t) => { print(1) },
+        _ => { print(2) },
+    }
+    try {
+        raise 1
+    }
+    except i64 as e {
+        print(e)
+    }
+    return 0
+}
+
+fn prendre(t: string) -> bool {
+    return true
+}
+"#,
+    ),
+];
+
+#[test]
+fn owned_nova_identique_au_rust() {
+    let mut cas: Vec<(&str, &str)> = CAS_D_ERREUR.to_vec();
+    cas.extend_from_slice(OWNED_CAS);
+    comparer("owned", &cas, true);
+}
