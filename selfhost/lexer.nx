@@ -198,6 +198,14 @@ fn is_digit(b: i64) -> bool {
     return b >= 48 && b <= 57
 }
 
+// chiffre de base `radix` (2, 8, 10 ou 16 ; `char::is_digit`)
+fn is_radix_digit(b: i64, radix: i64) -> bool {
+    if radix == 16 {
+        return is_digit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+    }
+    return b >= 48 && b < 48 + radix
+}
+
 fn is_ident_start(b: i64) -> bool {
     return (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
 }
@@ -498,7 +506,83 @@ impl Lexer {
         }
     }
 
+    // Chiffres de base `radix` (`_` admis s'il précède un chiffre) ; rend
+    // leur nombre, séparateurs exclus.
+    fn consume_radix_digits(&mut self, radix: i64) -> usize {
+        let mut count: usize = 0
+        let mut going = true
+        while going {
+            let ch = self.peek(0)
+            if is_radix_digit(ch, radix) {
+                self.bump_char()
+                count += 1
+            } else if ch == 95 && is_radix_digit(self.peek(1), radix) {
+                self.bump_char()
+            } else {
+                going = false
+            }
+        }
+        return count
+    }
+
+    // Littéral entier préfixé (nova.md §23.22) : `0x`, `0o`, `0b`, puis un
+    // suffixe entier éventuel. `pos` est sur le `0`.
+    fn lex_prefixed_integer(&mut self, start: usize, prefix: i64, diagnostics: &mut Vec<Diagnostic>) -> Token {
+        let mut radix: i64 = 2
+        let mut name = "binaire"
+        let mut digits_help = "chiffres 0 et 1"
+        if prefix == 120 || prefix == 88 {
+            radix = 16
+            name = "hexadécimal"
+            digits_help = "chiffres 0-9, a-f ou A-F"
+        } else if prefix == 111 || prefix == 79 {
+            radix = 8
+            name = "octal"
+            digits_help = "chiffres 0 à 7"
+        }
+        self.bump_char()
+        self.bump_char()
+        let count = self.consume_radix_digits(radix)
+        // un chiffre décimal hors base (`0b102`, `0o8`), ou une lettre juste
+        // après le préfixe (`0xZ`) : tout le mot forme un littéral invalide
+        let next = self.peek(0)
+        let stray = is_digit(next) || (count == 0 && is_ident_start(next))
+        if stray {
+            self.consume_ident_continue()
+            let mut cause = StringBuilder::from("chiffre invalide dans un littéral ")
+            cause.push_str(name)
+            let found = self.slice(start, self.pos)
+            return self.error_token(
+                start,
+                cause.to_string(),
+                diagnostics,
+                some_text(digits_help),
+                Some(found),
+                some_text("retirer les chiffres hors de la base, ou changer de préfixe"),
+            )
+        }
+        if count == 0 {
+            let mut cause = StringBuilder::from("littéral ")
+            cause.push_str(name)
+            cause.push_str(" sans chiffre")
+            let found = self.slice(start, self.pos)
+            return self.error_token(
+                start,
+                cause.to_string(),
+                diagnostics,
+                some_text(digits_help),
+                Some(found),
+                some_text("écrire au moins un chiffre après le préfixe, par exemple 0x1F"),
+            )
+        }
+        return self.finish_number(start, false, diagnostics)
+    }
+
     fn lex_number(&mut self, start: usize, diagnostics: &mut Vec<Diagnostic>) -> Token {
+        let prefix = self.peek(1)
+        if self.peek(0) == 48 && (prefix == 120 || prefix == 88 || prefix == 111 || prefix == 79 || prefix == 98 || prefix == 66) {
+            return self.lex_prefixed_integer(start, prefix, diagnostics)
+        }
         self.consume_decimal_digits()
         let mut is_float = false
         if self.peek(0) == 46 && is_digit(self.peek(1)) {
@@ -525,6 +609,11 @@ impl Lexer {
             }
             self.consume_decimal_digits()
         }
+        return self.finish_number(start, is_float, diagnostics)
+    }
+
+    // Suffixe de type éventuel, puis le jeton du littéral.
+    fn finish_number(&mut self, start: usize, is_float: bool, diagnostics: &mut Vec<Diagnostic>) -> Token {
         let suffix_start = self.pos
         let first = self.peek(0)
         if is_ident_start(first) || first == 95 {

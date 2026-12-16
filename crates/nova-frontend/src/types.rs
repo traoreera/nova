@@ -5206,12 +5206,24 @@ pub(crate) fn split_int_suffix(text: &str) -> (&str, Option<&str>) {
         "i128", "u128", "i64", "u64", "i32", "u32", "i16", "u16", "i8", "u8", "isize", "usize",
     ] {
         if let Some(rest) = text.strip_suffix(suffix) {
-            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '_') {
+            if int_digits_ok(rest) {
                 return (rest, Some(suffix));
             }
         }
     }
     (text, None)
+}
+
+/// Partie chiffrée d'un littéral entier, sans suffixe : décimale, ou
+/// préfixée `0x`/`0o`/`0b` (nova.md §23.22), `_` admis.
+fn int_digits_ok(rest: &str) -> bool {
+    let body = ["0x", "0X", "0o", "0O", "0b", "0B"]
+        .iter()
+        .find_map(|prefix| rest.strip_prefix(prefix));
+    match body {
+        Some(body) => !body.is_empty() && body.chars().all(|c| c.is_ascii_hexdigit() || c == '_'),
+        None => !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '_'),
+    }
 }
 
 pub(crate) fn split_float_suffix(text: &str) -> (&str, Option<&str>) {

@@ -1901,5 +1901,21 @@ Une liaison de type `&mut T` n'est pas copiable : en v0.1, la passer en argument
 - Fonctions d'une traite : `sha224`, `sha256`, `sha384`, `sha512(data: &str) -> Vec<u8>` ; `hmac_sha256`, `hmac_sha512(key: &str, message: &str) -> Vec<u8>` (une clé plus longue qu'un bloc est d'abord hachée).
 - Calcul incrémental : `Sha256::new()`/`new_224()`, `Sha512::new()`/`new_384()`, puis `update(&str)`, `update_bytes(&Vec<u8>)`, `update_byte(u8)` autant de fois que voulu, et `finish() -> Vec<u8>` une seule fois.
 - `to_hex(&Vec<u8>) -> string` écrit en hexadécimal minuscule ; `equal(&Vec<u8>, &Vec<u8>) -> bool` compare en temps constant pour une longueur donnée (vérification d'un HMAC).
-- Ce sont des primitives de hachage et d'authentification seulement : pas de chiffrement ni de gestion de clés, et seul `equal` est conçu contre les canaux auxiliaires temporels. Les constantes sont écrites en décimal, NOVA n'ayant pas de littéral hexadécimal.
+- Ce sont des primitives de hachage et d'authentification seulement : pas de chiffrement ni de gestion de clés, et seul `equal` est conçu contre les canaux auxiliaires temporels.
+
+### **23.22 Littéraux entiers hexadécimaux, octaux et binaires**
+
+- Un littéral entier peut s'écrire en base 16, 8 ou 2 avec un préfixe : `0x` (ou `0X`) suivi de chiffres `0-9`, `a-f`, `A-F` ; `0o` (ou `0O`) suivi de chiffres `0-7` ; `0b` (ou `0B`) suivi de `0` et `1`. La grammaire de §22 devient :
+
+```ebnf
+integer_literal     = ( decimal_digits | prefixed_digits ), [ integer_suffix ] ;
+prefixed_digits     = "0", ( "x" | "X" ), radix_digits(16)
+                    | "0", ( "o" | "O" ), radix_digits(8)
+                    | "0", ( "b" | "B" ), radix_digits(2) ;
+radix_digits(b)     = [ "_" ], digit(b), { [ "_" ], digit(b) } ;
+```
+
+- Comme en décimal, `_` sépare des chiffres (`0xFFFF_FFFF`, `0b1010_1010`, `0x_ff`) et un suffixe de type peut suivre (`0xffu8`, `0o17i64`). Les lettres `a`-`f` étant des chiffres en base 16, `0x1f32` vaut `0x1f32` et non `0x1` de type `f32`.
+- Le littéral désigne la même valeur que son écriture décimale et suit les mêmes règles de typage (§22.6 : `i32` sans suffixe ni type attendu, type attendu sinon), de signe (`-0x10`) et d'emploi, motifs et plages compris (`0x00..0x80`).
+- Il n'y a pas de flottant hexadécimal. Diagnostics lexicaux : préfixe sans chiffre (`0x`, « littéral hexadécimal sans chiffre ») ; chiffre décimal hors de la base, ou lettre juste après le préfixe (`0b102`, `0o8`, `0xZ`, « chiffre invalide dans un littéral … », le mot entier formant le littéral fautif) ; toute autre lettre après les chiffres est un suffixe, invalide s'il n'est pas un type entier (`0x1G`).
 

@@ -1649,6 +1649,45 @@ fn main() -> i32 {
 }
 
 #[test]
+fn litteraux_prefixes_hexadecimal_octal_binaire() {
+    // nova.md §23.22 : base, séparateurs, suffixe, signe, type attendu, plage
+    let run = compiler_et_executer(
+        r#"
+fn classe(octet: u8) -> i64 {
+    match octet {
+        0x00..0x80 => { return 1 }
+        0b1000_0000..=0xBF => { return 2 }
+        _ => { return 3 }
+    }
+}
+
+fn main() -> i32 {
+    let a: u32 = 0x428a2f98
+    let b = 0xFFu8
+    let c: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    let d = 0b1010_1010
+    let e = 0o777i64
+    let f = -0x10
+    let g: i64 = 0x7fff_ffff * 2
+    print(a, b, c, d, e, f, g)
+    print(classe(0x41), classe(0x9a), classe(0xe9))
+    print(0xff == 255, 0o17 + 0b1 == 0x10)
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(
+        run.lignes(),
+        vec![
+            "1116352408 255 18446744073709551615 170 511 -16 4294967294",
+            "1 2 3",
+            "true true",
+        ]
+    );
+}
+
+#[test]
 fn match_sur_get_mut_permet_d_inserer_dans_le_bras_none() {
     let run = compiler_et_executer(
         r#"

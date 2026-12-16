@@ -16,7 +16,7 @@ Ce document décrit le langage NOVA tel qu'implémenté par le compilateur de ce
 - Commentaires : `//` (ligne) et `/* ... */` (bloc).
 - Identifiants : `[A-Za-z_][A-Za-z0-9_]*` (les mots-clés sont réservés).
 - Littéraux :
-  - entiers : décimal, `0x...`, `0b...`, avec suffixe de type optionnel (`i8`..`i128`, `u8`..`u128`, `isize`, `usize`) ;
+  - entiers : décimal, hexadécimal `0x...`, octal `0o...`, binaire `0b...` (nova.md §23.22), `_` comme séparateur, avec suffixe de type optionnel (`i8`..`i128`, `u8`..`u128`, `isize`, `usize`) ;
   - flottants : décimal, avec suffixe optionnel (`f32`, `f64`) ;
   - booléens : `true`, `false` ;
   - caractères : `'a'` ;

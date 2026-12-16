@@ -378,6 +378,35 @@ fn from_str_radix(digits: &str, radix: u64) -> Option<u64> {
 }
 
 // partie chiffrée d'un littéral sans son suffixe de type (`split_int_suffix`)
+// Partie chiffrée d'un littéral entier sans suffixe (`types::int_digits_ok`) :
+// décimale, ou préfixée `0x`/`0o`/`0b` (nova.md §23.22), `_` admis.
+fn int_digits_ok(rest: &str) -> bool {
+    let n = mem.str_len(rest)
+    let mut from: usize = 0
+    let mut hex = false
+    if n >= 2 && text::byte_at(rest, 0) == 48 {
+        let p = text::byte_at(rest, 1)
+        if p == 120 || p == 88 || p == 111 || p == 79 || p == 98 || p == 66 {
+            from = 2
+            hex = true
+        }
+    }
+    if n <= from {
+        return false
+    }
+    let mut i = from
+    while i < n {
+        let b = text::byte_at(rest, i)
+        let decimal = (b >= 48 && b <= 57) || b == 95
+        let letter = (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+        if !(decimal || (hex && letter)) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
 fn without_int_suffix(value: &str) -> string {
     let mut suffixes: Vec<string> = Vec::new()
     suffixes.push(String.from("i128"))
@@ -398,16 +427,8 @@ fn without_int_suffix(value: &str) -> string {
         let suffix = suffixes.get(k)
         if ends_with(value, suffix) {
             let rest_len = n - mem.str_len(suffix)
-            let mut ok = rest_len > 0
-            let mut i: usize = 0
-            while i < rest_len {
-                let b = text::byte_at(value, i)
-                if !((b >= 48 && b <= 57) || b == 95) {
-                    ok = false
-                }
-                i += 1
-            }
-            if ok {
+            let rest = text::substring(value, 0, rest_len)
+            if int_digits_ok(&rest) {
                 return text::substring(value, 0, rest_len)
             }
         }

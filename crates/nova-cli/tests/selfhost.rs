@@ -68,6 +68,10 @@ const CAS_D_ERREUR: &[(&str, &str)] = &[
     ("apostrophe_seule", "'"),
     ("barre_finale", "\"\\"),
     ("hexa_vide", "0x"),
+    (
+        "prefixes",
+        "0xFF_ffu8 0o17i64 0B1010 0b 0b102 0o8 0xZ 0x1G 0x_1 0b_ 0x1f32 0x1.5 0b1e3\n",
+    ),
     ("crlf", "x\r\ny\r\n"),
     (
         "melange",

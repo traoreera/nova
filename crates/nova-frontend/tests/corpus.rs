@@ -484,3 +484,63 @@ fn bornes_de_plage_invalides_rejetees() {
 "#,
     );
 }
+
+// ----- littéraux entiers préfixés (nova.md §23.22) -----
+
+#[test]
+fn litteraux_hexadecimaux_octaux_binaires() {
+    assert_accepted(
+        "préfixes, séparateurs, suffixes, plage",
+        r#"fn f(n: u8) -> u64 {
+    let a = 0x428a2f98
+    let b = 0XFF_ffu8
+    let c = 0o777i64
+    let d = 0b1010_1010
+    let e = -0x10
+    match n {
+        0x00..0x80 => { return 0x1 }
+        0b1000_0000..=0xff => { return 0o2 }
+    }
+}
+"#,
+    );
+    for (nom, source, cause) in [
+        (
+            "préfixe seul",
+            "fn f() { let a = 0x }",
+            "littéral hexadécimal sans chiffre",
+        ),
+        (
+            "binaire hors base",
+            "fn f() { let a = 0b102 }",
+            "chiffre invalide dans un littéral binaire",
+        ),
+        (
+            "octal hors base",
+            "fn f() { let a = 0o8 }",
+            "chiffre invalide dans un littéral octal",
+        ),
+        (
+            "lettre après le préfixe",
+            "fn f() { let a = 0xZ }",
+            "chiffre invalide dans un littéral hexadécimal",
+        ),
+        (
+            "suffixe inconnu",
+            "fn f() { let a = 0x1G }",
+            "suffixe de littéral numérique invalide 'G'",
+        ),
+        (
+            "pas de flottant hexadécimal",
+            "fn f() { let a = 0x1.5 }",
+            "attendu",
+        ),
+    ] {
+        let diagnostics = check(source);
+        assert!(
+            diagnostics.iter().any(|d| d.contains(cause)),
+            "{nom} : « {cause} » attendu, diagnostics :\n{}",
+            diagnostics.join("\n")
+        );
+    }
+}
