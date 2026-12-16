@@ -80,6 +80,26 @@ pub struct CallOriginSummary {
     pub(crate) stored_indices: Vec<usize>,
 }
 
+impl CallOriginSummary {
+    /// Forme textuelle de `nova owned` : `connu|inconnu statique|-
+    /// args[i,j] stockés[k]`.
+    pub fn describe(&self) -> String {
+        let list = |v: &[usize]| {
+            v.iter()
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        format!(
+            "{} {} args[{}] stockés[{}]",
+            if self.is_known { "connu" } else { "inconnu" },
+            if self.returns_static { "statique" } else { "-" },
+            list(&self.argument_indices),
+            list(&self.stored_indices)
+        )
+    }
+}
+
 #[derive(Clone)]
 struct Env {
     scopes: Vec<HashMap<String, Binding>>,

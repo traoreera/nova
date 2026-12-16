@@ -45,6 +45,7 @@ fn main() -> ExitCode {
         "project" => project_dump(path),
         "decls" => declarations_dump(path),
         "typed" => typed_dump(path),
+        "owned" => owned_dump(path),
         _ => {
             usage();
             ExitCode::from(2)
@@ -68,6 +69,7 @@ fn usage() {
         "  project imprime les fichiers chargés, chemins qualifiés (référence de project NOVA)"
     );
     eprintln!("  decls  imprime le programme fusionné et les diagnostics des déclarations");
+    eprintln!("  owned  imprime résumés d'origine, destructions et diagnostics d'ownership");
     eprintln!("  typed  imprime les types des liaisons de chaque corps et ses diagnostics");
 }
 
@@ -432,6 +434,78 @@ fn typed_dump(path: &Path) -> ExitCode {
             }
         }
         for diagnostic in diagnostics {
+            checks.push(LocatedDiagnostic {
+                source: file.source.clone(),
+                diagnostic,
+            });
+        }
+    }
+    located_lines(&mut out, &checks);
+    print!("{out}");
+    ExitCode::SUCCESS
+}
+
+/// Ownership de chaque fichier hors `std` (référence de
+/// `selfhost/ownership.nx`) : résumés d'origine d'appel du fichier triés
+/// (`origine clé connu|inconnu statique|- args[..] stockés[..]`), sites de
+/// destruction (`drop début fin noms…`), puis diagnostics. Si le typage
+/// d'un fichier échoue, seuls les diagnostics de types sont écrits, comme
+/// `analyze_project` qui s'arrête à cette étape.
+fn owned_dump(path: &Path) -> ExitCode {
+    let mut out = String::new();
+    let (loaded, program) = match merged_program(path, &mut out) {
+        Ok(Some(merged)) => merged,
+        Ok(None) => {
+            print!("{out}");
+            return ExitCode::SUCCESS;
+        }
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut type_diagnostics = Vec::new();
+    let mut env = types::TypeEnv::new();
+    for file in &loaded.files {
+        if file.module_path.first().is_some_and(|m| m == "std") {
+            continue;
+        }
+        let (diagnostics, module_env) = types::check_typed(&file.ast, &program);
+        env.extend(module_env);
+        for diagnostic in diagnostics {
+            type_diagnostics.push(LocatedDiagnostic {
+                source: file.source.clone(),
+                diagnostic,
+            });
+        }
+    }
+    if !type_diagnostics.is_empty() {
+        located_lines(&mut out, &type_diagnostics);
+        print!("{out}");
+        return ExitCode::SUCCESS;
+    }
+    let mut checks = Vec::new();
+    for file in &loaded.files {
+        if file.module_path.first().is_some_and(|m| m == "std") {
+            continue;
+        }
+        let mut summaries: Vec<_> = ownership::collect_call_origin_summaries(&file.ast)
+            .into_iter()
+            .collect();
+        summaries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (key, summary) in summaries {
+            out.push_str(&format!("origine {key} {}\n", summary.describe()));
+        }
+        let report = ownership::analyze(&file.source, &file.ast, Some(&env), Some(&program));
+        for drop in &report.drops {
+            out.push_str(&format!(
+                "drop {} {} {}\n",
+                drop.span.start,
+                drop.span.end,
+                drop.names.join(" ")
+            ));
+        }
+        for diagnostic in report.diagnostics {
             checks.push(LocatedDiagnostic {
                 source: file.source.clone(),
                 diagnostic,
