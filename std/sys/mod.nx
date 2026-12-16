@@ -276,3 +276,56 @@ fn nova_rt_atomic_store(cell: *mut u8, value: i64)
 
 @extern("C")
 fn nova_rt_atomic_compare_swap(cell: *mut u8, expected: i64, desired: i64) -> i64
+
+// ----- réseau (`std::networking`, nova.md §23.17) -----
+
+@extern("C")
+fn nova_rt_addr_new() -> *mut u8
+
+@extern("C")
+fn nova_rt_addr_free(addr: *mut u8)
+
+@extern("C")
+fn nova_rt_addr_port(addr: *mut u8) -> i32
+
+@extern("C")
+fn nova_rt_addr_ip(addr: *mut u8) -> *mut u8
+
+@extern("C")
+fn nova_rt_addr_is_v6(addr: *mut u8) -> i32
+
+@extern("C")
+fn nova_rt_tcp_connect(host: *mut u8, port: i32) -> i32
+
+@extern("C")
+fn nova_rt_tcp_listen(host: *mut u8, port: i32, backlog: i32) -> i32
+
+@extern("C")
+fn nova_rt_udp_bind(host: *mut u8, port: i32) -> i32
+
+@extern("C")
+fn nova_rt_tcp_accept(fd: i32, peer: *mut u8) -> i32
+
+@extern("C")
+fn nova_rt_socket_addr(fd: i32, peer: i32, out: *mut u8) -> i32
+
+@extern("C")
+fn nova_rt_socket_recv(fd: i32, data: *mut u8, len: i64) -> i64
+
+@extern("C")
+fn nova_rt_socket_send_all(fd: i32, data: *mut u8, len: i64) -> i32
+
+@extern("C")
+fn nova_rt_udp_send_to(fd: i32, data: *mut u8, len: i64, host: *mut u8, port: i32) -> i64
+
+@extern("C")
+fn nova_rt_udp_recv_from(fd: i32, data: *mut u8, len: i64, from: *mut u8) -> i64
+
+@extern("C")
+fn nova_rt_socket_timeout(fd: i32, write: i32, ms: i64) -> i32
+
+@extern("C")
+fn nova_rt_socket_shutdown(fd: i32, how: i32) -> i32
+
+@extern("C")
+fn nova_rt_socket_close(fd: i32)

@@ -581,7 +581,8 @@ impl<'a> Analyzer<'a> {
             }
             ExprKind::Paren(inner) => self.place_ty(inner),
             ExprKind::FieldAccess { base, field } => {
-                let mut base_ty = self.place_ty(base)?;
+                // `f()?.champ`, `g().champ` : la base peut être un temporaire
+                let mut base_ty = self.place_ty(base).or_else(|| self.expr_ty(base))?;
                 loop {
                     let inner = match &base_ty {
                         Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => Some((**inner).clone()),
@@ -635,6 +636,15 @@ impl<'a> Analyzer<'a> {
                 self.fn_env.get(&path.segments[0].name).cloned()
             }
             ExprKind::Paren(inner) => self.expr_ty(inner),
+            // `x?` : la valeur de `Ok`/`Some`
+            ExprKind::Try { expr: inner, .. } => match self.expr_ty(inner)? {
+                Ty::Adt { name, args }
+                    if matches!(name.rsplit("::").next(), Some("Result" | "Option")) =>
+                {
+                    args.into_iter().next()
+                }
+                _ => None,
+            },
             ExprKind::Call { callee, .. } => match &callee.kind {
                 ExprKind::Path(path) => {
                     let program = self.program?;

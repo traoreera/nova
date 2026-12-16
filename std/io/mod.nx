@@ -28,6 +28,19 @@ enum IoError {
     NotADirectory,
     IsADirectory,
     DirectoryNotEmpty,
+    // réseau (`std::networking`)
+    ConnectionRefused,
+    ConnectionReset,
+    // le pair a fermé la connexion pendant une écriture
+    BrokenPipe,
+    AddrInUse,
+    AddrNotAvailable,
+    // délai d'un socket dépassé (`set_read_timeout`…)
+    TimedOut,
+    // nom d'hôte non résolu (pas d'`errno`)
+    HostNotFound,
+    // socket sans pair (connexion fermée dans les deux sens)
+    NotConnected,
     // tout autre `errno`
     Other(i32),
 }
@@ -46,12 +59,21 @@ impl IoError {
             NotADirectory => { return "n'est pas un répertoire" },
             IsADirectory => { return "est un répertoire" },
             DirectoryNotEmpty => { return "répertoire non vide" },
+            ConnectionRefused => { return "connexion refusée" },
+            ConnectionReset => { return "connexion réinitialisée" },
+            BrokenPipe => { return "connexion fermée par le pair" },
+            AddrInUse => { return "adresse déjà utilisée" },
+            AddrNotAvailable => { return "adresse non disponible" },
+            TimedOut => { return "délai dépassé" },
+            HostNotFound => { return "hôte introuvable" },
+            NotConnected => { return "socket non connecté" },
             Other(code) => { return "erreur système" },
         }
     }
 
     // `errno` de la plateforme : celui reçu pour `Other`, sinon le code
-    // représentatif de la classe (`ENOENT` pour `NotFound`…).
+    // représentatif de la classe (`ENOENT` pour `NotFound`…), 0 pour
+    // `HostNotFound`.
     fn code(&self) -> i32 {
         let mut kind: i32 = 0
         match self {
@@ -61,6 +83,14 @@ impl IoError {
             NotADirectory => { kind = 4 },
             IsADirectory => { kind = 5 },
             DirectoryNotEmpty => { kind = 6 },
+            ConnectionRefused => { kind = 7 },
+            ConnectionReset => { kind = 8 },
+            BrokenPipe => { kind = 9 },
+            AddrInUse => { kind = 10 },
+            AddrNotAvailable => { kind = 11 },
+            TimedOut => { kind = 12 },
+            HostNotFound => { kind = 13 },
+            NotConnected => { kind = 14 },
             Other(code) => { return *code },
         }
         let mut code: i32 = 0
@@ -95,6 +125,27 @@ fn last_error() -> IoError {
     }
     if kind == 6 {
         return DirectoryNotEmpty
+    }
+    if kind == 7 {
+        return ConnectionRefused
+    }
+    if kind == 8 {
+        return ConnectionReset
+    }
+    if kind == 9 {
+        return BrokenPipe
+    }
+    if kind == 10 {
+        return AddrInUse
+    }
+    if kind == 11 {
+        return AddrNotAvailable
+    }
+    if kind == 12 {
+        return TimedOut
+    }
+    if kind == 14 {
+        return NotConnected
     }
     return Other(code)
 }

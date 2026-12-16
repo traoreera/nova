@@ -1863,3 +1863,12 @@ Une liaison de type `&mut T` n'est pas copiable : en v0.1, la passer en argument
 - Limite : l'ownership ne lie pas les références rendues par `Shared::get` ou `Guard::get` à la durée de vie du verrou au-delà de ce qu'il fait pour toute méthode ; garder une telle référence après la destruction du `Guard` n'est pas détecté.
 - Une fonction générique peut être une valeur quand le type `fn(..)` attendu fixe son instance (`let f: fn(i64) -> i64 = ident`, argument `spawn(run_start, …)`) ; les bornes de l'instance sont vérifiées. Sans type attendu, c'est une erreur.
 - Au premier niveau d'un `match` sur un enum, une variante inconnue (`Some(n)` sur un `Result`) ou un nom à initiale majuscule qui n'en est pas une est une erreur, et non plus une liaison attrape-tout.
+
+### **23.17 Réseau (`std::networking`)**
+
+- Sockets bloquants, IPv4 et IPv6, sur les fonctions `nova_rt_tcp_*`, `nova_rt_udp_*`, `nova_rt_socket_*` et `nova_rt_addr_*` du runtime C. Un hôte est un `&str` résolu par le système (`getaddrinfo` : nom, `127.0.0.1`, `::1`) ; la première adresse résolue qui convient est retenue. Le port 0 demande un port libre.
+- `TcpListener::bind(hôte, port)`, `accept(&self) -> TcpStream`, `local_addr()`. `TcpStream::connect(hôte, port)` ; lectures tamponnées : `read(max)` (ce qui est disponible, chaîne vide en fin de flux), `read_line()` (`Option<string>`, sans `\n` ni `\r\n`, la dernière ligne sans `\n` est rendue), `read_to_string()` ; `write(&str)` écrit tout ; `shutdown_write()`, `set_read_timeout(ms)`, `set_write_timeout(ms)` (0 : illimité), `local_addr()`, `peer_addr()`. `UdpSocket::bind`, `send_to(data, hôte, port) -> usize`, `recv_from(max) -> Datagram { data, from }` (au-delà de `max`, la suite du datagramme est perdue), `set_read_timeout`, `local_addr`.
+- Les données sont des `string` non validées en UTF-8. Un socket est fermé à sa destruction ; il est `Send` (aucune référence), donc confiable à un thread.
+- Erreurs : `IoError` gagne `ConnectionRefused`, `ConnectionReset`, `BrokenPipe` (écriture vers un pair parti : jamais de `SIGPIPE`), `AddrInUse`, `AddrNotAvailable`, `TimedOut` (délai d'un socket dépassé), `NotConnected` et `HostNotFound` (nom non résolu, sans `errno` : `code()` rend 0).
+- `SocketAddr { ip: string, port: u16 }` ; `to_string()` donne `ip:port`, `[ip]:port` en IPv6.
+- Lire un champ copiable sur un temporaire possédé (`f().n`, `g()?.port`) est accepté : le champ est copié et le reste du temporaire est détruit aussitôt. Un champ non copiable reste un déplacement partiel refusé.

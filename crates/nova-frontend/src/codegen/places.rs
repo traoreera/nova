@@ -417,7 +417,7 @@ pub(super) fn eval_field_access(
     // `(*p).f` / `self.f` avec `self: &Self` : la base peut être une
     // référence — charger la valeur pointée avant extractvalue
     let base_sem = expr_ty(base, gen);
-    let (bty, bval) = load_through_refs(bty, bval, base_sem, gen)?;
+    let (bty, bval) = load_through_refs(bty, bval, base_sem.clone(), gen)?;
     let LTy::Struct(fields) = &bty else {
         return Err(CodegenError {
             message: "accès à un champ sur un non-struct".into(),
@@ -452,6 +452,25 @@ pub(super) fn eval_field_access(
         bval,
         idx
     );
+    // champ copiable lu sur un temporaire possédé (`f()?.port`) : le champ
+    // est copié, le reste du temporaire est détruit tout de suite
+    let field_sem = gen
+        .program
+        .structs
+        .get(&adt_name)
+        .and_then(|info| info.fields.get(idx))
+        .map(|(_, ty)| ty.clone());
+    let temporary = matches!(
+        base.kind,
+        ExprKind::Call { .. } | ExprKind::Try { .. } | ExprKind::Await { .. }
+    );
+    if temporary
+        && !matches!(base_sem, Ty::Ref { .. } | Ty::RawPtr { .. })
+        && !base_sem.is_copyable()
+        && field_sem.is_some_and(|ty| ty.is_copyable())
+    {
+        emit_deep_free(&base_sem, &bty, &bval, gen)?;
+    }
     Ok((field_ty, t))
 }
 

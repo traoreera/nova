@@ -80,7 +80,7 @@ std/
 ├── filesystem/   exists, read_to_string, write, append, create_dir, read_dir… (POSIX)
 ├── process/      Command (status, output, current_dir, env), exit — lancer des programmes
 ├── sys/          interne : déclarations libc et runtime pour env/filesystem
-├── networking/   vide — sockets hors v0.1
+├── networking/   TcpListener, TcpStream, UdpSocket, SocketAddr — sockets bloquants
 ├── threading/    threads système : spawn/join, Send, Shared, Mutex, Condition, AtomicI64, Channel
 ├── crypto/       vide — primitives hors v0.1
 └── text/         StringBuilder — chaîne UTF-8 extensible

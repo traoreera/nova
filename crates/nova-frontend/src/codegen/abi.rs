@@ -238,6 +238,92 @@ pub const ASYNC_RUNTIME_IMPORTS: &[RuntimeImport] = &[
         ret: "i64",
         params: &["ptr", "i64", "i64"],
     },
+    // réseau (`std::networking`, nova.md §23.17)
+    RuntimeImport {
+        name: "nova_rt_addr_new",
+        ret: "ptr",
+        params: &[],
+    },
+    RuntimeImport {
+        name: "nova_rt_addr_free",
+        ret: "void",
+        params: &["ptr"],
+    },
+    RuntimeImport {
+        name: "nova_rt_addr_port",
+        ret: "i32",
+        params: &["ptr"],
+    },
+    RuntimeImport {
+        name: "nova_rt_addr_ip",
+        ret: "ptr",
+        params: &["ptr"],
+    },
+    RuntimeImport {
+        name: "nova_rt_addr_is_v6",
+        ret: "i32",
+        params: &["ptr"],
+    },
+    RuntimeImport {
+        name: "nova_rt_tcp_connect",
+        ret: "i32",
+        params: &["ptr", "i32"],
+    },
+    RuntimeImport {
+        name: "nova_rt_tcp_listen",
+        ret: "i32",
+        params: &["ptr", "i32", "i32"],
+    },
+    RuntimeImport {
+        name: "nova_rt_udp_bind",
+        ret: "i32",
+        params: &["ptr", "i32"],
+    },
+    RuntimeImport {
+        name: "nova_rt_tcp_accept",
+        ret: "i32",
+        params: &["i32", "ptr"],
+    },
+    RuntimeImport {
+        name: "nova_rt_socket_addr",
+        ret: "i32",
+        params: &["i32", "i32", "ptr"],
+    },
+    RuntimeImport {
+        name: "nova_rt_socket_recv",
+        ret: "i64",
+        params: &["i32", "ptr", "i64"],
+    },
+    RuntimeImport {
+        name: "nova_rt_socket_send_all",
+        ret: "i32",
+        params: &["i32", "ptr", "i64"],
+    },
+    RuntimeImport {
+        name: "nova_rt_udp_send_to",
+        ret: "i64",
+        params: &["i32", "ptr", "i64", "ptr", "i32"],
+    },
+    RuntimeImport {
+        name: "nova_rt_udp_recv_from",
+        ret: "i64",
+        params: &["i32", "ptr", "i64", "ptr"],
+    },
+    RuntimeImport {
+        name: "nova_rt_socket_timeout",
+        ret: "i32",
+        params: &["i32", "i32", "i64"],
+    },
+    RuntimeImport {
+        name: "nova_rt_socket_shutdown",
+        ret: "i32",
+        params: &["i32", "i32"],
+    },
+    RuntimeImport {
+        name: "nova_rt_socket_close",
+        ret: "void",
+        params: &["i32"],
+    },
 ];
 
 /// Indice du callback `poll` dans l'en-tête d'une future.

@@ -1,4 +1,429 @@
-// Réseau — REPORTÉ (hors périmètre v0.1).
+// Réseau : sockets TCP et UDP bloquants, IPv4 et IPv6 (nova.md §23.17).
 //
-// Aucune primitive socket en v0.1. Même chemin que `filesystem` :
-// `extern` libc ou API dédiée, non tranché.
+// Les opérations rendent un `Result<_, std::io::IoError>` ; un nom d'hôte
+// est résolu par le système (`localhost`, `127.0.0.1`, `::1`, `exemple.org`),
+// un nom introuvable donne `IoError::HostNotFound`. Le port 0 demande au
+// système un port libre (`local_addr()` le donne ensuite).
+//
+//   use std::networking::TcpListener;
+//   use std::networking::TcpStream;
+//   let serveur = TcpListener::bind("127.0.0.1", 0)?
+//   let port = serveur.local_addr()?.port
+//   let mut client = TcpStream::connect("127.0.0.1", port)?
+//   let mut connexion = serveur.accept()?
+//   let envoi = client.write("bonjour\n")?
+//   match connexion.read_line()? {
+//       Some(ligne) => { print(ligne) },
+//       None => { print("fin de flux") },
+//   }
+//
+// Les données sont des `string` : les octets reçus ne sont pas validés en
+// UTF-8. Les sockets sont `Send` : un `TcpStream` accepté peut être confié à
+// un thread (`std::threading::spawn`). Un socket est fermé à sa destruction.
+
+use std::collections::vec::Vec;
+use std::io;
+use std::io::Done;
+use std::io::IoError;
+use std::sys;
+use std::text;
+use std::text::StringBuilder;
+
+// Adresse d'un socket : IP en texte (`127.0.0.1`, `::1`) et port.
+struct SocketAddr {
+    ip: string,
+    port: u16,
+}
+
+impl SocketAddr {
+    // `127.0.0.1:8080`, ou `[::1]:8080` pour une adresse IPv6.
+    fn to_string(&self) -> string {
+        let mut out = StringBuilder::new()
+        let v6 = is_v6_text(&self.ip)
+        if v6 {
+            out.push_str("[")
+        }
+        out.push_str(&self.ip)
+        if v6 {
+            out.push_str("]")
+        }
+        out.push_str(":")
+        push_number(&mut out, self.port as u64)
+        return out.to_string()
+    }
+}
+
+// Une IP en texte est IPv6 si elle contient ':'.
+fn is_v6_text(ip: &str) -> bool {
+    let count: usize = mem.str_len(ip)
+    let mut i: usize = 0
+    while i < count {
+        if text::byte_at(ip, i) == 58 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// Chiffres décimaux de `value`.
+fn push_number(out: &mut StringBuilder, value: u64) {
+    if value >= 10 {
+        push_number(out, value / 10)
+    }
+    match try_as<u8>(value % 10) {
+        Ok(digit) => { out.push_byte(48 + digit) },
+        Err(_) => {
+        },
+    }
+}
+
+fn wide(count: usize) -> i64 {
+    match try_as<i64>(count) {
+        Ok(value) => { return value },
+        Err(_) => { panic("taille de tampon hors limites") },
+    }
+    return 0
+}
+
+fn narrow(count: i64) -> usize {
+    match try_as<usize>(count) {
+        Ok(value) => { return value },
+        Err(_) => { return 0 },
+    }
+}
+
+fn to_port(value: i32) -> u16 {
+    match try_as<u16>(value) {
+        Ok(port) => { return port },
+        Err(_) => { return 0 },
+    }
+}
+
+// Résultat d'une fonction du runtime rendant un descripteur ou un compte :
+// -2 = hôte introuvable, autre négatif = `errno`.
+fn checked(value: i64) -> Result<i64, IoError> {
+    if value == -2 {
+        return Err(IoError::HostNotFound)
+    }
+    if value < 0 {
+        return Err(io::last_error())
+    }
+    return Ok(value)
+}
+
+fn descriptor(fd: i32) -> Result<i32, IoError> {
+    if fd == -2 {
+        return Err(IoError::HostNotFound)
+    }
+    if fd < 0 {
+        return Err(io::last_error())
+    }
+    return Ok(fd)
+}
+
+fn status(code: i32) -> Result<Done, IoError> {
+    if code != 0 {
+        return Err(io::last_error())
+    }
+    return Ok(Done { })
+}
+
+// Lit puis libère une adresse du runtime.
+fn take_addr(addr: *mut u8) -> SocketAddr {
+    let mut port: i32 = 0
+    let mut ip: string = String.from("")
+    unsafe {
+        port = sys::nova_rt_addr_port(addr)
+        ip = io::take_buffer(sys::nova_rt_addr_ip(addr))
+        sys::nova_rt_addr_free(addr)
+    }
+    return SocketAddr { ip: ip, port: to_port(port) }
+}
+
+// Adresse locale (`peer` = 0) ou distante (1) du socket `fd`.
+fn socket_addr(fd: i32, peer: i32) -> Result<SocketAddr, IoError> {
+    unsafe {
+        let addr: *mut u8 = sys::nova_rt_addr_new()
+        if sys::nova_rt_socket_addr(fd, peer, addr) != 0 {
+            let error = io::last_error()
+            sys::nova_rt_addr_free(addr)
+            return Err(error)
+        }
+        return Ok(take_addr(addr))
+    }
+}
+
+fn set_timeout(fd: i32, write: i32, ms: i64) -> Result<Done, IoError> {
+    let mut code: i32 = 0
+    unsafe { code = sys::nova_rt_socket_timeout(fd, write, ms) }
+    return status(code)
+}
+
+// ----------------------------------------------------------------------
+// TCP
+// ----------------------------------------------------------------------
+
+// Connexion TCP. Les lectures passent par un tampon interne, ce qui permet
+// `read_line` ; `read` rend d'abord ce qui y reste.
+struct TcpStream {
+    fd: i32,
+    pending: Vec<u8>,
+    start: usize,
+}
+
+fn stream(fd: i32) -> TcpStream {
+    return TcpStream { fd: fd, pending: Vec::new(), start: 0 }
+}
+
+impl TcpStream {
+    // Se connecte à `host:port` (première adresse résolue qui répond).
+    fn connect(host: &str, port: u16) -> Result<TcpStream, IoError> {
+        let name = io::c_string(host)
+        let mut fd: i32 = 0
+        unsafe { fd = sys::nova_rt_tcp_connect(name.ptr, port as i32) }
+        let opened = descriptor(fd)?
+        return Ok(stream(opened))
+    }
+
+    // Reçoit au plus `max` octets de plus dans le tampon ; 0 en fin de flux.
+    fn fill(&mut self, max: usize) -> Result<usize, IoError> {
+        let used: usize = self.pending.len()
+        self.pending.reserve(used + max)
+        let mut got: i64 = 0
+        unsafe {
+            let target: *mut u8 = mem.addr<u8>(self.pending.ptr, used)
+            got = sys::nova_rt_socket_recv(self.fd, target, wide(max))
+        }
+        let count = narrow(checked(got)?)
+        self.pending.len = used + count
+        return Ok(count)
+    }
+
+    // Rend (copie) les `count` prochains octets du tampon.
+    fn take(&mut self, count: usize) -> string {
+        let mut out: string = String.from("")
+        if count > 0 {
+            unsafe {
+                out = mem.string_from_raw(mem.addr<u8>(self.pending.ptr, self.start), wide(count))
+            }
+        }
+        self.start += count
+        if self.start == self.pending.len() {
+            self.pending.clear()
+            self.start = 0
+        }
+        return out
+    }
+
+    // Octets disponibles, au plus `max` (attend s'il n'y en a aucun) ;
+    // chaîne vide en fin de flux.
+    fn read(&mut self, max: usize) -> Result<string, IoError> {
+        if self.pending.len() == self.start {
+            let got = self.fill(max)?
+        }
+        let mut count: usize = self.pending.len() - self.start
+        if count > max {
+            count = max
+        }
+        return Ok(self.take(count))
+    }
+
+    // Ligne suivante sans `\n` (ni `\r\n`) ; `None` en fin de flux. Une
+    // dernière ligne sans `\n` est rendue telle quelle.
+    fn read_line(&mut self) -> Result<Option<string>, IoError> {
+        let mut scanned: usize = self.start
+        let mut ended = false
+        while !ended {
+            while scanned < self.pending.len() {
+                if *self.pending.get(scanned) == 10 {
+                    let mut count: usize = scanned - self.start
+                    if count > 0 && *self.pending.get(scanned - 1) == 13 {
+                        count -= 1
+                    }
+                    let line = self.take(count)
+                    let rest: usize = scanned + 1 - self.start
+                    let separator = self.take(rest)
+                    return Ok(Some(line))
+                }
+                scanned += 1
+            }
+            let got = self.fill(4096)?
+            if got == 0 {
+                ended = true
+            }
+        }
+        let count: usize = self.pending.len() - self.start
+        if count == 0 {
+            return Ok(None)
+        }
+        return Ok(Some(self.take(count)))
+    }
+
+    // Tout le flux jusqu'à sa fermeture par le pair.
+    fn read_to_string(&mut self) -> Result<string, IoError> {
+        let mut ended = false
+        while !ended {
+            let got = self.fill(4096)?
+            if got == 0 {
+                ended = true
+            }
+        }
+        let count: usize = self.pending.len() - self.start
+        return Ok(self.take(count))
+    }
+
+    // Écrit tout `data` (`BrokenPipe` si le pair est parti).
+    fn write(&mut self, data: &str) -> Result<Done, IoError> {
+        let mut code: i32 = 0
+        unsafe {
+            let source: *mut u8 = mem.cast<u8>(mem.str_ptr(data))
+            code = sys::nova_rt_socket_send_all(self.fd, source, wide(mem.str_len(data)))
+        }
+        return status(code)
+    }
+
+    // Plus d'écriture : le pair lit la fin de flux.
+    fn shutdown_write(&self) -> Result<Done, IoError> {
+        let mut code: i32 = 0
+        unsafe { code = sys::nova_rt_socket_shutdown(self.fd, 1) }
+        return status(code)
+    }
+
+    // Délai maximal d'une lecture en millisecondes (0 : illimité) ; au-delà,
+    // la lecture échoue avec `IoError::TimedOut`.
+    fn set_read_timeout(&self, ms: i64) -> Result<Done, IoError> {
+        return set_timeout(self.fd, 0, ms)
+    }
+
+    // Délai maximal d'une écriture en millisecondes (0 : illimité).
+    fn set_write_timeout(&self, ms: i64) -> Result<Done, IoError> {
+        return set_timeout(self.fd, 1, ms)
+    }
+
+    fn local_addr(&self) -> Result<SocketAddr, IoError> {
+        return socket_addr(self.fd, 0)
+    }
+
+    fn peer_addr(&self) -> Result<SocketAddr, IoError> {
+        return socket_addr(self.fd, 1)
+    }
+
+    fn drop(&mut self) {
+        unsafe { sys::nova_rt_socket_close(self.fd) }
+    }
+}
+
+// Socket TCP en écoute.
+struct TcpListener {
+    fd: i32,
+}
+
+impl TcpListener {
+    // Écoute sur `host:port` (`0.0.0.0` : toutes les interfaces IPv4,
+    // `::` : IPv6 ; port 0 : choisi par le système).
+    fn bind(host: &str, port: u16) -> Result<TcpListener, IoError> {
+        let name = io::c_string(host)
+        let mut fd: i32 = 0
+        unsafe { fd = sys::nova_rt_tcp_listen(name.ptr, port as i32, 128) }
+        let opened = descriptor(fd)?
+        return Ok(TcpListener { fd: opened })
+    }
+
+    // Attend la connexion suivante.
+    fn accept(&self) -> Result<TcpStream, IoError> {
+        let mut fd: i32 = 0
+        unsafe {
+            let peer: *mut u8 = sys::nova_rt_addr_new()
+            fd = sys::nova_rt_tcp_accept(self.fd, peer)
+            sys::nova_rt_addr_free(peer)
+        }
+        let opened = descriptor(fd)?
+        return Ok(stream(opened))
+    }
+
+    fn local_addr(&self) -> Result<SocketAddr, IoError> {
+        return socket_addr(self.fd, 0)
+    }
+
+    fn drop(&mut self) {
+        unsafe { sys::nova_rt_socket_close(self.fd) }
+    }
+}
+
+// ----------------------------------------------------------------------
+// UDP
+// ----------------------------------------------------------------------
+
+// Datagramme reçu et son expéditeur.
+struct Datagram {
+    data: string,
+    from: SocketAddr,
+}
+
+// Socket UDP lié à une adresse locale.
+struct UdpSocket {
+    fd: i32,
+}
+
+impl UdpSocket {
+    // Lie un socket à `host:port` (port 0 : choisi par le système).
+    fn bind(host: &str, port: u16) -> Result<UdpSocket, IoError> {
+        let name = io::c_string(host)
+        let mut fd: i32 = 0
+        unsafe { fd = sys::nova_rt_udp_bind(name.ptr, port as i32) }
+        let opened = descriptor(fd)?
+        return Ok(UdpSocket { fd: opened })
+    }
+
+    // Envoie `data` en un datagramme à `host:port` (adresse de la même
+    // famille, IPv4 ou IPv6, que le socket) ; rend le nombre d'octets envoyés.
+    fn send_to(&self, data: &str, host: &str, port: u16) -> Result<usize, IoError> {
+        let name = io::c_string(host)
+        let mut sent: i64 = 0
+        unsafe {
+            let source: *mut u8 = mem.cast<u8>(mem.str_ptr(data))
+            sent = sys::nova_rt_udp_send_to(self.fd, source, wide(mem.str_len(data)), name.ptr, port as i32)
+        }
+        let count = checked(sent)?
+        return Ok(narrow(count))
+    }
+
+    // Attend un datagramme ; au-delà de `max` octets, la suite est perdue.
+    fn recv_from(&self, max: usize) -> Result<Datagram, IoError> {
+        let mut size: usize = max
+        if size == 0 {
+            size = 1
+        }
+        unsafe {
+            let buffer: *mut u8 = mem.alloc(size)
+            let from: *mut u8 = sys::nova_rt_addr_new()
+            let got: i64 = sys::nova_rt_udp_recv_from(self.fd, buffer, wide(size), from)
+            if got < 0 {
+                let error = io::last_error()
+                mem.free(buffer)
+                sys::nova_rt_addr_free(from)
+                return Err(error)
+            }
+            let mut data: string = String.from("")
+            if got > 0 {
+                data = mem.string_from_raw(buffer, got)
+            }
+            mem.free(buffer)
+            return Ok(Datagram { data: data, from: take_addr(from) })
+        }
+    }
+
+    // Délai maximal d'une réception en millisecondes (0 : illimité).
+    fn set_read_timeout(&self, ms: i64) -> Result<Done, IoError> {
+        return set_timeout(self.fd, 0, ms)
+    }
+
+    fn local_addr(&self) -> Result<SocketAddr, IoError> {
+        return socket_addr(self.fd, 0)
+    }
+
+    fn drop(&mut self) {
+        unsafe { sys::nova_rt_socket_close(self.fd) }
+    }
+}

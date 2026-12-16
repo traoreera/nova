@@ -2980,3 +2980,46 @@ fn main() -> i32 {
     assert_eq!(run.code, Some(0), "{}", run.sortie());
     assert_eq!(run.lignes(), vec!["42 0 2.5"]);
 }
+
+#[test]
+fn champ_copiable_lu_sur_un_temporaire_le_detruit() {
+    // `f().n` et `g()?.n` : le champ est copié, le reste du temporaire est
+    // détruit aussitôt (une fois), et non plus refusé comme déplacement partiel
+    let execution = compiler_et_executer(&format!(
+        r#"{RES}
+struct Paire {{
+    res: Res,
+    n: i64,
+}}
+
+fn faire(id: i64) -> Paire {{
+    return Paire {{ res: Res {{ id: id }}, n: id * 10 }}
+}}
+
+fn essayer(id: i64) -> Result<Paire, i64> {{
+    return Ok(faire(id))
+}}
+
+fn lire(id: i64) -> Result<i64, i64> {{
+    let n = essayer(id)?.n
+    print("lu", n)
+    return Ok(n)
+}}
+
+fn main() -> i32 {{
+    let a = faire(1).n
+    print("a", a)
+    let b = lire(2)
+    if faire(3).n == 30 {{
+        print("egal")
+    }}
+    return 0
+}}
+"#
+    ));
+    assert_eq!(execution.code, Some(0), "{}", execution.sortie());
+    assert_eq!(
+        execution.lignes(),
+        vec!["drop 1", "a 10", "drop 2", "lu 20", "drop 3", "egal"]
+    );
+}
