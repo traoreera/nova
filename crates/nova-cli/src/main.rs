@@ -47,6 +47,7 @@ fn main() -> ExitCode {
         "typed" => typed_dump(path),
         "owned" => owned_dump(path),
         "mir" => mir_dump(path),
+        "ir" => ir_dump(path),
         _ => {
             usage();
             ExitCode::from(2)
@@ -72,6 +73,7 @@ fn usage() {
     eprintln!("  decls  imprime le programme fusionné et les diagnostics des déclarations");
     eprintln!("  owned  imprime résumés d'origine, destructions et diagnostics d'ownership");
     eprintln!("  mir    imprime le HIR/MIR de chaque fonction hors std (ou les diagnostics)");
+    eprintln!("  ir     imprime l'IR LLVM du projet (ou les diagnostics, au format des vidages)");
     eprintln!("  typed  imprime les types des liaisons de chaque corps et ses diagnostics");
 }
 
@@ -515,6 +517,19 @@ fn owned_dump(path: &Path) -> ExitCode {
         }
     }
     located_lines(&mut out, &checks);
+    print!("{out}");
+    ExitCode::SUCCESS
+}
+
+/// IR LLVM de tout le projet, comme `nova build x.ll` sans cible, ou ses
+/// diagnostics au format des autres vidages : référence de
+/// `selfhost/codegen.nx`.
+fn ir_dump(path: &Path) -> ExitCode {
+    let mut out = String::new();
+    match frontend_ir(path, true, None) {
+        Ok((ir, _)) => out.push_str(&ir),
+        Err(diagnostics) => located_lines(&mut out, &diagnostics),
+    }
     print!("{out}");
     ExitCode::SUCCESS
 }

@@ -508,7 +508,13 @@ pub(super) fn scan_function_calls(
     // destructeur n'apparaître nulle part ailleurs. On instancie donc les
     // destructeurs de tous les types liés. (Les clés `@…` du TypeEnv ne
     // sont pas des liaisons.)
-    for (name, ty) in env_map.iter().chain(gen.sem_vars.iter()) {
+    // dans l'ordre des noms : l'ordre des instances enfilées fixe celui des
+    // fonctions émises, que l'ordre d'une table de hachage rendrait variable
+    let mut bound_tys: Vec<(&String, &Ty)> = env_map.iter().collect();
+    bound_tys.sort_by(|a, b| a.0.cmp(b.0));
+    let mut temporaries: Vec<(&String, &Ty)> = gen.sem_vars.iter().collect();
+    temporaries.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, ty) in bound_tys.into_iter().chain(temporaries) {
         if !name.starts_with('@') && !ty.is_error() {
             let mut seen = Vec::new();
             queue_drop_instances(ty, program, pending, &mut seen);
