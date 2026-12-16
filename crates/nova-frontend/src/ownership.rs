@@ -443,9 +443,7 @@ impl<'a> Analyzer<'a> {
             let last_use = compute_last_use(function);
             self.used_uids = last_use.keys().copied().collect();
             for (uid, index) in last_use {
-                if index != usize::MAX {
-                    self.dies_after.entry(index).or_default().push(uid);
-                }
+                self.dies_after.entry(index).or_default().push(uid);
             }
             self.analyze_block(&mut env, body);
         }
@@ -3455,8 +3453,11 @@ fn is_builtin_borrow_call(callee: &Expr) -> bool {
 
 /// Pré-passe sur le corps d'une fonction : pour chaque uid de
 /// liaison, l'index du dernier statement qui l'utilise
-/// (`usize::MAX` quand l'usage est dans le corps d'une boucle, qui
-/// peut itérer). Les uids sont attribués dans le même ordre que
+/// (un usage dans une boucle qui n'englobe pas la déclaration compte
+/// pour toute cette boucle, qui peut itérer : il vaut l'index du
+/// statement de la boucle la plus externe dans ce cas ; une liaison
+/// déclarée dans le corps d'une boucle est neuve à chaque itération,
+/// son dernier usage y reste donc linéaire, `nova.md` §23.19). Les uids sont attribués dans le même ordre que
 /// `Env::declare`/`declare_ref_param` pour que les deux passes
 /// désignent la même liaison.
 fn compute_last_use(function: &FunctionDecl) -> HashMap<usize, usize> {
@@ -3466,7 +3467,8 @@ fn compute_last_use(function: &FunctionDecl) -> HashMap<usize, usize> {
         uses: HashMap::new(),
         cursor: 0,
         stmt_idx: 0,
-        in_loop: false,
+        loops: Vec::new(),
+        decl_depth: Vec::new(),
     };
     for param in &function.params {
         match &param.kind {
@@ -3486,13 +3488,17 @@ struct LastUse {
     uses: HashMap<usize, usize>,
     cursor: usize,
     stmt_idx: usize,
-    in_loop: bool,
+    /// index des statements de boucle englobant le statement courant
+    loops: Vec<usize>,
+    /// nombre de boucles englobant la déclaration de chaque uid
+    decl_depth: Vec<usize>,
 }
 
 impl LastUse {
     fn declare(&mut self, name: &str) {
         let uid = self.next_uid;
         self.next_uid += 1;
+        self.decl_depth.push(self.loops.len());
         self.scopes
             .last_mut()
             .expect("scope")
@@ -3542,10 +3548,9 @@ impl LastUse {
             }
             StatementKind::While { condition, body } => {
                 self.expr(condition);
-                let saved_loop = self.in_loop;
-                self.in_loop = true;
+                self.loops.push(self.stmt_idx);
                 self.block(body);
-                self.in_loop = saved_loop;
+                self.loops.pop();
             }
             StatementKind::For {
                 name,
@@ -3557,10 +3562,9 @@ impl LastUse {
                 self.expr(end);
                 self.scopes.push(HashMap::new());
                 self.declare(&name.name);
-                let saved_loop = self.in_loop;
-                self.in_loop = true;
+                self.loops.push(self.stmt_idx);
                 self.block(body);
-                self.in_loop = saved_loop;
+                self.loops.pop();
                 self.scopes.pop();
             }
             StatementKind::Match { scrutinee, arms } => {
@@ -3622,11 +3626,13 @@ impl LastUse {
         else {
             return;
         };
-        if self.in_loop {
-            self.uses.insert(uid, usize::MAX);
+        let depth = self.decl_depth[uid];
+        let index = if self.loops.len() > depth {
+            self.loops[depth]
         } else {
-            let entry = self.uses.entry(uid).or_insert(0);
-            *entry = (*entry).max(self.stmt_idx);
-        }
+            self.stmt_idx
+        };
+        let entry = self.uses.entry(uid).or_insert(0);
+        *entry = (*entry).max(index);
     }
 }

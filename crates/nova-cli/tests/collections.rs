@@ -420,6 +420,28 @@ fn main() -> i32 {{
 }
 
 #[test]
+fn vec_replace_rend_l_ancien_element_sans_le_detruire() {
+    // `Vec::replace` : l'ancien élément est rendu (possédé), pas détruit
+    let run = compiler_et_executer(
+        r#"
+use std::collections::vec::Vec;
+
+fn main() -> i32 {
+    let mut v: Vec<string> = Vec::new()
+    v.push(String.from("a"))
+    v.push(String.from("b"))
+    let old = v.replace(1, String.from("c"))
+    print("old", old)
+    print("new", *v.get(1), v.len())
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0));
+    assert_eq!(run.lignes(), vec!["old b", "new c 2"]);
+}
+
+#[test]
 fn vec_set_hors_bornes_panique() {
     let run = compiler_et_executer(
         r#"

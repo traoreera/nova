@@ -1,0 +1,602 @@
+// Émission d'une fonction (`codegen/function.rs`) : signature LLVM, prologue
+// (paramètres, slots d'exception, drop flags), blocs ; enveloppes `main` et
+// `@export` (`codegen/runtime.rs`).
+
+use std::collections::vec::Vec;
+use std::collections::hash_map::HashMap;
+use std::text;
+use std::text::StringBuilder;
+use resolve::FnSig;
+use mir::MStmt;
+use mir::Term;
+use mir::Unwind;
+use codegen::Gen;
+use codegen::Inst;
+use codegen::cp;
+use codegen::num;
+use codegen::s1;
+use codegen::s2;
+use codegen::s3;
+use codegen::s4;
+use codegen::fmt;
+use codegen::no_ty;
+use codegen::l_void;
+use codegen::l_ptr;
+use codegen::l_exc;
+use codegen::l_i64;
+
+fn copy_unwind(u: &Unwind) -> Unwind {
+    return Unwind { drops: resolve::copy_strings(&u.drops), has_target: u.has_target, target_name: String.from(&u.target_name), target_block: u.target_block, return_drops: resolve::copy_strings(&u.return_drops) }
+}
+
+fn copy_stmt(s: &MStmt) -> MStmt {
+    return MStmt { kind: s.kind, name: String.from(&s.name), subject: String.from(&s.subject), variant: String.from(&s.variant), field: s.field, a: s.a, b: s.b, flag: s.flag, unwind: copy_unwind(&s.unwind) }
+}
+
+fn copy_term(t: &Term) -> Term {
+    return Term { kind: t.kind, a: t.a, b: t.b, expr: t.expr, subject: String.from(&t.subject), arms: resolve::copy_usizes(&t.arms), targets: resolve::copy_usizes(&t.targets) }
+}
+
+impl Gen {
+    // ----- lecture des fonctions MIR (copies : le générateur se modifie) -----
+
+    fn block_count(&self, f: usize) -> usize {
+        let function = self.fns.get(f)
+        return function.blocks.len()
+    }
+
+    fn block_alive(&self, f: usize, b: usize) -> bool {
+        let function = self.fns.get(f)
+        let block = function.blocks.get(b)
+        return block.alive
+    }
+
+    fn stmt_count(&self, f: usize, b: usize) -> usize {
+        let function = self.fns.get(f)
+        let block = function.blocks.get(b)
+        return block.stmts.len()
+    }
+
+    fn stmt_at(&self, f: usize, b: usize, i: usize) -> MStmt {
+        let function = self.fns.get(f)
+        let block = function.blocks.get(b)
+        return copy_stmt(block.stmts.get(i))
+    }
+
+    fn term_at(&self, f: usize, b: usize) -> Term {
+        let function = self.fns.get(f)
+        let block = function.blocks.get(b)
+        return copy_term(&block.term)
+    }
+
+    fn term_unwind_at(&self, f: usize, b: usize) -> Unwind {
+        let function = self.fns.get(f)
+        let block = function.blocks.get(b)
+        return copy_unwind(&block.term_unwind)
+    }
+
+    fn fn_params(&self, f: usize) -> Vec<string> {
+        let function = self.fns.get(f)
+        return resolve::copy_strings(&function.params)
+    }
+
+    fn fn_name(&self, f: usize) -> string {
+        let function = self.fns.get(f)
+        return String.from(&function.name)
+    }
+
+    // TypeEnv de la fonction de clé `key` (vide sans corps typé)
+    fn load_env(&mut self, env: usize) {
+        self.fn_env = HashMap::new()
+        if env == no_ty() {
+            return
+        }
+        let fn_env = self.m.o.c.env.get(env)
+        let mut map: HashMap<string, usize> = HashMap::new()
+        let mut i: usize = 0
+        while i < fn_env.entries.len() {
+            let e = fn_env.entries.get(i)
+            let ignored = map.insert(String.from(&e.name), e.ty)
+            i += 1
+        }
+        self.fn_env = map
+    }
+
+    fn env_of(&self, key: &str) -> usize {
+        let tmp23 = cp(key)
+        match self.env_at.get(&tmp23) {
+            Some(i) => {
+                return *i
+            }
+            None => {
+                return no_ty()
+            },
+        }
+    }
+
+    // état neuf d'une fonction (`FnGen { .. }`)
+    fn reset_function(&mut self, file: usize, env: usize) {
+        self.file = file
+        self.load_env(env)
+        self.out = StringBuilder::new()
+        self.deferred = Vec::new()
+        self.deferred_n = 0
+        self.vars = HashMap::new()
+        self.sem_vars = HashMap::new()
+        self.ret_ty = l_void()
+        self.ret_sem = self.simple(0)
+        self.expected = no_ty()
+        self.subst_params = Vec::new()
+        self.subst_args = Vec::new()
+        self.unwind = mir::empty_unwind()
+        self.drop_flags = HashMap::new()
+        self.exception_out = String.from("")
+        self.globals = Vec::new()
+    }
+
+    // `emit_function` : `f` fonction d'origine, ou `inst` instance
+    fn emit_function(&mut self, f0: usize, inst: usize, insts: &Vec<Inst>, out: &mut StringBuilder, globals: &mut Vec<string>) {
+        let mut f = f0
+        let mut instance_args: Vec<usize> = Vec::new()
+        let mut sig_name = String.from("")
+        let mut env = no_ty()
+        let is_instance = inst != no_ty()
+        if is_instance {
+            let i = insts.get(inst)
+            f = i.template
+            instance_args = resolve::copy_usizes(&i.args)
+            sig_name = String.from(&i.orig)
+            env = i.env
+        } else {
+            sig_name = self.fn_name(f)
+            env = self.env_of(&sig_name)
+        }
+        let function_name = self.fn_name(f)
+        let params = self.fn_params(f)
+        let found = self.sig_of(&sig_name)
+        let mut sig = check::empty_sig()
+        let mut is_method = false
+        let mut llvm_name0 = String.from("")
+        match found {
+            Some(s) => {
+                sig = check::copy_sig(&s.sig)
+                is_method = s.is_method
+                llvm_name0 = cp(&s.llvm_name)
+            }
+            None => {
+                self.fail(resolve::quoted("signature introuvable pour '", &sig_name, "'"))
+                return
+            },
+        }
+        // `main` NOVA devient `nova_main` ; un wrapper C `i32 @main` est émis
+        // par `generate`
+        let mut llvm_name = String.from("")
+        if is_instance {
+            llvm_name = self.instance_symbol(&llvm_name0, &instance_args)
+        } else if function_name == "main" {
+            llvm_name = cp("nova_main")
+        } else {
+            llvm_name = llvm_name0
+        }
+        // self est le premier paramètre MIR des méthodes mais absent de sig.params
+        let has_self = is_method && params.len() > 0 && params.get(0) == "self"
+        let mut type_name = String.from("")
+        let at = codegen::last_colons(&sig_name)
+        if at != no_ty() {
+            type_name = text::substring(&sig_name, 0, at)
+        }
+        let param_tys = self.param_llvm_types(&sig, has_self, &type_name, &instance_args)
+        let body_sem0 = self.body_return_ty(&sig, &sig_name, &function_name)
+        if self.failed() {
+            return
+        }
+        let body_sem = self.inst(body_sem0, &sig.type_params, &instance_args)
+        let ret_ty = self.ty_llvm(body_sem)
+        let mut callable_ret_ty = ret_ty
+        if sig.is_async {
+            callable_ret_ty = l_ptr()
+        }
+        let needs_exception_out = !sig.is_extern
+        let body_name = self.body_symbol(&sig, &llvm_name)
+        let param_sem_tys = self.param_semantic_types(&sig, has_self, &type_name, &instance_args)
+        if self.failed() {
+            return
+        }
+        // @extern : import C sans corps — déclaration seule
+        if sig.is_extern {
+            if !self.declared.contains_key(&llvm_name) {
+                let ignored = self.declared.insert(cp(&llvm_name), true)
+                self.emit_extern_declaration(callable_ret_ty, &llvm_name, &param_tys, out)
+            }
+            return
+        }
+        self.emit_define_header(ret_ty, &body_name, &params, &param_tys, needs_exception_out, out)
+        let mf = self.fns.get(f)
+        let file = mf.file
+        self.reset_function(file, env)
+        self.ret_ty = ret_ty
+        self.ret_sem = body_sem
+        self.subst_params = resolve::copy_strings(&sig.type_params)
+        self.subst_args = resolve::copy_usizes(&instance_args)
+        if needs_exception_out {
+            self.exception_out = cp("%nova_exc_out")
+        }
+        let prologue = self.emit_prologue(f, &param_tys, &param_sem_tys)
+        self.emit_body_blocks(f, &prologue)
+        if self.failed() {
+            return
+        }
+        // littéraux et tags d'exception de la fonction
+        let mut g: usize = 0
+        while g < self.globals.len() {
+            globals.push(String.from(self.globals.get(g)))
+            g += 1
+        }
+        out.push_str(self.out.as_str())
+        out.push_str("}\n\n")
+        if sig.is_export && !sig.is_async {
+            self.emit_export_wrapper(&llvm_name, &body_name, &params, &param_tys, ret_ty, out)
+        }
+        if sig.is_async {
+            self.emit_async_future(&llvm_name, &body_name, &params, &param_tys, &param_sem_tys, body_sem, ret_ty, out)
+        }
+    }
+
+    // type de retour du corps : `T` pour une fonction async `-> Future<T>`
+    fn body_return_ty(&mut self, sig: &FnSig, sig_name: &str, function_name: &str) -> usize {
+        if sig.is_async && function_name == "main" {
+            self.fail(cp("la fonction d'entrée main ne peut pas être async"))
+            return no_ty()
+        }
+        if sig.is_async && (sig.is_extern || sig.is_export) {
+            self.fail(cp("une fonction async ne peut pas franchir l'ABI C"))
+            return no_ty()
+        }
+        if sig.is_async {
+            let inner = self.as_future(sig.ret)
+            if inner == no_ty() {
+                self.fail(resolve::quoted("la signature async '", sig_name, "' ne retourne pas Future<T>"))
+            }
+            return inner
+        }
+        return sig.ret
+    }
+
+    // symbole du corps : distinct du symbole public pour async et export
+    fn body_symbol(&self, sig: &FnSig, llvm_name: &str) -> string {
+        if sig.is_async {
+            let tmp22 = self.symbol_stem(llvm_name)
+            return resolve::quoted("nova_async_body_", &tmp22, "")
+        }
+        if sig.is_export {
+            let tmp21 = codegen::sanitize(llvm_name)
+            return resolve::quoted("nova_body_", &tmp21, "")
+        }
+        return cp(llvm_name)
+    }
+
+    // blocs MIR (prologue injecté dans `bb0`), puis blocs différés
+    fn emit_body_blocks(&mut self, f: usize, prologue: &Vec<string>) {
+        let n = self.block_count(f)
+        let mut i: usize = 0
+        while i < n && !self.failed() {
+            self.wf("bb{}:", s1(num(i)))
+            if i == 0 {
+                let mut p: usize = 0
+                while p < prologue.len() {
+                    self.w(prologue.get(p))
+                    p += 1
+                }
+            }
+            self.emit_block(f, i)
+            i += 1
+        }
+        let mut d: usize = 0
+        while d < self.deferred.len() {
+            let text = String.from(self.deferred.get(d))
+            self.w(&text)
+            d += 1
+        }
+        self.deferred = Vec::new()
+    }
+
+    // type `self` concret d'une méthode (`self_sem_ty`)
+    fn self_sem_ty(&mut self, sig: &FnSig, type_name: &str, inst_args: &Vec<usize>) -> usize {
+        if sig.has_form {
+            let n_impl = sig.impl_param_count
+            let mut impl_params: Vec<string> = Vec::new()
+            let mut p: usize = 0
+            while p < n_impl && p < sig.type_params.len() {
+                impl_params.push(String.from(sig.type_params.get(p)))
+                p += 1
+            }
+            let form = self.subst_params_of(sig.self_form, &impl_params)
+            return self.inst(form, &sig.type_params, inst_args)
+        }
+        return self.adt_ty(type_name, Vec::new())
+    }
+
+    // types LLVM des paramètres (`self` par référence → `ptr`)
+    fn param_llvm_types(&mut self, sig: &FnSig, has_self: bool, type_name: &str, inst_args: &Vec<usize>) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new()
+        if has_self {
+            if sig.self_ref != 0 {
+                out.push(l_ptr())
+            } else {
+                let self_ty = self.self_sem_ty(sig, type_name, inst_args)
+                out.push(self.ty_llvm(self_ty))
+            }
+        }
+        let mut i: usize = 0
+        while i < sig.params.len() {
+            let cty = self.inst(*sig.params.get(i), &sig.type_params, inst_args)
+            out.push(self.ty_llvm(cty))
+            i += 1
+        }
+        return out
+    }
+
+    // types sémantiques des paramètres (le `self` par référence → `&Self`)
+    fn param_semantic_types(&mut self, sig: &FnSig, has_self: bool, type_name: &str, inst_args: &Vec<usize>) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new()
+        if has_self {
+            let self_sem = self.self_sem_ty(sig, type_name, inst_args)
+            if sig.self_ref != 0 {
+                out.push(self.ref_ty(sig.self_ref == 2, self_sem))
+            } else {
+                out.push(self_sem)
+            }
+        }
+        let mut i: usize = 0
+        while i < sig.params.len() {
+            out.push(self.inst(*sig.params.get(i), &sig.type_params, inst_args))
+            i += 1
+        }
+        return out
+    }
+
+    // `declare` d'une fonction `@extern`
+    fn emit_extern_declaration(&self, ret_ty: usize, llvm_name: &str, param_tys: &Vec<usize>, out: &mut StringBuilder) {
+        out.push_str("declare ")
+        let tmp20 = self.ll(ret_ty)
+        out.push_str(&tmp20)
+        out.push_str(" @")
+        out.push_str(llvm_name)
+        out.push_str("(")
+        let mut i: usize = 0
+        while i < param_tys.len() {
+            if i > 0 {
+                out.push_str(", ")
+            }
+            let tmp19 = self.ll(*param_tys.get(i))
+            out.push_str(&tmp19)
+            i += 1
+        }
+        out.push_str(")\n\n")
+    }
+
+    // `define … @corps(params…, ptr %nova_exc_out) {`
+    fn emit_define_header(&self, ret_ty: usize, body_name: &str, params: &Vec<string>, param_tys: &Vec<usize>, needs_exception_out: bool, out: &mut StringBuilder) {
+        out.push_str("define ")
+        let tmp18 = self.ll(ret_ty)
+        out.push_str(&tmp18)
+        out.push_str(" @")
+        out.push_str(body_name)
+        out.push_str("(")
+        let mut first = true
+        let mut i: usize = 0
+        while i < params.len() {
+            let mut ty = l_i64()
+            if i < param_tys.len() {
+                ty = *param_tys.get(i)
+            }
+            if !first {
+                out.push_str(", ")
+            }
+            first = false
+            let tmp17 = self.ll(ty)
+            out.push_str(&tmp17)
+            out.push_str(" %")
+            let tmp16 = codegen::sanitize(params.get(i))
+            out.push_str(&tmp16)
+            i += 1
+        }
+        if needs_exception_out {
+            if !first {
+                out.push_str(", ")
+            }
+            out.push_str("ptr %nova_exc_out")
+        }
+        out.push_str(") {\n")
+    }
+
+    // `explicit_alignment` : `@align(N)` d'une struct
+    fn explicit_alignment(&self, ty: usize) -> string {
+        if ty == no_ty() || self.kind(ty) != 10 {
+            return String.from("")
+        }
+        let tmp15 = self.tname(ty)
+        let s = self.struct_index(&tmp15)
+        if s == no_ty() {
+            return String.from("")
+        }
+        let info = self.m.o.c.r.program.structs.get(s)
+        if !info.has_align {
+            return String.from("")
+        }
+        let tmp14 = codegen::num64(info.align)
+        return resolve::quoted(", align ", &tmp14, "")
+    }
+
+    // prologue de `bb0` : alloca des paramètres, des paires d'exception et
+    // des drop flags
+    fn emit_prologue(&mut self, f: usize, param_tys: &Vec<usize>, param_sem_tys: &Vec<usize>) -> Vec<string> {
+        let mut prologue: Vec<string> = Vec::new()
+        let params = self.fn_params(f)
+        let mut i: usize = 0
+        while i < params.len() {
+            let pname = params.get(i)
+            let mut ty = l_i64()
+            if i < param_tys.len() {
+                ty = *param_tys.get(i)
+            }
+            let mut alignment = String.from("")
+            if i < param_sem_tys.len() {
+                alignment = self.explicit_alignment(*param_sem_tys.get(i))
+            }
+            let alloca = self.fresh_var(pname)
+            self.set_var(pname, &alloca, ty)
+            let mut line = StringBuilder::new()
+            let tmp13 = fmt("  {} = alloca {}{}\n", s3(cp(&alloca), self.ll(ty), alignment))
+            line.push_str(&tmp13)
+            let tmp12 = fmt("  store {} %{}, {} {}\n", s4(self.ll(ty), codegen::sanitize(pname), self.ptr_ty(ty), cp(&alloca)))
+            line.push_str(&tmp12)
+            prologue.push(line.to_string())
+            i += 1
+        }
+        // paires d'exception pré-allouées dans bb0
+        let mut exc_names: Vec<string> = Vec::new()
+        let n = self.block_count(f)
+        let mut b: usize = 0
+        while b < n {
+            let count = self.stmt_count(f, b)
+            let mut k: usize = 0
+            while k < count {
+                let function = self.fns.get(f)
+                let block = function.blocks.get(b)
+                let st = block.stmts.get(k)
+                if st.kind == 5 && !tree::contains_string(&exc_names, &st.name) {
+                    exc_names.push(String.from(&st.name))
+                }
+                k += 1
+            }
+            let function = self.fns.get(f)
+            let block = function.blocks.get(b)
+            if block.term.kind == 6 && !tree::contains_string(&exc_names, &block.term.subject) {
+                exc_names.push(String.from(&block.term.subject))
+            }
+            b += 1
+        }
+        let mut e: usize = 0
+        while e < exc_names.len() {
+            let name = exc_names.get(e)
+            let alloca = self.fresh_var(name)
+            prologue.push(fmt("  {} = alloca { ptr, i64 }\n", s1(cp(&alloca))))
+            self.set_var(name, &alloca, l_exc())
+            e += 1
+        }
+        // drop flags : vrai pour un paramètre, faux sinon jusqu'à
+        // l'initialisation de la liaison
+        let mf = self.fns.get(f)
+        let flags = resolve::copy_strings(&mf.flags)
+        let mut d: usize = 0
+        while d < flags.len() {
+            let name = flags.get(d)
+            let base = resolve::quoted("dflag_", name, "")
+            let alloca = self.fresh_var(&base)
+            let mut initial = cp("false")
+            if tree::contains_string(&params, name) {
+                initial = cp("true")
+            }
+            prologue.push(fmt("  {} = alloca i1\n  store i1 {}, ptr {}\n", s3(cp(&alloca), initial, cp(&alloca))))
+            let ignored = self.drop_flags.insert(cp(name), alloca)
+            d += 1
+        }
+        return prologue
+    }
+
+    // ----- enveloppes (`codegen/runtime.rs`) -----
+
+    // `i32 @main(argc, argv)` : arguments confiés au runtime, appel de
+    // `@nova_main`, code de sortie (void → 0)
+    fn emit_main_wrapper(&self, ret: usize, out: &mut StringBuilder) {
+        out.push_str("define i32 @main(i32 %argc, ptr %argv) {\nbb0:\n")
+        out.push_str("  call void @nova_rt_set_args(i32 %argc, ptr %argv)\n")
+        out.push_str("  %main_exc_out = alloca { ptr, i64 }\n  store { ptr, i64 } zeroinitializer, ptr %main_exc_out\n")
+        let k = self.lkind(ret)
+        if k == 0 {
+            out.push_str("  call void @nova_main(ptr %main_exc_out)\n")
+            emit_boundary_exception_check(out, "main_exc_out", "main")
+            out.push_str("main_ok:\n  call void @nova_rt_shutdown()\n  ret i32 0\n}\n\n")
+        } else if k == 2 {
+            let tmp10 = fmt("  %r = call {} @nova_main(ptr %main_exc_out)\n", s1(self.ll(ret)))
+            out.push_str(&tmp10)
+            emit_boundary_exception_check(out, "main_exc_out", "main")
+            out.push_str("main_ok:\n  call void @nova_rt_shutdown()\n")
+            let bits = self.lbits(ret)
+            let mut cv = cp("%r32")
+            if bits == 32 {
+                cv = cp("%r")
+            } else if bits < 32 {
+                let mut op = cp("zext")
+                if self.lsigned(ret) {
+                    op = cp("sext")
+                }
+                let tmp9 = fmt("  %r32 = {} {} %r to i32\n", s2(op, self.ll(ret)))
+                out.push_str(&tmp9)
+            } else {
+                let tmp8 = fmt("  %r32 = trunc {} %r to i32\n", s1(self.ll(ret)))
+                out.push_str(&tmp8)
+            }
+            let tmp7 = fmt("  ret i32 {}\n", s1(cv))
+            out.push_str(&tmp7)
+            out.push_str("}\n\n")
+        } else {
+            // type de retour exotique : appel ignoré, code 0
+            let tmp6 = fmt("  call {} @nova_main(ptr %main_exc_out)\n", s1(self.ll(ret)))
+            out.push_str(&tmp6)
+            emit_boundary_exception_check(out, "main_exc_out", "main")
+            out.push_str("main_ok:\n  call void @nova_rt_shutdown()\n  ret i32 0\n}\n\n")
+        }
+    }
+
+    // enveloppe C d'une fonction `@export` : appelle le corps NOVA avec un
+    // slot d'exception et arrête le programme sur une exception
+    fn emit_export_wrapper(&self, llvm_name: &str, body_name: &str, param_names: &Vec<string>, param_tys: &Vec<usize>, ret_ty: usize, out: &mut StringBuilder) {
+        let mut args: Vec<string> = Vec::new()
+        let mut i: usize = 0
+        while i < param_names.len() {
+            let mut ty = l_ptr()
+            if i < param_tys.len() {
+                ty = *param_tys.get(i)
+            }
+            args.push(fmt("{} %{}", s2(self.ll(ty), codegen::sanitize(param_names.get(i)))))
+            i += 1
+        }
+        let signature = codegen::join(&args, ", ")
+        let mut body_args = cp("ptr %export_exc_out")
+        if signature != "" {
+            body_args = fmt("{}, ptr %export_exc_out", s1(cp(&signature)))
+        }
+        let tmp5 = fmt("define {} @{}({}) {\n", s3(self.ll(ret_ty), cp(llvm_name), signature))
+        out.push_str(&tmp5)
+        out.push_str("entry:\n  %export_exc_out = alloca { ptr, i64 }\n  store { ptr, i64 } zeroinitializer, ptr %export_exc_out\n")
+        if ret_ty == l_void() {
+            let tmp4 = fmt("  call void @{}({})\n", s2(cp(body_name), cp(&body_args)))
+            out.push_str(&tmp4)
+        } else {
+            let tmp3 = fmt("  %export_result = call {} @{}({})\n", s3(self.ll(ret_ty), cp(body_name), cp(&body_args)))
+            out.push_str(&tmp3)
+        }
+        emit_boundary_exception_check(out, "export_exc_out", "export")
+        if ret_ty == l_void() {
+            out.push_str("export_ok:\n  ret void\n}\n\n")
+        } else {
+            let tmp2 = fmt("export_ok:\n  ret {} %export_result\n}\n\n", s1(self.ll(ret_ty)))
+            out.push_str(&tmp2)
+        }
+    }
+}
+
+fn emit_boundary_exception_check(out: &mut StringBuilder, slot: &str, prefix: &str) {
+    let mut a: Vec<string> = Vec::new()
+    a.push(cp(prefix))
+    a.push(cp(slot))
+    let mut k: usize = 0
+    while k < 12 {
+        a.push(cp(prefix))
+        k += 1
+    }
+    let tmp1 = fmt("  %{}_exc_pair = load { ptr, i64 }, ptr %{}\n  %{}_exc_tag = extractvalue { ptr, i64 } %{}_exc_pair, 0\n  %{}_has_exc = icmp ne ptr %{}_exc_tag, null\n  br i1 %{}_has_exc, label %{}_unhandled, label %{}_ok\n{}_unhandled:\n  %{}_exc_payload = extractvalue { ptr, i64 } %{}_exc_pair, 1\n  call void @nova_rt_unhandled(ptr %{}_exc_tag, i64 %{}_exc_payload)\n  unreachable\n", a)
+    out.push_str(&tmp1)
+}

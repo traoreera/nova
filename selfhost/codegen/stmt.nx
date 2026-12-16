@@ -1,0 +1,877 @@
+// Instructions MIR (`codegen/stmt.rs`) : blocs, `let`, affectation,
+// destructions (drop flags, glue de destruction), terminateurs.
+
+use std::collections::vec::Vec;
+use std::collections::hash_map::HashMap;
+use std::text::StringBuilder;
+use resolve::FnSig;
+use check::Entry;
+use mir::MStmt;
+use mir::Term;
+use codegen::Gen;
+use codegen::Val;
+use codegen::Var;
+use codegen::Slot;
+use codegen::cp;
+use codegen::num;
+use codegen::s1;
+use codegen::s2;
+use codegen::s3;
+use codegen::s4;
+use codegen::s5;
+use codegen::fmt;
+use codegen::no_ty;
+use codegen::l_void;
+use codegen::l_bool;
+use codegen::l_ptr;
+use codegen::l_exc;
+use codegen::l_i64;
+use codegen::arith::bad;
+use codegen::arith::val;
+
+impl Gen {
+    // `emit_block`
+    fn emit_block(&mut self, f: usize, b: usize) {
+        if !self.block_alive(f, b) {
+            self.w("  unreachable\n")
+            return
+        }
+        let n = self.stmt_count(f, b)
+        let mut i: usize = 0
+        while i < n {
+            let st = self.stmt_at(f, b, i)
+            self.emit_statement(&st)
+            if self.failed() {
+                return
+            }
+            i += 1
+        }
+        self.unwind = self.term_unwind_at(f, b)
+        let term = self.term_at(f, b)
+        self.emit_terminator(&term)
+    }
+
+    // genres : 0 unwind, 1 let, 2 assign, 3 eval, 4 drop, 5 letexc,
+    // 6 letvariant, 7 letvariantref, 8 forget, 9 letreturn, 10 drop flag
+    fn emit_statement(&mut self, st: &MStmt) {
+        let k = st.kind
+        if k == 1 {
+            self.emit_let(&st.name, st.a)
+            if !self.failed() {
+                self.store_drop_flag(&st.name, true)
+            }
+        } else if k == 10 {
+            self.store_drop_flag(&st.name, st.flag)
+        } else if k == 0 {
+            self.unwind = codegen::function::copy_unwind(&st.unwind)
+        } else if k == 5 {
+            self.emit_let_exc(&st.name, st.a)
+        } else if k == 9 {
+            self.emit_let_return(&st.name, st.a)
+        } else if k == 2 {
+            self.emit_assign(st.a, st.b)
+        } else if k == 3 {
+            let ignored = self.eval_expr(st.a)
+        } else if k == 6 {
+            self.emit_let_variant(&st.name, &st.subject, &st.variant, st.field)
+            if !self.failed() {
+                self.store_drop_flag(&st.name, true)
+            }
+        } else if k == 4 {
+            self.emit_drop_local(&st.name)
+        } else if k == 7 {
+            self.emit_let_variant_ref(&st.name, &st.subject, &st.variant, st.field)
+        } else if k == 8 {
+            self.emit_forget_variant(&st.subject)
+        }
+    }
+
+    // `emit_forget_variant` : étiquette `-1`
+    fn emit_forget_variant(&mut self, subject: &str) {
+        match self.lookup(subject) {
+            Some(var) => {
+                let tag_ptr = self.fresh_var("forgettag")
+                self.wf("  {} = getelementptr {}, ptr {}, i32 0, i32 0", s3(cp(&tag_ptr), self.ll(var.lty), cp(&var.alloca)))
+                self.wf("  store i64 -1, ptr {}", s1(tag_ptr))
+            },
+            None => {
+                self.fail(resolve::quoted("sujet de match '", subject, "' inconnu"))
+            },
+        }
+    }
+
+    // `store_drop_flag`
+    fn store_drop_flag(&mut self, name: &str, value: bool) {
+        let mut flag = String.from("")
+        let tmp2 = cp(name)
+        match self.drop_flags.get(&tmp2) {
+            Some(found) => {
+                flag = cp(found)
+            },
+            None => {
+                return
+            },
+        }
+        let mut text = String.from("false")
+        if value {
+            text = String.from("true")
+        }
+        self.wf("  store i1 {}, ptr {}", s2(text, flag))
+    }
+
+    // `open_drop_flag_guard` : label de sortie, "" sans drop flag
+    fn open_drop_flag_guard(&mut self, name: &str) -> string {
+        let mut flag = String.from("")
+        let tmp1 = cp(name)
+        match self.drop_flags.get(&tmp1) {
+            Some(found) => {
+                flag = cp(found)
+            },
+            None => {
+                return String.from("")
+            },
+        }
+        let owned = self.fresh_var("dflag")
+        let doit = self.fresh_block("dflag_drop")
+        let skip = self.fresh_block("dflag_skip")
+        self.wf("  {} = load i1, ptr {}", s2(cp(&owned), flag))
+        self.wf("  br i1 {}, label %{}, label %{}", s3(owned, cp(&doit), cp(&skip)))
+        self.wf("{}:", s1(doit))
+        return skip
+    }
+
+    fn close_drop_flag_guard(&mut self, skip: string) {
+        if skip == "" {
+            return
+        }
+        self.wf("  br label %{}", s1(cp(&skip)))
+        self.wf("{}:", s1(skip))
+    }
+
+    // `emit_drop_local`
+    fn emit_drop_local(&mut self, name: &str) {
+        let guard = self.open_drop_flag_guard(name)
+        self.emit_drop_local_value(name)
+        if self.failed() {
+            return
+        }
+        self.store_drop_flag(name, false)
+        self.close_drop_flag_guard(guard)
+    }
+
+    fn emit_drop_local_value(&mut self, name: &str) {
+        let ty = self.sem_ty(name)
+        if ty == no_ty() || self.copyable(ty) {
+            return
+        }
+        match self.lookup(name) {
+            Some(var) => {
+                let v = self.fresh_var("dropv")
+                self.wf("  {} = load {}, {} {}", s4(cp(&v), self.ll(var.lty), self.ptr_ty(var.lty), cp(&var.alloca)))
+                self.emit_deep_free(ty, var.lty, &v)
+            },
+            None => {
+            },
+        }
+    }
+
+    // `null_moved_string`
+    fn null_moved_string(&mut self, e: usize) {
+        let name = self.single_name(e)
+        if name == "" {
+            return
+        }
+        let ty = self.binding_ty(&name)
+        if ty == no_ty() {
+            return
+        }
+        if self.copyable(ty) || self.kind(ty) == 7 {
+            return
+        }
+        match self.lookup(&name) {
+            Some(var) => {
+                self.wf("  store {} zeroinitializer, {} {}", s3(self.ll(var.lty), self.ptr_ty(var.lty), cp(&var.alloca)))
+            },
+            None => {
+            },
+        }
+    }
+
+    // `emit_user_drop` : valeur rechargée, ou "" sans destructeur
+    fn emit_user_drop(&mut self, name: &str, args: &Vec<usize>, lty: usize, v: &str) -> string {
+        let mut msig = check::empty_sig()
+        match self.method_sig(name, "drop") {
+            Some(found) => {
+                msig = found
+            },
+            None => {
+                return String.from("")
+            },
+        }
+        let adt = self.adt_ty(name, resolve::copy_usizes(args))
+        let mut inst_args: Vec<usize> = Vec::new()
+        if msig.type_params.len() > 0 {
+            let bound = self.impl_pre_bound(&msig, adt)
+            let mut p: usize = 0
+            while p < msig.type_params.len() {
+                let t = check::entry_ty(&bound, msig.type_params.get(p))
+                if t == no_ty() || self.is_error(t) || self.contains_type_param(t) {
+                    self.fail(resolve::quoted("drop de '", name, "' : arguments de type non inférés"))
+                    return String.from("")
+                }
+                inst_args.push(t)
+                p += 1
+            }
+        }
+        let llvm_name = self.method_symbol(name, "drop", msig.is_export)
+        let mut call_name = String.from("")
+        if msig.type_params.len() == 0 {
+            call_name = self.internal_call_name(&llvm_name, &msig)
+        } else {
+            call_name = self.instance_symbol(&llvm_name, &inst_args)
+        }
+        let slot = self.fresh_var("dropslot")
+        self.wf("  {} = alloca {}", s2(cp(&slot), self.ll(lty)))
+        self.wf("  store {} {}, ptr {}", s3(self.ll(lty), cp(v), cp(&slot)))
+        let exc = self.begin_exception_out_call(&msig)
+        let mut call_args = String.from("")
+        if exc != "" {
+            call_args = fmt("ptr {}, ptr {}", s2(cp(&slot), cp(&exc)))
+        } else {
+            call_args = fmt("ptr {}", s1(cp(&slot)))
+        }
+        self.wf("  call void @{}({})", s2(call_name, call_args))
+        if exc != "" {
+            let pair = self.fresh_var("dropexcpair")
+            let tag = self.fresh_var("dropexctag")
+            let raised = self.fresh_var("dropexcr")
+            let trap_label = self.fresh_block("drop_exc_trap")
+            let cont_label = self.fresh_block("drop_exc_cont")
+            self.wf("  {} = load { ptr, i64 }, ptr {}", s2(cp(&pair), cp(&exc)))
+            self.wf("  {} = extractvalue { ptr, i64 } {}, 0", s2(cp(&tag), pair))
+            self.wf("  {} = icmp ne ptr {}, null", s2(cp(&raised), tag))
+            self.wf("  br i1 {}, label %{}, label %{}", s3(raised, cp(&trap_label), cp(&cont_label)))
+            self.wf("{}:", s1(trap_label))
+            self.w("  call void @nova_trap(ptr @.nova_msg_drop)\n  unreachable\n")
+            self.wf("{}:", s1(cont_label))
+        }
+        let reloaded = self.fresh_var("dropval")
+        self.wf("  {} = load {}, ptr {}", s3(cp(&reloaded), self.ll(lty), slot))
+        return reloaded
+    }
+
+    // `emit_deep_free`
+    fn emit_deep_free(&mut self, ty: usize, lty: usize, v: &str) {
+        if ty == no_ty() || lty == no_ty() {
+            return
+        }
+        let k = self.kind(ty)
+        if k == 5 {
+            let p = self.fresh_var("dropp")
+            self.wf("  {} = extractvalue { ptr, i64 } {}, 0", s2(cp(&p), cp(v)))
+            self.wf("  call void @free(ptr {})", s1(p))
+            return
+        }
+        if k == 11 {
+            self.wf("  call void @nova_future_drop(ptr {})", s1(cp(v)))
+            return
+        }
+        if k == 9 {
+            if self.lkind(lty) == 6 {
+                let elem = self.tkid(ty, 0)
+                let el = self.lkid(lty, 0)
+                let n = self.llen(lty)
+                let mut i: u64 = 0
+                while i < n {
+                    let sub = self.fresh_var("dsub")
+                    self.wf("  {} = extractvalue {} {}, {}", s4(cp(&sub), self.ll(lty), cp(v), codegen::num64(i)))
+                    self.emit_deep_free(elem, el, &sub)
+                    if self.failed() {
+                        return
+                    }
+                    i += 1
+                }
+            }
+            return
+        }
+        if k == 10 {
+            let name = self.tname(ty)
+            let args = self.tkids(ty)
+            let reloaded = self.emit_user_drop(&name, &args, lty, v)
+            if self.failed() {
+                return
+            }
+            let mut value = cp(v)
+            if reloaded != "" {
+                value = reloaded
+            }
+            if self.is_enum(&name) {
+                self.emit_enum_payload_free(&name, &args, &value)
+                return
+            }
+            self.emit_struct_fields_free(&name, &args, lty, &value)
+        }
+    }
+
+    // `emit_enum_payload_free`
+    fn emit_enum_payload_free(&mut self, name: &str, args: &Vec<usize>, v: &str) {
+        let layout = self.enum_layout(name, args)
+        if layout == no_ty() {
+            return
+        }
+        let elt = self.layout_lty(layout)
+        let tag = self.fresh_var("dtag")
+        self.wf("  {} = extractvalue {} {}, 0", s3(cp(&tag), self.ll(elt), cp(v)))
+        let nv = self.variant_count(layout)
+        let mut vi: usize = 0
+        while vi < nv {
+            let mut to_drop: Vec<Slot> = Vec::new()
+            let ns = self.slot_count(layout, vi)
+            let mut si = ns
+            while si > 0 {
+                let slot = self.slot_of(layout, vi, si - 1)
+                if !self.copyable(slot.ty) {
+                    to_drop.push(slot)
+                }
+                si -= 1
+            }
+            if to_drop.len() > 0 {
+                let active = self.fresh_var("dactive")
+                self.wf("  {} = icmp eq i64 {}, {}", s3(cp(&active), cp(&tag), codegen::inum(self.variant_tag(layout, vi))))
+                let drop_label = self.fresh_block("drop_variant")
+                let after_label = self.fresh_block("drop_variant_end")
+                self.wf("  br i1 {}, label %{}, label %{}", s3(active, cp(&drop_label), cp(&after_label)))
+                self.wf("{}:", s1(drop_label))
+                let mut d: usize = 0
+                while d < to_drop.len() {
+                    let slot = to_drop.get(d)
+                    let sub = self.fresh_var("dsub")
+                    self.wf("  {} = extractvalue {} {}, {}", s4(cp(&sub), self.ll(elt), cp(v), num(slot.idx)))
+                    self.emit_deep_free(slot.ty, slot.lty, &sub)
+                    if self.failed() {
+                        return
+                    }
+                    d += 1
+                }
+                self.wf("  br label %{}", s1(cp(&after_label)))
+                self.wf("{}:", s1(after_label))
+            }
+            vi += 1
+        }
+    }
+
+    // `emit_struct_fields_free`
+    fn emit_struct_fields_free(&mut self, name: &str, args: &Vec<usize>, lty: usize, v: &str) {
+        let si = self.struct_index(name)
+        if si == no_ty() || self.lkind(lty) != 5 {
+            return
+        }
+        let flts = self.lkids(lty)
+        let info = self.m.o.c.r.program.structs.get(si)
+        let params = resolve::copy_strings(&info.type_params)
+        let mut ftys: Vec<usize> = Vec::new()
+        let mut q: usize = 0
+        while q < info.fields.len() {
+            let fi = info.fields.get(q)
+            ftys.push(fi.ty)
+            q += 1
+        }
+        let mut idx = ftys.len()
+        while idx > 0 {
+            idx -= 1
+            let fty = self.inst(*ftys.get(idx), &params, args)
+            if !self.copyable(fty) && idx < flts.len() {
+                let flt = *flts.get(idx)
+                let sub = self.fresh_var("dsub")
+                self.wf("  {} = extractvalue {} {}, {}", s4(cp(&sub), self.ll(lty), cp(v), num(idx)))
+                self.emit_deep_free(fty, flt, &sub)
+                if self.failed() {
+                    return
+                }
+            }
+        }
+    }
+
+    // `emit_let`
+    fn emit_let(&mut self, name: &str, value: usize) {
+        let mut hint = self.binding_ty(name)
+        if hint != no_ty() && self.is_error(hint) {
+            hint = no_ty()
+        }
+        if hint == no_ty() {
+            let t = self.env_ty(value)
+            if !self.is_error(t) {
+                hint = t
+            }
+        }
+        let mut sem = hint
+        if sem == no_ty() {
+            sem = self.env_ty(value)
+        }
+        self.expected = hint
+        let r = self.eval_expr(value)
+        self.expected = no_ty()
+        if self.failed() {
+            return
+        }
+        let target = self.target_lt(name, value, r.lty)
+        if self.failed() {
+            return
+        }
+        let mut vty = r.lty
+        let mut v = cp(&r.v)
+        if vty == l_exc() && target != l_exc() {
+            let t = self.fresh_var("excpl")
+            self.wf("  {} = extractvalue { ptr, i64 } {}, 1", s2(cp(&t), v))
+            vty = l_i64()
+            v = t
+        }
+        let prefix = resolve::quoted("let ", name, " : ")
+        let cv = self.coerce(&v, vty, target)
+        self.prefix_err(false, &prefix)
+        if self.failed() {
+            return
+        }
+        let alloca = self.fresh_var(name)
+        let alignment = self.explicit_alignment(sem)
+        self.wf("  {} = alloca {}{}", s3(cp(&alloca), self.ll(target), alignment))
+        self.wf("  store {} {}, {} {}", s4(self.ll(target), cv, self.ptr_ty(target), cp(&alloca)))
+        self.set_var(name, &alloca, target)
+        self.set_sem(name, sem)
+        self.null_moved_string(value)
+    }
+
+    // `emit_let_variant`
+    fn emit_let_variant(&mut self, name: &str, subject: &str, variant: &str, field: usize) {
+        let sty = self.sem_ty(subject)
+        if !self.as_enum(sty) {
+            self.fail(resolve::quoted("motif de variante sur '", subject, "' qui n'est pas un enum"))
+            return
+        }
+        let ename = self.tname(sty)
+        let args = self.tkids(sty)
+        let layout = self.layout_or_fail(&ename, &args)
+        if self.failed() {
+            return
+        }
+        let vi = self.layout_variant(layout, variant)
+        if vi == no_ty() {
+            self.fail(fmt("variante '{}.{}' inconnue", s2(ename, cp(variant))))
+            return
+        }
+        if field >= self.slot_count(layout, vi) {
+            self.fail(fmt("variante '{}.{}' : champ {} inexistant", s3(ename, cp(variant), num(field))))
+            return
+        }
+        let slot = self.slot_of(layout, vi, field)
+        let mut svar = Var { alloca: String.from(""), lty: 0 }
+        match self.lookup(subject) {
+            Some(found) => {
+                svar = found
+            },
+            None => {
+                self.fail(resolve::quoted("sujet de match '", subject, "' inconnu"))
+                return
+            },
+        }
+        let whole = self.fresh_var("mval")
+        self.wf("  {} = load {}, {} {}", s4(cp(&whole), self.ll(svar.lty), self.ptr_ty(svar.lty), cp(&svar.alloca)))
+        let v = self.fresh_var("mfld")
+        self.wf("  {} = extractvalue {} {}, {}", s4(cp(&v), self.ll(svar.lty), whole, num(slot.idx)))
+        let alloca = self.fresh_var(name)
+        let alignment = self.explicit_alignment(slot.ty)
+        self.wf("  {} = alloca {}{}", s3(cp(&alloca), self.ll(slot.lty), alignment))
+        self.wf("  store {} {}, {} {}", s4(self.ll(slot.lty), v, self.ptr_ty(slot.lty), cp(&alloca)))
+        self.set_var(name, &alloca, slot.lty)
+        self.set_sem(name, slot.ty)
+        let slot_ptr = self.fresh_var("mslot")
+        self.wf("  {} = getelementptr {}, ptr {}, i32 0, i32 {}", s4(cp(&slot_ptr), self.ll(svar.lty), cp(&svar.alloca), num(slot.idx)))
+        self.wf("  store {} zeroinitializer, {} {}", s3(self.ll(slot.lty), self.ptr_ty(slot.lty), slot_ptr))
+    }
+
+    // `emit_let_variant_ref`
+    fn emit_let_variant_ref(&mut self, name: &str, subject: &str, variant: &str, field: usize) {
+        let sty = self.sem_ty(subject)
+        if sty == no_ty() || self.kind(sty) != 7 {
+            self.fail(resolve::quoted("motif emprunté sur '", subject, "' qui n'est pas une référence"))
+            return
+        }
+        let mutable = self.tflag(sty)
+        let inner = self.tkid(sty, 0)
+        if !self.as_enum(inner) {
+            self.fail(resolve::quoted("motif de variante sur '", subject, "' qui n'est pas un enum"))
+            return
+        }
+        let ename = self.tname(inner)
+        let args = self.tkids(inner)
+        let layout = self.layout_or_fail(&ename, &args)
+        if self.failed() {
+            return
+        }
+        let vi = self.layout_variant(layout, variant)
+        if vi == no_ty() || field >= self.slot_count(layout, vi) {
+            self.fail(fmt("variante '{}.{}' : champ {} inexistant", s3(ename, cp(variant), num(field))))
+            return
+        }
+        let slot = self.slot_of(layout, vi, field)
+        let enum_lt = self.ty_llvm(inner)
+        if self.failed() {
+            return
+        }
+        let mut salloca = String.from("")
+        match self.lookup(subject) {
+            Some(found) => {
+                salloca = cp(&found.alloca)
+            },
+            None => {
+                self.fail(resolve::quoted("sujet de match '", subject, "' inconnu"))
+                return
+            },
+        }
+        let target = self.fresh_var("mref")
+        self.wf("  {} = load ptr, ptr {}", s2(cp(&target), salloca))
+        let field_ptr = self.fresh_var("mfldp")
+        self.wf("  {} = getelementptr {}, ptr {}, i32 0, i32 {}", s4(cp(&field_ptr), self.ll(enum_lt), target, num(slot.idx)))
+        let alloca = self.fresh_var(name)
+        self.wf("  {} = alloca ptr", s1(cp(&alloca)))
+        self.wf("  store ptr {}, ptr {}", s2(field_ptr, cp(&alloca)))
+        self.set_var(name, &alloca, l_ptr())
+        let rty = self.ref_ty(mutable, slot.ty)
+        self.set_sem(name, rty)
+    }
+
+    // `target_lt`
+    fn target_lt(&mut self, name: &str, value: usize, fallback: usize) -> usize {
+        let ty = self.binding_ty(name)
+        if ty != no_ty() && !self.is_error(ty) {
+            return self.ty_llvm(ty)
+        }
+        let t = self.env_ty(value)
+        if self.is_error(t) {
+            return fallback
+        }
+        return self.ty_llvm(t)
+    }
+
+    // `emit_let_exc`
+    fn emit_let_exc(&mut self, name: &str, value: usize) {
+        let pair = self.eval_exception(value)
+        if self.failed() {
+            return
+        }
+        let mut alloca = String.from("")
+        let mut reuse = false
+        match self.lookup(name) {
+            Some(found) => {
+                if found.lty == l_exc() {
+                    alloca = cp(&found.alloca)
+                    reuse = true
+                }
+            },
+            None => {
+            },
+        }
+        if !reuse {
+            alloca = self.fresh_var(name)
+            self.wf("  {} = alloca { ptr, i64 }", s1(cp(&alloca)))
+            self.set_var(name, &alloca, l_exc())
+        }
+        self.wf("  store { ptr, i64 } {}, { ptr, i64 }* {}", s2(pair, alloca))
+    }
+
+    // `eval_exception`
+    fn eval_exception(&mut self, value: usize) -> string {
+        let r = self.eval_expr(value)
+        if self.failed() {
+            return String.from("")
+        }
+        if r.lty == l_exc() {
+            return cp(&r.v)
+        }
+        let ty = self.env_ty(value)
+        let mut tag_ty = String.from("")
+        if self.is_error(ty) {
+            tag_ty = self.ll(r.lty)
+        } else {
+            tag_ty = self.show(ty)
+        }
+        let tag = self.exc_tag_global(&tag_ty)
+        let payload = self.to_i64(&r.v, r.lty)
+        if self.failed() {
+            return String.from("")
+        }
+        return self.exception_pair(&tag.name, tag.len, &payload)
+    }
+
+    // paire `{ tag, payload }` (`tagp`, `exc0`, `exc`)
+    fn exception_pair(&mut self, tag_name: &str, tag_len: usize, payload: &str) -> string {
+        let tag_ptr = self.fresh_var("tagp")
+        self.wf("  {} = getelementptr [{} x i8], ptr {}, i64 0, i64 0", s3(cp(&tag_ptr), num(tag_len), cp(tag_name)))
+        let p0 = self.fresh_var("exc0")
+        self.wf("  {} = insertvalue { ptr, i64 } undef, ptr {}, 0", s2(cp(&p0), tag_ptr))
+        let pair = self.fresh_var("exc")
+        self.wf("  {} = insertvalue { ptr, i64 } {}, i64 {}, 1", s3(cp(&pair), p0, cp(payload)))
+        return pair
+    }
+
+    // `emit_panic_message` : payload i64
+    fn emit_panic_message(&mut self, e: usize) -> string {
+        let r = self.eval_expr(e)
+        if self.failed() {
+            return String.from("")
+        }
+        let mut src = String.from("")
+        let mut len = String.from("")
+        if self.is_str_fat(r.lty) {
+            src = self.fresh_var("psrc")
+            self.wf("  {} = extractvalue { ptr, i64 } {}, 0", s2(cp(&src), cp(&r.v)))
+            len = self.fresh_var("plen")
+            self.wf("  {} = extractvalue { ptr, i64 } {}, 1", s2(cp(&len), cp(&r.v)))
+        } else if r.lty == l_ptr() {
+            len = self.fresh_var("plen")
+            self.wf("  {} = call i64 @strlen(ptr {})", s2(cp(&len), cp(&r.v)))
+            src = cp(&r.v)
+        } else {
+            self.fail(String.from("panic attend un message &str ou string"))
+            return String.from("")
+        }
+        let size = self.fresh_var("psz")
+        self.wf("  {} = add i64 {}, 1", s2(cp(&size), cp(&len)))
+        let buf = self.fresh_var("pbuf")
+        self.wf("  {} = call ptr @nova_rt_alloc(i64 {})", s2(cp(&buf), size))
+        self.wf("  call ptr @memcpy(ptr {}, ptr {}, i64 {})", s3(cp(&buf), src, cp(&len)))
+        let end = self.fresh_var("pend")
+        self.wf("  {} = getelementptr i8, ptr {}, i64 {}", s3(cp(&end), cp(&buf), len))
+        self.wf("  store i8 0, ptr {}", s1(end))
+        let pi = self.fresh_var("pptr")
+        self.wf("  {} = ptrtoint ptr {} to i64", s2(cp(&pi), buf))
+        return pi
+    }
+
+    // `to_i64`
+    fn to_i64(&mut self, v: &str, lty: usize) -> string {
+        let k = self.lkind(lty)
+        if k == 1 {
+            let t = self.fresh_var("zext")
+            self.wf("  {} = zext i1 {} to i64", s2(cp(&t), cp(v)))
+            return t
+        }
+        if k == 2 {
+            let bits = self.lbits(lty)
+            if bits == 64 {
+                return cp(v)
+            }
+            let t = self.fresh_var("ext")
+            let mut op = "zext"
+            if self.lsigned(lty) {
+                op = "sext"
+            }
+            self.wf("  {} = {} i{} {} to i64", s4(cp(&t), cp(op), codegen::num64(bits), cp(v)))
+            return t
+        }
+        if k == 3 {
+            if self.lbits(lty) == 64 {
+                let t = self.fresh_var("bc")
+                self.wf("  {} = bitcast double {} to i64", s2(cp(&t), cp(v)))
+                return t
+            }
+            let t = self.fresh_var("ext")
+            self.wf("  {} = fpext float {} to double", s2(cp(&t), cp(v)))
+            let b = self.fresh_var("bc")
+            self.wf("  {} = bitcast double {} to i64", s2(cp(&b), t))
+            return b
+        }
+        self.fail(fmt("raise d'un type non scalaire non supporté ({})", s1(self.ll(lty))))
+        return String.from("")
+    }
+
+    // `emit_assign`
+    fn emit_assign(&mut self, target: usize, value: usize) {
+        let tname = self.single_name(target)
+        let mut hint = no_ty()
+        if tname != "" {
+            let t = self.binding_ty(&tname)
+            if t != no_ty() && !self.is_error(t) {
+                hint = t
+            }
+        } else {
+            let t = self.expr_ty(target)
+            if !self.is_error(t) {
+                hint = t
+            }
+        }
+        self.expected = hint
+        let r = self.eval_expr(value)
+        self.expected = no_ty()
+        if self.failed() {
+            return
+        }
+        if tname != "" {
+            match self.lookup(&tname) {
+                Some(var) => {
+                    let cv = self.coerce(&r.v, r.lty, var.lty)
+                    if self.failed() {
+                        return
+                    }
+                    self.null_moved_string(value)
+                    let bty = self.binding_ty(&tname)
+                    if bty != no_ty() && !self.copyable(bty) {
+                        let guard = self.open_drop_flag_guard(&tname)
+                        let old = self.fresh_var("aold")
+                        self.wf("  {} = load {}, {} {}", s4(cp(&old), self.ll(var.lty), self.ptr_ty(var.lty), cp(&var.alloca)))
+                        self.emit_deep_free(bty, var.lty, &old)
+                        if self.failed() {
+                            return
+                        }
+                        self.close_drop_flag_guard(guard)
+                    }
+                    self.wf("  store {} {}, {} {}", s4(self.ll(var.lty), cv, self.ptr_ty(var.lty), cp(&var.alloca)))
+                    self.store_drop_flag(&tname, true)
+                    return
+                },
+                None => {
+                },
+            }
+        }
+        let place = self.place_ptr(target)
+        if self.failed() {
+            return
+        }
+        self.null_moved_string(value)
+        let cv = self.coerce(&r.v, r.lty, place.lty)
+        if self.failed() {
+            return
+        }
+        if !self.copyable(place.sem) {
+            let old = self.fresh_var("aold")
+            self.wf("  {} = load {}, {} {}", s4(cp(&old), self.ll(place.lty), self.ptr_ty(place.lty), cp(&place.ptr)))
+            self.emit_deep_free(place.sem, place.lty, &old)
+            if self.failed() {
+                return
+            }
+        }
+        self.wf("  store {} {}, {} {}", s4(self.ll(place.lty), cv, self.ptr_ty(place.lty), cp(&place.ptr)))
+    }
+
+    // `emit_let_return`
+    fn emit_let_return(&mut self, name: &str, value: usize) {
+        self.expected = self.ret_sem
+        let r = self.eval_expr(value)
+        self.expected = no_ty()
+        if self.failed() {
+            return
+        }
+        let ret_ty = self.ret_ty
+        let cv = self.coerce(&r.v, r.lty, ret_ty)
+        self.prefix_err(false, "return : ")
+        if self.failed() {
+            return
+        }
+        let alloca = self.fresh_var(name)
+        self.wf("  {} = alloca {}", s2(cp(&alloca), self.ll(ret_ty)))
+        self.wf("  store {} {}, {} {}", s4(self.ll(ret_ty), cv, self.ptr_ty(ret_ty), cp(&alloca)))
+        self.set_var(name, &alloca, ret_ty)
+        let rs = self.ret_sem
+        self.set_sem(name, rs)
+    }
+
+    // `emit_return` : `value` 0 = aucune
+    fn emit_return(&mut self, value: usize) {
+        if value != 0 {
+            self.expected = self.ret_sem
+            let r = self.eval_expr(value)
+            self.expected = no_ty()
+            if self.failed() {
+                return
+            }
+            let ret_ty = self.ret_ty
+            let cv = self.coerce(&r.v, r.lty, ret_ty)
+            self.prefix_err(false, "return : ")
+            if self.failed() {
+                return
+            }
+            self.wf("  ret {} {}", s2(self.ll(ret_ty), cv))
+            return
+        }
+        if self.ret_ty == l_void() {
+            self.w("  ret void\n")
+        } else {
+            self.w("  unreachable\n")
+        }
+    }
+
+    // `emit_store_exception_and_return`
+    fn emit_store_exception_and_return(&mut self, pair: &str, exception_out: &str) {
+        self.wf("  store { ptr, i64 } {}, ptr {}", s2(cp(pair), cp(exception_out)))
+        if self.ret_ty == l_void() {
+            self.w("  ret void\n")
+        } else {
+            self.wf("  ret {} zeroinitializer", s1(self.ll(self.ret_ty)))
+        }
+    }
+
+    // `emit_raise`
+    fn emit_raise(&mut self, value: usize) {
+        let pair = self.eval_exception(value)
+        if self.failed() {
+            return
+        }
+        if self.exception_out == "" {
+            self.fail(String.from("la propagation d'exception async exige un stockage de Future"))
+            return
+        }
+        let out = cp(&self.exception_out)
+        self.emit_store_exception_and_return(&pair, &out)
+    }
+
+    // `emit_panic` : `msg` 0 = aucun
+    fn emit_panic(&mut self, msg: usize) {
+        let mut payload = String.from("0")
+        if msg != 0 {
+            payload = self.emit_panic_message(msg)
+            if self.failed() {
+                return
+            }
+        }
+        let tag = self.exc_tag_global("@panic")
+        let pair = self.exception_pair(&tag.name, tag.len, &payload)
+        if self.exception_out == "" {
+            self.fail(String.from("panic exige un stockage d'exception"))
+            return
+        }
+        let out = cp(&self.exception_out)
+        self.emit_store_exception_and_return(&pair, &out)
+    }
+
+    // `emit_terminator`
+    fn emit_terminator(&mut self, t: &Term) {
+        let k = t.kind
+        if k == 1 {
+            self.wf("  br label %bb{}", s1(num(t.a)))
+        } else if k == 2 {
+            let r = self.eval_expr(t.expr)
+            if self.failed() {
+                return
+            }
+            let mut b = cp(&r.v)
+            if r.lty != l_bool() {
+                let c = self.fresh_var("cond")
+                self.wf("  {} = icmp ne {} {}, 0", s3(cp(&c), self.ll(r.lty), b))
+                b = c
+            }
+            self.wf("  br i1 {}, label %bb{}, label %bb{}", s3(b, num(t.a), num(t.b)))
+        } else if k == 3 {
+            self.emit_return(t.expr)
+        } else if k == 4 {
+            self.emit_raise(t.expr)
+        } else if k == 7 {
+            self.emit_panic(t.expr)
+        } else if k == 5 {
+            self.emit_switch(&t.subject, &t.arms, &t.targets, t.b)
+        } else if k == 6 {
+            self.emit_switch_type(&t.subject, &t.arms, &t.targets, t.b)
+        } else {
+            self.w("  unreachable\n")
+        }
+    }
+}

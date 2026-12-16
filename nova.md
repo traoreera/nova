@@ -1880,3 +1880,10 @@ Une liaison de type `&mut T` n'est pas copiable : en v0.1, la passer en argument
 - **Littéral négatif.** Un littéral entier ou flottant de motif peut être précédé de `-` (`-1 =>`, `Some(-2.5)`, `-10..0`).
 - **Exhaustivité.** Une plage ne couvre jamais tout son type, même quand ses bornes en atteignent les extrêmes (`0..=255` sur `u8`) : un bras `_` reste exigé.
 - `..=` n'est pas un jeton : c'est `..` immédiatement suivi de `=`.
+
+### **23.19 Emprunts et boucles**
+
+- Le dernier usage d'une liaison (fin de ses emprunts, NLL) se calcule en suivant le texte. Un usage situé dans une boucle qui n'englobe pas la déclaration de la liaison vaut pour toute cette boucle (la plus externe dans ce cas), puisqu'elle peut itérer : l'emprunt reste vivant jusqu'à la fin de la boucle, et seulement jusque-là ; une mutation qui suit la boucle est acceptée.
+- Une liaison déclarée dans le corps d'une boucle est neuve à chaque itération : son dernier usage dans le même corps reste linéaire, et une mutation de l'emprunté qui le suit dans la même itération est acceptée (`let e = self.items.get(i)` puis `self.count += 1` dans un `while`).
+- Un usage dans une boucle interne d'une liaison déclarée dans la boucle externe la garde vivante pendant toute la boucle interne.
+- `Vec::replace(i, v) -> T` remplace l'élément `i` et rend l'ancien, possédé et non détruit (l'équivalent de `std::mem::replace` sur un élément).

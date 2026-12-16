@@ -570,6 +570,78 @@ fn main() -> i64 {
 }
 
 #[test]
+fn emprunt_declare_dans_une_boucle_meurt_a_son_dernier_usage() {
+    // `nova.md` §23.19 : une liaison déclarée dans le corps d'une boucle
+    // est neuve à chaque itération ; son emprunt finit à son dernier
+    // usage, la mutation qui suit dans la même itération est acceptée
+    let errors = check_typed(
+        r#"
+fn main() -> i64 {
+    let mut x = 1i64
+    let mut i = 0i64
+    while i < 3i64 {
+        let r = &x
+        let v = *r
+        x = v + 1i64
+        i = i + 1i64
+    }
+    return x
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn emprunt_pris_avant_une_boucle_meurt_apres_la_boucle() {
+    // un usage dans une boucle prolonge l'emprunt jusqu'à la fin de cette
+    // boucle seulement : la mutation qui suit la boucle est acceptée
+    let errors = check_typed(
+        r#"
+fn main() -> i64 {
+    let mut x = 1i64
+    let r = &x
+    let mut i = 0i64
+    let mut s = 0i64
+    while i < 3i64 {
+        s = s + *r
+        i = i + 1i64
+    }
+    x = s
+    return x
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn emprunt_de_boucle_externe_reste_vivant_dans_une_boucle_interne() {
+    // `r`, déclaré dans la boucle externe, est lu dans la boucle
+    // interne : il reste vivant pendant toute la boucle interne
+    let errors = check_typed(
+        r#"
+fn main() -> i64 {
+    let mut x = 1i64
+    let mut i = 0i64
+    while i < 3i64 {
+        let r = &mut x
+        let mut j = 0i64
+        while j < 2i64 {
+            x = 5i64
+            *r = *r + 1i64
+            j = j + 1i64
+        }
+        i = i + 1i64
+    }
+    return x
+}
+"#,
+    );
+    assert!(errors.iter().any(|e| e.contains("emprunté")), "{errors:?}");
+}
+
+#[test]
 fn reemprunt_meme_cible_avec_porteur_vivant_rejete() {
     // `r` est réutilisé après la réaffectation : l'ancien emprunt
     // sur `x` est encore vivant quand on tente `&mut x` à nouveau

@@ -1749,3 +1749,70 @@ fn mir_nova_identique_au_rust() {
     cas.extend_from_slice(MIR_CAS);
     comparer("mir", &cas, true);
 }
+
+/// Cas propres au codegen : conversions `try_as` de toutes les familles
+/// (128 bits compris), futures `async` avec et sans résultat, erreur de
+/// codegen.
+const IR_CAS: &[(&str, &str)] = &[
+    (
+        "ir_try_as",
+        r#"fn main() -> i32 {
+    let a: i64 = 300
+    let b: u8 = 7
+    let c: f64 = 2.5
+    let d: f32 = 1.0
+    let e: i128 = 5
+    let r1 = try_as<u8>(a)
+    let r2 = try_as<i8>(b)
+    let r3 = try_as<u64>(a)
+    let r4 = try_as<f32>(a)
+    let r5 = try_as<i32>(c)
+    let r6 = try_as<u128>(c)
+    let r7 = try_as<f32>(c)
+    let r8 = try_as<f64>(d)
+    let r9 = try_as<u64>(e)
+    let r10 = try_as<i64>(e)
+    let r11 = try_as<f64>(e)
+    let r12 = try_as<u16>(c)
+    return 0
+}
+"#,
+    ),
+    (
+        "ir_async",
+        r#"struct Boite {
+    n: i64,
+}
+
+impl Boite {
+    fn drop(&mut self) {
+        print(self.n)
+    }
+}
+
+async fn valeur(b: Boite, x: i64) -> string {
+    return String.from("v")
+}
+
+async fn rien(t: string) {
+    print(t)
+}
+
+fn main() -> i32 {
+    let f = valeur(Boite { n: 1 }, 2)
+    let s = block_on(f)
+    block_on(rien(s))
+    return 0
+}
+"#,
+    ),
+];
+
+#[test]
+fn ir_nova_identique_au_rust() {
+    let mut cas: Vec<(&str, &str)> = CAS_D_ERREUR.to_vec();
+    cas.extend_from_slice(OWNED_CAS);
+    cas.extend_from_slice(MIR_CAS);
+    cas.extend_from_slice(IR_CAS);
+    comparer("ir", &cas, true);
+}

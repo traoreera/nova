@@ -140,6 +140,19 @@ impl<T> Vec<T> {
         }
     }
 
+    // Remplace l'élément `index` par `value` et rend l'ancien (comme
+    // `std::mem::replace` sur l'élément) ; `panic` si hors bornes.
+    fn replace(&mut self, index: usize, value: T) -> T {
+        if index >= self.len {
+            panic("Vec::replace : indice hors bornes")
+        }
+        unsafe {
+            let old = mem.read<T>(self.ptr, index)
+            mem.write(self.ptr, index, value)
+            return old
+        }
+    }
+
     // Détruit tous les éléments ; la capacité est conservée.
     fn clear(&mut self) {
         unsafe {

@@ -1,0 +1,482 @@
+// Conversions numériques vérifiées `try_as<T>` : port de `codegen/try_as.rs`.
+
+use std::collections::vec::Vec;
+use std::text::StringBuilder;
+use codegen::Gen;
+use codegen::Val;
+use codegen::cp;
+use codegen::s1;
+use codegen::s2;
+use codegen::s3;
+use codegen::s4;
+use codegen::s5;
+use codegen::s6;
+use codegen::num64;
+use codegen::fmt;
+use codegen::no_ty;
+use codegen::arith::bad;
+use codegen::arith::val;
+
+// État partagé par les branches de `try_as` (`TryAs`).
+struct TryAs {
+    result: usize,
+    err: usize,
+    dst: usize,
+    ok_b: string,
+    bad_b: string,
+    join: string,
+    src_v: string,
+    src_lty: usize,
+}
+
+// écriture décimale de 2^k (k ≤ 128)
+fn pow2_text(k: u64) -> string {
+    let mut digits: Vec<u8> = Vec::new()
+    digits.push(1)
+    let mut i: u64 = 0
+    while i < k {
+        let mut carry: u8 = 0
+        let mut d: usize = 0
+        while d < digits.len() {
+            let v: u8 = *digits.get(d) * 2 + carry
+            if v >= 10 {
+                digits.set(d, v - 10)
+                carry = 1
+            } else {
+                digits.set(d, v)
+                carry = 0
+            }
+            d += 1
+        }
+        if carry > 0 {
+            digits.push(carry)
+        }
+        i += 1
+    }
+    return digits_text(&digits)
+}
+
+// chiffres (poids faible d'abord) → texte
+fn digits_text(digits: &Vec<u8>) -> string {
+    let mut out = StringBuilder::new()
+    let mut d = digits.len()
+    while d > 0 {
+        d -= 1
+        out.push_byte(*digits.get(d) + 48)
+    }
+    return out.to_string()
+}
+
+// 2^k - 1 en décimal (k ≥ 1)
+fn pow2_minus_one_text(k: u64) -> string {
+    let text = pow2_text(k)
+    let n = mem.str_len(&text)
+    let mut digits: Vec<u8> = Vec::new()
+    let mut i = n
+    while i > 0 {
+        i -= 1
+        digits.push(std::text::byte_at(&text, i) - 48)
+    }
+    // une puissance de deux ne finit jamais par 0 : pas de retenue
+    let last = *digits.get(0)
+    digits.set(0, last - 1)
+    return digits_text(&digits)
+}
+
+impl Gen {
+    // `emit_try_as`
+    fn emit_try_as(&mut self, args: usize, type_args: usize) -> Val {
+        if self.kcount(args) != 1 {
+            self.fail(String.from("try_as attend exactement 1 argument"))
+            return bad()
+        }
+        let target_ty = self.first_type_arg(type_args)
+        if self.failed() {
+            return bad()
+        }
+        if target_ty == no_ty() {
+            self.fail(String.from("try_as exige un argument de type explicite"))
+            return bad()
+        }
+        let arg = self.kid(args, 0)
+        let src = self.eval_expr(arg)
+        if self.failed() {
+            return bad()
+        }
+        let src_ty = self.expr_ty(arg)
+        let dst_lty = self.ty_llvm(target_ty)
+        if self.failed() {
+            return bad()
+        }
+        let conv = self.adt_ty("ConversionError", Vec::new())
+        let mut rargs: Vec<usize> = Vec::new()
+        rargs.push(target_ty)
+        rargs.push(conv)
+        let layout = self.layout_or_fail("Result", &rargs)
+        if self.failed() {
+            return bad()
+        }
+        let tmp3: Vec<usize> = Vec::new()
+        let err_layout = self.layout_or_fail("ConversionError", &tmp3)
+        if self.failed() {
+            return bad()
+        }
+        let ok_b = self.fresh_block("ta_ok")
+        let bad_b = self.fresh_block("ta_bad")
+        let join = self.fresh_block("ta_join")
+        let src_v = self.fresh_var("ta_src")
+        let sl = self.ll(src.lty)
+        if self.lkind(src.lty) == 3 {
+            self.wf("  {} = fadd {} 0.0, {}", s3(cp(&src_v), sl, cp(&src.v)))
+        } else {
+            self.wf("  {} = add {} 0, {}", s3(cp(&src_v), sl, cp(&src.v)))
+        }
+        let ta = TryAs {
+            result: self.layout_lty(layout),
+            err: self.layout_lty(err_layout),
+            dst: dst_lty,
+            ok_b: ok_b,
+            bad_b: bad_b,
+            join: join,
+            src_v: src_v,
+            src_lty: src.lty,
+        }
+        let sk = self.kind(src_ty)
+        let dk = self.kind(target_ty)
+        if sk == 3 && dk == 3 {
+            return self.emit_try_as_int_int(&ta, self.tflag(src_ty), self.tnum(src_ty), self.tflag(target_ty), self.tnum(target_ty))
+        }
+        if sk == 3 && dk == 4 {
+            return self.emit_try_as_int_float(&ta, self.tflag(src_ty), self.tnum(src_ty), self.tnum(target_ty))
+        }
+        if sk == 4 && dk == 3 {
+            return self.emit_try_as_float_int(&ta, self.tflag(target_ty), self.tnum(target_ty))
+        }
+        if sk == 4 && dk == 4 {
+            return self.emit_try_as_float_float(&ta, self.tnum(src_ty), self.tnum(target_ty))
+        }
+        self.fail(String.from("try_as codegen: conversion numérique non supportée"))
+        return bad()
+    }
+
+    // `emit_try_as_ok_value`
+    fn emit_try_as_ok_value(&mut self, ta: &TryAs, cast: &str) -> string {
+        let ok0 = self.fresh_var("taok")
+        let ok1 = self.fresh_var("taok")
+        let rl = self.ll(ta.result)
+        let dl = self.ll(ta.dst)
+        self.wf("  {} = insertvalue {} zeroinitializer, i64 0, 0", s2(cp(&ok0), cp(&rl)))
+        self.wf("  {} = insertvalue {} {}, {} {}, 1", s5(cp(&ok1), rl, ok0, dl, cp(cast)))
+        return ok1
+    }
+
+    // `emit_try_as_err_value`
+    fn emit_try_as_err_value(&mut self, ta: &TryAs, err_kind: u64) -> string {
+        let e0 = self.fresh_var("tae")
+        let e1 = self.fresh_var("tae")
+        let el = self.ll(ta.err)
+        let rl = self.ll(ta.result)
+        self.wf("  {} = insertvalue {} zeroinitializer, i64 {}, 0", s3(cp(&e0), cp(&el), num64(err_kind)))
+        self.wf("  {} = insertvalue {} zeroinitializer, i64 1, 0", s2(cp(&e1), cp(&rl)))
+        let e2 = self.fresh_var("tae")
+        self.wf("  {} = insertvalue {} {}, {} {}, 2", s5(cp(&e2), rl, e1, el, e0))
+        return e2
+    }
+
+    // `emit_try_as_finish`
+    fn emit_try_as_finish(&mut self, ta: &TryAs, cond: &str, cast: &str, err_kind: u64) -> Val {
+        self.wf("  br i1 {}, label %{}, label %{}", s3(cp(cond), cp(&ta.ok_b), cp(&ta.bad_b)))
+        self.wf("{}:", s1(cp(&ta.ok_b)))
+        let ok1 = self.emit_try_as_ok_value(ta, cast)
+        self.wf("  br label %{}", s1(cp(&ta.join)))
+        self.wf("{}:", s1(cp(&ta.bad_b)))
+        let e2 = self.emit_try_as_err_value(ta, err_kind)
+        self.wf("  br label %{}", s1(cp(&ta.join)))
+        self.wf("{}:", s1(cp(&ta.join)))
+        let phi = self.fresh_var("tav")
+        let rl = self.ll(ta.result)
+        self.wf("  {} = phi {} [ {}, %{} ], [ {}, %{} ]", s6(cp(&phi), rl, ok1, cp(&ta.ok_b), e2, cp(&ta.bad_b)))
+        return val(ta.result, phi)
+    }
+
+    // `emit_try_as_int_int`
+    fn emit_try_as_int_int(&mut self, ta: &TryAs, ss: bool, sb: u64, ds: bool, db: u64) -> Val {
+        if sb > 128 || db > 128 {
+            self.fail(String.from("try_as codegen: entiers > 128 bits non supportés"))
+            return bad()
+        }
+        let mut wide_bits = sb
+        if db > wide_bits {
+            wide_bits = db
+        }
+        if wide_bits < 8 {
+            wide_bits = 8
+        }
+        let wide = self.lt_int(wide_bits, ss)
+        let wv = self.coerce(&ta.src_v, ta.src_lty, wide)
+        if self.failed() {
+            return bad()
+        }
+        let wl = self.ll(wide)
+        let mut cond = String.from("true")
+        if ds {
+            if ss {
+                // `-(2^(db-1))`, identique en i64 et en i128
+                let mut min_txt = StringBuilder::from("-")
+                let tmp2 = pow2_text(db - 1)
+                min_txt.push_str(&tmp2)
+                let c = self.fresh_var("tamin")
+                self.wf("  {} = icmp sge {} {}, {}", s4(cp(&c), cp(&wl), cp(&wv), min_txt.to_string()))
+                cond = c
+            }
+        } else if ss {
+            let c = self.fresh_var("taneg")
+            self.wf("  {} = icmp sge {} {}, 0", s3(cp(&c), cp(&wl), cp(&wv)))
+            cond = c
+        }
+        let mut need_max = false
+        if ds {
+            need_max = sb >= db
+        } else if ss {
+            need_max = db < 64
+        } else {
+            need_max = sb > db
+        }
+        if need_max {
+            let c = self.fresh_var("tamax")
+            if ds && ss {
+                self.wf("  {} = icmp sle {} {}, {}", s4(cp(&c), cp(&wl), cp(&wv), pow2_minus_one_text(db - 1)))
+            } else {
+                let mut bits: u64 = db
+                if ds {
+                    bits = db - 1
+                    if db >= 127 {
+                        bits = 127
+                    }
+                }
+                self.emit_try_as_unsigned_max(ta, &c, wide_bits, bits)
+                if self.failed() {
+                    return bad()
+                }
+            }
+            if cond == "true" {
+                cond = c
+            } else {
+                let c2 = self.fresh_var("tac")
+                self.wf("  {} = and i1 {}, {}", s3(cp(&c2), cp(&cond), c))
+                cond = c2
+            }
+        }
+        let cast = self.coerce(&ta.src_v, ta.src_lty, ta.dst)
+        if self.failed() {
+            return bad()
+        }
+        return self.emit_try_as_finish(ta, &cond, &cast, 0)
+    }
+
+    // `emit_try_as_unsigned_max` : `c = icmp ule src, 2^bits - 1`
+    fn emit_try_as_unsigned_max(&mut self, ta: &TryAs, c: &str, wide_bits: u64, bits: u64) {
+        let wide_u = self.lt_int(wide_bits, false)
+        let wvu = self.coerce(&ta.src_v, ta.src_lty, wide_u)
+        if self.failed() {
+            return
+        }
+        // `max_val as i64` quand la largeur tient sur 64 bits : seul u64::MAX déborde
+        let mut max_txt = pow2_minus_one_text(bits)
+        if wide_bits <= 64 && bits >= 64 {
+            max_txt = String.from("-1")
+        }
+        let wl = self.ll(wide_u)
+        self.wf("  {} = icmp ule {} {}, {}", s4(cp(c), wl, wvu, max_txt))
+    }
+
+    // `emit_try_as_int_float`
+    fn emit_try_as_int_float(&mut self, ta: &TryAs, ss: bool, sb: u64, fb: u64) -> Val {
+        if sb > 128 {
+            self.fail(String.from("try_as codegen: entier->float > 128 bits non supporté"))
+            return bad()
+        }
+        let fty = self.lt_float(fb)
+        let mut wide_bits: u64 = 64
+        if sb > 64 {
+            wide_bits = 128
+        }
+        let wide = self.lt_int(wide_bits, ss)
+        let wsrc = self.coerce(&ta.src_v, ta.src_lty, wide)
+        if self.failed() {
+            return bad()
+        }
+        let mut ity = "i64"
+        if wide_bits != 64 {
+            ity = "i128"
+        }
+        let fl = self.ll(fty)
+        let cast = self.fresh_var("tafc")
+        let mut op = "uitofp"
+        let mut op2 = "fptoui"
+        if ss {
+            op = "sitofp"
+            op2 = "fptosi"
+        }
+        self.wf("  {} = {} {} {} to {}", s5(cp(&cast), cp(op), cp(ity), cp(&wsrc), cp(&fl)))
+        let back = self.fresh_var("taback")
+        self.wf("  {} = {} {} {} to {}", s5(cp(&back), cp(op2), fl, cp(&cast), cp(ity)))
+        let eq = self.fresh_var("taeq")
+        self.wf("  {} = icmp eq {} {}, {}", s4(cp(&eq), cp(ity), back, wsrc))
+        return self.emit_try_as_finish(ta, &eq, &cast, 1)
+    }
+
+    // `emit_try_as_float_range`
+    fn emit_try_as_float_range(&mut self, in_range: &str, f64v: &str, ds: bool, db: u64) {
+        if ds {
+            let c1 = self.fresh_var("tar1")
+            let c2 = self.fresh_var("tar2")
+            if db == 64 {
+                self.wf("  {} = fcmp oge double {}, -9223372036854775808.0", s2(cp(&c1), cp(f64v)))
+                self.wf("  {} = fcmp olt double {}, 9223372036854775808.0", s2(cp(&c2), cp(f64v)))
+            } else if db == 128 {
+                self.wf("  {} = fcmp oge double {}, -170141183460469231731687303715884105728.0", s2(cp(&c1), cp(f64v)))
+                self.wf("  {} = fcmp olt double {}, 170141183460469231731687303715884105728.0", s2(cp(&c2), cp(f64v)))
+            } else {
+                let mut min_txt = StringBuilder::from("-")
+                let tmp1 = pow2_text(db - 1)
+                min_txt.push_str(&tmp1)
+                let min_f = self.fresh_var("taminf")
+                let max_f = self.fresh_var("tamaxf")
+                self.wf("  {} = sitofp i64 {} to double", s2(cp(&min_f), min_txt.to_string()))
+                self.wf("  {} = sitofp i64 {} to double", s2(cp(&max_f), pow2_minus_one_text(db - 1)))
+                self.wf("  {} = fcmp oge double {}, {}", s3(cp(&c1), cp(f64v), min_f))
+                self.wf("  {} = fcmp ole double {}, {}", s3(cp(&c2), cp(f64v), max_f))
+            }
+            self.wf("  {} = and i1 {}, {}", s3(cp(in_range), c1, c2))
+        } else {
+            let c0 = self.fresh_var("tar0")
+            let c1 = self.fresh_var("tar1")
+            self.wf("  {} = fcmp oge double {}, 0.0", s2(cp(&c0), cp(f64v)))
+            if db == 64 {
+                self.wf("  {} = fcmp olt double {}, 18446744073709551616.0", s2(cp(&c1), cp(f64v)))
+            } else if db == 128 {
+                self.wf("  {} = fcmp olt double {}, 340282366920938463463374607431768211456.0", s2(cp(&c1), cp(f64v)))
+            } else {
+                let max_f = self.fresh_var("tamaxf")
+                self.wf("  {} = uitofp i64 {} to double", s2(cp(&max_f), pow2_minus_one_text(db)))
+                self.wf("  {} = fcmp ole double {}, {}", s3(cp(&c1), cp(f64v), max_f))
+            }
+            self.wf("  {} = and i1 {}, {}", s3(cp(in_range), c0, c1))
+        }
+    }
+
+    // `emit_try_as_float_int` : trois issues (hors bornes, inexact, ok)
+    fn emit_try_as_float_int(&mut self, ta: &TryAs, ds: bool, db: u64) -> Val {
+        if db > 128 {
+            self.fail(String.from("try_as codegen: float->entier > 128 bits non supporté"))
+            return bad()
+        }
+        let mut wide_bits: u64 = 64
+        let mut ity = "i64"
+        if db > 64 {
+            wide_bits = 128
+            ity = "i128"
+        }
+        let f64t = self.lt_float(64)
+        let f64v = self.coerce(&ta.src_v, ta.src_lty, f64t)
+        if self.failed() {
+            return bad()
+        }
+        let is_finite = self.fresh_var("tafinite")
+        self.wf("  {} = fcmp ord double {}, 0.0", s2(cp(&is_finite), cp(&f64v)))
+        let in_range = self.fresh_var("tarng")
+        self.emit_try_as_float_range(&in_range, &f64v, ds, db)
+        let finite_and_range = self.fresh_var("tafr")
+        self.wf("  {} = and i1 {}, {}", s3(cp(&finite_and_range), is_finite, in_range))
+        let inexact_ok_b = self.fresh_block("tainexact_ok")
+        let out_b = self.fresh_block("ta_out")
+        let inexact_b = self.fresh_block("ta_inexact")
+        let join2 = self.fresh_block("ta_join2")
+        self.wf("  br i1 {}, label %{}, label %{}", s3(finite_and_range, cp(&inexact_ok_b), cp(&out_b)))
+        // dans les bornes : conversion puis aller-retour
+        self.wf("{}:", s1(cp(&inexact_ok_b)))
+        let castw = self.fresh_var("taic")
+        let mut op = "fptoui"
+        let mut op2 = "uitofp"
+        if ds {
+            op = "fptosi"
+            op2 = "sitofp"
+        }
+        self.wf("  {} = {} double {} to {}", s4(cp(&castw), cp(op), cp(&f64v), cp(ity)))
+        let back = self.fresh_var("tabackf")
+        self.wf("  {} = {} {} {} to double", s4(cp(&back), cp(op2), cp(ity), cp(&castw)))
+        let eq = self.fresh_var("tafeq")
+        self.wf("  {} = fcmp oeq double {}, {}", s3(cp(&eq), back, cp(&f64v)))
+        self.wf("  br i1 {}, label %{}, label %{}", s3(eq, cp(&ta.ok_b), cp(&inexact_b)))
+        // hors bornes
+        self.wf("{}:", s1(cp(&out_b)))
+        let e2 = self.emit_try_as_err_value(ta, 0)
+        self.wf("  br label %{}", s1(cp(&join2)))
+        // inexact
+        self.wf("{}:", s1(cp(&inexact_b)))
+        let ie2 = self.emit_try_as_err_value(ta, 1)
+        self.wf("  br label %{}", s1(cp(&join2)))
+        // ok
+        self.wf("{}:", s1(cp(&ta.ok_b)))
+        let wide = self.lt_int(wide_bits, ds)
+        let cast = self.coerce(&castw, wide, ta.dst)
+        if self.failed() {
+            return bad()
+        }
+        let ok1 = self.emit_try_as_ok_value(ta, &cast)
+        self.wf("  br label %{}", s1(cp(&join2)))
+        self.wf("{}:", s1(cp(&join2)))
+        let phi = self.fresh_var("tav")
+        let rl = self.ll(ta.result)
+        let mut args: Vec<string> = Vec::new()
+        args.push(cp(&phi))
+        args.push(rl)
+        args.push(ok1)
+        args.push(cp(&ta.ok_b))
+        args.push(e2)
+        args.push(out_b)
+        args.push(ie2)
+        args.push(inexact_b)
+        self.wf("  {} = phi {} [ {}, %{} ], [ {}, %{} ], [ {}, %{} ]", args)
+        return val(ta.result, phi)
+    }
+
+    // `emit_float_resize`
+    fn emit_float_resize(&mut self, dst: &str, op: &str, value: &str, from: usize, to: usize) {
+        let tl = self.ll(to)
+        if op == "fadd" {
+            self.wf("  {} = fadd {} {}, 0.0", s3(cp(dst), tl, cp(value)))
+        } else {
+            let fl = self.ll(from)
+            self.wf("  {} = {} {} {} to {}", s5(cp(dst), cp(op), fl, cp(value), tl))
+        }
+    }
+
+    // `emit_try_as_float_float`
+    fn emit_try_as_float_float(&mut self, ta: &TryAs, sb: u64, db: u64) -> Val {
+        let src_f = self.lt_float(sb)
+        let srcf = self.coerce(&ta.src_v, ta.src_lty, src_f)
+        if self.failed() {
+            return bad()
+        }
+        let dstf = self.lt_float(db)
+        let cast = self.fresh_var("taff")
+        let mut op = "fadd"
+        let mut op2 = "fadd"
+        if db < sb {
+            op = "fptrunc"
+            op2 = "fpext"
+        } else if db > sb {
+            op = "fpext"
+            op2 = "fptrunc"
+        }
+        self.emit_float_resize(&cast, op, &srcf, src_f, dstf)
+        let back = self.fresh_var("tabackff")
+        self.emit_float_resize(&back, op2, &cast, dstf, src_f)
+        let eq = self.fresh_var("taffeq")
+        let sl = self.ll(src_f)
+        self.wf("  {} = fcmp oeq {} {}, {}", s4(cp(&eq), sl, back, cp(&srcf)))
+        return self.emit_try_as_finish(ta, &eq, &cast, 1)
+    }
+}

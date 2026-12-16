@@ -1,0 +1,930 @@
+// Appels (`codegen/calls.rs`) : directs, indirects, méthodes (statiques,
+// `dyn`, auto-déréférencement de `Box`), `await`, slot d'exception.
+
+use std::collections::vec::Vec;
+use std::text::StringBuilder;
+use parser::Node;
+use resolve::FnSig;
+use check::Entry;
+use codegen::Gen;
+use codegen::Val;
+use codegen::cp;
+use codegen::num;
+use codegen::s1;
+use codegen::s2;
+use codegen::s3;
+use codegen::s4;
+use codegen::s5;
+use codegen::fmt;
+use codegen::join;
+use codegen::no_ty;
+use codegen::l_void;
+use codegen::l_ptr;
+use codegen::l_exc;
+use codegen::l_dyn;
+use codegen::arith::bad;
+use codegen::arith::val;
+use codegen::infer::StaticTarget;
+use codegen::infer::split_plain;
+
+// `dyn_target` : interface, arguments et niveaux de référence
+struct DynTarget {
+    found: bool,
+    iface: string,
+    args: Vec<usize>,
+    depth: usize,
+}
+
+// `dyn_method_sig` : indice de vtable et signature instanciée
+struct DynSig {
+    index: usize,
+    sig: FnSig,
+}
+
+// `MethodCall` : receveur (nœud), son type, signature, type et slot résolus
+struct MethodCall {
+    recv: usize,
+    recv_ty: usize,
+    sig: FnSig,
+    type_name: string,
+    method: string,
+    s: usize,
+    t: usize,
+}
+
+impl Gen {
+    // nœud synthétisé dans l'arène du fichier courant
+    fn new_node(&mut self, name: &str, s: usize, t: usize, raw: &str, atoms: string, kids: Vec<usize>) -> usize {
+        let f = self.file
+        return tree::push_node(self.arenas.get_mut(f), name, true, s, t, raw, atoms, kids)
+    }
+
+    // chemin `name` d'un seul segment, à l'étendue `s..t`
+    fn single_path_expr(&mut self, name: &str, s: usize, t: usize) -> usize {
+        let seg = self.new_node("Seg", s, t, name, parser::quote(name), Vec::new())
+        let mut segs: Vec<usize> = Vec::new()
+        segs.push(seg)
+        let path = self.new_node("Path", s, t, "", String.from(""), segs)
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(path)
+        return self.new_node("EPath", s, t, "", String.from(""), kids)
+    }
+
+    // `eval_call` : nœud `Call`
+    fn eval_call(&mut self, call: usize) -> Val {
+        let callee = self.kid(call, 0)
+        let type_args = self.kid(call, 1)
+        let args = self.kid(call, 2)
+        if self.is(callee, "Member") {
+            let field = self.text(self.kid(callee, 1))
+            return self.eval_field_method_call(callee, self.kid(callee, 0), &field, args, type_args)
+        }
+        if !self.is(callee, "EPath") {
+            return self.emit_indirect_call(callee, args)
+        }
+        let path = self.kid(callee, 0)
+        let parts = self.segs(path)
+        if parts.len() == 1 && self.has_var(parts.get(0)) {
+            let ct = self.expr_ty(callee)
+            if self.kind(ct) == 12 {
+                return self.emit_indirect_call(callee, args)
+            }
+        }
+        if parts.len() == 1 && parts.get(0) == "try_as" && !self.has_function("try_as") {
+            return self.emit_try_as(args, type_args)
+        }
+        if parts.len() == 1 && parts.get(0) == "spawn" && !self.has_function("spawn") {
+            return self.emit_spawn(args)
+        }
+        if parts.len() == 1 && parts.get(0) == "block_on" && !self.has_function("block_on") {
+            let list = self.kids(args)
+            if list.len() == 0 {
+                self.fail(String.from("block_on exige une Future<T>"))
+                return bad()
+            }
+            if list.len() != 1 {
+                self.fail(String.from("block_on attend exactement 1 argument"))
+                return bad()
+            }
+            return self.eval_future_wait(*list.get(0))
+        }
+        if parts.len() == 2 && parts.get(0) == "String" && parts.get(1) == "from" {
+            return self.emit_string_from(args)
+        }
+        if parts.len() == 2 && parts.get(0) == "mem" {
+            return self.emit_mem_call(parts.get(1), args, type_args)
+        }
+        if parts.len() == 1 && parts.get(0) == "print" && !self.has_function("print") {
+            self.emit_print(args)
+            return val(l_void(), String.from(""))
+        }
+        let shadowed = parts.len() == 1 && self.has_function(parts.get(0))
+        if !shadowed {
+            let vr = self.variant_ref(path)
+            if vr.found {
+                return self.eval_variant_call(&vr.enum_name, &vr.variant, args)
+            }
+        }
+        if parts.len() == 2 {
+            return self.eval_path_method_call(callee, &parts, args, type_args)
+        }
+        let name = cp(parts.get(parts.len() - 1))
+        let pre: Vec<Entry> = Vec::new()
+        return self.emit_free_call_bound(&name, args, type_args, self.start(callee), self.end(callee), &pre)
+    }
+
+    // `eval_field_method_call`
+    fn eval_field_method_call(&mut self, callee: usize, base0: usize, method: &str, args: usize, type_args: usize) -> Val {
+        let s = self.start(callee)
+        let t = self.end(callee)
+        let mut recv_ty = self.expr_ty(base0)
+        let mut base = base0
+        if self.box_autoderef(s, t) {
+            recv_ty = self.box_receiver_ty(recv_ty)
+            base = self.box_receiver(base0)
+        }
+        let dt = self.dyn_target(recv_ty)
+        if dt.found {
+            return self.emit_dyn_method_call(base, recv_ty, method, args)
+        }
+        match self.resolve_method(s, t, recv_ty, method) {
+            Some(hit) => {
+                let call = MethodCall { recv: base, recv_ty: recv_ty, sig: check::copy_sig(&hit.sig), type_name: cp(&hit.type_name), method: cp(&hit.slot), s: s, t: t }
+                return self.emit_method_call(&call, args, type_args)
+            },
+            None => {
+                self.fail(fmt("méthode '{}' introuvable sur '{}'", s2(cp(method), self.show(recv_ty))))
+                return bad()
+            },
+        }
+    }
+
+    // `emit_spawn`
+    fn emit_spawn(&mut self, args: usize) -> Val {
+        let list = self.kids(args)
+        if list.len() == 0 {
+            self.fail(String.from("spawn exige une Future<T>"))
+            return bad()
+        }
+        if list.len() != 1 {
+            self.fail(String.from("spawn attend exactement 1 argument"))
+            return bad()
+        }
+        let future = *list.get(0)
+        let r = self.eval_expr(future)
+        if self.failed() {
+            return bad()
+        }
+        if r.lty != l_ptr() {
+            self.fail(String.from("la représentation d'une future doit être un pointeur"))
+            return bad()
+        }
+        let handle = self.fresh_var("spawned_future")
+        self.wf("  {} = call ptr @nova_rt_spawn(ptr {})", s2(cp(&handle), cp(&r.v)))
+        self.null_moved_string(future)
+        return val(l_ptr(), handle)
+    }
+
+    // `eval_path_method_call`
+    fn eval_path_method_call(&mut self, callee: usize, parts: &Vec<string>, args: usize, type_args: usize) -> Val {
+        let s = self.start(callee)
+        let t = self.end(callee)
+        let recv_name = cp(parts.get(0))
+        let method = cp(parts.get(1))
+        let is_var = self.has_var(&recv_name) || self.binding_ty(&recv_name) != no_ty()
+        if is_var {
+            let mut recv_ty = self.binding_ty(&recv_name)
+            if recv_ty == no_ty() {
+                recv_ty = self.err_ty()
+            }
+            let mut recv = self.single_path_expr(&recv_name, s, t)
+            if self.box_autoderef(s, t) {
+                recv_ty = self.box_receiver_ty(recv_ty)
+                recv = self.box_receiver(recv)
+            }
+            let dt = self.dyn_target(recv_ty)
+            if dt.found {
+                return self.emit_dyn_method_call(recv, recv_ty, &method, args)
+            }
+            match self.resolve_method(s, t, recv_ty, &method) {
+                Some(hit) => {
+                    let call = MethodCall { recv: recv, recv_ty: recv_ty, sig: check::copy_sig(&hit.sig), type_name: cp(&hit.type_name), method: cp(&hit.slot), s: s, t: t }
+                    return self.emit_method_call(&call, args, type_args)
+                },
+                None => {
+                },
+            }
+        }
+        let target = self.static_call_target(s, t, &recv_name, &method)
+        if target.found {
+            let mut pre: Vec<Entry> = Vec::new()
+            if target.concrete != no_ty() {
+                match self.sig_of(&target.name) {
+                    Some(so) => {
+                        pre = self.impl_pre_bound(&so.sig, target.concrete)
+                    },
+                    None => {
+                    },
+                }
+            }
+            return self.emit_free_call_bound(&target.name, args, type_args, s, t, &pre)
+        }
+        let joined = join(parts, "::")
+        let pre: Vec<Entry> = Vec::new()
+        return self.emit_free_call_bound(&joined, args, type_args, s, t, &pre)
+    }
+
+    // arguments évalués au type de leurs paramètres : `ty arg` par argument
+    fn eval_call_args(&mut self, args: usize, params: &Vec<usize>, out: &mut Vec<string>) {
+        let list = self.kids(args)
+        let mut i: usize = 0
+        while i < list.len() && i < params.len() {
+            let a = *list.get(i)
+            let param = *params.get(i)
+            self.expected = param
+            let r = self.eval_expr(a)
+            self.expected = no_ty()
+            if self.failed() {
+                return
+            }
+            let expected = self.ty_llvm(param)
+            if self.failed() {
+                return
+            }
+            let v = self.coerce(&r.v, r.lty, expected)
+            if self.failed() {
+                return
+            }
+            out.push(fmt("{} {}", s2(self.ll(expected), v)))
+            self.null_moved_string(a)
+            i += 1
+        }
+    }
+
+    // `emit_indirect_call`
+    fn emit_indirect_call(&mut self, callee: usize, args: usize) -> Val {
+        let ct = self.expr_ty(callee)
+        if self.kind(ct) != 12 {
+            self.fail(String.from("appel indirect : le callee n'est pas un pointeur de fonction"))
+            return bad()
+        }
+        let kids = self.tkids(ct)
+        let c_abi = self.tflag(ct)
+        let mut params: Vec<usize> = Vec::new()
+        let mut i: usize = 0
+        while i + 1 < kids.len() {
+            params.push(*kids.get(i))
+            i += 1
+        }
+        let ret = *kids.get(kids.len() - 1)
+        let target = self.eval_expr(callee)
+        if self.failed() {
+            return bad()
+        }
+        let mut arg_strs: Vec<string> = Vec::new()
+        self.eval_call_args(args, &params, &mut arg_strs)
+        if self.failed() {
+            return bad()
+        }
+        let ret_lty = self.ty_llvm(ret)
+        if self.failed() {
+            return bad()
+        }
+        if c_abi {
+            let call_args = join(&arg_strs, ", ")
+            if ret_lty == l_void() {
+                self.wf("  call void {}({})", s2(cp(&target.v), call_args))
+                return val(l_void(), String.from(""))
+            }
+            let result = self.fresh_var("ccall")
+            self.wf("  {} = call {} {}({})", s4(cp(&result), self.ll(ret_lty), cp(&target.v), call_args))
+            return val(ret_lty, result)
+        }
+        let slot = self.fresh_var("call_exc_out")
+        self.wf("  {} = alloca { ptr, i64 }", s1(cp(&slot)))
+        self.wf("  store { ptr, i64 } zeroinitializer, ptr {}", s1(cp(&slot)))
+        arg_strs.push(fmt("ptr {}", s1(cp(&slot))))
+        let call_args = join(&arg_strs, ", ")
+        if ret_lty == l_void() {
+            self.wf("  call void {}({})", s2(cp(&target.v), call_args))
+            self.finish_exception_out_call(&slot)
+            return val(l_void(), String.from(""))
+        }
+        let result = self.fresh_var("icall")
+        self.wf("  {} = call {} {}({})", s4(cp(&result), self.ll(ret_lty), cp(&target.v), call_args))
+        self.finish_exception_out_call(&slot)
+        if self.failed() {
+            return bad()
+        }
+        return val(ret_lty, result)
+    }
+
+    // `static_call_target`
+    fn static_call_target(&mut self, s: usize, t: usize, first: &str, method: &str) -> StaticTarget {
+        let none = StaticTarget { found: false, name: String.from(""), concrete: no_ty() }
+        let key = check::span_key("@slot:", s, t)
+        let rec = self.binding_ty(&key)
+        if rec == no_ty() || self.kind(rec) != 10 {
+            return none
+        }
+        let name = self.tname(rec)
+        let args = self.tkids(rec)
+        if args.len() == 0 || self.kind(*args.get(0)) != 10 {
+            return none
+        }
+        let a0 = *args.get(0)
+        if name == "@slot" {
+            let slot = self.tname(a0)
+            let mut out = StringBuilder::from(first)
+            out.push_str("::")
+            out.push_str(&slot)
+            return StaticTarget { found: true, name: out.to_string(), concrete: no_ty() }
+        }
+        if name == "@bound" {
+            let iface = self.tname(a0)
+            let iargs = self.tkids(a0)
+            let mut index = no_ty()
+            let mut p: usize = 0
+            while p < self.subst_params.len() {
+                if self.subst_params.get(p) == first {
+                    index = p
+                    break
+                }
+                p += 1
+            }
+            if index == no_ty() || index >= self.subst_args.len() {
+                return none
+            }
+            let concrete = *self.subst_args.get(index)
+            let imp = self.find_impl(concrete, &iface, &iargs)
+            if imp == no_ty() {
+                return none
+            }
+            let key2 = self.method_owner_key(concrete)
+            let plain = split_plain(method)
+            let slot = self.impl_slot(imp, &plain)
+            let mut out = StringBuilder::from(&key2)
+            out.push_str("::")
+            out.push_str(&slot)
+            return StaticTarget { found: true, name: out.to_string(), concrete: concrete }
+        }
+        return none
+    }
+
+    // `box_autoderef`
+    fn box_autoderef(&self, s: usize, t: usize) -> bool {
+        let key = check::span_key("@autoderef:", s, t)
+        return self.binding_ty(&key) != no_ty()
+    }
+
+    // `box_receiver` : `base.ptr`
+    fn box_receiver(&mut self, base: usize) -> usize {
+        let s = self.start(base)
+        let t = self.end(base)
+        let field = self.new_node("Ident", s, t, "ptr", parser::quote("ptr"), Vec::new())
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(base)
+        kids.push(field)
+        return self.new_node("Member", s, t, "", String.from(""), kids)
+    }
+
+    // `box_receiver_ty`
+    fn box_receiver_ty(&mut self, recv_ty: usize) -> usize {
+        let inner = self.m.o.c.box_inner(recv_ty)
+        if inner == no_ty() {
+            return recv_ty
+        }
+        return self.raw_ty(true, inner)
+    }
+
+    // `dyn_target`
+    fn dyn_target(&self, recv_ty: usize) -> DynTarget {
+        let mut depth: usize = 0
+        let mut ty = recv_ty
+        while ty != no_ty() && self.is_ref_or_raw(ty) {
+            depth += 1
+            ty = self.tkid(ty, 0)
+        }
+        if ty != no_ty() && self.kind(ty) == 13 && depth >= 1 {
+            return DynTarget { found: true, iface: self.tname(ty), args: self.tkids(ty), depth: depth }
+        }
+        return DynTarget { found: false, iface: String.from(""), args: Vec::new(), depth: 0 }
+    }
+
+    // `dyn_method_sig`
+    fn dyn_method_sig(&mut self, iface: &str, iface_args: &Vec<usize>, method: &str) -> Option<DynSig> {
+        let k = self.iface_index(iface)
+        if k == no_ty() {
+            return None
+        }
+        let index = self.dyn_slot_index(iface, method)
+        if index == no_ty() {
+            return None
+        }
+        let info = self.m.o.c.r.program.interfaces.get(k)
+        let params = resolve::copy_strings(&info.type_params)
+        let mut sig = check::empty_sig()
+        let mut found = false
+        let mut i: usize = 0
+        while i < info.methods.len() {
+            let m = info.methods.get(i)
+            if m.name == method {
+                sig = check::copy_sig(&m.sig)
+                found = true
+                break
+            }
+            i += 1
+        }
+        if !found {
+            return None
+        }
+        let mut ps: Vec<usize> = Vec::new()
+        let mut p: usize = 0
+        while p < sig.params.len() {
+            ps.push(self.inst(*sig.params.get(p), &params, iface_args))
+            p += 1
+        }
+        sig.params = ps
+        sig.ret = self.inst(sig.ret, &params, iface_args)
+        sig.has_body = true
+        sig.is_async = false
+        sig.is_extern = false
+        return Some(DynSig { index: index, sig: sig })
+    }
+
+    // `emit_dyn_method_call`
+    fn emit_dyn_method_call(&mut self, recv: usize, recv_ty: usize, method0: &str, args: usize) -> Val {
+        let dt = self.dyn_target(recv_ty)
+        if !dt.found {
+            self.fail(fmt("appel de '{}' : receveur '{}' non supporté pour un objet-interface", s2(cp(method0), self.show(recv_ty))))
+            return bad()
+        }
+        let method = split_plain(method0)
+        let mut ds = DynSig { index: 0, sig: check::empty_sig() }
+        match self.dyn_method_sig(&dt.iface, &dt.args, &method) {
+            Some(found) => {
+                ds = found
+            },
+            None => {
+                self.fail(fmt("méthode '{}' introuvable sur 'dyn {}'", s2(method, cp(&dt.iface))))
+                return bad()
+            },
+        }
+        let r = self.eval_expr(recv)
+        if self.failed() {
+            return bad()
+        }
+        let mut fat = cp(&r.v)
+        let mut level = dt.depth
+        while level > 1 {
+            level -= 1
+            let loaded = self.fresh_var("dyn_deref")
+            let mut ty = "ptr"
+            if level == 1 {
+                ty = "{ ptr, ptr }"
+            }
+            self.wf("  {} = load {}, ptr {}", s3(cp(&loaded), cp(ty), fat))
+            fat = loaded
+        }
+        let data = self.fresh_var("dyn_self")
+        let vtable = self.fresh_var("dyn_vtable")
+        self.wf("  {} = extractvalue { ptr, ptr } {}, 0", s2(cp(&data), cp(&fat)))
+        self.wf("  {} = extractvalue { ptr, ptr } {}, 1", s2(cp(&vtable), fat))
+        let mut arg_strs: Vec<string> = Vec::new()
+        arg_strs.push(fmt("ptr {}", s1(data)))
+        let params = resolve::copy_usizes(&ds.sig.params)
+        self.eval_call_args(args, &params, &mut arg_strs)
+        if self.failed() {
+            return bad()
+        }
+        let entry = self.fresh_var("dyn_entry")
+        let target = self.fresh_var("dyn_fn")
+        self.wf("  {} = getelementptr ptr, ptr {}, i64 {}", s3(cp(&entry), vtable, num(ds.index)))
+        self.wf("  {} = load ptr, ptr {}", s2(cp(&target), entry))
+        let ret = self.ty_llvm(ds.sig.ret)
+        if self.failed() {
+            return bad()
+        }
+        let exc = self.begin_exception_out_call(&ds.sig)
+        let mut call_args = join(&arg_strs, ", ")
+        if exc != "" {
+            call_args = fmt("{}, ptr {}", s2(call_args, cp(&exc)))
+        }
+        if ret == l_void() {
+            self.wf("  call void {}({})", s2(target, call_args))
+            if exc != "" {
+                self.finish_exception_out_call(&exc)
+            }
+            return val(l_void(), String.from(""))
+        }
+        let result = self.fresh_var("call")
+        self.wf("  {} = call {} {}({})", s4(cp(&result), self.ll(ret), target, call_args))
+        if exc != "" {
+            self.finish_exception_out_call(&exc)
+            if self.failed() {
+                return bad()
+            }
+        }
+        return val(ret, result)
+    }
+
+    // `emit_method_call`
+    fn emit_method_call(&mut self, call: &MethodCall, args: usize, type_args: usize) -> Val {
+        let msig = &call.sig
+        let llvm_name = self.method_symbol(&call.type_name, &call.method, msig.is_export)
+        let params = resolve::copy_strings(&msig.type_params)
+        let mut inst_args: Vec<usize> = Vec::new()
+        if params.len() > 0 {
+            let pre = self.impl_pre_bound(msig, call.recv_ty)
+            let arg_tys = self.call_arg_tys(args)
+            let mut ok = false
+            inst_args = self.instance_args(msig, type_args, &arg_tys, &pre, call.s, call.t, &mut ok)
+            if !ok {
+                self.fail(fmt("arguments de type non inférés pour '{}.{}'", s2(cp(&call.type_name), cp(&call.method))))
+                return bad()
+            }
+        }
+        let self_sem = self.self_sem_ty(msig, &call.type_name, &inst_args)
+        let self_by_ref = msig.self_ref != 0
+        let mut self_lt = l_ptr()
+        if !self_by_ref {
+            self_lt = self.ty_llvm(self_sem)
+            if self.failed() {
+                return bad()
+            }
+        }
+        let recv_is_ref = self.is_ref_or_raw(call.recv_ty)
+        let temporary_self = self_by_ref && !recv_is_ref && !self.is_place_in(call.recv)
+        let mut temp_lty = no_ty()
+        let mut temp_slot = String.from("")
+        let mut arg_strs: Vec<string> = Vec::new()
+        // receveur
+        self.expected = no_ty()
+        let mut r = bad()
+        if temporary_self {
+            let value = self.eval_expr(call.recv)
+            if self.failed() {
+                return bad()
+            }
+            let slot = self.fresh_var("tmp_self")
+            self.wf("  {} = alloca {}", s2(cp(&slot), self.ll(value.lty)))
+            self.wf("  store {} {}, ptr {}", s3(self.ll(value.lty), cp(&value.v), cp(&slot)))
+            temp_lty = value.lty
+            temp_slot = cp(&slot)
+            r = val(l_ptr(), slot)
+        } else {
+            r = self.eval_method_receiver(call.recv, recv_is_ref, self_by_ref)
+            if self.failed() {
+                return bad()
+            }
+        }
+        let v0 = self.coerce(&r.v, r.lty, self_lt)
+        if self.failed() {
+            return bad()
+        }
+        arg_strs.push(fmt("{} {}", s2(self.ll(self_lt), v0)))
+        if !self_by_ref && !recv_is_ref {
+            self.null_moved_string(call.recv)
+        }
+        // arguments
+        let list = self.kids(args)
+        let mut i: usize = 0
+        while i < list.len() {
+            let a = *list.get(i)
+            let mut param = no_ty()
+            if i < msig.params.len() {
+                param = self.inst(*msig.params.get(i), &params, &inst_args)
+            }
+            self.expected = param
+            let ra = self.eval_expr(a)
+            self.expected = no_ty()
+            if self.failed() {
+                return bad()
+            }
+            let mut expected = ra.lty
+            if param != no_ty() {
+                let lt = self.llvm_of(param)
+                if lt != no_ty() {
+                    expected = lt
+                }
+            }
+            let v = self.coerce(&ra.v, ra.lty, expected)
+            if self.failed() {
+                return bad()
+            }
+            arg_strs.push(fmt("{} {}", s2(self.ll(expected), v)))
+            self.null_moved_string(a)
+            i += 1
+        }
+        let ret_sem = self.inst(msig.ret, &params, &inst_args)
+        let ret = self.ty_llvm(ret_sem)
+        if self.failed() {
+            return bad()
+        }
+        let arg_str = join(&arg_strs, ", ")
+        let exc = self.begin_exception_out_call(msig)
+        let mut call_name = String.from("")
+        if params.len() == 0 {
+            call_name = self.internal_call_name(&llvm_name, msig)
+        } else {
+            call_name = self.instance_symbol(&llvm_name, &inst_args)
+        }
+        let mut call_args = arg_str
+        if exc != "" {
+            call_args = fmt("{}, ptr {}", s2(call_args, cp(&exc)))
+        }
+        let tname = self.fresh_var("call")
+        if ret == l_void() {
+            self.wf("  call void @{}({})", s2(call_name, call_args))
+            self.drop_temporary_self(temporary_self, call.recv_ty, temp_lty, &temp_slot)
+            if exc != "" && !self.failed() {
+                self.finish_exception_out_call(&exc)
+            }
+            return val(l_void(), String.from(""))
+        }
+        self.wf("  {} = call {} @{}({})", s4(cp(&tname), self.ll(ret), call_name, call_args))
+        self.drop_temporary_self(temporary_self, call.recv_ty, temp_lty, &temp_slot)
+        if exc != "" && !self.failed() {
+            self.finish_exception_out_call(&exc)
+        }
+        if self.failed() {
+            return bad()
+        }
+        return val(ret, tname)
+    }
+
+    // `drop_temporary_self`
+    fn drop_temporary_self(&mut self, present: bool, sem: usize, lty: usize, slot: &str) {
+        if !present || self.copyable(sem) {
+            return
+        }
+        let value = self.fresh_var("tmp_self_v")
+        self.wf("  {} = load {}, ptr {}", s3(cp(&value), self.ll(lty), cp(slot)))
+        self.emit_deep_free(sem, lty, &value)
+    }
+
+    // `eval_method_receiver`
+    fn eval_method_receiver(&mut self, recv: usize, recv_is_ref: bool, self_by_ref: bool) -> Val {
+        if self_by_ref {
+            if recv_is_ref {
+                return self.eval_expr(recv)
+            }
+            let p = self.place_ptr(recv)
+            if self.failed() {
+                return bad()
+            }
+            return val(l_ptr(), cp(&p.ptr))
+        }
+        if recv_is_ref {
+            let r = self.eval_expr(recv)
+            if self.failed() {
+                return bad()
+            }
+            let rt = self.expr_ty(recv)
+            let mut pointee_sem = self.err_ty()
+            if self.is_ref_or_raw(rt) {
+                pointee_sem = self.tkid(rt, 0)
+            }
+            let pointee = self.ty_llvm(pointee_sem)
+            if self.failed() {
+                return bad()
+            }
+            let d = self.fresh_var("drecv")
+            self.wf("  {} = load {}, ptr {}", s3(cp(&d), self.ll(pointee), cp(&r.v)))
+            return val(pointee, d)
+        }
+        return self.eval_expr(recv)
+    }
+
+    // `eval_future_wait`
+    fn eval_future_wait(&mut self, future: usize) -> Val {
+        let future_sem = self.expr_ty(future)
+        let result_sem = self.as_future(future_sem)
+        if result_sem == no_ty() {
+            let tmp1 = self.show(future_sem)
+            self.fail(resolve::quoted("poll attend Future<T>, reçu '", &tmp1, "'"))
+            return bad()
+        }
+        let result_ty = self.ty_llvm(result_sem)
+        if self.failed() {
+            return bad()
+        }
+        let r = self.eval_expr(future)
+        if self.failed() {
+            return bad()
+        }
+        if r.lty != l_ptr() {
+            self.fail(String.from("la représentation d'une future doit être un pointeur"))
+            return bad()
+        }
+        let fv = cp(&r.v)
+        self.null_moved_string(future)
+        let poll_label = self.fresh_block("future_poll")
+        let pending_label = self.fresh_block("future_pending")
+        let ready_label = self.fresh_block("future_ready")
+        let mut output_ptr = String.from("null")
+        if result_ty != l_void() {
+            output_ptr = self.fresh_var("future_result")
+            self.wf("  {} = alloca {}", s2(cp(&output_ptr), self.ll(result_ty)))
+        }
+        let exception_slot = self.fresh_var("future_exception")
+        self.wf("  {} = alloca { ptr, i64 }", s1(cp(&exception_slot)))
+        self.wf("  store { ptr, i64 } zeroinitializer, ptr {}", s1(cp(&exception_slot)))
+        self.wf("  br label %{}", s1(cp(&poll_label)))
+        self.wf("{}:", s1(cp(&poll_label)))
+        let poll_slot = self.fresh_var("future_poll_slot")
+        let poll_fn = self.fresh_var("future_poll_fn")
+        let ready = self.fresh_var("future_is_ready")
+        self.wf("  {} = getelementptr { ptr, ptr }, ptr {}, i32 0, i32 {}", s3(cp(&poll_slot), cp(&fv), String.from("0")))
+        self.wf("  {} = load ptr, ptr {}", s2(cp(&poll_fn), poll_slot))
+        self.wf("  {} = call i1 {}(ptr {}, ptr {}, ptr {})", s5(cp(&ready), poll_fn, cp(&fv), cp(&output_ptr), cp(&exception_slot)))
+        self.wf("  br i1 {}, label %{}, label %{}", s3(ready, cp(&ready_label), cp(&pending_label)))
+        self.wf("{}:", s1(pending_label))
+        self.w("  call void @nova_rt_fiber_yield()\n")
+        self.wf("  br label %{}", s1(poll_label))
+        self.wf("{}:", s1(ready_label))
+        self.wf("  call void @nova_future_drop(ptr {})", s1(fv))
+        self.w("  call void @nova_rt_fiber_yield()\n")
+        self.finish_exception_out_call(&exception_slot)
+        if self.failed() {
+            return bad()
+        }
+        if result_ty == l_void() {
+            return val(l_void(), String.from(""))
+        }
+        let result = self.fresh_var("future_value")
+        self.wf("  {} = load {}, ptr {}", s3(cp(&result), self.ll(result_ty), output_ptr))
+        return val(result_ty, result)
+    }
+
+    // `begin_exception_out_call` : slot, ou "" sans slot
+    fn begin_exception_out_call(&mut self, sig: &FnSig) -> string {
+        if !sig.has_body || sig.is_async || sig.is_extern {
+            return String.from("")
+        }
+        let slot = self.fresh_var("call_exc_out")
+        self.wf("  {} = alloca { ptr, i64 }", s1(cp(&slot)))
+        self.wf("  store { ptr, i64 } zeroinitializer, ptr {}", s1(cp(&slot)))
+        return slot
+    }
+
+    // `finish_exception_out_call`
+    fn finish_exception_out_call(&mut self, slot: &str) {
+        let pair = self.fresh_var("call_exc_pair")
+        let tag = self.fresh_var("call_exc_tag")
+        let raised = self.fresh_var("call_raised")
+        let fail_label = self.fresh_block("call_fail")
+        let continue_label = self.fresh_block("call_continue")
+        self.wf("  {} = load { ptr, i64 }, ptr {}", s2(cp(&pair), cp(slot)))
+        self.wf("  {} = extractvalue { ptr, i64 } {}, 0", s2(cp(&tag), cp(&pair)))
+        self.wf("  {} = icmp ne ptr {}, null", s2(cp(&raised), tag))
+        self.wf("  br i1 {}, label %{}, label %{}", s3(raised, cp(&fail_label), cp(&continue_label)))
+        self.wf("{}:", s1(fail_label))
+        let drops = resolve::copy_strings(&self.unwind.drops)
+        if self.unwind.has_target {
+            let name = cp(&self.unwind.target_name)
+            let block = self.unwind.target_block
+            let mut alloca = String.from("")
+            let mut okv = false
+            match self.lookup(&name) {
+                Some(var) => {
+                    if var.lty == l_exc() {
+                        alloca = cp(&var.alloca)
+                        okv = true
+                    }
+                },
+                None => {
+                },
+            }
+            if !okv {
+                self.fail(resolve::quoted("slot d'exception '", &name, "' introuvable"))
+                return
+            }
+            self.wf("  store { ptr, i64 } {}, ptr {}", s2(pair, alloca))
+            let mut d: usize = 0
+            while d < drops.len() {
+                self.emit_drop_local(drops.get(d))
+                if self.failed() {
+                    return
+                }
+                d += 1
+            }
+            self.wf("  br label %bb{}", s1(num(block)))
+            self.wf("{}:", s1(continue_label))
+            return
+        }
+        let mut d: usize = 0
+        while d < drops.len() {
+            self.emit_drop_local(drops.get(d))
+            if self.failed() {
+                return
+            }
+            d += 1
+        }
+        if self.exception_out == "" {
+            self.fail(String.from("aucune sortie d'exception pour une fonction NOVA"))
+            return
+        }
+        let out = cp(&self.exception_out)
+        self.wf("  store { ptr, i64 } {}, ptr {}", s2(pair, out))
+        if self.ret_ty == l_void() {
+            self.w("  ret void\n")
+        } else {
+            self.wf("  ret {} zeroinitializer", s1(self.ll(self.ret_ty)))
+        }
+        self.wf("{}:", s1(continue_label))
+    }
+
+    // `emit_free_call_bound` (et `emit_free_call` avec `pre_bound` vide)
+    fn emit_free_call_bound(&mut self, name: &str, args: usize, type_args: usize, s: usize, t: usize, pre_bound: &Vec<Entry>) -> Val {
+        let mut so = codegen::mono::SigOf { sig: check::empty_sig(), is_method: false, llvm_name: String.from("") }
+        match self.sig_of(name) {
+            Some(found) => {
+                so = found
+            },
+            None => {
+                self.fail(resolve::quoted("signature introuvable pour '", name, "'"))
+                return bad()
+            },
+        }
+        let sig = &so.sig
+        let params = resolve::copy_strings(&sig.type_params)
+        let mut inst_args: Vec<usize> = Vec::new()
+        if params.len() > 0 {
+            let arg_tys = self.call_arg_tys(args)
+            let mut ok = false
+            inst_args = self.instance_args(sig, type_args, &arg_tys, pre_bound, s, t, &mut ok)
+            if !ok {
+                self.fail(resolve::quoted("arguments de type non inférés pour '", name, "'"))
+                return bad()
+            }
+        }
+        let mut call_name = String.from("")
+        if params.len() == 0 {
+            call_name = self.internal_call_name(&so.llvm_name, sig)
+        } else {
+            call_name = self.instance_symbol(&so.llvm_name, &inst_args)
+        }
+        let mut arg_strs: Vec<string> = Vec::new()
+        let list = self.kids(args)
+        let mut i: usize = 0
+        while i < list.len() {
+            let a = *list.get(i)
+            let mut param = no_ty()
+            if i < sig.params.len() {
+                param = self.inst(*sig.params.get(i), &params, &inst_args)
+            }
+            self.expected = param
+            let r = self.eval_expr(a)
+            self.expected = no_ty()
+            if self.failed() {
+                return bad()
+            }
+            let mut expected = r.lty
+            if param != no_ty() {
+                let lt = self.llvm_of(param)
+                if lt != no_ty() {
+                    expected = lt
+                }
+            }
+            let v = self.coerce(&r.v, r.lty, expected)
+            if self.failed() {
+                return bad()
+            }
+            arg_strs.push(fmt("{} {}", s2(self.ll(expected), v)))
+            self.null_moved_string(a)
+            i += 1
+        }
+        let ret_sem = self.inst(sig.ret, &params, &inst_args)
+        let ret = self.ty_llvm(ret_sem)
+        if self.failed() {
+            return bad()
+        }
+        let arg_str = join(&arg_strs, ", ")
+        let exc = self.begin_exception_out_call(sig)
+        let mut call_args = arg_str
+        if exc != "" {
+            if call_args == "" {
+                call_args = fmt("ptr {}", s1(cp(&exc)))
+            } else {
+                call_args = fmt("{}, ptr {}", s2(call_args, cp(&exc)))
+            }
+        }
+        let tv = self.fresh_var("call")
+        if ret == l_void() {
+            self.wf("  call void @{}({})", s2(call_name, call_args))
+            if exc != "" {
+                self.finish_exception_out_call(&exc)
+            }
+            return val(l_void(), String.from(""))
+        }
+        self.wf("  {} = call {} @{}({})", s4(cp(&tv), self.ll(ret), call_name, call_args))
+        if exc != "" {
+            self.finish_exception_out_call(&exc)
+            if self.failed() {
+                return bad()
+            }
+        }
+        return val(ret, tv)
+    }
+}

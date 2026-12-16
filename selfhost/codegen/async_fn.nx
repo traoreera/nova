@@ -1,0 +1,244 @@
+// Fonctions `async` : future paresseuse, callbacks poll/drop et fibre
+// (disposition partagée avec `runtime/async.c`) : port de `codegen/async_fn.rs`.
+
+use std::collections::vec::Vec;
+use std::collections::hash_map::HashMap;
+use std::text::StringBuilder;
+use codegen::Gen;
+use codegen::cp;
+use codegen::s1;
+use codegen::s2;
+use codegen::s3;
+use codegen::num;
+use codegen::fmt;
+use codegen::no_ty;
+use codegen::l_void;
+use codegen::l_ptr;
+
+// Noms et disposition de l'état d'une future (`FutureLayout`).
+struct FutureLayout {
+    state_ty: string,
+    poll_name: string,
+    drop_name: string,
+    entry_name: string,
+    args_start: usize,
+    // `no_ty()` = pas de case résultat
+    result_field: usize,
+}
+
+// ligne `fmt(template, args)` + saut de ligne dans `out`
+fn wl(out: &mut StringBuilder, template: &str, args: Vec<string>) {
+    let line = fmt(template, args)
+    out.push_str(&line)
+    out.push_str("\n")
+}
+
+impl Gen {
+    // `emit_async_future`
+    fn emit_async_future(&mut self, llvm_name: &str, body_name: &str, params: &Vec<string>, param_tys: &Vec<usize>, param_sem_tys: &Vec<usize>, result_sem: usize, result_ty: usize, out: &mut StringBuilder) {
+        let suffix = self.symbol_stem(llvm_name)
+        let has_result = result_ty != l_void()
+        let mut args_start: usize = 5
+        let mut result_field = no_ty()
+        if has_result {
+            args_start = 6
+            result_field = 5
+        }
+        let layout = FutureLayout {
+            state_ty: fmt("%nova_future_state_{}", s1(cp(&suffix))),
+            poll_name: fmt("nova_async_poll_{}", s1(cp(&suffix))),
+            drop_name: fmt("nova_async_drop_{}", s1(cp(&suffix))),
+            entry_name: fmt("nova_async_entry_{}", s1(cp(&suffix))),
+            args_start: args_start,
+            result_field: result_field,
+        }
+        self.emit_future_constructor(llvm_name, params, param_tys, result_ty, &layout, out)
+        self.emit_future_poll(result_ty, &layout, out)
+        self.emit_future_entry(body_name, param_tys, param_sem_tys, result_ty, &layout, out)
+        self.emit_future_drop(param_tys, param_sem_tys, result_sem, result_ty, &layout, out)
+    }
+
+    fn param_lty(&self, param_tys: &Vec<usize>, index: usize) -> usize {
+        if index < param_tys.len() {
+            return *param_tys.get(index)
+        }
+        return l_ptr()
+    }
+
+    // le paramètre `index` a un type sémantique connu et non copiable
+    fn param_owned(&self, param_sem_tys: &Vec<usize>, index: usize) -> bool {
+        return index < param_sem_tys.len() && !self.copyable(*param_sem_tys.get(index))
+    }
+
+    // `emit_future_constructor`
+    fn emit_future_constructor(&mut self, llvm_name: &str, params: &Vec<string>, param_tys: &Vec<usize>, result_ty: usize, layout: &FutureLayout, out: &mut StringBuilder) {
+        let st = &layout.state_ty
+        let mut fields = StringBuilder::from("ptr, ptr, ptr, i1, { ptr, i64 }")
+        if layout.result_field != no_ty() {
+            fields.push_str(", ")
+            let tmp5 = self.ll(result_ty)
+            fields.push_str(&tmp5)
+        }
+        let mut i: usize = 0
+        while i < param_tys.len() {
+            fields.push_str(", ")
+            let tmp4 = self.ll(*param_tys.get(i))
+            fields.push_str(&tmp4)
+            i += 1
+        }
+        wl(out, "{} = type { {} }", s2(cp(st), fields.to_string()))
+        out.push_str("define ptr @")
+        out.push_str(llvm_name)
+        out.push_str("(")
+        i = 0
+        while i < params.len() {
+            if i > 0 {
+                out.push_str(", ")
+            }
+            let ty = self.param_lty(param_tys, i)
+            let tmp3 = self.ll(ty)
+            out.push_str(&tmp3)
+            out.push_str(" %")
+            let tmp2 = codegen::sanitize(params.get(i))
+            out.push_str(&tmp2)
+            i += 1
+        }
+        out.push_str(") {\nbb0:\n")
+        wl(out, "  %future_size_ptr = getelementptr {}, ptr null, i32 1", s1(cp(st)))
+        out.push_str("  %future_size = ptrtoint ptr %future_size_ptr to i64\n")
+        out.push_str("  %future = call ptr @nova_rt_alloc(i64 %future_size)\n")
+        wl(out, "  store {} zeroinitializer, ptr %future", s1(cp(st)))
+        wl(out, "  %future_poll_slot = getelementptr {}, ptr %future, i32 0, i32 0", s1(cp(st)))
+        wl(out, "  store ptr @{}, ptr %future_poll_slot", s1(cp(&layout.poll_name)))
+        wl(out, "  %future_drop_slot = getelementptr {}, ptr %future, i32 0, i32 1", s1(cp(st)))
+        wl(out, "  store ptr @{}, ptr %future_drop_slot", s1(cp(&layout.drop_name)))
+        wl(out, "  %future_fiber_slot = getelementptr {}, ptr %future, i32 0, i32 2", s1(cp(st)))
+        out.push_str("  store ptr null, ptr %future_fiber_slot\n")
+        wl(out, "  %future_done_slot = getelementptr {}, ptr %future, i32 0, i32 3", s1(cp(st)))
+        out.push_str("  store i1 false, ptr %future_done_slot\n")
+        wl(out, "  %future_exception_slot = getelementptr {}, ptr %future, i32 0, i32 4", s1(cp(st)))
+        out.push_str("  store { ptr, i64 } zeroinitializer, ptr %future_exception_slot\n")
+        i = 0
+        while i < params.len() {
+            let ty = self.param_lty(param_tys, i)
+            let field = i + layout.args_start
+            wl(out, "  %future_arg_slot_{} = getelementptr {}, ptr %future, i32 0, i32 {}", s3(num(i), cp(st), num(field)))
+            let mut store: Vec<string> = Vec::new()
+            store.push(self.ll(ty))
+            store.push(codegen::sanitize(params.get(i)))
+            store.push(num(i))
+            wl(out, "  store {} %{}, ptr %future_arg_slot_{}", store)
+            i += 1
+        }
+        out.push_str("  ret ptr %future\n}\n\n")
+    }
+
+    // `emit_future_poll`
+    fn emit_future_poll(&mut self, result_ty: usize, layout: &FutureLayout, out: &mut StringBuilder) {
+        let st = &layout.state_ty
+        wl(out, "define internal i1 @{}(ptr %future, ptr %out, ptr %exc_out) {", s1(cp(&layout.poll_name)))
+        out.push_str("bb0:\n")
+        wl(out, "  %poll_done_slot = getelementptr {}, ptr %future, i32 0, i32 3", s1(cp(st)))
+        out.push_str("  %poll_done = load i1, ptr %poll_done_slot\n  br i1 %poll_done, label %ready, label %start\nstart:\n")
+        wl(out, "  %poll_fiber_slot = getelementptr {}, ptr %future, i32 0, i32 2", s1(cp(st)))
+        out.push_str("  %poll_fiber = load ptr, ptr %poll_fiber_slot\n")
+        out.push_str("  %poll_fiber_null = icmp eq ptr %poll_fiber, null\n")
+        out.push_str("  br i1 %poll_fiber_null, label %create_fiber, label %resume_existing\ncreate_fiber:\n")
+        wl(out, "  %new_fiber = call ptr @nova_rt_fiber_create(ptr @{}, ptr %future)", s1(cp(&layout.entry_name)))
+        out.push_str("  store ptr %new_fiber, ptr %poll_fiber_slot\n")
+        out.push_str("  call void @nova_rt_fiber_resume(ptr %new_fiber)\n")
+        out.push_str("  br label %check_done\nresume_existing:\n")
+        out.push_str("  call void @nova_rt_fiber_resume(ptr %poll_fiber)\n")
+        out.push_str("  br label %check_done\ncheck_done:\n")
+        out.push_str("  %poll_completed = load i1, ptr %poll_done_slot\n")
+        out.push_str("  br i1 %poll_completed, label %ready, label %pending\npending:\n")
+        out.push_str("  ret i1 false\nready:\n")
+        out.push_str("  %poll_exc_out_is_null = icmp eq ptr %exc_out, null\n  br i1 %poll_exc_out_is_null, label %ready_result, label %ready_copy_exception\nready_copy_exception:\n")
+        wl(out, "  %poll_exception_slot = getelementptr {}, ptr %future, i32 0, i32 4", s1(cp(st)))
+        out.push_str("  %poll_exception = load { ptr, i64 }, ptr %poll_exception_slot\n  store { ptr, i64 } %poll_exception, ptr %exc_out\n  br label %ready_result\nready_result:\n")
+        if layout.result_field != no_ty() {
+            let rl = self.ll(result_ty)
+            out.push_str("  %out_is_null = icmp eq ptr %out, null\n  br i1 %out_is_null, label %ready_unread, label %ready_take\nready_take:\n")
+            wl(out, "  %poll_result_slot = getelementptr {}, ptr %future, i32 0, i32 {}", s2(cp(st), num(layout.result_field)))
+            wl(out, "  %poll_result = load {}, ptr %poll_result_slot", s1(cp(&rl)))
+            wl(out, "  store {} %poll_result, ptr %out", s1(cp(&rl)))
+            wl(out, "  store {} zeroinitializer, ptr %poll_result_slot", s1(rl))
+            out.push_str("  ret i1 true\nready_unread:\n  ret i1 true\n}\n\n")
+        } else {
+            out.push_str("  ret i1 true\n}\n\n")
+        }
+    }
+
+    // `emit_future_entry`
+    fn emit_future_entry(&mut self, body_name: &str, param_tys: &Vec<usize>, param_sem_tys: &Vec<usize>, result_ty: usize, layout: &FutureLayout, out: &mut StringBuilder) {
+        let st = &layout.state_ty
+        wl(out, "define internal void @{}(ptr %future) {", s1(cp(&layout.entry_name)))
+        out.push_str("bb0:\n")
+        let mut args = StringBuilder::new()
+        let mut i: usize = 0
+        while i < param_tys.len() {
+            let tl = self.ll(*param_tys.get(i))
+            let field = i + layout.args_start
+            wl(out, "  %entry_arg_slot_{} = getelementptr {}, ptr %future, i32 0, i32 {}", s3(num(i), cp(st), num(field)))
+            wl(out, "  %entry_arg_{} = load {}, ptr %entry_arg_slot_{}", s3(num(i), cp(&tl), num(i)))
+            if self.param_owned(param_sem_tys, i) {
+                wl(out, "  store {} zeroinitializer, ptr %entry_arg_slot_{}", s2(cp(&tl), num(i)))
+            }
+            let tmp1 = fmt("{} %entry_arg_{}, ", s2(tl, num(i)))
+            args.push_str(&tmp1)
+            i += 1
+        }
+        wl(out, "  %entry_exception_slot = getelementptr {}, ptr %future, i32 0, i32 4", s1(cp(st)))
+        args.push_str("ptr %entry_exception_slot")
+        if result_ty == l_void() {
+            wl(out, "  call void @{}({})", s2(cp(body_name), args.to_string()))
+        } else {
+            let rl = self.ll(result_ty)
+            wl(out, "  %entry_result = call {} @{}({})", s3(cp(&rl), cp(body_name), args.to_string()))
+            wl(out, "  %entry_result_slot = getelementptr {}, ptr %future, i32 0, i32 {}", s2(cp(st), num(layout.result_field)))
+            wl(out, "  store {} %entry_result, ptr %entry_result_slot", s1(rl))
+        }
+        wl(out, "  %entry_done_slot = getelementptr {}, ptr %future, i32 0, i32 3", s1(cp(st)))
+        out.push_str("  store i1 true, ptr %entry_done_slot\n  ret void\n}\n\n")
+    }
+
+    // `emit_future_drop` : les destructions sont écrites par un état de
+    // fonction vierge (`drop_gen`), après les chargements
+    fn emit_future_drop(&mut self, param_tys: &Vec<usize>, param_sem_tys: &Vec<usize>, result_sem: usize, result_ty: usize, layout: &FutureLayout, out: &mut StringBuilder) {
+        let st = &layout.state_ty
+        wl(out, "define internal void @{}(ptr %future) {", s1(cp(&layout.drop_name)))
+        out.push_str("bb0:\n")
+        wl(out, "  %drop_fiber_slot = getelementptr {}, ptr %future, i32 0, i32 2", s1(cp(st)))
+        out.push_str("  %drop_fiber = load ptr, ptr %drop_fiber_slot\n")
+        out.push_str("  call void @nova_rt_fiber_destroy(ptr %drop_fiber)\n")
+        let file = self.file
+        self.reset_function(file, no_ty())
+        if layout.result_field != no_ty() {
+            let rl = self.ll(result_ty)
+            wl(out, "  %drop_result_slot = getelementptr {}, ptr %future, i32 0, i32 {}", s2(cp(st), num(layout.result_field)))
+            wl(out, "  %drop_result = load {}, ptr %drop_result_slot", s1(rl))
+            self.emit_deep_free(result_sem, result_ty, "%drop_result")
+            if self.failed() {
+                return
+            }
+        }
+        let mut i: usize = 0
+        while i < param_tys.len() {
+            if self.param_owned(param_sem_tys, i) {
+                let ty = *param_tys.get(i)
+                let tl = self.ll(ty)
+                let field = i + layout.args_start
+                wl(out, "  %drop_arg_slot_{} = getelementptr {}, ptr %future, i32 0, i32 {}", s3(num(i), cp(st), num(field)))
+                wl(out, "  %drop_arg_{} = load {}, ptr %drop_arg_slot_{}", s3(num(i), tl, num(i)))
+                let name = fmt("%drop_arg_{}", s1(num(i)))
+                self.emit_deep_free(*param_sem_tys.get(i), ty, &name)
+                if self.failed() {
+                    return
+                }
+            }
+            i += 1
+        }
+        out.push_str(self.out.as_str())
+        out.push_str("  call void @free(ptr %future)\n  ret void\n}\n\n")
+    }
+}

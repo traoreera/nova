@@ -1001,13 +1001,18 @@ struct LastUse {
     used: Vec<bool>,
     cursor: usize,
     stmt_idx: usize,
-    in_loop: bool,
+    // index des instructions de boucle englobant l'instruction courante
+    loops: Vec<usize>,
+    // nombre de boucles englobant la déclaration de chaque uid
+    decl_depth: Vec<usize>,
 }
 
 impl LastUse {
     fn declare(&mut self, name: &str) {
         let uid = self.next_uid
         self.next_uid += 1
+        let depth = self.loops.len()
+        self.decl_depth.push(depth)
         self.last.push(0)
         self.used.push(false)
         let at = self.scopes.len() - 1
@@ -1074,20 +1079,18 @@ impl LastUse {
             }
         } else if is(nodes, s, "While") {
             self.expr(nodes, kid(nodes, s, 0))
-            let saved_loop = self.in_loop
-            self.in_loop = true
+            self.loops.push(self.stmt_idx)
             self.block(nodes, kid(nodes, s, 1))
-            self.in_loop = saved_loop
+            let ignored_loop = self.loops.pop()
         } else if is(nodes, s, "For") {
             self.expr(nodes, kid(nodes, s, 1))
             self.expr(nodes, kid(nodes, s, 2))
             self.push_scope()
             let own_t37 = text_of(nodes, kid(nodes, s, 0))
             self.declare(&own_t37)
-            let saved_loop = self.in_loop
-            self.in_loop = true
+            self.loops.push(self.stmt_idx)
             self.block(nodes, kid(nodes, s, 3))
-            self.in_loop = saved_loop
+            let ignored_loop = self.loops.pop()
             self.pop_scope()
         } else if is(nodes, s, "Match") {
             self.expr(nodes, kid(nodes, s, 0))
@@ -1171,12 +1174,17 @@ impl LastUse {
         if uid == no_ty() {
             return
         }
-        if self.in_loop {
-            self.last.set(uid, no_ty())
-        } else if !*self.used.get(uid) {
-            self.last.set(uid, self.stmt_idx)
-        } else if *self.last.get(uid) < self.stmt_idx {
-            self.last.set(uid, self.stmt_idx)
+        // un usage dans une boucle qui n'englobe pas la déclaration vaut
+        // pour toute la boucle la plus externe dans ce cas
+        let depth = *self.decl_depth.get(uid)
+        let mut index = self.stmt_idx
+        if self.loops.len() > depth {
+            index = *self.loops.get(depth)
+        }
+        if !*self.used.get(uid) {
+            self.last.set(uid, index)
+        } else if *self.last.get(uid) < index {
+            self.last.set(uid, index)
         }
         self.used.set(uid, true)
     }
@@ -4120,7 +4128,7 @@ impl Owner {
         }
         let body = kid(nodes, function, 5)
         if body != 0 {
-            let mut lu = LastUse { scopes: Vec::new(), next_uid: 0, last: Vec::new(), used: Vec::new(), cursor: 0, stmt_idx: 0, in_loop: false }
+            let mut lu = LastUse { scopes: Vec::new(), next_uid: 0, last: Vec::new(), used: Vec::new(), cursor: 0, stmt_idx: 0, loops: Vec::new(), decl_depth: Vec::new() }
             lu.push_scope()
             let mut q: usize = 0
             while q < param_count(nodes, function) {

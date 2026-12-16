@@ -1,0 +1,465 @@
+// `print`, construction et extraction de variantes d'enum, opérateur `?` :
+// port de `codegen/variants.rs`.
+
+use std::collections::vec::Vec;
+use std::text::StringBuilder;
+use check::Entry;
+use codegen::Gen;
+use codegen::Val;
+use codegen::Slot;
+use codegen::cp;
+use codegen::num;
+use codegen::s1;
+use codegen::s2;
+use codegen::s3;
+use codegen::s4;
+use codegen::s5;
+use codegen::s6;
+use codegen::fmt;
+use codegen::no_ty;
+use codegen::l_void;
+use codegen::l_ptr;
+use codegen::l_i64;
+use codegen::arith::bad;
+use codegen::arith::val;
+use codegen::infer::VariantRef;
+
+fn no_variant() -> VariantRef {
+    return VariantRef { found: false, enum_name: String.from(""), variant: String.from("") }
+}
+
+impl Gen {
+    // `emit_print`
+    fn emit_print(&mut self, args: usize) {
+        let list = self.kids(args)
+        let mut ltys: Vec<usize> = Vec::new()
+        let mut vals: Vec<string> = Vec::new()
+        let mut tys: Vec<usize> = Vec::new()
+        let mut i: usize = 0
+        while i < list.len() {
+            let a = *list.get(i)
+            let r = self.eval_expr(a)
+            if self.failed() {
+                return
+            }
+            ltys.push(r.lty)
+            vals.push(cp(&r.v))
+            tys.push(self.expr_ty(a))
+            i += 1
+        }
+        let mut k: usize = 0
+        while k < vals.len() {
+            let t = *ltys.get(k)
+            let v = cp(vals.get(k))
+            let ty = *tys.get(k)
+            let kind = self.kind(ty)
+            if kind == 1 {
+                let sel = self.fresh_var("pb")
+                self.wf("  {} = select i1 {}, ptr @.nova_fmt_true, ptr @.nova_fmt_false", s2(cp(&sel), v))
+                self.wf("  call i32 (ptr, ...) @printf(ptr @.nova_fmt_s, ptr {})", s1(sel))
+            } else if kind == 2 {
+                let c32 = self.fresh_var("pc")
+                self.wf("  {} = trunc i64 {} to i32", s2(cp(&c32), v))
+                self.wf("  call i32 (ptr, ...) @printf(ptr @.nova_fmt_c, i32 {})", s1(c32))
+            } else if kind == 3 {
+                let signed = self.tflag(ty)
+                let i64t = self.lt_int(64, signed)
+                let cv = self.coerce(&v, t, i64t)
+                if self.failed() {
+                    return
+                }
+                let mut f = "@.nova_fmt_u"
+                if signed {
+                    f = "@.nova_fmt_i"
+                }
+                self.wf("  call i32 (ptr, ...) @printf(ptr {}, i64 {})", s2(cp(f), cv))
+            } else if kind == 4 {
+                let f64t = self.lt_float(64)
+                let cv = self.coerce(&v, t, f64t)
+                if self.failed() {
+                    return
+                }
+                self.wf("  call i32 (ptr, ...) @printf(ptr @.nova_fmt_f, double {})", s1(cv))
+            } else if kind == 5 || kind == 6 {
+                self.emit_print_text(&v, t)
+            } else if kind == 7 {
+                if self.kind(self.tkid(ty, 0)) == 6 {
+                    self.emit_print_text(&v, t)
+                } else {
+                    self.wf("  call i32 (ptr, ...) @printf(ptr @.nova_fmt_p, ptr {})", s1(v))
+                }
+            } else if kind == 8 {
+                self.wf("  call i32 (ptr, ...) @printf(ptr @.nova_fmt_p, ptr {})", s1(v))
+            } else if kind == 0 {
+                self.fail(String.from("print ne peut pas afficher void"))
+                return
+            } else {
+                let tmp1 = self.show(ty)
+                self.fail(resolve::quoted("print ne supporte pas le type '", &tmp1, "'"))
+                return
+            }
+            k += 1
+        }
+        self.w("  call i32 (ptr, ...) @printf(ptr @.nova_fmt_nl)\n")
+    }
+
+    // `variant_ref` : `path` nœud `Path`
+    fn variant_ref(&self, path: usize) -> VariantRef {
+        let parts = self.segs(path)
+        if parts.len() == 1 {
+            let name = parts.get(0)
+            let mut found = String.from("")
+            let mut count: usize = 0
+            let mut e: usize = 0
+            while e < self.m.o.c.r.program.enums.len() {
+                let info = self.m.o.c.r.program.enums.get(e)
+                let mut v: usize = 0
+                while v < info.variants.len() {
+                    let variant = info.variants.get(v)
+                    if variant.name == name {
+                        count += 1
+                        found = cp(&info.name)
+                        break
+                    }
+                    v += 1
+                }
+                e += 1
+            }
+            if count == 1 {
+                return VariantRef { found: true, enum_name: found, variant: cp(name) }
+            }
+            return no_variant()
+        }
+        if parts.len() == 2 {
+            let ei = self.enum_index(parts.get(0))
+            if ei == no_ty() {
+                return no_variant()
+            }
+            let info = self.m.o.c.r.program.enums.get(ei)
+            let mut v: usize = 0
+            while v < info.variants.len() {
+                let variant = info.variants.get(v)
+                if variant.name == parts.get(1) {
+                    return VariantRef { found: true, enum_name: cp(parts.get(0)), variant: cp(parts.get(1)) }
+                }
+                v += 1
+            }
+        }
+        return no_variant()
+    }
+
+    // charges utiles déclarées d'une variante ; `ok` faux (message dans `ty_err`) si inconnue
+    fn variant_payloads(&mut self, enum_name: &str, vname: &str, ok: &mut bool) -> Vec<usize> {
+        let ei = self.enum_index(enum_name)
+        if ei == no_ty() {
+            self.ty_err = resolve::quoted("enum '", enum_name, "' inconnu")
+            *ok = false
+            return Vec::new()
+        }
+        let info = self.m.o.c.r.program.enums.get(ei)
+        let mut v: usize = 0
+        while v < info.variants.len() {
+            let variant = info.variants.get(v)
+            if variant.name == vname {
+                *ok = true
+                return resolve::copy_usizes(&variant.payload)
+            }
+            v += 1
+        }
+        self.ty_err = fmt("variante '{}.{}' inconnue", s2(cp(enum_name), cp(vname)))
+        *ok = false
+        return Vec::new()
+    }
+
+    fn enum_params(&self, enum_name: &str) -> Vec<string> {
+        let ei = self.enum_index(enum_name)
+        let info = self.m.o.c.r.program.enums.get(ei)
+        return resolve::copy_strings(&info.type_params)
+    }
+
+    // `infer_variant_args` : `ok` faux (message dans `ty_err`) en cas d'erreur
+    fn infer_variant_args(&mut self, enum_name: &str, vname: &str, arg_tys: &Vec<usize>, ok: &mut bool) -> Vec<usize> {
+        let payloads = self.variant_payloads(enum_name, vname, ok)
+        if !*ok {
+            return Vec::new()
+        }
+        if payloads.len() != arg_tys.len() {
+            self.ty_err = fmt("la variante '{}.{}' attend {} argument(s), {} fourni(s)", s4(cp(enum_name), cp(vname), num(payloads.len()), num(arg_tys.len())))
+            *ok = false
+            return Vec::new()
+        }
+        let params = self.enum_params(enum_name)
+        let mut map: Vec<Entry> = Vec::new()
+        let mut i: usize = 0
+        while i < payloads.len() {
+            let expected = types::substitute_params(&mut self.m.o.c.r, *payloads.get(i), &params)
+            self.collect_params(expected, *arg_tys.get(i), &mut map)
+            i += 1
+        }
+        let mut out: Vec<usize> = Vec::new()
+        let mut p: usize = 0
+        while p < params.len() {
+            out.push(self.entry_or_error(&map, params.get(p)))
+            p += 1
+        }
+        return out
+    }
+
+    // `build_variant`
+    fn build_variant(&mut self, enum_name: &str, vname: &str, args: &Vec<usize>, ltys: &Vec<usize>, vals: &Vec<string>) -> Val {
+        let layout = self.layout_or_fail(enum_name, args)
+        if self.failed() {
+            return bad()
+        }
+        let vi = self.layout_variant(layout, vname)
+        if vi == no_ty() {
+            self.fail(fmt("variante '{}.{}' inconnue", s2(cp(enum_name), cp(vname))))
+            return bad()
+        }
+        let n = self.slot_count(layout, vi)
+        if n != vals.len() {
+            self.fail(fmt("variante '{}.{}' : nombre de champs incorrect", s2(cp(enum_name), cp(vname))))
+            return bad()
+        }
+        let elt = self.layout_lty(layout)
+        let cur = self.fresh_var("evar")
+        self.wf("  {} = insertvalue {} zeroinitializer, i64 {}, 0", s3(cp(&cur), self.ll(elt), codegen::inum(self.variant_tag(layout, vi))))
+        let mut result = cur
+        let mut i: usize = 0
+        while i < n {
+            let slot = self.slot_of(layout, vi, i)
+            let v = self.coerce(vals.get(i), *ltys.get(i), slot.lty)
+            if self.failed() {
+                return bad()
+            }
+            let next = self.fresh_var("efld")
+            self.wf("  {} = insertvalue {} {}, {} {}, {}", s6(cp(&next), self.ll(elt), result, self.ll(slot.lty), v, num(slot.idx)))
+            result = next
+            i += 1
+        }
+        return val(elt, result)
+    }
+
+    // arguments de type de l'enum attendus par le contexte (`expected.take()`)
+    fn take_expected_enum_args(&mut self, enum_name: &str) -> Vec<usize> {
+        let e = self.expected
+        self.expected = no_ty()
+        if e != no_ty() && self.kind(e) == 10 && self.tname(e) == enum_name {
+            return self.tkids(e)
+        }
+        return Vec::new()
+    }
+
+    // `eval_variant_call`
+    fn eval_variant_call(&mut self, enum_name: &str, vname: &str, args: usize) -> Val {
+        let mut ok = true
+        let payloads = self.variant_payloads(enum_name, vname, &mut ok)
+        if !ok {
+            let message = cp(&self.ty_err)
+            self.fail(message)
+            return bad()
+        }
+        let list = self.kids(args)
+        if payloads.len() != list.len() {
+            self.fail(fmt("la variante '{}.{}' attend {} argument(s), {} fourni(s)", s4(cp(enum_name), cp(vname), num(payloads.len()), num(list.len()))))
+            return bad()
+        }
+        let params = self.enum_params(enum_name)
+        let mut args_ty = self.take_expected_enum_args(enum_name)
+        if args_ty.len() != params.len() {
+            let arg_tys = self.call_arg_tys(args)
+            args_ty = self.infer_variant_args(enum_name, vname, &arg_tys, &mut ok)
+            if !ok {
+                let message = cp(&self.ty_err)
+                self.fail(message)
+                return bad()
+            }
+        }
+        let mut concrete: Vec<usize> = Vec::new()
+        let mut c: usize = 0
+        while c < payloads.len() {
+            concrete.push(self.inst(*payloads.get(c), &params, &args_ty))
+            c += 1
+        }
+        let mut ltys: Vec<usize> = Vec::new()
+        let mut vals: Vec<string> = Vec::new()
+        let mut i: usize = 0
+        while i < list.len() {
+            let a = *list.get(i)
+            self.expected = *concrete.get(i)
+            let r = self.eval_expr(a)
+            self.expected = no_ty()
+            if self.failed() {
+                return bad()
+            }
+            ltys.push(r.lty)
+            vals.push(cp(&r.v))
+            self.null_moved_string(a)
+            i += 1
+        }
+        return self.build_variant(enum_name, vname, &args_ty, &ltys, &vals)
+    }
+
+    // `eval_variant_path`
+    fn eval_variant_path(&mut self, enum_name: &str, vname: &str) -> Val {
+        let mut ok = true
+        let payloads = self.variant_payloads(enum_name, vname, &mut ok)
+        if !ok {
+            let message = cp(&self.ty_err)
+            self.fail(message)
+            return bad()
+        }
+        if payloads.len() > 0 {
+            self.fail(fmt("la variante '{}.{}' attend des arguments", s2(cp(enum_name), cp(vname))))
+            return bad()
+        }
+        let params = self.enum_params(enum_name)
+        let e = self.expected
+        self.expected = no_ty()
+        let mut args_ty: Vec<usize> = Vec::new()
+        if e != no_ty() && self.kind(e) == 10 && self.tname(e) == enum_name {
+            args_ty = self.tkids(e)
+        } else {
+            let mut p: usize = 0
+            while p < params.len() {
+                args_ty.push(self.err_ty())
+                p += 1
+            }
+        }
+        let ltys: Vec<usize> = Vec::new()
+        let vals: Vec<string> = Vec::new()
+        return self.build_variant(enum_name, vname, &args_ty, &ltys, &vals)
+    }
+
+    // `eval_question`
+    fn eval_question(&mut self, inner: usize) -> Val {
+        let r = self.eval_expr(inner)
+        if self.failed() {
+            return bad()
+        }
+        let v = cp(&r.v)
+        let sty = self.expr_ty(inner)
+        if !self.as_enum(sty) {
+            self.fail(String.from("'?' sur une valeur qui n'est pas un enum"))
+            return bad()
+        }
+        let ename = self.tname(sty)
+        let args = self.tkids(sty)
+        let mut ok_name = "Some"
+        let mut err_name = "None"
+        if ename == "Result" {
+            ok_name = "Ok"
+            err_name = "Err"
+        } else if ename != "Option" {
+            self.fail(resolve::quoted("'?' non défini pour '", &ename, "'"))
+            return bad()
+        }
+        let layout = self.layout_or_fail(&ename, &args)
+        if self.failed() {
+            return bad()
+        }
+        let ok_v = self.layout_variant(layout, ok_name)
+        if ok_v == no_ty() {
+            self.fail(fmt("variante '{}.{}' manquante", s2(ename, cp(ok_name))))
+            return bad()
+        }
+        let err_v = self.layout_variant(layout, err_name)
+        if err_v == no_ty() {
+            self.fail(fmt("variante '{}.{}' manquante", s2(ename, cp(err_name))))
+            return bad()
+        }
+        if self.slot_count(layout, ok_v) != 1 {
+            self.fail(String.from("'?' exige une variante de succès à un seul champ"))
+            return bad()
+        }
+        let ok_slot = self.slot_of(layout, ok_v, 0)
+        let elt = self.layout_lty(layout)
+        let tagv = self.fresh_var("qtag")
+        self.wf("  {} = extractvalue {} {}, 0", s3(cp(&tagv), self.ll(elt), cp(&v)))
+        let cmp = self.fresh_var("qcmp")
+        self.wf("  {} = icmp eq i64 {}, {}", s3(cp(&cmp), tagv, codegen::inum(self.variant_tag(layout, ok_v))))
+        let ok_b = self.fresh_block("qok")
+        let err_b = self.fresh_block("qerr")
+        let join_b = self.fresh_block("qjoin")
+        self.wf("  br i1 {}, label %{}, label %{}", s3(cmp, cp(&ok_b), cp(&err_b)))
+        self.wf("{}:", s1(ok_b))
+        let payload = self.fresh_var("qpay")
+        self.wf("  {} = extractvalue {} {}, {}", s4(cp(&payload), self.ll(elt), cp(&v), num(ok_slot.idx)))
+        self.wf("  br label %{}", s1(cp(&join_b)))
+        self.wf("{}:", s1(err_b))
+        self.emit_question_early_return(&ename, err_name, layout, &v)
+        if self.failed() {
+            return bad()
+        }
+        self.wf("{}:", s1(join_b))
+        return val(ok_slot.lty, payload)
+    }
+
+    // `emit_question_early_return`
+    fn emit_question_early_return(&mut self, ename: &str, err_name: &str, layout: usize, v: &str) {
+        let rs = self.ret_sem
+        if !self.as_enum(rs) {
+            self.fail(String.from("'?' exige un type de retour Option/Result"))
+            return
+        }
+        let rename = self.tname(rs)
+        let rargs = self.tkids(rs)
+        if rename != ename {
+            self.fail(fmt("'?' : retour '{}' incompatible avec '{}'", s2(rename, cp(ename))))
+            return
+        }
+        let rlayout = self.layout_or_fail(&rename, &rargs)
+        if self.failed() {
+            return
+        }
+        let rv = self.layout_variant(rlayout, err_name)
+        if rv == no_ty() {
+            self.fail(fmt("variante retour '{}.{}' manquante", s2(rename, cp(err_name))))
+            return
+        }
+        let iv = self.layout_variant(layout, err_name)
+        let mut inner_count: usize = 0
+        if iv != no_ty() {
+            inner_count = self.slot_count(layout, iv)
+        }
+        let ret_count = self.slot_count(rlayout, rv)
+        if inner_count != ret_count {
+            self.fail(String.from("'?' : payload d'erreur incompatible avec le retour"))
+            return
+        }
+        let rlt = self.layout_lty(rlayout)
+        let ilt = self.layout_lty(layout)
+        let rcur = self.fresh_var("rqret")
+        self.wf("  {} = insertvalue {} zeroinitializer, i64 {}, 0", s3(cp(&rcur), self.ll(rlt), codegen::inum(self.variant_tag(rlayout, rv))))
+        let mut rresult = rcur
+        let mut i: usize = 0
+        while i < ret_count {
+            let inner_slot = self.slot_of(layout, iv, i)
+            let ret_slot = self.slot_of(rlayout, rv, i)
+            let sub = self.fresh_var("rqpay")
+            self.wf("  {} = extractvalue {} {}, {}", s4(cp(&sub), self.ll(ilt), cp(v), num(inner_slot.idx)))
+            let inner_lt = self.ty_llvm(inner_slot.ty)
+            if self.failed() {
+                return
+            }
+            let subv = self.coerce(&sub, inner_lt, ret_slot.lty)
+            if self.failed() {
+                return
+            }
+            let next = self.fresh_var("rqfld")
+            self.wf("  {} = insertvalue {} {}, {} {}, {}", s6(cp(&next), self.ll(rlt), rresult, self.ll(ret_slot.lty), subv, num(ret_slot.idx)))
+            rresult = next
+            i += 1
+        }
+        let drops = resolve::copy_strings(&self.unwind.return_drops)
+        let mut d: usize = 0
+        while d < drops.len() {
+            self.emit_drop_local(drops.get(d))
+            if self.failed() {
+                return
+            }
+            d += 1
+        }
+        self.wf("  ret {} {}", s2(self.ll(rlt), rresult))
+    }
+}

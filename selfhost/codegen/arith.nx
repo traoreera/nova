@@ -1,0 +1,279 @@
+// Littéraux, contrôles de trap (division, décalage) et conversions entre
+// types LLVM : port de `codegen/arith.rs` (et `float_literal` de `switch.rs`).
+
+use std::collections::vec::Vec;
+use std::text;
+use std::text::StringBuilder;
+use codegen::Gen;
+use codegen::Val;
+use codegen::cp;
+use codegen::s1;
+use codegen::s2;
+use codegen::s3;
+use codegen::s4;
+use codegen::s5;
+use codegen::num;
+use codegen::num64;
+use codegen::fmt;
+use codegen::no_ty;
+use codegen::l_bool;
+use codegen::l_ptr;
+use codegen::l_i64;
+use codegen::l_str;
+
+// valeur d'un littéral entier en décimal (`int_literal_value`), sinon None
+fn int_literal_decimal(value: &str) -> Option<string> {
+    let n = mem.str_len(value)
+    let mut negative = false
+    let mut digits = String.from(value)
+    if n > 0 && text::byte_at(value, 0) == 45 {
+        negative = true
+        digits = text::substring(value, 1, n)
+    }
+    match resolve::parse_alignment(&digits) {
+        Some(magnitude) => {
+            if negative && magnitude > 0 {
+                let mut out = StringBuilder::from("-")
+                let tmp2 = num64(magnitude)
+                out.push_str(&tmp2)
+                return Some(out.to_string())
+            }
+            return Some(num64(magnitude))
+        },
+        None => {
+            return None
+        },
+    }
+}
+
+// `float_literal` : suffixe et `_` ôtés, `.0` ajouté à un entier
+fn float_literal(value: &str) -> string {
+    let mut body = String.from(value)
+    if codegen::ends_with(&body, "f32") || codegen::ends_with(&body, "f64") {
+        body = text::substring(&body, 0, mem.str_len(&body) - 3)
+    }
+    let mut out = StringBuilder::new()
+    let mut dotted = false
+    let mut i: usize = 0
+    while i < mem.str_len(&body) {
+        let b = text::byte_at(&body, i)
+        if b != 95 {
+            out.push_byte(b)
+        }
+        if b == 46 || b == 101 || b == 69 {
+            dotted = true
+        }
+        i += 1
+    }
+    if !dotted {
+        out.push_str(".0")
+    }
+    return out.to_string()
+}
+
+fn bad() -> Val {
+    return Val { lty: no_ty(), v: String.from("") }
+}
+
+fn val(lty: usize, v: string) -> Val {
+    return Val { lty: lty, v: v }
+}
+
+impl Gen {
+    // `literal_val` : nœud `Lit`
+    fn literal_val(&mut self, e: usize) -> Val {
+        let lit = self.kid(e, 0)
+        let value = self.text(lit)
+        if self.is(lit, "LBool") {
+            if self.atoms_start(lit, " true") {
+                return val(l_bool(), String.from("true"))
+            }
+            return val(l_bool(), String.from("false"))
+        }
+        if self.is(lit, "LInt") {
+            let suffix = check::int_suffix(&value)
+            let mut ty = no_ty()
+            if mem.str_len(&suffix) == 0 && self.expected != no_ty() && self.kind(self.expected) == 3 {
+                ty = self.expected
+            } else {
+                ty = self.literal_ty(e)
+            }
+            let lty = self.ty_llvm(ty)
+            if self.failed() {
+                return bad()
+            }
+            match int_literal_decimal(&value) {
+                Some(digits) => {
+                    return val(lty, digits)
+                },
+                None => {
+                    self.fail(resolve::quoted("littéral entier invalide '", &value, "'"))
+                    return bad()
+                },
+            }
+        }
+        if self.is(lit, "LFloat") {
+            let mut ty = no_ty()
+            if !check::has_float_suffix(&value) && self.expected != no_ty() && self.kind(self.expected) == 4 {
+                ty = self.expected
+            } else {
+                ty = self.literal_ty(e)
+            }
+            let lty = self.ty_llvm(ty)
+            if self.failed() {
+                return bad()
+            }
+            return val(lty, float_literal(&value))
+        }
+        if self.is(lit, "LChar") {
+            let mut code: u64 = 0
+            if mem.str_len(&value) > 0 {
+                code = check::first_code_point(&value)
+            }
+            return val(l_i64(), num64(code))
+        }
+        if self.is(lit, "LStr") {
+            let glob = self.string_global(&value)
+            let t = self.fresh_var("str")
+            let arr_len = mem.str_len(&value) + 1
+            self.wf("  {} = getelementptr [{} x i8], ptr {}, i64 0, i64 0", s3(cp(&t), num(arr_len), glob))
+            let p0 = self.fresh_var("strp0")
+            self.wf("  {} = insertvalue { ptr, i64 } undef, ptr {}, 0", s2(cp(&p0), t))
+            let p1 = self.fresh_var("strp")
+            self.wf("  {} = insertvalue { ptr, i64 } {}, i64 {}, 1", s3(cp(&p1), p0, num(mem.str_len(&value))))
+            return val(l_str(), p1)
+        }
+        // LCStr
+        let glob = self.string_global(&value)
+        let t = self.fresh_var("cstr")
+        self.wf("  {} = getelementptr [{} x i8], ptr {}, i64 0, i64 0", s3(cp(&t), num(mem.str_len(&value) + 1), glob))
+        return val(l_ptr(), t)
+    }
+
+    // `int_signed`
+    fn int_signed(&self, lty: usize) -> bool {
+        let k = self.lkind(lty)
+        if k == 2 {
+            return self.lsigned(lty)
+        }
+        return k == 1
+    }
+
+    // `int_cmp_prefix`
+    fn int_cmp_prefix(&self, lty: usize) -> string {
+        if self.int_signed(lty) {
+            return String.from("s")
+        }
+        return String.from("u")
+    }
+
+    // `emit_div_check`
+    fn emit_div_check(&mut self, lval: &str, rval: &str, common: usize) {
+        if self.lkind(common) != 2 {
+            return
+        }
+        let bits = self.lbits(common)
+        let signed = self.lsigned(common)
+        let a = self.coerce(lval, common, l_i64())
+        let b = self.coerce(rval, common, l_i64())
+        if self.failed() {
+            return
+        }
+        if signed {
+            // MIN de la largeur : -2^(bits-1)
+            let mut shift = bits
+            if shift > 64 {
+                shift = 64
+            }
+            let mut min = String.from("-9223372036854775808")
+            if shift < 64 {
+                let mut m: u64 = 1
+                let mut k: u64 = 1
+                while k < shift {
+                    m = m * 2
+                    k += 1
+                }
+                let mut out = StringBuilder::from("-")
+                let tmp1 = num64(m)
+                out.push_str(&tmp1)
+                min = out.to_string()
+            }
+            self.wf("  call void @nova_rt_sdiv(i64 {}, i64 {}, i64 {})", s3(a, b, min))
+        } else {
+            self.wf("  call void @nova_rt_udiv(i64 {}, i64 {})", s2(a, b))
+        }
+    }
+
+    // `emit_shift_check`
+    fn emit_shift_check(&mut self, rval: &str, common: usize) {
+        if self.lkind(common) != 2 {
+            return
+        }
+        let bits = self.lbits(common)
+        let n = self.coerce(rval, common, l_i64())
+        if self.failed() {
+            return
+        }
+        self.wf("  call void @nova_rt_shift(i64 {}, i64 {})", s2(n, num64(bits)))
+    }
+
+    // `coerce` : en cas d'échec, l'erreur est gardée et la valeur rendue telle quelle
+    fn coerce(&mut self, v: &str, from: usize, to: usize) -> string {
+        if from == no_ty() || to == no_ty() {
+            return cp(v)
+        }
+        let fl = self.ll(from)
+        let tl = self.ll(to)
+        if fl == tl {
+            return cp(v)
+        }
+        let t = self.fresh_var("cv")
+        let fk = self.lkind(from)
+        let tk = self.lkind(to)
+        let mut instr = String.from("")
+        if fk == 2 && tk == 2 {
+            let a = self.lbits(from)
+            let b = self.lbits(to)
+            if a < b {
+                let mut op = "zext"
+                if self.lsigned(from) {
+                    op = "sext"
+                }
+                instr = fmt("{} = {} i{} {} to i{}", s5(cp(&t), cp(op), num64(a), cp(v), num64(b)))
+            } else {
+                instr = fmt("{} = trunc i{} {} to i{}", s4(cp(&t), num64(a), cp(v), num64(b)))
+            }
+        } else if fk == 1 && tk == 2 {
+            instr = fmt("{} = zext i1 {} to i{}", s3(cp(&t), cp(v), num64(self.lbits(to))))
+        } else if fk == 2 && tk == 1 {
+            instr = fmt("{} = icmp ne {} {}, 0", s3(cp(&t), fl, cp(v)))
+        } else if fk == 2 && tk == 3 {
+            instr = fmt("{} = sitofp {} {} to {}", s4(cp(&t), fl, cp(v), tl))
+        } else if fk == 3 && tk == 2 {
+            let mut op = "fptoui"
+            if self.lsigned(to) {
+                op = "fptosi"
+            }
+            instr = fmt("{} = {} {} {} to {}", s5(cp(&t), cp(op), fl, cp(v), tl))
+        } else if fk == 3 && tk == 3 {
+            if self.lbits(from) < self.lbits(to) {
+                instr = fmt("{} = fpext float {} to double", s2(cp(&t), cp(v)))
+            } else {
+                instr = fmt("{} = fptrunc double {} to float", s2(cp(&t), cp(v)))
+            }
+        } else if fk == 1 && tk == 3 {
+            instr = fmt("{} = sitofp i1 {} to {}", s3(cp(&t), cp(v), tl))
+        } else if fk == 3 && tk == 1 {
+            instr = fmt("{} = fcmp une {} {}, 0.0", s3(cp(&t), fl, cp(v)))
+        } else if fk == 4 && tk == 2 {
+            instr = fmt("{} = ptrtoint ptr {} to i64", s2(cp(&t), cp(v)))
+        } else if fk == 2 && tk == 4 {
+            instr = fmt("{} = inttoptr i64 {} to ptr", s2(cp(&t), cp(v)))
+        } else {
+            self.fail(fmt("conversion {} → {} non supportée", s2(fl, tl)))
+            return cp(v)
+        }
+        self.wf("  {}", s1(instr))
+        return t
+    }
+}

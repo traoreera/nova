@@ -2438,6 +2438,128 @@ impl Mir {
     }
 }
 
+// ----- fonctions abaissées gardées pour le codegen -----
+
+// fonction abaissée : paramètres, blocs, liaisons à drop flag, fichier
+// (indice de l'arène où vivent ses expressions)
+struct MirFn {
+    name: string,
+    params: Vec<string>,
+    blocks: Vec<MBlock>,
+    flags: Vec<string>,
+    file: usize,
+}
+
+fn new_mir(o: Owner) -> Mir {
+    let mut index: HashMap<string, usize> = HashMap::new()
+    let mut x: usize = 0
+    while x < o.c.env.len() {
+        let fn_env = o.c.env.get(x)
+        let ignored = index.insert(String.from(&fn_env.key), x)
+        x += 1
+    }
+    return Mir {
+        o: o,
+        nodes: Vec::new(),
+        env_index: index,
+        blocks: Vec::new(),
+        current: 0,
+        loops: Vec::new(),
+        exceptions: Vec::new(),
+        scopes: Vec::new(),
+        temp_counter: 0,
+        has_env: false,
+        env: HashMap::new(),
+        decl_depth: HashMap::new(),
+        flagged: Vec::new(),
+        moved_log: Vec::new(),
+    }
+}
+
+impl Mir {
+    // la fonction qui vient d'être abaissée ; les mises à jour du drop flag
+    // d'une liaison sans flag sont retirées (avec leur contexte d'unwind),
+    // comme à la fin de `mir::lower_function`
+    fn take_function(&mut self, f: &HirFunction, file: usize) -> MirFn {
+        let mut reversed: Vec<MBlock> = Vec::new()
+        while self.blocks.len() > 0 {
+            match self.blocks.pop() {
+                Some(b) => { reversed.push(b) },
+                None => {
+                },
+            }
+        }
+        let mut blocks: Vec<MBlock> = Vec::new()
+        while reversed.len() > 0 {
+            match reversed.pop() {
+                Some(b) => {
+                    let mut block = b
+                    let mut kept: Vec<MStmt> = Vec::new()
+                    let mut pending: Vec<MStmt> = Vec::new()
+                    while block.stmts.len() > 0 {
+                        match block.stmts.pop() {
+                            Some(s) => { pending.push(s) },
+                            None => {
+                            },
+                        }
+                    }
+                    while pending.len() > 0 {
+                        match pending.pop() {
+                            Some(s) => {
+                                let mut skip = s.kind == 10 && !contains(&self.flagged, &s.name)
+                                if !skip && s.kind == 0 && pending.len() > 0 {
+                                    let next = pending.get(pending.len() - 1)
+                                    if next.kind == 10 && !contains(&self.flagged, &next.name) {
+                                        skip = true
+                                    }
+                                }
+                                if !skip {
+                                    kept.push(s)
+                                }
+                            },
+                            None => {
+                            },
+                        }
+                    }
+                    block.stmts = kept
+                    blocks.push(block)
+                },
+                None => {
+                },
+            }
+        }
+        let mut params: Vec<string> = Vec::new()
+        let mut i: usize = 0
+        while i < f.params.len() {
+            let p = f.params.get(i)
+            params.push(String.from(&p.name))
+            i += 1
+        }
+        return MirFn { name: String.from(&f.name), params: params, blocks: blocks, flags: copy_names(&self.flagged), file: file }
+    }
+
+    // l'arène du fichier abaissé, nœuds synthétisés compris
+    fn take_nodes(&mut self) -> Vec<Node> {
+        let mut reversed: Vec<Node> = Vec::new()
+        while self.nodes.len() > 0 {
+            match self.nodes.pop() {
+                Some(n) => { reversed.push(n) },
+                None => {
+                },
+            }
+        }
+        let mut out: Vec<Node> = Vec::new()
+        while reversed.len() > 0 {
+            match reversed.pop() {
+                Some(n) => { out.push(n) },
+                None => {
+                },
+            }
+        }
+        return out
+    }
+}
+
 // ----- texte de `nova mir` -----
 
 fn push_names(out: &mut StringBuilder, names: &Vec<string>) {

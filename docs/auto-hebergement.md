@@ -208,8 +208,29 @@ jusqu'au bout :
      mêmes sources que l'ownership plus `MIR_CAS` (boucles et drop flags,
      motifs gardés, imbriqués et empruntés, `try` imbriqués) ; il est passé
      sans écart. L'étape 4 est terminée.
-5. **Codegen** : critère « IR LLVM identique à l'octet près », la méthode déjà
-   utilisée pour valider les refactorisations.
+5. **Codegen** (`selfhost/codegen/`, environ 9 500 lignes en quinze
+   modules calqués sur `codegen/*.rs`, et `selfhost/prelude.nx`, le texte du
+   préambule IR et du runtime généré) — **fait**. Critère « IR LLVM
+   identique à l'octet près » : `nova ir <racine>` écrit l'IR que
+   `nova build` passerait à `llvm-as` (ou les diagnostics de la première
+   étape qui échoue), `selfhost/main.nx ir` écrit le même texte. Les types
+   LLVM sont internés dans une table (`LTy` → indice), les types
+   sémantiques restent dans l'arène du `Checker`, et la première erreur de
+   codegen arrête la génération comme le `?` côté Rust. Le test
+   (`ir_nova_identique_au_rust`) compare les mêmes sources que le MIR plus
+   `IR_CAS` (`try_as` de toutes les familles, 128 bits compris, futures
+   `async`). Jalon : `selfhost/main.nx` lui-même, compilé par le
+   `selfhost`, donne un IR identique à celui du compilateur Rust
+   (1,17 million de lignes). Le port a révélé un conservatisme de
+   l'ownership, corrigé (`nova.md` §23.19) : une liaison empruntante
+   déclarée dans le corps d'une boucle restait vivante jusqu'à la fin de la
+   fonction, ce qui interdisait tout `self.x.get(i)` suivi d'une mutation
+   de `self` dans un `while` ; un usage dans une boucle ne prolonge plus
+   l'emprunt que jusqu'à la fin de cette boucle. Il a aussi fait ajouter
+   `Vec::replace`. Contraintes de langage rencontrées : un argument
+   `&temporaire` est refusé (d'où `fmt(modèle, Vec<string>)` par valeur et
+   des `let` intermédiaires), et `self.a.f(self.b…)` emprunte `self` en
+   entier.
 6. **Amorçage** : le compilateur NOVA, compilé par le compilateur Rust, se
    compile lui-même ; la seconde génération doit produire un binaire identique
    à la première. Le code Rust passe alors en maintenance.

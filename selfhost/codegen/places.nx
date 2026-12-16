@@ -1,0 +1,452 @@
+// Tableaux, emplacements (`place_ptr`), littéraux de struct et accès aux
+// champs : port de `codegen/places.rs`.
+
+use std::collections::vec::Vec;
+use std::text::StringBuilder;
+use codegen::Gen;
+use codegen::Val;
+use codegen::cp;
+use codegen::num;
+use codegen::s1;
+use codegen::s2;
+use codegen::s3;
+use codegen::s4;
+use codegen::s5;
+use codegen::s6;
+use codegen::fmt;
+use codegen::no_ty;
+use codegen::l_ptr;
+use codegen::l_i64;
+use codegen::arith::bad;
+use codegen::arith::val;
+
+// emplacement : type LLVM du contenu, pointeur SSA, type sémantique du contenu
+struct Place {
+    lty: usize,
+    ptr: string,
+    sem: usize,
+}
+
+fn bad_place() -> Place {
+    return Place { lty: no_ty(), ptr: String.from(""), sem: no_ty() }
+}
+
+impl Gen {
+    // `eval_array_literal` : `e` nœud `ArrayLit`
+    fn eval_array_literal(&mut self, e: usize) -> Val {
+        let elements = self.kids(self.kid(e, 0))
+        if elements.len() == 0 {
+            self.fail(String.from("tableau vide : annotation de type requise"))
+            return bad()
+        }
+        let n = try_as<u64>(elements.len()).unwrap()
+        let mut elem_hint = no_ty()
+        let ex = self.expected
+        self.expected = no_ty()
+        if ex != no_ty() && self.kind(ex) == 9 {
+            elem_hint = self.tkid(ex, 0)
+        } else {
+            self.expected = ex
+        }
+        self.expected = elem_hint
+        let first = self.eval_expr(*elements.get(0))
+        self.expected = no_ty()
+        if self.failed() {
+            return bad()
+        }
+        let elem_lt = first.lty
+        let arr = self.lt_array(n, elem_lt)
+        let mut cur = String.from("undef")
+        let mut i: usize = 0
+        while i < elements.len() {
+            let mut v = String.from("")
+            if i == 0 {
+                v = cp(&first.v)
+            } else {
+                self.expected = elem_hint
+                let r = self.eval_expr(*elements.get(i))
+                self.expected = no_ty()
+                if self.failed() {
+                    return bad()
+                }
+                v = self.coerce(&r.v, r.lty, elem_lt)
+                if self.failed() {
+                    return bad()
+                }
+            }
+            let next = self.fresh_var("arr")
+            self.wf("  {} = insertvalue {} {}, {} {}, {}", s6(cp(&next), self.ll(arr), cur, self.ll(elem_lt), v, num(i)))
+            cur = next
+            i += 1
+        }
+        return val(arr, cur)
+    }
+
+    // `eval_index`
+    fn eval_index(&mut self, base: usize, index: usize) -> Val {
+        let place = self.array_place(base)
+        if self.failed() {
+            return bad()
+        }
+        let arr = place.lty
+        if self.lkind(arr) != 6 {
+            self.fail(String.from("indexation sur un non-tableau"))
+            return bad()
+        }
+        let n = self.llen(arr)
+        let elem = self.lkid(arr, 0)
+        let r = self.eval_expr(index)
+        if self.failed() {
+            return bad()
+        }
+        let iv = self.coerce(&r.v, r.lty, l_i64())
+        if self.failed() {
+            return bad()
+        }
+        self.wf("  call void @nova_rt_bounds(i64 {}, i64 {})", s2(cp(&iv), codegen::num64(n)))
+        let slot = self.fresh_var("aidx")
+        self.wf("  {} = getelementptr {}, ptr {}, i64 0, i64 {}", s4(cp(&slot), self.ll(arr), cp(&place.ptr), iv))
+        let t = self.fresh_var("aval")
+        self.wf("  {} = load {}, {} {}", s4(cp(&t), self.ll(elem), self.ptr_ty(elem), slot))
+        return val(elem, t)
+    }
+
+    // `array_place` : (alloca, type tableau) dans `Place` (sem inutilisé)
+    fn array_place(&mut self, base: usize) -> Place {
+        let name = self.single_name(base)
+        if name != "" {
+            match self.lookup(&name) {
+                Some(var) => {
+                    if self.lkind(var.lty) == 6 {
+                        return Place { lty: var.lty, ptr: cp(&var.alloca), sem: no_ty() }
+                    }
+                },
+                None => {
+                },
+            }
+        }
+        let r = self.eval_expr(base)
+        if self.failed() {
+            return bad_place()
+        }
+        if self.lkind(r.lty) != 6 {
+            self.fail(String.from("indexation sur un non-tableau"))
+            return bad_place()
+        }
+        let alloca = self.fresh_var("arrtmp")
+        self.wf("  {} = alloca {}", s2(cp(&alloca), self.ll(r.lty)))
+        self.wf("  store {} {}, {} {}", s4(self.ll(r.lty), cp(&r.v), self.ptr_ty(r.lty), cp(&alloca)))
+        return Place { lty: r.lty, ptr: alloca, sem: no_ty() }
+    }
+
+    // `place_field_step`
+    fn place_field_step(&mut self, p: &mut Place, field: &str) {
+        while p.sem != no_ty() && self.is_ref_or_raw(p.sem) {
+            let inner = self.tkid(p.sem, 0)
+            let pointee = self.ty_llvm(inner)
+            if self.failed() {
+                return
+            }
+            if self.kind(inner) == 6 {
+                let tmp1 = self.show(inner)
+                self.fail(resolve::quoted("accès à un champ à travers '", &tmp1, "' non supporté"))
+                return
+            }
+            let dl = self.fresh_var("pderef")
+            self.wf("  {} = load ptr, ptr {}", s2(cp(&dl), cp(&p.ptr)))
+            p.ptr = dl
+            p.lty = pointee
+            p.sem = inner
+        }
+        if p.sem == no_ty() || self.kind(p.sem) != 10 {
+            self.fail(resolve::quoted("champ '", field, "' sur un non-struct"))
+            return
+        }
+        let adt = self.tname(p.sem)
+        if self.struct_index(&adt) == no_ty() {
+            self.fail(resolve::quoted("type '", &adt, "' inconnu"))
+            return
+        }
+        let idx = self.field_index(&adt, field)
+        if idx == no_ty() {
+            self.fail(fmt("champ '{}' inconnu sur '{}'", s2(cp(field), adt)))
+            return
+        }
+        let container = self.ll(p.lty)
+        if self.lkind(p.lty) != 5 {
+            self.fail(String.from("accès à un champ sur un non-struct"))
+            return
+        }
+        let fields = self.lkids(p.lty)
+        if idx >= fields.len() {
+            self.fail(String.from("index de champ hors limites"))
+            return
+        }
+        let next_lty = *fields.get(idx)
+        let next_sem = self.field_decl_ty(&adt, idx)
+        let slot = self.fresh_var("pfld")
+        self.wf("  {} = getelementptr {}, ptr {}, i32 0, i32 {}", s4(cp(&slot), container, cp(&p.ptr), num(idx)))
+        p.ptr = slot
+        p.lty = next_lty
+        p.sem = next_sem
+    }
+
+    // `place_ptr`
+    fn place_ptr(&mut self, e: usize) -> Place {
+        if self.is(e, "Paren") {
+            return self.place_ptr(self.kid(e, 0))
+        }
+        if self.is(e, "EPath") {
+            let parts = self.segs(self.kid(e, 0))
+            let name = cp(parts.get(0))
+            let mut p = bad_place()
+            match self.lookup(&name) {
+                Some(var) => {
+                    p = Place { lty: var.lty, ptr: cp(&var.alloca), sem: no_ty() }
+                },
+                None => {
+                    self.fail(resolve::quoted("emplacement '", &name, "' inconnu"))
+                    return bad_place()
+                },
+            }
+            p.sem = self.sem_ty(&name)
+            if p.sem == no_ty() {
+                p.sem = self.err_ty()
+            }
+            let mut i: usize = 1
+            while i < parts.len() {
+                self.place_field_step(&mut p, parts.get(i))
+                if self.failed() {
+                    return bad_place()
+                }
+                i += 1
+            }
+            return p
+        }
+        if self.is(e, "Member") {
+            let mut p = self.place_ptr(self.kid(e, 0))
+            if self.failed() {
+                return bad_place()
+            }
+            let field = self.text(self.kid(e, 1))
+            self.place_field_step(&mut p, &field)
+            if self.failed() {
+                return bad_place()
+            }
+            return p
+        }
+        if self.is(e, "Index") {
+            let mut p = self.place_ptr(self.kid(e, 0))
+            if self.failed() {
+                return bad_place()
+            }
+            while p.sem != no_ty() && self.is_ref_or_raw(p.sem) {
+                let inner = self.tkid(p.sem, 0)
+                let pointee = self.ty_llvm(inner)
+                if self.failed() {
+                    return bad_place()
+                }
+                let dl = self.fresh_var("pderef")
+                self.wf("  {} = load ptr, ptr {}", s2(cp(&dl), cp(&p.ptr)))
+                p.ptr = dl
+                p.lty = pointee
+                p.sem = inner
+            }
+            if self.lkind(p.lty) != 6 {
+                self.fail(String.from("indexation sur un non-tableau"))
+                return bad_place()
+            }
+            let n = self.llen(p.lty)
+            let elem = self.lkid(p.lty, 0)
+            let r = self.eval_expr(self.kid(e, 1))
+            if self.failed() {
+                return bad_place()
+            }
+            let iv = self.coerce(&r.v, r.lty, l_i64())
+            if self.failed() {
+                return bad_place()
+            }
+            self.wf("  call void @nova_rt_bounds(i64 {}, i64 {})", s2(cp(&iv), codegen::num64(n)))
+            let slot = self.fresh_var("aidx")
+            self.wf("  {} = getelementptr {}, ptr {}, i64 0, i64 {}", s4(cp(&slot), self.ll(p.lty), cp(&p.ptr), iv))
+            let mut elem_sem = self.err_ty()
+            if p.sem != no_ty() && self.kind(p.sem) == 9 {
+                elem_sem = self.tkid(p.sem, 0)
+            }
+            return Place { lty: elem, ptr: slot, sem: elem_sem }
+        }
+        if self.is(e, "Unary") && self.word(e) == "Deref" {
+            let inner = self.kid(e, 0)
+            let r = self.eval_expr(inner)
+            if self.failed() {
+                return bad_place()
+            }
+            if r.lty != l_ptr() {
+                self.fail(String.from("déréférencement d'une valeur non pointeur"))
+                return bad_place()
+            }
+            let it = self.expr_ty(inner)
+            let mut pointee_sem = self.err_ty()
+            if self.is_ref_or_raw(it) {
+                pointee_sem = self.tkid(it, 0)
+            }
+            let pointee = self.ty_llvm(pointee_sem)
+            if self.failed() {
+                return bad_place()
+            }
+            return Place { lty: pointee, ptr: cp(&r.v), sem: pointee_sem }
+        }
+        self.fail(String.from("emplacement invalide pour une référence"))
+        return bad_place()
+    }
+
+    // `eval_struct_literal` : `e` nœud `StructLit`
+    fn eval_struct_literal(&mut self, e: usize) -> Val {
+        let parts = self.segs(self.kid(e, 0))
+        let mut name = String.from("")
+        if parts.len() > 0 {
+            name = cp(parts.get(parts.len() - 1))
+        }
+        let si = self.struct_index(&name)
+        if si == no_ty() {
+            self.fail(resolve::quoted("struct '", &name, "' introuvable"))
+            return bad()
+        }
+        let fields = self.kid(e, 1)
+        let sargs = self.struct_literal_args(&name, fields)
+        let adt = self.adt_ty(&name, resolve::copy_usizes(&sargs))
+        let lty = self.ty_llvm(adt)
+        if self.failed() {
+            return bad()
+        }
+        let info = self.m.o.c.r.program.structs.get(si)
+        let params = resolve::copy_strings(&info.type_params)
+        let nfields = info.fields.len()
+        let mut have: Vec<bool> = Vec::new()
+        let mut ltys: Vec<usize> = Vec::new()
+        let mut vals: Vec<string> = Vec::new()
+        let mut k: usize = 0
+        while k < nfields {
+            have.push(false)
+            ltys.push(0)
+            vals.push(String.from(""))
+            k += 1
+        }
+        let list = self.kids(fields)
+        let mut i: usize = 0
+        while i < list.len() {
+            let f = *list.get(i)
+            let fname = self.text(self.kid(f, 0))
+            let idx = self.field_index(&name, &fname)
+            if idx == no_ty() {
+                self.fail(fmt("champ '{}' inconnu sur '{}'", s2(fname, cp(&name))))
+                return bad()
+            }
+            let decl = self.field_decl_ty(&name, idx)
+            let fty = self.inst(decl, &params, &sargs)
+            self.expected = fty
+            let r = self.eval_expr(self.kid(f, 1))
+            self.expected = no_ty()
+            if self.failed() {
+                return bad()
+            }
+            have.set(idx, true)
+            ltys.set(idx, r.lty)
+            vals.set(idx, cp(&r.v))
+            i += 1
+        }
+        let mut result = String.from("undef")
+        let lfields = self.lkids(lty)
+        let mut j: usize = 0
+        while j < nfields {
+            if !*have.get(j) {
+                self.fail(resolve::quoted("champ manquant dans le littéral '", &name, "'"))
+                return bad()
+            }
+            let t = *ltys.get(j)
+            let mut field_lt = t
+            if self.lkind(lty) == 5 {
+                field_lt = *lfields.get(j)
+            }
+            let v = self.coerce(vals.get(j), t, field_lt)
+            if self.failed() {
+                return bad()
+            }
+            let tmp = self.fresh_var("sl")
+            self.wf("  {} = insertvalue {} {}, {} {}, {}", s6(cp(&tmp), self.ll(lty), result, self.ll(field_lt), v, num(j)))
+            result = tmp
+            j += 1
+        }
+        return val(lty, result)
+    }
+
+    // `load_through_refs`
+    fn load_through_refs(&mut self, lty0: usize, val0: string, sem0: usize) -> Val {
+        let mut lty = lty0
+        let mut v = val0
+        let mut sem = sem0
+        while sem != no_ty() && self.is_ref_or_raw(sem) {
+            if lty != l_ptr() {
+                break
+            }
+            let inner = self.tkid(sem, 0)
+            let pointee = self.ty_llvm(inner)
+            if self.failed() {
+                return bad()
+            }
+            let d = self.fresh_var("dref")
+            self.wf("  {} = load {}, ptr {}", s3(cp(&d), self.ll(pointee), v))
+            v = d
+            lty = pointee
+            sem = inner
+        }
+        return val(lty, v)
+    }
+
+    // `eval_field_access`
+    fn eval_field_access(&mut self, base: usize, field: &str) -> Val {
+        let r = self.eval_expr(base)
+        if self.failed() {
+            return bad()
+        }
+        let base_sem = self.expr_ty(base)
+        let b = self.load_through_refs(r.lty, cp(&r.v), base_sem)
+        if self.failed() {
+            return bad()
+        }
+        if self.lkind(b.lty) != 5 {
+            self.fail(String.from("accès à un champ sur un non-struct"))
+            return bad()
+        }
+        let fields = self.lkids(b.lty)
+        let mut adt_sem = self.env_ty(base)
+        while adt_sem != no_ty() && self.is_ref_or_raw(adt_sem) {
+            adt_sem = self.tkid(adt_sem, 0)
+        }
+        let mut adt = String.from("")
+        if adt_sem != no_ty() && self.kind(adt_sem) == 10 {
+            adt = self.tname(adt_sem)
+        }
+        let idx = self.field_index(&adt, field)
+        if idx == no_ty() {
+            self.fail(resolve::quoted("champ '", field, "' inconnu"))
+            return bad()
+        }
+        if idx >= fields.len() {
+            self.fail(String.from("index de champ hors limites"))
+            return bad()
+        }
+        let field_ty = *fields.get(idx)
+        let t = self.fresh_var("fld")
+        self.wf("  {} = extractvalue {} {}, {}", s4(cp(&t), self.ll(b.lty), cp(&b.v), num(idx)))
+        let field_sem = self.field_decl_ty(&adt, idx)
+        let temporary = self.is(base, "Call") || self.is(base, "Question") || self.is(base, "Await")
+        if temporary && !self.is_ref_or_raw(base_sem) && !self.copyable(base_sem) && self.copyable(field_sem) {
+            self.emit_deep_free(base_sem, b.lty, &b.v)
+            if self.failed() {
+                return bad()
+            }
+        }
+        return val(field_ty, t)
+    }
+}

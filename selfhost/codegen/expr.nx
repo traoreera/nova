@@ -1,0 +1,664 @@
+// Évaluation des expressions (`codegen/expr.rs`) : point d'entrée,
+// coercions `dyn`, unaires et binaires.
+
+use std::collections::vec::Vec;
+use std::text::StringBuilder;
+use codegen::Gen;
+use codegen::Val;
+use codegen::cp;
+use codegen::num;
+use codegen::s1;
+use codegen::s2;
+use codegen::s3;
+use codegen::s4;
+use codegen::s5;
+use codegen::fmt;
+use codegen::no_ty;
+use codegen::l_void;
+use codegen::l_bool;
+use codegen::l_ptr;
+use codegen::l_str;
+use codegen::l_dyn;
+use codegen::arith::bad;
+use codegen::arith::val;
+
+fn is_comparison(op: &str) -> bool {
+    return op == "Eq" || op == "NotEq" || op == "Less" || op == "LessEq" || op == "Greater" || op == "GreaterEq"
+}
+
+impl Gen {
+    // `eval_expr` : avec la coercion enregistrée sur l'expression
+    fn eval_expr(&mut self, e: usize) -> Val {
+        let value = self.eval_expr_inner(e)
+        if self.failed() {
+            return bad()
+        }
+        let key = check::span_key("@coerce:", self.start(e), self.end(e))
+        let c = self.binding_ty(&key)
+        if c != no_ty() && self.kind(c) == 10 {
+            let name = self.tname(c)
+            let args = self.tkids(c)
+            if name == "@dyn" && args.len() == 2 {
+                return self.coerce_to_dyn(value, *args.get(0), *args.get(1))
+            }
+            if name == "@dynbox" && args.len() == 2 {
+                return self.coerce_box_to_dyn(value, *args.get(0), *args.get(1))
+            }
+            if name == "@strref" && value.lty == l_ptr() {
+                let pair = self.fresh_var("strview")
+                self.wf("  {} = load { ptr, i64 }, ptr {}", s2(cp(&pair), cp(&value.v)))
+                return val(l_str(), pair)
+            }
+        }
+        return value
+    }
+
+    // `coerce_box_to_dyn`
+    fn coerce_box_to_dyn(&mut self, value: Val, source: usize, dyn_ty: usize) -> Val {
+        let thin_box = self.lt_struct1(l_ptr())
+        if value.lty != thin_box {
+            self.fail(fmt("coercion vers 'Box<{}>' : la représentation de 'Box<{}>' est inattendue", s2(self.show(dyn_ty), self.show(source))))
+            return bad()
+        }
+        let vtable = self.vtable_global(source, dyn_ty)
+        if self.failed() {
+            return bad()
+        }
+        let thin = self.fresh_var("box_ptr")
+        let first = self.fresh_var("dyn_data")
+        let fat = self.fresh_var("dyn_fat")
+        let boxed = self.fresh_var("dyn_box")
+        self.wf("  {} = extractvalue { ptr } {}, 0", s2(cp(&thin), cp(&value.v)))
+        self.wf("  {} = insertvalue { ptr, ptr } undef, ptr {}, 0", s2(cp(&first), thin))
+        self.wf("  {} = insertvalue { ptr, ptr } {}, ptr {}, 1", s3(cp(&fat), first, vtable))
+        self.wf("  {} = insertvalue { { ptr, ptr } } undef, { ptr, ptr } {}, 0", s2(cp(&boxed), fat))
+        return val(self.lt_struct1(l_dyn()), boxed)
+    }
+
+    // `coerce_to_dyn`
+    fn coerce_to_dyn(&mut self, value: Val, source: usize, dyn_ty: usize) -> Val {
+        if value.lty != l_ptr() {
+            self.fail(fmt("coercion vers '{}' : '{}' n'est pas une référence mince", s2(self.show(dyn_ty), self.show(source))))
+            return bad()
+        }
+        let vtable = self.vtable_global(source, dyn_ty)
+        if self.failed() {
+            return bad()
+        }
+        let first = self.fresh_var("dyn_data")
+        let fat = self.fresh_var("dyn_fat")
+        self.wf("  {} = insertvalue { ptr, ptr } undef, ptr {}, 0", s2(cp(&first), cp(&value.v)))
+        self.wf("  {} = insertvalue { ptr, ptr } {}, ptr {}, 1", s3(cp(&fat), first, vtable))
+        return val(l_dyn(), fat)
+    }
+
+    // `eval_expr_inner`
+    fn eval_expr_inner(&mut self, e: usize) -> Val {
+        if self.is(e, "Lit") {
+            return self.literal_val(e)
+        }
+        if self.is(e, "EPath") {
+            return self.eval_path_value(self.kid(e, 0))
+        }
+        if self.is(e, "Paren") {
+            return self.eval_expr(self.kid(e, 0))
+        }
+        if self.is(e, "Unary") {
+            let tmp6 = self.word(e)
+            return self.eval_unary(&tmp6, self.kid(e, 0))
+        }
+        if self.is(e, "Binary") {
+            let tmp5 = self.word(e)
+            return self.eval_binary(&tmp5, self.kid(e, 0), self.kid(e, 1))
+        }
+        if self.is(e, "Cast") {
+            let r = self.eval_expr(self.kid(e, 0))
+            if self.failed() {
+                return bad()
+            }
+            let ty = self.ty_of(self.kid(e, 1))
+            let target = self.ty_llvm(ty)
+            if self.failed() {
+                return bad()
+            }
+            let cv = self.coerce(&r.v, r.lty, target)
+            if self.failed() {
+                return bad()
+            }
+            return val(target, cv)
+        }
+        if self.is(e, "Call") {
+            return self.eval_call(e)
+        }
+        if self.is(e, "StructLit") {
+            return self.eval_struct_literal(e)
+        }
+        if self.is(e, "Member") {
+            let field = self.text(self.kid(e, 1))
+            return self.eval_field_access(self.kid(e, 0), &field)
+        }
+        if self.is(e, "Borrow") {
+            return self.eval_borrow(self.kid(e, 0))
+        }
+        if self.is(e, "Index") {
+            return self.eval_index(self.kid(e, 0), self.kid(e, 1))
+        }
+        if self.is(e, "Question") {
+            return self.eval_question(self.kid(e, 0))
+        }
+        if self.is(e, "Await") {
+            return self.eval_future_wait(self.kid(e, 0))
+        }
+        if self.is(e, "ArrayLit") {
+            return self.eval_array_literal(e)
+        }
+        let en = self.nodes().get(e)
+        let ename = cp(&en.name)
+        self.fail(resolve::quoted("expression '", &ename, "' non supportée par le codegen"))
+        return bad()
+    }
+
+    // `eval_path_value` : `path` nœud `Path`
+    fn eval_path_value(&mut self, path: usize) -> Val {
+        let parts = self.segs(path)
+        let name = cp(parts.get(0))
+        let mut alloca = String.from("")
+        let mut ty: usize = 0
+        match self.lookup(&name) {
+            Some(var) => {
+                alloca = cp(&var.alloca)
+                ty = var.lty
+            },
+            None => {
+                let vr = self.variant_ref(path)
+                if vr.found {
+                    return self.eval_variant_path(&vr.enum_name, &vr.variant)
+                }
+                let fv = self.function_value(path)
+                if fv.found {
+                    match self.sig_of(&fv.name) {
+                        Some(so) => {
+                            if so.sig.type_params.len() == 0 {
+                                return val(l_ptr(), resolve::quoted("@", &so.llvm_name, ""))
+                            }
+                            let mut ok = false
+                            let inst = self.function_value_instance(path, &so.sig, &mut ok)
+                            if !ok {
+                                self.fail(resolve::quoted("fonction générique '", &fv.name, "' prise comme valeur : instance inconnue"))
+                                return bad()
+                            }
+                            let tmp3 = self.instance_symbol(&so.llvm_name, &inst)
+                            return val(l_ptr(), resolve::quoted("@", &tmp3, ""))
+                        },
+                        None => {
+                            self.fail(resolve::quoted("signature introuvable pour '", &fv.name, "'"))
+                            return bad()
+                        },
+                    }
+                }
+                self.fail(resolve::quoted("variable '", &name, "' inconnue"))
+                return bad()
+            },
+        }
+        let t = self.fresh_var("ld")
+        self.wf("  {} = load {}, {} {}", s4(cp(&t), self.ll(ty), self.ptr_ty(ty), alloca))
+        if parts.len() == 1 {
+            return val(ty, t)
+        }
+        let mut cur_lty = ty
+        let mut cur_sty = self.binding_ty(&name)
+        if cur_sty == no_ty() {
+            cur_sty = self.err_ty()
+        }
+        let mut cur_val = t
+        let mut i: usize = 1
+        while i < parts.len() {
+            while self.is_ref_or_raw(cur_sty) {
+                let inner = self.tkid(cur_sty, 0)
+                let pointee = self.ty_llvm(inner)
+                if self.failed() {
+                    return bad()
+                }
+                if pointee == l_ptr() || self.kind(inner) == 6 {
+                    let tmp2 = self.show(inner)
+                    self.fail(resolve::quoted("accès à un champ à travers '", &tmp2, "' non supporté"))
+                    return bad()
+                }
+                let dl = self.fresh_var("dref")
+                self.wf("  {} = load {}, ptr {}", s3(cp(&dl), self.ll(pointee), cur_val))
+                cur_val = dl
+                cur_lty = pointee
+                cur_sty = inner
+            }
+            let r = self.extract_field(&cur_val, cur_lty, cur_sty, parts.get(i))
+            if self.failed() {
+                return bad()
+            }
+            cur_sty = self.field_ty_of(cur_sty, parts.get(i))
+            cur_lty = r.lty
+            cur_val = cp(&r.v)
+            i += 1
+        }
+        return val(cur_lty, cur_val)
+    }
+
+    // `eval_borrow`
+    fn eval_borrow(&mut self, inner: usize) -> Val {
+        if !self.is_place_in(inner) {
+            let ex = self.expected
+            self.expected = no_ty()
+            let mut hint = no_ty()
+            if ex != no_ty() && self.kind(ex) == 7 {
+                hint = self.tkid(ex, 0)
+            }
+            self.expected = hint
+            let r = self.eval_expr(inner)
+            self.expected = no_ty()
+            if self.failed() {
+                return bad()
+            }
+            let mut lty = r.lty
+            let mut v = cp(&r.v)
+            if hint != no_ty() {
+                let target = self.llvm_of(hint)
+                if target != no_ty() && target != lty {
+                    v = self.coerce(&v, lty, target)
+                    if self.failed() {
+                        return bad()
+                    }
+                    lty = target
+                }
+            }
+            let slot = self.fresh_var("btmp")
+            self.wf("  {} = alloca {}", s2(cp(&slot), self.ll(lty)))
+            self.wf("  store {} {}, {} {}", s4(self.ll(lty), v, self.ptr_ty(lty), cp(&slot)))
+            return val(l_ptr(), slot)
+        }
+        if self.is(inner, "Unary") && self.word(inner) == "Deref" {
+            let pointer = self.kid(inner, 0)
+            let pt = self.expr_ty(pointer)
+            let dt = self.dyn_target(pt)
+            if dt.found {
+                return self.eval_expr(pointer)
+            }
+        }
+        let p = self.place_ptr(inner)
+        if self.failed() {
+            return bad()
+        }
+        return val(l_ptr(), cp(&p.ptr))
+    }
+
+    // `eval_unary`
+    fn eval_unary(&mut self, op: &str, inner: usize) -> Val {
+        let r = self.eval_expr(inner)
+        if self.failed() {
+            return bad()
+        }
+        let t = self.fresh_var("un")
+        if op == "Neg" {
+            if self.lkind(r.lty) == 3 {
+                self.wf("  {} = fneg {} {}", s3(cp(&t), self.ll(r.lty), cp(&r.v)))
+            } else {
+                self.wf("  {} = sub {} 0, {}", s3(cp(&t), self.ll(r.lty), cp(&r.v)))
+            }
+            return val(r.lty, t)
+        }
+        if op == "Not" {
+            let mut c = cp(&r.v)
+            if r.lty != l_bool() {
+                c = self.fresh_var("nz")
+                self.wf("  {} = icmp ne {} {}, 0", s3(cp(&c), self.ll(r.lty), cp(&r.v)))
+            }
+            self.wf("  {} = xor i1 {}, true", s2(cp(&t), c))
+            return val(l_bool(), t)
+        }
+        if op == "BitNot" {
+            if self.lkind(r.lty) != 2 {
+                self.fail(String.from("'~' exige un entier"))
+                return bad()
+            }
+            self.wf("  {} = xor {} {}, -1", s3(cp(&t), self.ll(r.lty), cp(&r.v)))
+            return val(r.lty, t)
+        }
+        // Deref
+        let it = self.expr_ty(inner)
+        let mut pointee_sem = self.err_ty()
+        if self.is_ref_or_raw(it) {
+            pointee_sem = self.tkid(it, 0)
+        }
+        let pk = self.kind(pointee_sem)
+        if r.lty != l_ptr() || pk == 6 || pk == 0 {
+            self.fail(String.from("déréférencement non supporté pour ce type"))
+            return bad()
+        }
+        let pointee = self.ty_llvm(pointee_sem)
+        if self.failed() {
+            return bad()
+        }
+        self.wf("  {} = load {}, ptr {}", s3(cp(&t), self.ll(pointee), cp(&r.v)))
+        return val(pointee, t)
+    }
+
+    // `eval_binary`
+    fn eval_binary(&mut self, op: &str, left: usize, right: usize) -> Val {
+        if op == "And" || op == "Or" {
+            return self.eval_short_circuit(op, left, right)
+        }
+        let operand_expected = self.binary_operand_expected(op)
+        self.expected = operand_expected
+        let l = self.eval_expr(left)
+        if self.failed() {
+            return bad()
+        }
+        self.expected = operand_expected
+        let r = self.eval_expr(right)
+        self.expected = no_ty()
+        if self.failed() {
+            return bad()
+        }
+        let is_cmp = is_comparison(op)
+        if is_cmp {
+            let lsem = self.expr_ty(left)
+            let rsem = self.expr_ty(right)
+            if self.is_text_ty(lsem) && self.is_text_ty(rsem) {
+                return self.emit_text_comparison(op, left, lsem, l.lty, &l.v, right, rsem, r.lty, &r.v)
+            }
+        }
+        let mut common = no_ty()
+        if is_cmp && l.lty == l_bool() && r.lty == l_bool() {
+            common = l_bool()
+        } else {
+            common = self.numeric_common(l.lty, r.lty)
+        }
+        let lv = self.coerce(&l.v, l.lty, common)
+        let rv = self.coerce(&r.v, r.lty, common)
+        if self.failed() {
+            return bad()
+        }
+        let t = self.fresh_var("bin")
+        let mut instr = String.from("")
+        if is_cmp {
+            instr = self.comparison_instr(op, common, &lv, &rv)
+        } else {
+            instr = self.arith_logic_instr(op, common, &lv, &rv)
+            if self.failed() {
+                return bad()
+            }
+        }
+        self.wf("  {} = {}", s2(cp(&t), instr))
+        if is_cmp {
+            return val(l_bool(), t)
+        }
+        return val(common, t)
+    }
+
+    // `eval_short_circuit`
+    fn eval_short_circuit(&mut self, op: &str, left: usize, right: usize) -> Val {
+        self.expected = no_ty()
+        let l = self.eval_expr(left)
+        if self.failed() {
+            return bad()
+        }
+        let lv = self.coerce(&l.v, l.lty, l_bool())
+        if self.failed() {
+            return bad()
+        }
+        let left_end = self.fresh_block("sc_gauche")
+        let rhs = self.fresh_block("sc_droite")
+        let right_end = self.fresh_block("sc_droite_fin")
+        let join = self.fresh_block("sc_fin")
+        self.wf("  br label %{}", s1(cp(&left_end)))
+        self.wf("{}:", s1(cp(&left_end)))
+        let mut on_true = cp(&rhs)
+        let mut on_false = cp(&join)
+        let mut short = "false"
+        if op != "And" {
+            on_true = cp(&join)
+            on_false = cp(&rhs)
+            short = "true"
+        }
+        self.wf("  br i1 {}, label %{}, label %{}", s3(lv, on_true, on_false))
+        self.wf("{}:", s1(rhs))
+        let r = self.eval_expr(right)
+        if self.failed() {
+            return bad()
+        }
+        let rv = self.coerce(&r.v, r.lty, l_bool())
+        if self.failed() {
+            return bad()
+        }
+        self.wf("  br label %{}", s1(cp(&right_end)))
+        self.wf("{}:", s1(cp(&right_end)))
+        self.wf("  br label %{}", s1(cp(&join)))
+        self.wf("{}:", s1(join))
+        let t = self.fresh_var("bin")
+        self.wf("  {} = phi i1 [ {}, %{} ], [ {}, %{} ]", s5(cp(&t), cp(short), left_end, rv, right_end))
+        return val(l_bool(), t)
+    }
+
+    // `text_pair`
+    fn text_pair(&mut self, lty: usize, v: &str) -> string {
+        if self.is_str_fat(lty) {
+            return cp(v)
+        }
+        if lty == l_ptr() {
+            let pair = self.fresh_var("txt")
+            self.wf("  {} = load { ptr, i64 }, ptr {}", s2(cp(&pair), cp(v)))
+            return pair
+        }
+        self.fail(fmt("comparaison de texte sur une représentation inattendue ({})", s1(self.ll(lty))))
+        return String.from("")
+    }
+
+    // `emit_text_comparison`
+    fn emit_text_comparison(&mut self, op: &str, left: usize, lsem: usize, llty: usize, lval: &str, right: usize, rsem: usize, rlty: usize, rval: &str) -> Val {
+        let lpair = self.text_pair(llty, lval)
+        if self.failed() {
+            return bad()
+        }
+        let ldata = self.fresh_var("txtp")
+        let llen = self.fresh_var("txtl")
+        self.wf("  {} = extractvalue { ptr, i64 } {}, 0", s2(cp(&ldata), cp(&lpair)))
+        self.wf("  {} = extractvalue { ptr, i64 } {}, 1", s2(cp(&llen), lpair))
+        let rpair = self.text_pair(rlty, rval)
+        if self.failed() {
+            return bad()
+        }
+        let rdata = self.fresh_var("txtp")
+        let rlen = self.fresh_var("txtl")
+        self.wf("  {} = extractvalue { ptr, i64 } {}, 0", s2(cp(&rdata), cp(&rpair)))
+        self.wf("  {} = extractvalue { ptr, i64 } {}, 1", s2(cp(&rlen), rpair))
+        let order = self.fresh_var("txtcmp")
+        self.wf("  {} = call i32 @nova_str_cmp(ptr {}, i64 {}, ptr {}, i64 {})", s5(cp(&order), ldata, llen, rdata, rlen))
+        if self.kind(lsem) == 5 && self.owned_text_temporary(left) {
+            self.emit_deep_free(lsem, llty, lval)
+            if self.failed() {
+                return bad()
+            }
+        }
+        if self.kind(rsem) == 5 && self.owned_text_temporary(right) {
+            self.emit_deep_free(rsem, rlty, rval)
+            if self.failed() {
+                return bad()
+            }
+        }
+        let mut cond = "sge"
+        if op == "Eq" {
+            cond = "eq"
+        } else if op == "NotEq" {
+            cond = "ne"
+        } else if op == "Less" {
+            cond = "slt"
+        } else if op == "LessEq" {
+            cond = "sle"
+        } else if op == "Greater" {
+            cond = "sgt"
+        }
+        let t = self.fresh_var("bin")
+        self.wf("  {} = icmp {} i32 {}, 0", s3(cp(&t), cp(cond), order))
+        return val(l_bool(), t)
+    }
+
+    // `owned_text_temporary`
+    fn owned_text_temporary(&mut self, e: usize) -> bool {
+        if self.is_place_in(e) {
+            return false
+        }
+        if self.is(e, "Paren") {
+            return self.owned_text_temporary(self.kid(e, 0))
+        }
+        if self.is(e, "Member") || self.is(e, "Index") {
+            let base = self.kid(e, 0)
+            let bt = self.expr_ty(base)
+            return !self.is_ref_or_raw(bt) && self.owned_text_temporary(base)
+        }
+        if self.is(e, "Unary") && self.word(e) == "Deref" {
+            return false
+        }
+        return true
+    }
+
+    // `binary_operand_expected`
+    fn binary_operand_expected(&self, op: &str) -> usize {
+        let arith = op == "Add" || op == "Sub" || op == "Mul" || op == "Div" || op == "Rem" || op == "BitAnd" || op == "BitOr" || op == "BitXor" || op == "Shl" || op == "Shr"
+        if !arith || self.expected == no_ty() {
+            return no_ty()
+        }
+        let k = self.kind(self.expected)
+        if k == 3 || k == 4 {
+            return self.expected
+        }
+        return no_ty()
+    }
+
+    // `arith_logic_instr`
+    fn arith_logic_instr(&mut self, op: &str, common: usize, lval: &str, rval: &str) -> string {
+        let is_float = self.lkind(common) == 3
+        let ct = self.ll(common)
+        let mut name = String.from("")
+        if op == "Add" {
+            if is_float {
+                name = String.from("fadd")
+            } else {
+                name = String.from("add")
+            }
+        } else if op == "Sub" {
+            if is_float {
+                name = String.from("fsub")
+            } else {
+                name = String.from("sub")
+            }
+        } else if op == "Mul" {
+            if is_float {
+                name = String.from("fmul")
+            } else {
+                name = String.from("mul")
+            }
+        } else if op == "Div" {
+            if is_float {
+                name = String.from("fdiv")
+            } else {
+                self.emit_div_check(lval, rval, common)
+                if self.int_signed(common) {
+                    name = String.from("sdiv")
+                } else {
+                    name = String.from("udiv")
+                }
+            }
+        } else if op == "Rem" {
+            if is_float {
+                self.fail(String.from("'%' sur flottant non supporté"))
+                return String.from("")
+            }
+            self.emit_div_check(lval, rval, common)
+            if self.int_signed(common) {
+                name = String.from("srem")
+            } else {
+                name = String.from("urem")
+            }
+        } else if op == "BitAnd" {
+            name = String.from("and")
+        } else if op == "BitOr" {
+            name = String.from("or")
+        } else if op == "BitXor" {
+            name = String.from("xor")
+        } else if op == "Shl" {
+            self.emit_shift_check(rval, common)
+            name = String.from("shl")
+        } else if op == "Shr" {
+            self.emit_shift_check(rval, common)
+            if self.int_signed(common) {
+                name = String.from("ashr")
+            } else {
+                name = String.from("lshr")
+            }
+        }
+        return fmt("{} {} {}, {}", s4(name, ct, cp(lval), cp(rval)))
+    }
+
+    // `comparison_instr`
+    fn comparison_instr(&self, op: &str, common: usize, lval: &str, rval: &str) -> string {
+        let mut fcond = "oge"
+        let mut icond = "ge"
+        if op == "Eq" {
+            fcond = "oeq"
+            icond = "eq"
+        } else if op == "NotEq" {
+            fcond = "une"
+            icond = "ne"
+        } else if op == "Less" {
+            fcond = "olt"
+            icond = "lt"
+        } else if op == "LessEq" {
+            fcond = "ole"
+            icond = "le"
+        } else if op == "Greater" {
+            fcond = "ogt"
+            icond = "gt"
+        }
+        let ct = self.ll(common)
+        if self.lkind(common) == 3 {
+            return fmt("fcmp {} {} {}, {}", s4(cp(fcond), ct, cp(lval), cp(rval)))
+        }
+        if op == "Eq" || op == "NotEq" {
+            return fmt("icmp {} {} {}, {}", s4(cp(icond), ct, cp(lval), cp(rval)))
+        }
+        let tmp1 = self.int_cmp_prefix(common)
+        let mut cond = StringBuilder::from(&tmp1)
+        cond.push_str(icond)
+        return fmt("icmp {} {} {}, {}", s4(cond.to_string(), ct, cp(lval), cp(rval)))
+    }
+
+    // `numeric_common`
+    fn numeric_common(&mut self, l: usize, r: usize) -> usize {
+        let lk = self.lkind(l)
+        let rk = self.lkind(r)
+        if lk == 3 && rk == 3 {
+            let mut bits = self.lbits(l)
+            if self.lbits(r) > bits {
+                bits = self.lbits(r)
+            }
+            return self.lt_float(bits)
+        }
+        if lk == 3 {
+            return l
+        }
+        if rk == 3 {
+            return r
+        }
+        if lk == 1 && rk != 1 {
+            return r
+        }
+        if rk == 1 && lk != 1 {
+            return l
+        }
+        if lk == 2 && rk == 2 {
+            if self.lbits(l) >= self.lbits(r) {
+                return l
+            }
+            return r
+        }
+        return l
+    }
+}

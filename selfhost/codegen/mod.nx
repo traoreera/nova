@@ -1,0 +1,1761 @@
+// Codegen LLVM IR écrit en NOVA : port de `crates/nova-frontend/src/codegen/`,
+// étape 5 de docs/auto-hebergement.md.
+//
+// `render` écrit le texte de `nova ir` : l'IR LLVM textuel du programme dont
+// le fichier racine est donné, ou les diagnostics de la première étape qui en
+// produit. Comme `analyze_project`, toutes les étapes couvrent tous les
+// fichiers du projet, `std` comprise : le codegen émet chaque fonction non
+// générique, puis les instances des génériques réellement appelées.
+//
+// Les sous-modules suivent ceux du codegen Rust (`fngen`, `function`,
+// `mono`, `stmt`, `expr`, `calls`…) ; tous ajoutent des méthodes à `Gen`.
+//
+// Représentations :
+//   - les types sémantiques sont ceux de l'arène du `Resolver` (genres de
+//     `resolve.nx`), lus à travers le `Checker` de l'`Owner` du `Mir` ;
+//   - les types LLVM (`LTy` côté Rust) sont internés dans `lts` : deux types
+//     égaux ont le même indice (voir `lt_mk`) ;
+//   - les expressions du MIR sont des nœuds de l'arène de leur fichier,
+//     copiée et complétée par le MIR (`MirFn.file` → `arenas`).
+//
+// Une erreur de codegen (`CodegenError`) est gardée dans `err` : la première
+// arrête la génération et devient l'unique diagnostic, comme côté Rust.
+
+mod fngen;
+mod function;
+mod mono;
+mod stmt;
+mod expr;
+mod infer;
+mod calls;
+mod builtins;
+mod variants;
+mod places;
+mod arith;
+mod switch;
+mod try_as;
+mod async_fn;
+
+use std::collections::vec::Vec;
+use std::collections::hash_map::HashMap;
+use std::text;
+use std::text::StringBuilder;
+use parser::Node;
+use resolve::FnSig;
+use project::Located;
+use lexer::Diagnostic;
+use check::Entry;
+use hir::HirFunction;
+use mir::Mir;
+use mir::MirFn;
+use mir::Unwind;
+
+fn no_ty() -> usize {
+    return 18446744073709551615
+}
+
+// ----- types LLVM -----
+//   genres : 0 void, 1 i1, 2 entier (bits, signé), 3 flottant (bits),
+//   4 ptr, 5 structure (kids), 6 tableau (n × kids[0]), 7 paire d'exception
+struct LT {
+    kind: i64,
+    bits: u64,
+    signed: bool,
+    n: u64,
+    kids: Vec<usize>,
+    text: string,
+}
+
+// types LLVM créés d'emblée, dans cet ordre (voir `new_gen`)
+fn l_void() -> usize {
+    return 0
+}
+
+fn l_bool() -> usize {
+    return 1
+}
+
+fn l_ptr() -> usize {
+    return 2
+}
+
+fn l_exc() -> usize {
+    return 3
+}
+
+fn l_i64() -> usize {
+    return 4
+}
+
+// `{ ptr, i64 }` de `string` et `&str`
+fn l_str() -> usize {
+    return 5
+}
+
+// `{ ptr, ptr }` d'un objet-interface
+fn l_dyn() -> usize {
+    return 6
+}
+
+fn l_i32() -> usize {
+    return 7
+}
+
+// emplacement d'une liaison : alloca et type LLVM
+// valeur évaluée : type LLVM (`no_ty()` après une erreur) et valeur SSA
+struct Val {
+    lty: usize,
+    v: string,
+}
+
+struct Var {
+    alloca: string,
+    lty: usize,
+}
+
+// case de payload d'une variante : indice dans la structure, types
+struct Slot {
+    idx: usize,
+    lty: usize,
+    ty: usize,
+}
+
+struct VariantLayout {
+    tag: i64,
+    name: string,
+    slots: Vec<Slot>,
+}
+
+// `EnumLayout` : `{ i64 tag, cases de payload à plat }`
+struct Layout {
+    lty: usize,
+    variants: Vec<VariantLayout>,
+}
+
+// instance monomorphisée : nom MIR `orig#args`, gabarit dans `fns`
+struct Inst {
+    name: string,
+    orig: string,
+    args: Vec<usize>,
+    template: usize,
+    env: usize,
+}
+
+struct ExcTag {
+    name: string,
+    len: usize,
+}
+
+struct Gen {
+    m: Mir,
+    arenas: Vec<Vec<Node>>,
+    fns: Vec<MirFn>,
+    // ----- index du programme fusionné -----
+    struct_at: HashMap<string, usize>,
+    enum_at: HashMap<string, usize>,
+    iface_at: HashMap<string, usize>,
+    fn_at: HashMap<string, usize>,
+    method_at: HashMap<string, usize>,
+    slots_at: HashMap<string, usize>,
+    env_at: HashMap<string, usize>,
+    // ----- types LLVM -----
+    lts: Vec<LT>,
+    lt_at: HashMap<string, usize>,
+    lt_cache: HashMap<string, usize>,
+    layouts: Vec<Layout>,
+    layout_at: HashMap<string, usize>,
+    ty_err: string,
+    err: string,
+    // ----- état partagé par tout le module (`GenShared`) -----
+    label: usize,
+    str_lits: HashMap<string, string>,
+    exc_tags: HashMap<string, ExcTag>,
+    vtables: HashMap<string, string>,
+    declared: HashMap<string, bool>,
+    // ----- fonction courante (`FnGen`) -----
+    file: usize,
+    fn_env: HashMap<string, usize>,
+    out: StringBuilder,
+    deferred: Vec<string>,
+    deferred_n: usize,
+    vars: HashMap<string, Var>,
+    sem_vars: HashMap<string, usize>,
+    ret_ty: usize,
+    ret_sem: usize,
+    expected: usize,
+    subst_params: Vec<string>,
+    subst_args: Vec<usize>,
+    unwind: Unwind,
+    drop_flags: HashMap<string, string>,
+    exception_out: string,
+    globals: Vec<string>,
+}
+
+// ----- texte -----
+
+fn cp(text: &str) -> string {
+    return String.from(text)
+}
+
+fn num(value: usize) -> string {
+    let mut out = StringBuilder::new()
+    tree::push_usize(&mut out, value)
+    return out.to_string()
+}
+
+fn num64(value: u64) -> string {
+    let mut out = StringBuilder::new()
+    resolve::push_u64(&mut out, value)
+    return out.to_string()
+}
+
+fn inum(value: i64) -> string {
+    let mut out = StringBuilder::new()
+    if value < 0 {
+        out.push_str("-")
+        let below: i64 = -(value + 1)
+        let magnitude: u64 = try_as<u64>(below).unwrap() + 1
+        resolve::push_u64(&mut out, magnitude)
+    } else {
+        resolve::push_u64(&mut out, try_as<u64>(value).unwrap())
+    }
+    return out.to_string()
+}
+
+fn s1(a: string) -> Vec<string> {
+    let mut v: Vec<string> = Vec::new()
+    v.push(a)
+    return v
+}
+
+fn s2(a: string, b: string) -> Vec<string> {
+    let mut v = s1(a)
+    v.push(b)
+    return v
+}
+
+fn s3(a: string, b: string, c: string) -> Vec<string> {
+    let mut v = s2(a, b)
+    v.push(c)
+    return v
+}
+
+fn s4(a: string, b: string, c: string, d: string) -> Vec<string> {
+    let mut v = s3(a, b, c)
+    v.push(d)
+    return v
+}
+
+fn s5(a: string, b: string, c: string, d: string, e: string) -> Vec<string> {
+    let mut v = s4(a, b, c, d)
+    v.push(e)
+    return v
+}
+
+fn s6(a: string, b: string, c: string, d: string, e: string, f: string) -> Vec<string> {
+    let mut v = s5(a, b, c, d, e)
+    v.push(f)
+    return v
+}
+
+// `{}` du gabarit remplacés, dans l'ordre, par les arguments
+fn fmt(template: &str, args: Vec<string>) -> string {
+    let mut out = StringBuilder::new()
+    let n = mem.str_len(template)
+    let mut i: usize = 0
+    let mut k: usize = 0
+    while i < n {
+        let b = text::byte_at(template, i)
+        if b == 123 && i + 1 < n && text::byte_at(template, i + 1) == 125 {
+            if k < args.len() {
+                out.push_str(args.get(k))
+            }
+            k += 1
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    return out.to_string()
+}
+
+fn join(parts: &Vec<string>, separator: &str) -> string {
+    let mut out = StringBuilder::new()
+    let mut i: usize = 0
+    while i < parts.len() {
+        if i > 0 {
+            out.push_str(separator)
+        }
+        out.push_str(parts.get(i))
+        i += 1
+    }
+    return out.to_string()
+}
+
+fn starts_with(value: &str, prefix: &str) -> bool {
+    return resolve::starts_with(value, prefix)
+}
+
+fn ends_with(value: &str, suffix: &str) -> bool {
+    return resolve::ends_with(value, suffix)
+}
+
+// dernière occurrence de `::` : (avant, après), ou `no_ty()`
+fn last_colons(value: &str) -> usize {
+    let n = mem.str_len(value)
+    if n < 2 {
+        return no_ty()
+    }
+    let mut i = n - 1
+    while i > 0 {
+        if text::byte_at(value, i) == 58 && text::byte_at(value, i - 1) == 58 {
+            return i - 1
+        }
+        i -= 1
+    }
+    return no_ty()
+}
+
+// partie de `value` après le dernier `::` (tout `value` sans `::`)
+fn last_segment_of(value: &str) -> string {
+    let at = last_colons(value)
+    if at == no_ty() {
+        return cp(value)
+    }
+    return text::substring(value, at + 2, mem.str_len(value))
+}
+
+// `nova.` retiré du début de `value`, s'il y est
+fn without_prefix(value: &str, prefix: &str) -> string {
+    if starts_with(value, prefix) {
+        return text::substring(value, mem.str_len(prefix), mem.str_len(value))
+    }
+    return cp(value)
+}
+
+// `sanitize` : caractère non alphanumérique → `_`. Les octets non ASCII sont
+// lus par caractère UTF-8 ; parmi eux, seul le point médian `·` des
+// renommages de `unique` n'est pas alphanumérique dans les noms produits
+fn sanitize(name: &str) -> string {
+    let mut out = StringBuilder::new()
+    let n = mem.str_len(name)
+    let mut i: usize = 0
+    while i < n {
+        let b = text::byte_at(name, i)
+        if b < 128 {
+            if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 {
+                out.push_byte(b)
+            } else {
+                out.push_str("_")
+            }
+            i += 1
+        } else {
+            let mut len: usize = 2
+            if b >= 240 {
+                len = 4
+            } else if b >= 224 {
+                len = 3
+            }
+            if len == 2 && b == 194 && i + 1 < n && text::byte_at(name, i + 1) == 183 {
+                out.push_str("_")
+            } else {
+                let mut k: usize = 0
+                while k < len && i + k < n {
+                    out.push_byte(text::byte_at(name, i + k))
+                    k += 1
+                }
+            }
+            i += len
+        }
+    }
+    return out.to_string()
+}
+
+// `escape_c` : octets imprimables tels quels (sauf `"` et `\`), autres `\XX`
+fn escape_c(value: &str) -> string {
+    let mut out = StringBuilder::new()
+    let n = mem.str_len(value)
+    let mut i: usize = 0
+    while i < n {
+        let b = text::byte_at(value, i)
+        if b >= 32 && b <= 126 && b != 34 && b != 92 {
+            out.push_byte(b)
+        } else {
+            out.push_str("\\")
+            out.push_byte(hex_digit(b / 16))
+            out.push_byte(hex_digit(b % 16))
+        }
+        i += 1
+    }
+    return out.to_string()
+}
+
+fn hex_digit(d: u8) -> u8 {
+    if d < 10 {
+        return d + 48
+    }
+    return d + 55
+}
+
+// `@nom = private unnamed_addr constant [N x i8] c"…\00"`
+fn c_string_global(name: &str, value: &str) -> string {
+    return fmt("{} = private unnamed_addr constant [{} x i8] c\"{}\\00\"", s3(cp(name), num(mem.str_len(value) + 1), escape_c(value)))
+}
+
+// ----- préambule -----
+
+fn push_print_formats(out: &mut StringBuilder) {
+    // formats du builtin `print` (args suivis d'un espace, puis '\n')
+    let mut names: Vec<string> = Vec::new()
+    let mut values: Vec<string> = Vec::new()
+    names.push(cp(".nova_fmt_s"))
+    values.push(cp("%s "))
+    // chaîne `{ptr, len}` : `%.*s` borne l'affichage à `len` octets
+    names.push(cp(".nova_fmt_ls"))
+    values.push(cp("%.*s "))
+    names.push(cp(".nova_fmt_i"))
+    values.push(cp("%lld "))
+    names.push(cp(".nova_fmt_u"))
+    values.push(cp("%llu "))
+    names.push(cp(".nova_fmt_f"))
+    values.push(cp("%g "))
+    names.push(cp(".nova_fmt_c"))
+    values.push(cp("%lc "))
+    names.push(cp(".nova_fmt_p"))
+    values.push(cp("%p "))
+    names.push(cp(".nova_fmt_true"))
+    values.push(cp("true"))
+    names.push(cp(".nova_fmt_false"))
+    values.push(cp("false"))
+    names.push(cp(".nova_fmt_nl"))
+    values.push(cp("\n"))
+    push_globals(out, &names, &values)
+}
+
+fn push_globals(out: &mut StringBuilder, names: &Vec<string>, values: &Vec<string>) {
+    let mut i: usize = 0
+    while i < names.len() {
+        let name = resolve::quoted("@", names.get(i), "")
+        let tmp11 = c_string_global(&name, values.get(i))
+        out.push_str(&tmp11)
+        out.push_str("\n")
+        i += 1
+    }
+}
+
+// messages du runtime embarqué (`emit_runtime`), puis ses corps
+fn push_runtime(out: &mut StringBuilder) {
+    let mut names: Vec<string> = Vec::new()
+    let mut values: Vec<string> = Vec::new()
+    names.push(cp(".nova_msg_divzero"))
+    values.push(cp("NOVA trap: division par zéro\n"))
+    names.push(cp(".nova_msg_divovf"))
+    values.push(cp("NOVA trap: dépassement entier\n"))
+    names.push(cp(".nova_msg_shift"))
+    values.push(cp("NOVA trap: décalage hors limites\n"))
+    names.push(cp(".nova_msg_alloc"))
+    values.push(cp("NOVA trap: allocation échouée\n"))
+    names.push(cp(".nova_msg_bounds"))
+    values.push(cp("NOVA trap: index de tableau hors limites\n"))
+    names.push(cp(".nova_msg_drop"))
+    values.push(cp("NOVA trap: exception dans un destructeur\n"))
+    names.push(cp(".nova_fmt_msg"))
+    values.push(cp("%s"))
+    names.push(cp(".nova_fmt_exception"))
+    values.push(cp("NOVA exception non rattrapée: %s (%lld)\n"))
+    names.push(cp(".nova_str_atpanic"))
+    values.push(cp("@panic"))
+    names.push(cp(".nova_fmt_panic"))
+    values.push(cp("NOVA panic\n"))
+    names.push(cp(".nova_fmt_panic_msg"))
+    values.push(cp("NOVA panic: %s\n"))
+    push_globals(out, &names, &values)
+    prelude::push_runtime_bodies(out)
+}
+
+// noms des fonctions déclarées (`declare … @nom(`) dans `ir`
+fn declared_symbols(ir: &str) -> HashMap<string, bool> {
+    let mut out: HashMap<string, bool> = HashMap::new()
+    let n = mem.str_len(ir)
+    let mut line_start: usize = 0
+    let mut i: usize = 0
+    while i <= n {
+        if i == n || text::byte_at(ir, i) == 10 {
+            let line = text::substring(ir, line_start, i)
+            if starts_with(&line, "declare ") {
+                let len = mem.str_len(&line)
+                let mut at: usize = 0
+                while at < len && text::byte_at(&line, at) != 64 {
+                    at += 1
+                }
+                let mut paren = at
+                while paren < len && text::byte_at(&line, paren) != 40 {
+                    paren += 1
+                }
+                if at < len && paren < len {
+                    let ignored = out.insert(text::substring(&line, at + 1, paren), true)
+                }
+            }
+            line_start = i + 1
+        }
+        i += 1
+    }
+    return out
+}
+
+// ----- `hoist_allocas` -----
+
+fn is_alloca_line(line: &str) -> bool {
+    let n = mem.str_len(line)
+    let mut i: usize = 0
+    while i < n && text::byte_at(line, i) == 32 {
+        i += 1
+    }
+    if i >= n || text::byte_at(line, i) != 37 {
+        return false
+    }
+    return contains_text(line, " = alloca ")
+}
+
+// `needle` apparaît-il dans `hay` ?
+fn contains_text(hay: &str, needle: &str) -> bool {
+    let n = mem.str_len(hay)
+    let k = mem.str_len(needle)
+    if k > n {
+        return false
+    }
+    let mut i: usize = 0
+    while i + k <= n {
+        let mut j: usize = 0
+        while j < k && text::byte_at(hay, i + j) == text::byte_at(needle, j) {
+            j += 1
+        }
+        if j == k {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// fin de ligne sans les blancs finaux
+fn trimmed_end_byte(line: &str) -> u8 {
+    let mut n = mem.str_len(line)
+    while n > 0 {
+        let b = text::byte_at(line, n - 1)
+        if b != 10 && b != 32 && b != 13 && b != 9 {
+            return b
+        }
+        n -= 1
+    }
+    return 0
+}
+
+// Remonte chaque `alloca` en tête du bloc d'entrée de sa fonction : un
+// `alloca` dans un bloc de boucle réserverait de la pile à chaque tour.
+fn hoist_allocas(module: &str) -> string {
+    let mut out = StringBuilder::with_capacity(mem.str_len(module))
+    let mut body: Vec<string> = Vec::new()
+    let mut allocas: Vec<string> = Vec::new()
+    let mut header = String.from("")
+    let mut in_function = false
+    let n = mem.str_len(module)
+    let mut start: usize = 0
+    let mut i: usize = 0
+    while start < n {
+        let mut end = start
+        while end < n && text::byte_at(module, end) != 10 {
+            end += 1
+        }
+        if end < n {
+            end += 1
+        }
+        let line = text::substring(module, start, end)
+        start = end
+        if !in_function {
+            if starts_with(&line, "define ") && trimmed_end_byte(&line) == 123 {
+                header = line
+                in_function = true
+            } else {
+                out.push_str(&line)
+            }
+        } else if starts_with(&line, "}") {
+            out.push_str(&header)
+            let mut first: usize = 0
+            if body.len() > 0 {
+                let head = body.get(0)
+                if trimmed_end_byte(head) == 58 && !starts_with(head, " ") {
+                    out.push_str(head)
+                    first = 1
+                }
+            }
+            let mut a: usize = 0
+            while a < allocas.len() {
+                out.push_str(allocas.get(a))
+                a += 1
+            }
+            let mut k = first
+            while k < body.len() {
+                out.push_str(body.get(k))
+                k += 1
+            }
+            out.push_str(&line)
+            body = Vec::new()
+            allocas = Vec::new()
+            in_function = false
+        } else if is_alloca_line(&line) {
+            allocas.push(line)
+        } else {
+            body.push(line)
+        }
+        i += 1
+    }
+    if in_function {
+        out.push_str(&header)
+        let mut a: usize = 0
+        while a < allocas.len() {
+            out.push_str(allocas.get(a))
+            a += 1
+        }
+        let mut k: usize = 0
+        while k < body.len() {
+            out.push_str(body.get(k))
+            k += 1
+        }
+    }
+    return out.to_string()
+}
+
+// ----- construction -----
+
+fn key2(a: &str, b: &str) -> string {
+    let mut out = StringBuilder::from(a)
+    out.push_str("\n")
+    out.push_str(b)
+    return out.to_string()
+}
+
+fn new_gen(m: Mir, arenas: Vec<Vec<Node>>, fns: Vec<MirFn>) -> Gen {
+    let mut g = Gen {
+        m: m,
+        arenas: arenas,
+        fns: fns,
+        struct_at: HashMap::new(),
+        enum_at: HashMap::new(),
+        iface_at: HashMap::new(),
+        fn_at: HashMap::new(),
+        method_at: HashMap::new(),
+        slots_at: HashMap::new(),
+        env_at: HashMap::new(),
+        lts: Vec::new(),
+        lt_at: HashMap::new(),
+        lt_cache: HashMap::new(),
+        layouts: Vec::new(),
+        layout_at: HashMap::new(),
+        ty_err: String.from(""),
+        err: String.from(""),
+        label: 0,
+        str_lits: HashMap::new(),
+        exc_tags: HashMap::new(),
+        vtables: HashMap::new(),
+        declared: HashMap::new(),
+        file: 0,
+        fn_env: HashMap::new(),
+        out: StringBuilder::new(),
+        deferred: Vec::new(),
+        deferred_n: 0,
+        vars: HashMap::new(),
+        sem_vars: HashMap::new(),
+        ret_ty: 0,
+        ret_sem: no_ty(),
+        expected: no_ty(),
+        subst_params: Vec::new(),
+        subst_args: Vec::new(),
+        unwind: mir::empty_unwind(),
+        drop_flags: HashMap::new(),
+        exception_out: String.from(""),
+        globals: Vec::new(),
+    }
+    let void_ = g.lt_mk(0, 0, false, 0, Vec::new())
+    let bool_ = g.lt_mk(1, 1, false, 0, Vec::new())
+    let ptr = g.lt_mk(4, 0, false, 0, Vec::new())
+    let exc = g.lt_mk(7, 0, false, 0, Vec::new())
+    let i64_ = g.lt_mk(2, 64, true, 0, Vec::new())
+    let str_ = g.lt_struct2(ptr, i64_)
+    let dyn_ = g.lt_struct2(ptr, ptr)
+    let i32_ = g.lt_mk(2, 32, true, 0, Vec::new())
+    g.index_program()
+    return g
+}
+
+impl Gen {
+    fn index_program(&mut self) {
+        let mut i: usize = 0
+        while i < self.m.o.c.r.program.structs.len() {
+            let s = self.m.o.c.r.program.structs.get(i)
+            let key = String.from(&s.name)
+            let ignored = self.struct_at.insert(key, i)
+            i += 1
+        }
+        i = 0
+        while i < self.m.o.c.r.program.enums.len() {
+            let e = self.m.o.c.r.program.enums.get(i)
+            let key = String.from(&e.name)
+            let ignored = self.enum_at.insert(key, i)
+            i += 1
+        }
+        i = 0
+        while i < self.m.o.c.r.program.interfaces.len() {
+            let k = self.m.o.c.r.program.interfaces.get(i)
+            let key = String.from(&k.name)
+            let ignored = self.iface_at.insert(key, i)
+            i += 1
+        }
+        i = 0
+        while i < self.m.o.c.r.program.functions.len() {
+            let f = self.m.o.c.r.program.functions.get(i)
+            let key = String.from(&f.name)
+            let ignored = self.fn_at.insert(key, i)
+            i += 1
+        }
+        i = 0
+        while i < self.m.o.c.r.program.methods.len() {
+            let e = self.m.o.c.r.program.methods.get(i)
+            let key = key2(&e.type_key, &e.slot)
+            let ignored = self.method_at.insert(key, i)
+            i += 1
+        }
+        i = 0
+        while i < self.m.o.c.r.program.index.len() {
+            let e = self.m.o.c.r.program.index.get(i)
+            let key = key2(&e.type_key, &e.plain)
+            let ignored = self.slots_at.insert(key, i)
+            i += 1
+        }
+        i = 0
+        while i < self.m.o.c.env.len() {
+            let e = self.m.o.c.env.get(i)
+            let key = String.from(&e.key)
+            let ignored = self.env_at.insert(key, i)
+            i += 1
+        }
+    }
+
+    fn fail(&mut self, message: string) {
+        if self.err == "" {
+            self.err = message
+        }
+    }
+
+    fn failed(&self) -> bool {
+        return self.err != ""
+    }
+
+    // ----- arène des nœuds -----
+
+    fn nodes(&self) -> &Vec<Node> {
+        return self.arenas.get(self.file)
+    }
+
+    fn is(&self, n: usize, name: &str) -> bool {
+        return tree::is(self.arenas.get(self.file), n, name)
+    }
+
+    fn kid(&self, n: usize, i: usize) -> usize {
+        return tree::kid(self.arenas.get(self.file), n, i)
+    }
+
+    fn kcount(&self, n: usize) -> usize {
+        return tree::kid_count(self.arenas.get(self.file), n)
+    }
+
+    fn kids(&self, n: usize) -> Vec<usize> {
+        return tree::kids_of(self.arenas.get(self.file), n)
+    }
+
+    fn text(&self, n: usize) -> string {
+        return tree::text_of(self.arenas.get(self.file), n)
+    }
+
+    fn start(&self, n: usize) -> usize {
+        return tree::start_of(self.arenas.get(self.file), n)
+    }
+
+    fn end(&self, n: usize) -> usize {
+        return tree::end_of(self.arenas.get(self.file), n)
+    }
+
+    // mot de tête des attributs (` Add 87:88` → `Add`)
+    fn word(&self, n: usize) -> string {
+        return check::atom_word(self.arenas.get(self.file), n)
+    }
+
+    fn atoms_start(&self, n: usize, prefix: &str) -> bool {
+        return check::atoms_start_with(self.arenas.get(self.file), n, prefix)
+    }
+
+    // nom d'un chemin `EPath` à un seul segment, sinon ""
+    fn single_name(&self, e: usize) -> string {
+        if !self.is(e, "EPath") {
+            return String.from("")
+        }
+        let parts = self.segs(self.kid(e, 0))
+        if parts.len() != 1 {
+            return String.from("")
+        }
+        return String.from(parts.get(0))
+    }
+
+    // préfixe le message d'une erreur apparue depuis `before`
+    fn prefix_err(&mut self, before: bool, prefix: &str) {
+        if !before && self.failed() {
+            let old = cp(&self.err)
+            self.err = resolve::quoted(prefix, &old, "")
+        }
+    }
+
+    // segments d'un nœud `Path`
+    fn segs(&self, path: usize) -> Vec<string> {
+        return check::segments(self.arenas.get(self.file), path)
+    }
+
+    // ----- types LLVM -----
+
+    fn lt_mk(&mut self, kind: i64, bits: u64, signed: bool, n: u64, kids: Vec<usize>) -> usize {
+        let mut key = StringBuilder::new()
+        tree::push_usize(&mut key, try_as<usize>(kind).unwrap())
+        key.push_str(":")
+        resolve::push_u64(&mut key, bits)
+        if signed {
+            key.push_str("s")
+        }
+        key.push_str(":")
+        resolve::push_u64(&mut key, n)
+        let mut i: usize = 0
+        while i < kids.len() {
+            key.push_str(",")
+            tree::push_usize(&mut key, *kids.get(i))
+            i += 1
+        }
+        let k = key.to_string()
+        match self.lt_at.get(&k) {
+            Some(found) => {
+                return *found
+            }
+            None => {
+            },
+        }
+        let mut out = StringBuilder::new()
+        if kind == 0 {
+            out.push_str("void")
+        } else if kind == 1 {
+            out.push_str("i1")
+        } else if kind == 2 {
+            out.push_str("i")
+            resolve::push_u64(&mut out, bits)
+        } else if kind == 3 {
+            if bits == 32 {
+                out.push_str("float")
+            } else {
+                out.push_str("double")
+            }
+        } else if kind == 4 {
+            out.push_str("ptr")
+        } else if kind == 5 {
+            out.push_str("{ ")
+            let mut j: usize = 0
+            while j < kids.len() {
+                if j > 0 {
+                    out.push_str(", ")
+                }
+                let kid = self.lts.get(*kids.get(j))
+                out.push_str(&kid.text)
+                j += 1
+            }
+            out.push_str(" }")
+        } else if kind == 6 {
+            out.push_str("[")
+            resolve::push_u64(&mut out, n)
+            out.push_str(" x ")
+            let elem = self.lts.get(*kids.get(0))
+            out.push_str(&elem.text)
+            out.push_str("]")
+        } else {
+            out.push_str("{ ptr, i64 }")
+        }
+        self.lts.push(LT { kind: kind, bits: bits, signed: signed, n: n, kids: kids, text: out.to_string() })
+        let id = self.lts.len() - 1
+        let ignored = self.lt_at.insert(k, id)
+        return id
+    }
+
+    fn lt_int(&mut self, bits: u64, signed: bool) -> usize {
+        return self.lt_mk(2, bits, signed, 0, Vec::new())
+    }
+
+    fn lt_float(&mut self, bits: u64) -> usize {
+        return self.lt_mk(3, bits, false, 0, Vec::new())
+    }
+
+    fn lt_struct(&mut self, kids: Vec<usize>) -> usize {
+        return self.lt_mk(5, 0, false, 0, kids)
+    }
+
+    fn lt_struct1(&mut self, a: usize) -> usize {
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(a)
+        return self.lt_struct(kids)
+    }
+
+    fn lt_struct2(&mut self, a: usize, b: usize) -> usize {
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(a)
+        kids.push(b)
+        return self.lt_struct(kids)
+    }
+
+    fn lt_array(&mut self, n: u64, elem: usize) -> usize {
+        let mut kids: Vec<usize> = Vec::new()
+        kids.push(elem)
+        return self.lt_mk(6, 0, false, n, kids)
+    }
+
+    // texte LLVM (`LTy::llvm`)
+    fn ll(&self, lty: usize) -> string {
+        let t = self.lts.get(lty)
+        return String.from(&t.text)
+    }
+
+    fn lkind(&self, lty: usize) -> i64 {
+        let t = self.lts.get(lty)
+        return t.kind
+    }
+
+    fn lbits(&self, lty: usize) -> u64 {
+        let t = self.lts.get(lty)
+        return t.bits
+    }
+
+    fn lsigned(&self, lty: usize) -> bool {
+        let t = self.lts.get(lty)
+        return t.signed
+    }
+
+    fn lkids(&self, lty: usize) -> Vec<usize> {
+        let t = self.lts.get(lty)
+        return resolve::copy_usizes(&t.kids)
+    }
+
+    fn lkid(&self, lty: usize, i: usize) -> usize {
+        let t = self.lts.get(lty)
+        return *t.kids.get(i)
+    }
+
+    fn llen(&self, lty: usize) -> u64 {
+        let t = self.lts.get(lty)
+        return t.n
+    }
+
+    // `LTy::is_int` : entier ou booléen
+    fn l_is_int(&self, lty: usize) -> bool {
+        let k = self.lkind(lty)
+        return k == 2 || k == 1
+    }
+
+    fn is_str_fat(&self, lty: usize) -> bool {
+        return lty == l_str()
+    }
+
+    // `ptr_ty` : un pointeur vers `ptr` s'écrit `ptr`
+    fn ptr_ty(&self, lty: usize) -> string {
+        if lty == l_ptr() {
+            return cp("ptr")
+        }
+        let mut out = self.ll(lty)
+        return resolve::quoted("", &out, "*")
+    }
+
+    // ----- types sémantiques -----
+
+    fn kind(&self, ty: usize) -> i64 {
+        return self.m.o.c.kind(ty)
+    }
+
+    fn tname(&self, ty: usize) -> string {
+        return self.m.o.c.name(ty)
+    }
+
+    fn tkids(&self, ty: usize) -> Vec<usize> {
+        return self.m.o.c.kids(ty)
+    }
+
+    fn tkid(&self, ty: usize, i: usize) -> usize {
+        return self.m.o.c.kid_ty(ty, i)
+    }
+
+    fn tflag(&self, ty: usize) -> bool {
+        return self.m.o.c.flag(ty)
+    }
+
+    fn tnum(&self, ty: usize) -> u64 {
+        return self.m.o.c.num(ty)
+    }
+
+    fn teq(&self, a: usize, b: usize) -> bool {
+        return self.m.o.c.eq(a, b)
+    }
+
+    fn show(&self, ty: usize) -> string {
+        return self.m.o.c.show(ty)
+    }
+
+    fn is_error(&self, ty: usize) -> bool {
+        return ty == no_ty() || self.kind(ty) == 16
+    }
+
+    fn copyable(&self, ty: usize) -> bool {
+        return self.m.o.c.is_copyable(ty)
+    }
+
+    fn contains_type_param(&self, ty: usize) -> bool {
+        return self.m.o.c.contains_type_param(ty)
+    }
+
+    fn mk(&mut self, kind: i64, name: &str, flag: bool, n: u64, kids: Vec<usize>) -> usize {
+        return self.m.o.c.r.mk_ty(kind, name, flag, n, kids)
+    }
+
+    fn simple(&mut self, kind: i64) -> usize {
+        return self.m.o.c.r.simple_ty(kind)
+    }
+
+    fn err_ty(&mut self) -> usize {
+        return self.m.o.c.r.simple_ty(16)
+    }
+
+    fn int_ty(&mut self, signed: bool, bits: u64) -> usize {
+        return self.m.o.c.r.int_ty(signed, bits)
+    }
+
+    fn ref_ty(&mut self, mutable: bool, inner: usize) -> usize {
+        return self.m.o.c.ref_ty(mutable, inner)
+    }
+
+    fn raw_ty(&mut self, mutable: bool, inner: usize) -> usize {
+        return self.m.o.c.raw_ty(mutable, inner)
+    }
+
+    fn adt_ty(&mut self, name: &str, args: Vec<usize>) -> usize {
+        return self.m.o.c.r.adt_ty(name, args)
+    }
+
+    // `types::instantiate` (sans copie quand il n'y a rien à substituer)
+    fn inst(&mut self, ty: usize, params: &Vec<string>, args: &Vec<usize>) -> usize {
+        if params.len() == 0 {
+            return ty
+        }
+        return types::instantiate(&mut self.m.o.c.r, ty, params, args)
+    }
+
+    fn subst_params_of(&mut self, ty: usize, params: &Vec<string>) -> usize {
+        if params.len() == 0 {
+            return ty
+        }
+        return types::substitute_params(&mut self.m.o.c.r, ty, params)
+    }
+
+    // `types::collect_type_params`
+    fn collect_params(&self, expected: usize, actual: usize, map: &mut Vec<Entry>) {
+        self.m.o.c.collect_type_params(expected, actual, map)
+    }
+
+    // `Ty::as_future`
+    fn as_future(&self, ty: usize) -> usize {
+        return self.m.o.c.as_future(ty)
+    }
+
+    // pointé d'une référence ou d'un pointeur brut, sinon `no_ty()`
+    fn pointee(&self, ty: usize) -> usize {
+        let k = self.kind(ty)
+        if k == 7 || k == 8 {
+            return self.tkid(ty, 0)
+        }
+        return no_ty()
+    }
+
+    fn is_ref_or_raw(&self, ty: usize) -> bool {
+        let k = self.kind(ty)
+        return k == 7 || k == 8
+    }
+
+    fn method_owner_key(&self, ty: usize) -> string {
+        return self.m.o.c.r.method_owner_key(ty)
+    }
+
+    // ----- tables du programme -----
+
+    fn struct_index(&self, name: &str) -> usize {
+        let tmp10 = cp(name)
+        match self.struct_at.get(&tmp10) {
+            Some(i) => {
+                return *i
+            }
+            None => {
+                return no_ty()
+            },
+        }
+    }
+
+    fn enum_index(&self, name: &str) -> usize {
+        let tmp9 = cp(name)
+        match self.enum_at.get(&tmp9) {
+            Some(i) => {
+                return *i
+            }
+            None => {
+                return no_ty()
+            },
+        }
+    }
+
+    fn iface_index(&self, name: &str) -> usize {
+        let tmp8 = cp(name)
+        match self.iface_at.get(&tmp8) {
+            Some(i) => {
+                return *i
+            }
+            None => {
+                return no_ty()
+            },
+        }
+    }
+
+    fn is_enum(&self, name: &str) -> bool {
+        return self.enum_index(name) != no_ty()
+    }
+
+    fn has_function(&self, name: &str) -> bool {
+        let tmp7 = cp(name)
+        return self.fn_at.contains_key(&tmp7)
+    }
+
+    fn function_sig(&self, name: &str) -> Option<FnSig> {
+        let tmp6 = cp(name)
+        match self.fn_at.get(&tmp6) {
+            Some(i) => {
+                let e = self.m.o.c.r.program.functions.get(*i)
+                return Some(check::copy_sig(&e.sig))
+            }
+            None => {
+                return None
+            },
+        }
+    }
+
+    fn method_sig(&self, type_key: &str, slot: &str) -> Option<FnSig> {
+        let tmp5 = key2(type_key, slot)
+        match self.method_at.get(&tmp5) {
+            Some(i) => {
+                let e = self.m.o.c.r.program.methods.get(*i)
+                return Some(check::copy_sig(&e.sig))
+            }
+            None => {
+                return None
+            },
+        }
+    }
+
+    fn has_method(&self, type_key: &str, slot: &str) -> bool {
+        let tmp4 = key2(type_key, slot)
+        return self.method_at.contains_key(&tmp4)
+    }
+
+    // slots des méthodes `plain` de `type_key`, dans l'ordre d'insertion
+    fn method_slots(&self, type_key: &str, plain: &str) -> Vec<string> {
+        let tmp3 = key2(type_key, plain)
+        match self.slots_at.get(&tmp3) {
+            Some(i) => {
+                let e = self.m.o.c.r.program.index.get(*i)
+                return resolve::copy_strings(&e.slots)
+            }
+            None => {
+                return Vec::new()
+            },
+        }
+    }
+
+    // `Program::lookup_method` : l'inhérente, sinon l'unique candidate
+    fn lookup_method(&self, type_key: &str, plain: &str) -> string {
+        let slots = self.method_slots(type_key, plain)
+        let mut chosen = String.from("")
+        let mut i: usize = 0
+        while i < slots.len() {
+            if !tree::contains_byte(slots.get(i), 64) {
+                chosen = String.from(slots.get(i))
+                break
+            }
+            i += 1
+        }
+        if chosen == "" && slots.len() == 1 {
+            chosen = String.from(slots.get(0))
+        }
+        if chosen == "" || !self.has_method(type_key, &chosen) {
+            return String.from("")
+        }
+        return chosen
+    }
+
+    // `Program::find_impl` : indice de l'`impl` de `iface<args>` qui couvre
+    // `ty` (`args` vide : n'importe quels arguments), sinon `no_ty()`
+    fn find_impl(&mut self, ty: usize, iface: &str, args: &Vec<usize>) -> usize {
+        let mut i: usize = 0
+        while i < self.m.o.c.r.program.impls.len() {
+            let imp = self.m.o.c.r.program.impls.get(i)
+            if imp.iface == iface {
+                let target = imp.target
+                let params = resolve::copy_strings(&imp.impl_params)
+                let iargs = resolve::copy_usizes(&imp.iface_args)
+                if self.impl_matches(target, &params, &iargs, ty, args) {
+                    return i
+                }
+            }
+            i += 1
+        }
+        return no_ty()
+    }
+
+    fn impl_matches(&mut self, target0: usize, params: &Vec<string>, iface_args: &Vec<usize>, ty: usize, args: &Vec<usize>) -> bool {
+        let target = types::substitute_params(&mut self.m.o.c.r, target0, params)
+        let mut bound: Vec<Entry> = Vec::new()
+        self.collect_params(target, ty, &mut bound)
+        let mut fixed: Vec<usize> = Vec::new()
+        let mut p: usize = 0
+        while p < params.len() {
+            fixed.push(self.entry_or_error(&bound, params.get(p)))
+            p += 1
+        }
+        let concrete = types::instantiate(&mut self.m.o.c.r, target, params, &fixed)
+        if !self.teq(concrete, ty) {
+            return false
+        }
+        if args.len() == 0 {
+            return true
+        }
+        if iface_args.len() != args.len() {
+            return false
+        }
+        let mut a: usize = 0
+        while a < iface_args.len() {
+            let form = types::substitute_params(&mut self.m.o.c.r, *iface_args.get(a), params)
+            let arg = types::instantiate(&mut self.m.o.c.r, form, params, &fixed)
+            if !self.teq(arg, *args.get(a)) {
+                return false
+            }
+            a += 1
+        }
+        return true
+    }
+
+    // slot d'une méthode `plain` dans l'`impl` `i` (`ImplInfo::slot`)
+    fn impl_slot(&self, i: usize, plain: &str) -> string {
+        let imp = self.m.o.c.r.program.impls.get(i)
+        return resolve::quoted(plain, "@", &imp.slot_id)
+    }
+
+    // type lié à `name` dans `map`, `<erreur>` sinon
+    fn entry_or_error(&mut self, map: &Vec<Entry>, name: &str) -> usize {
+        match check::entry_position(map, name) {
+            Some(i) => {
+                let e = map.get(i)
+                return e.ty
+            }
+            None => {
+                return self.err_ty()
+            },
+        }
+    }
+
+    // ----- `ty_llvm` -----
+
+    // type LLVM de `ty`, ou `no_ty()` avec le message dans `ty_err`
+    // type LLVM déjà calculé pour ce type affiché, sinon `no_ty()`
+    fn cached_lty(&self, key: &string) -> usize {
+        match self.lt_cache.get(key) {
+            Some(found) => {
+                return *found
+            }
+            None => {
+                return no_ty()
+            },
+        }
+    }
+
+    fn llvm_of(&mut self, ty: usize) -> usize {
+        let k = self.kind(ty)
+        if k == 0 {
+            return l_void()
+        }
+        if k == 1 {
+            return l_bool()
+        }
+        if k == 2 {
+            return l_i64()
+        }
+        if k == 3 {
+            return self.lt_int(self.tnum(ty), self.tflag(ty))
+        }
+        if k == 4 {
+            return self.lt_float(self.tnum(ty))
+        }
+        if k == 5 || k == 6 {
+            return l_str()
+        }
+        if k == 7 || k == 8 {
+            let inner = self.tkid(ty, 0)
+            let ik = self.kind(inner)
+            if k == 7 && !self.tflag(ty) && ik == 6 {
+                return l_str()
+            }
+            if ik == 13 {
+                return l_dyn()
+            }
+            return l_ptr()
+        }
+        if k == 11 || k == 12 {
+            return l_ptr()
+        }
+        let key = self.show(ty)
+        let cached = self.cached_lty(&key)
+        if cached != no_ty() {
+            return cached
+        }
+        let mut result = no_ty()
+        if k == 9 {
+            let elem = self.llvm_of(self.tkid(ty, 0))
+            if elem == no_ty() {
+                return no_ty()
+            }
+            result = self.lt_array(self.tnum(ty), elem)
+        } else if k == 10 {
+            let name = self.tname(ty)
+            let args = self.tkids(ty)
+            if self.is_enum(&name) {
+                let layout = self.enum_layout(&name, &args)
+                if layout == no_ty() {
+                    return no_ty()
+                }
+                let l = self.layouts.get(layout)
+                result = l.lty
+            } else {
+                let s = self.struct_index(&name)
+                if s == no_ty() {
+                    self.ty_err = resolve::quoted("type '", &name, "' non supporté par le codegen")
+                    return no_ty()
+                }
+                let info = self.m.o.c.r.program.structs.get(s)
+                let params = resolve::copy_strings(&info.type_params)
+                let mut ftys: Vec<usize> = Vec::new()
+                let mut f: usize = 0
+                while f < info.fields.len() {
+                    let field = info.fields.get(f)
+                    ftys.push(field.ty)
+                    f += 1
+                }
+                let mut fields: Vec<usize> = Vec::new()
+                let mut j: usize = 0
+                while j < ftys.len() {
+                    let cty = self.inst(*ftys.get(j), &params, &args)
+                    let flt = self.llvm_of(cty)
+                    if flt == no_ty() {
+                        return no_ty()
+                    }
+                    fields.push(flt)
+                    j += 1
+                }
+                result = self.lt_struct(fields)
+            }
+        } else {
+            self.ty_err = resolve::quoted("type non supporté par le codegen : ", &key, "")
+            return no_ty()
+        }
+        let ignored = self.lt_cache.insert(cp(&key), result)
+        return result
+    }
+
+    // `ty_llvm(..)?` : l'erreur arrête la génération
+    fn ty_llvm(&mut self, ty: usize) -> usize {
+        let lt = self.llvm_of(ty)
+        if lt == no_ty() {
+            let message = String.from(&self.ty_err)
+            self.fail(message)
+            return l_void()
+        }
+        return lt
+    }
+
+    // ----- enums -----
+
+    // `enum_layout` : indice dans `layouts`, ou `no_ty()` (message dans `ty_err`)
+    fn enum_layout(&mut self, name: &str, args: &Vec<usize>) -> usize {
+        let e = self.enum_index(name)
+        if e == no_ty() {
+            self.ty_err = resolve::quoted("enum '", name, "' inconnu")
+            return no_ty()
+        }
+        let mut key = StringBuilder::from(name)
+        key.push_str("<")
+        let mut a: usize = 0
+        while a < args.len() {
+            if a > 0 {
+                key.push_str(",")
+            }
+            let tmp2 = self.show(*args.get(a))
+            key.push_str(&tmp2)
+            a += 1
+        }
+        key.push_str(">")
+        let k = key.to_string()
+        match self.layout_at.get(&k) {
+            Some(found) => {
+                return *found
+            }
+            None => {
+            },
+        }
+        let info = self.m.o.c.r.program.enums.get(e)
+        let params = resolve::copy_strings(&info.type_params)
+        let mut names: Vec<string> = Vec::new()
+        let mut payloads: Vec<Vec<usize>> = Vec::new()
+        let mut v: usize = 0
+        while v < info.variants.len() {
+            let variant = info.variants.get(v)
+            names.push(String.from(&variant.name))
+            payloads.push(resolve::copy_usizes(&variant.payload))
+            v += 1
+        }
+        let mut fields: Vec<usize> = Vec::new()
+        fields.push(l_i64())
+        let mut variants: Vec<VariantLayout> = Vec::new()
+        let mut vi: usize = 0
+        while vi < names.len() {
+            let mut slots: Vec<Slot> = Vec::new()
+            let payload = payloads.get(vi)
+            let mut p: usize = 0
+            while p < payload.len() {
+                let cty = self.inst(*payload.get(p), &params, args)
+                let flt = self.llvm_of(cty)
+                if flt == no_ty() {
+                    return no_ty()
+                }
+                let idx = fields.len()
+                fields.push(flt)
+                slots.push(Slot { idx: idx, lty: flt, ty: cty })
+                p += 1
+            }
+            variants.push(VariantLayout { tag: try_as<i64>(vi).unwrap(), name: String.from(names.get(vi)), slots: slots })
+            vi += 1
+        }
+        let lty = self.lt_struct(fields)
+        self.layouts.push(Layout { lty: lty, variants: variants })
+        let id = self.layouts.len() - 1
+        let ignored = self.layout_at.insert(k, id)
+        return id
+    }
+
+    // `enum_layout(..)?`
+    fn layout_or_fail(&mut self, name: &str, args: &Vec<usize>) -> usize {
+        let l = self.enum_layout(name, args)
+        if l == no_ty() {
+            let message = String.from(&self.ty_err)
+            self.fail(message)
+        }
+        return l
+    }
+
+    // `as_enum` : un ADT dont le nom est un enum
+    fn as_enum(&self, ty: usize) -> bool {
+        let tmp1 = self.tname(ty)
+        return ty != no_ty() && self.kind(ty) == 10 && self.is_enum(&tmp1)
+    }
+
+    // case `field` de la variante `variant` d'un layout, sinon `no_ty()`
+    fn layout_variant(&self, layout: usize, variant: &str) -> usize {
+        let l = self.layouts.get(layout)
+        let mut i: usize = 0
+        while i < l.variants.len() {
+            let v = l.variants.get(i)
+            if v.name == variant {
+                return i
+            }
+            i += 1
+        }
+        return no_ty()
+    }
+
+    fn layout_lty(&self, layout: usize) -> usize {
+        let l = self.layouts.get(layout)
+        return l.lty
+    }
+
+    fn slot_count(&self, layout: usize, variant: usize) -> usize {
+        let l = self.layouts.get(layout)
+        let v = l.variants.get(variant)
+        return v.slots.len()
+    }
+
+    fn slot_of(&self, layout: usize, variant: usize, field: usize) -> Slot {
+        let l = self.layouts.get(layout)
+        let v = l.variants.get(variant)
+        let s = v.slots.get(field)
+        return Slot { idx: s.idx, lty: s.lty, ty: s.ty }
+    }
+
+    fn variant_tag(&self, layout: usize, variant: usize) -> i64 {
+        let l = self.layouts.get(layout)
+        let v = l.variants.get(variant)
+        return v.tag
+    }
+
+    fn variant_count(&self, layout: usize) -> usize {
+        let l = self.layouts.get(layout)
+        return l.variants.len()
+    }
+
+    // ----- écriture -----
+
+    fn w(&mut self, value: &str) {
+        self.out.push_str(value)
+    }
+
+    // ligne `fmt(template, args)` suivie d'un saut de ligne
+    fn wf(&mut self, template: &str, args: Vec<string>) {
+        let line = fmt(template, args)
+        self.out.push_str(&line)
+        self.out.push_str("\n")
+    }
+
+    // ----- `print` de texte -----
+
+    // pointeur des caractères d'une valeur string/&str
+    fn str_data_ptr(&mut self, v: &str, ty: usize) -> string {
+        if self.is_str_fat(ty) {
+            let p = self.fresh_var("sdp")
+            self.wf("  {} = extractvalue { ptr, i64 } {}, 0", s2(cp(&p), cp(v)))
+            return p
+        }
+        return cp(v)
+    }
+
+    // `{ ptr, i64 len }` affichée selon sa longueur (`%.*s`) ; un pointeur C
+    // reste affiché jusqu'au NUL (`%s`)
+    fn emit_print_text(&mut self, v: &str, t: usize) {
+        if !self.is_str_fat(t) {
+            self.wf("  call i32 (ptr, ...) @printf(ptr @.nova_fmt_s, ptr {})", s1(cp(v)))
+            return
+        }
+        let p = self.str_data_ptr(v, t)
+        let len = self.fresh_var("plen")
+        self.wf("  {} = extractvalue { ptr, i64 } {}, 1", s2(cp(&len), cp(v)))
+        // `printf` prend une précision `int` : borne à i32::MAX
+        let big = self.fresh_var("pbig")
+        self.wf("  {} = icmp ugt i64 {}, 2147483647", s2(cp(&big), cp(&len)))
+        let clamped = self.fresh_var("pclamp")
+        self.wf("  {} = select i1 {}, i64 2147483647, i64 {}", s3(cp(&clamped), cp(&big), cp(&len)))
+        let prec = self.fresh_var("pprec")
+        self.wf("  {} = trunc i64 {} to i32", s2(cp(&prec), cp(&clamped)))
+        self.wf("  call i32 (ptr, ...) @printf(ptr @.nova_fmt_ls, i32 {}, ptr {})", s2(prec, p))
+    }
+}
+
+// ----- génération du module -----
+
+impl Gen {
+    fn generate(&mut self) -> string {
+        let mut out = StringBuilder::new()
+        out.push_str("; NOVA — LLVM IR généré\n")
+        out.push_str("\n")
+        out.push_str("declare i32 @strcmp(ptr, ptr)\n")
+        out.push_str("declare void @abort()\n")
+        out.push_str("declare i32 @printf(ptr, ...)\n")
+        out.push_str("declare i32 @fflush(ptr)\n")
+        out.push_str("declare ptr @malloc(i64)\n")
+        out.push_str("declare ptr @realloc(ptr, i64)\n")
+        out.push_str("declare ptr @aligned_alloc(i64, i64)\n")
+        out.push_str("declare void @free(ptr)\n")
+        prelude::push_runtime_declarations(&mut out)
+        out.push_str("declare i64 @strlen(ptr)\n")
+        out.push_str("declare i32 @memcmp(ptr, ptr, i64)\n")
+        out.push_str("declare ptr @memcpy(ptr, ptr, i64)\n\n")
+        push_print_formats(&mut out)
+        out.push_str("\n")
+        push_runtime(&mut out)
+        prelude::push_str_cmp(&mut out)
+        // monomorphisation : une instance par combinaison d'arguments de
+        // type réellement appelée
+        let insts = self.monomorphize()
+        if self.failed() {
+            return String.from("")
+        }
+        let preamble = out.to_string()
+        self.declared = declared_symbols(&preamble)
+        let mut globals: Vec<string> = Vec::new()
+        let mut main_ret = no_ty()
+        let mut f: usize = 0
+        while f < self.fns.len() && !self.failed() {
+            let name = self.fn_name(f)
+            let mut skip = false
+            match self.sig_of(&name) {
+                Some(found) => {
+                    // les gabarits génériques ne sont jamais émis tels quels
+                    if found.sig.type_params.len() > 0 {
+                        skip = true
+                    } else if name == "main" {
+                        main_ret = self.ty_llvm(found.sig.ret)
+                    }
+                }
+                None => {
+                    self.fail(resolve::quoted("signature introuvable pour '", &name, "'"))
+                    skip = true
+                },
+            }
+            if !skip {
+                self.emit_function(f, no_ty(), &insts, &mut out, &mut globals)
+            }
+            f += 1
+        }
+        let mut i: usize = 0
+        while i < insts.len() && !self.failed() {
+            self.emit_function(no_ty(), i, &insts, &mut out, &mut globals)
+            i += 1
+        }
+        if self.failed() {
+            return String.from("")
+        }
+        if main_ret != no_ty() {
+            self.emit_main_wrapper(main_ret, &mut out)
+        }
+        let mut g: usize = 0
+        while g < globals.len() {
+            out.push_str(globals.get(g))
+            out.push_str("\n")
+            g += 1
+        }
+        return hoist_allocas(out.as_str())
+    }
+}
+
+// ----- pipeline -----
+
+fn is_std_file(module: &Vec<string>) -> bool {
+    return module.len() > 0 && module.get(0) == "std"
+}
+
+// Le texte de `nova ir` : chargement, résolution, typage et possession de
+// tous les fichiers (std comprise) ; puis HIR et MIR de toutes les fonctions,
+// et codegen.
+fn render(root: &str) -> Result<string, string> {
+    match project::load(root) {
+        Ok(loaded) => {
+            let mut project = loaded
+            let mut out = StringBuilder::new()
+            if project.diagnostics.len() > 0 {
+                project::push_diagnostics(&mut out, &project.diagnostics)
+                return Ok(out.to_string())
+            }
+            let imports = project::resolve_imports(&mut project)
+            if imports.len() > 0 {
+                project::push_diagnostics(&mut out, &imports)
+                return Ok(out.to_string())
+            }
+            let mut located: Vec<Located> = Vec::new()
+            let global = types::collect_project(&project, &mut located)
+            if located.len() > 0 {
+                project::push_diagnostics(&mut out, &located)
+                return Ok(out.to_string())
+            }
+            let mut c = check::new_checker(global)
+            let mut type_checks: Vec<Located> = Vec::new()
+            let mut f: usize = 0
+            while f < project.files.len() {
+                let file = project.files.get(f)
+                c.visible = resolve::copy_strings(&file.visible)
+                c.check_file(&file.parsed.parser.nodes, file.parsed.root)
+                types::locate(&mut type_checks, &file.path, &c.checks.diagnostics)
+                c.checks.diagnostics = Vec::new()
+                f += 1
+            }
+            if type_checks.len() > 0 {
+                project::push_diagnostics(&mut out, &type_checks)
+                return Ok(out.to_string())
+            }
+            let mut env_index: HashMap<string, usize> = HashMap::new()
+            let mut e: usize = 0
+            while e < c.env.len() {
+                let fn_env = c.env.get(e)
+                let ignored = env_index.insert(String.from(&fn_env.key), e)
+                e += 1
+            }
+            let mut o = ownership::new_owner(c, env_index)
+            let mut g: usize = 0
+            while g < project.files.len() {
+                let file = project.files.get(g)
+                let mut summaries = o.collect_summaries(&file.parsed.parser.nodes, file.parsed.root)
+                while summaries.list.len() > 0 {
+                    match summaries.list.pop() {
+                        Some(s) => { o.global.put(s) },
+                        None => {
+                        },
+                    }
+                }
+                g += 1
+            }
+            let mut checks: Vec<Located> = Vec::new()
+            let mut h: usize = 0
+            while h < project.files.len() {
+                let file = project.files.get(h)
+                o.local = o.collect_summaries(&file.parsed.parser.nodes, file.parsed.root)
+                o.analyze_file(&file.parsed.parser.nodes, file.parsed.root)
+                types::locate(&mut checks, &file.path, &o.checks.diagnostics)
+                o.checks.diagnostics = Vec::new()
+                h += 1
+            }
+            if checks.len() > 0 {
+                project::push_diagnostics(&mut out, &checks)
+                return Ok(out.to_string())
+            }
+            let mut m = mir::new_mir(o)
+            let mut arenas: Vec<Vec<Node>> = Vec::new()
+            let mut fns: Vec<MirFn> = Vec::new()
+            let mut k: usize = 0
+            while k < project.files.len() {
+                let file = project.files.get(k)
+                let arena = mir::copy_arena(&file.parsed.parser.nodes)
+                let functions = hir::lower(&mut m.o.c.r, &arena, file.parsed.root)
+                m.nodes = arena
+                let mut i: usize = 0
+                while i < functions.len() {
+                    let function = functions.get(i)
+                    m.lower_function(function)
+                    fns.push(m.take_function(function, k))
+                    i += 1
+                }
+                arenas.push(m.take_nodes())
+                k += 1
+            }
+            let mut gen = new_gen(m, arenas, fns)
+            let ir = gen.generate()
+            if gen.failed() {
+                let file = project.files.get(0)
+                let mut failure: Vec<Located> = Vec::new()
+                failure.push(Located { path: String.from(&file.path), diagnostic: Diagnostic { start: 0, end: 0, cause: String.from(&gen.err), expected: None, found: None, help: None } })
+                project::push_diagnostics(&mut out, &failure)
+                return Ok(out.to_string())
+            }
+            return Ok(ir)
+        }
+        Err(message) => {
+            return Err(message)
+        }
+    }
+}

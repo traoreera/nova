@@ -1,0 +1,959 @@
+// Monomorphisation (`codegen/mono.rs`) : signatures et symboles, arguments
+// d'instance, choix des méthodes, balayage des appels et des destructeurs à
+// instancier.
+
+use std::collections::vec::Vec;
+use std::collections::hash_map::HashMap;
+use std::text;
+use std::text::StringBuilder;
+use resolve::FnSig;
+use check::Entry;
+use check::FnEnv;
+use codegen::Gen;
+use codegen::Inst;
+use codegen::cp;
+use codegen::no_ty;
+
+// signature effective d'une fonction MIR : libre ou méthode
+struct SigOf {
+    sig: FnSig,
+    is_method: bool,
+    llvm_name: string,
+}
+
+// méthode choisie pour un appel : clé du type, slot, signature
+struct MethodHit {
+    type_name: string,
+    slot: string,
+    sig: FnSig,
+}
+
+struct Pending {
+    orig: string,
+    args: Vec<usize>,
+}
+
+fn copy_entries(v: &Vec<Entry>) -> Vec<Entry> {
+    let mut out: Vec<Entry> = Vec::new()
+    let mut i: usize = 0
+    while i < v.len() {
+        let e = v.get(i)
+        out.push(Entry { name: String.from(&e.name), ty: e.ty })
+        i += 1
+    }
+    return out
+}
+
+fn string_less(a: &string, b: &string) -> bool {
+    return a < b
+}
+
+impl Gen {
+    // ----- signatures et symboles -----
+
+    fn sig_of(&self, name: &str) -> Option<SigOf> {
+        match self.function_sig(name) {
+            Some(sig) => {
+                let mut llvm_name = String.from("")
+                if sig.is_extern || sig.is_export {
+                    llvm_name = codegen::last_segment_of(name)
+                } else {
+                    llvm_name = self.function_symbol(name)
+                }
+                return Some(SigOf { sig: sig, is_method: false, llvm_name: llvm_name })
+            }
+            None => {
+            },
+        }
+        let at = codegen::last_colons(name)
+        if at == no_ty() {
+            return None
+        }
+        let type_name = text::substring(name, 0, at)
+        let method = text::substring(name, at + 2, mem.str_len(name))
+        match self.method_sig(&type_name, &method) {
+            Some(sig) => {
+                let llvm_name = self.method_symbol(&type_name, &method, sig.is_export)
+                return Some(SigOf { sig: sig, is_method: true, llvm_name: llvm_name })
+            }
+            None => {
+                return None
+            },
+        }
+    }
+
+    // symbole d'une fonction NOVA ordinaire : `nova.<nom>`
+    fn function_symbol(&self, name: &str) -> string {
+        let tmp9 = codegen::sanitize(name)
+        return resolve::quoted("nova.", &tmp9, "")
+    }
+
+    // symbole de `Type::méthode` (`Type_méthode` pour une méthode exportée)
+    fn method_symbol(&self, type_name: &str, method: &str, exported: bool) -> string {
+        let mut base = StringBuilder::new()
+        let tmp8 = codegen::sanitize(type_name)
+        base.push_str(&tmp8)
+        base.push_str("_")
+        let tmp7 = codegen::sanitize(method)
+        base.push_str(&tmp7)
+        if exported {
+            return base.to_string()
+        }
+        return resolve::quoted("nova.", base.as_str(), "")
+    }
+
+    // radical d'un symbole, sans le préfixe `nova.`
+    fn symbol_stem(&self, llvm_name: &str) -> string {
+        let stem = codegen::without_prefix(llvm_name, "nova.")
+        return codegen::sanitize(&stem)
+    }
+
+    // `id#i64`, `Box::get#i64`…
+    fn instance_mir_name(&self, orig: &str, args: &Vec<usize>) -> string {
+        let tmp6 = self.instance_argsig(args)
+        return resolve::quoted(orig, "#", &tmp6)
+    }
+
+    fn instance_argsig(&self, args: &Vec<usize>) -> string {
+        let mut out = StringBuilder::new()
+        let mut i: usize = 0
+        while i < args.len() {
+            if i > 0 {
+                out.push_str(",")
+            }
+            let tmp5 = self.show(*args.get(i))
+            out.push_str(&tmp5)
+            i += 1
+        }
+        return out.to_string()
+    }
+
+    // `id_i64`, `Box_get_i64`…
+    fn instance_symbol(&self, base: &str, args: &Vec<usize>) -> string {
+        let tmp3 = self.instance_argsig(args)
+        let tmp4 = codegen::sanitize(&tmp3)
+        return resolve::quoted(base, "_", &tmp4)
+    }
+
+    fn internal_call_name(&self, llvm_name: &str, sig: &FnSig) -> string {
+        if sig.is_export && !sig.is_async {
+            let tmp2 = codegen::sanitize(llvm_name)
+            return resolve::quoted("nova_body_", &tmp2, "")
+        }
+        return cp(llvm_name)
+    }
+
+    // ----- arguments d'instance -----
+
+    // `instance_args` : l'instanciation enregistrée par le vérificateur,
+    // sinon celle des arguments ; `ok` faux si non résolue
+    fn instance_args(&mut self, sig: &FnSig, type_args: usize, arg_tys: &Vec<usize>, pre_bound: &Vec<Entry>, s: usize, t: usize, ok: &mut bool) -> Vec<usize> {
+        match self.recorded_instance_args(sig, s, t) {
+            Some(args) => {
+                *ok = true
+                return args
+            }
+            None => {
+            },
+        }
+        return self.instance_args_from_call(sig, type_args, arg_tys, pre_bound, ok)
+    }
+
+    // `recorded_instance_args` : `@inst:<callee>` du TypeEnv
+    fn recorded_instance_args(&self, sig: &FnSig, s: usize, t: usize) -> Option<Vec<usize>> {
+        let key = check::span_key("@inst:", s, t)
+        let ty = self.binding_ty(&key)
+        if ty == no_ty() || self.kind(ty) != 10 || self.tname(ty) != "@inst" {
+            return None
+        }
+        let args = self.tkids(ty)
+        if args.len() != sig.type_params.len() {
+            return None
+        }
+        let mut i: usize = 0
+        while i < args.len() {
+            let a = *args.get(i)
+            if self.is_error(a) || self.contains_type_param(a) {
+                return None
+            }
+            i += 1
+        }
+        return Some(args)
+    }
+
+    // types des arguments de type explicites (`f<T>(…)`)
+    fn explicit_type_args(&mut self, type_args: usize) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new()
+        if type_args == 0 {
+            return out
+        }
+        let list = self.kids(type_args)
+        let mut i: usize = 0
+        while i < list.len() {
+            let a = *list.get(i)
+            if !self.is(a, "Lifetime") {
+                out.push(self.ty_of(a))
+            }
+            i += 1
+        }
+        return out
+    }
+
+    fn instance_args_from_call(&mut self, sig: &FnSig, type_args: usize, arg_tys: &Vec<usize>, pre_bound: &Vec<Entry>, ok: &mut bool) -> Vec<usize> {
+        *ok = false
+        let mut n_impl = sig.impl_param_count
+        if n_impl > sig.type_params.len() {
+            n_impl = sig.type_params.len()
+        }
+        let mut bound = copy_entries(pre_bound)
+        let explicit = self.explicit_type_args(type_args)
+        if explicit.len() > 0 {
+            if explicit.len() != sig.type_params.len() - n_impl {
+                return Vec::new()
+            }
+            let mut i: usize = 0
+            while i < explicit.len() {
+                check::put_entry(&mut bound, sig.type_params.get(n_impl + i), *explicit.get(i))
+                i += 1
+            }
+        }
+        let mut all = true
+        let mut p: usize = 0
+        while p < sig.type_params.len() {
+            if !check::has_entry(&bound, sig.type_params.get(p)) {
+                all = false
+            }
+            p += 1
+        }
+        if !all {
+            // inférence depuis les types des arguments
+            let mut subst: Vec<Entry> = Vec::new()
+            let mut a: usize = 0
+            while a < arg_tys.len() && a < sig.params.len() {
+                let form = self.subst_params_of(*sig.params.get(a), &sig.type_params)
+                self.collect_params(form, *arg_tys.get(a), &mut subst)
+                a += 1
+            }
+            let mut j: usize = 0
+            while j < subst.len() {
+                let e = subst.get(j)
+                if !check::has_entry(&bound, &e.name) {
+                    bound.push(Entry { name: String.from(&e.name), ty: e.ty })
+                }
+                j += 1
+            }
+        }
+        let mut args: Vec<usize> = Vec::new()
+        let mut q: usize = 0
+        while q < sig.type_params.len() {
+            match check::entry_position(&bound, sig.type_params.get(q)) {
+                Some(i) => {
+                    let e = bound.get(i)
+                    args.push(e.ty)
+                }
+                None => {
+                    return Vec::new()
+                },
+            }
+            q += 1
+        }
+        let mut r: usize = 0
+        while r < args.len() {
+            let a = *args.get(r)
+            if self.is_error(a) || self.contains_type_param(a) {
+                return Vec::new()
+            }
+            r += 1
+        }
+        *ok = true
+        return args
+    }
+
+    // `impl_pre_bound` : paramètres d'`impl` d'une méthode liés par le type
+    // concret du receveur (`self_form`)
+    fn impl_pre_bound(&mut self, sig: &FnSig, recv_ty: usize) -> Vec<Entry> {
+        let mut bound: Vec<Entry> = Vec::new()
+        let mut n_impl = sig.impl_param_count
+        if n_impl > sig.type_params.len() {
+            n_impl = sig.type_params.len()
+        }
+        if n_impl == 0 {
+            return bound
+        }
+        let mut impl_params: Vec<string> = Vec::new()
+        let mut p: usize = 0
+        while p < n_impl {
+            impl_params.push(String.from(sig.type_params.get(p)))
+            p += 1
+        }
+        if sig.has_form {
+            let mut inner = recv_ty
+            if self.is_ref_or_raw(recv_ty) {
+                inner = self.tkid(recv_ty, 0)
+            }
+            let form = self.subst_params_of(sig.self_form, &impl_params)
+            self.collect_params(form, inner, &mut bound)
+        }
+        return bound
+    }
+
+    // `resolve_method` : méthode que `recv.plain(..)` appelle
+    fn resolve_method(&mut self, s: usize, t: usize, recv_ty: usize, plain0: &str) -> Option<MethodHit> {
+        let type_name = self.method_owner_key(recv_ty)
+        if type_name == "" {
+            return None
+        }
+        let plain = check::plain_of(plain0)
+        let key = check::span_key("@slot:", s, t)
+        let choice = self.binding_ty(&key)
+        if choice != no_ty() && self.kind(choice) == 10 {
+            let kind_name = self.tname(choice)
+            let kids = self.tkids(choice)
+            if kids.len() > 0 && self.kind(*kids.get(0)) == 10 {
+                let first = *kids.get(0)
+                if kind_name == "@slot" {
+                    let slot = self.tname(first)
+                    match self.method_sig(&type_name, &slot) {
+                        Some(sig) => {
+                            return Some(MethodHit { type_name: type_name, slot: slot, sig: sig })
+                        }
+                        None => {
+                            return None
+                        },
+                    }
+                }
+                if kind_name == "@bound" {
+                    let iface = self.tname(first)
+                    let iargs = self.tkids(first)
+                    let mut concrete = recv_ty
+                    while self.is_ref_or_raw(concrete) {
+                        concrete = self.tkid(concrete, 0)
+                    }
+                    let imp = self.find_impl(concrete, &iface, &iargs)
+                    if imp != no_ty() {
+                        let slot = self.impl_slot(imp, &plain)
+                        match self.method_sig(&type_name, &slot) {
+                            Some(sig) => {
+                                return Some(MethodHit { type_name: type_name, slot: slot, sig: sig })
+                            }
+                            None => {
+                            },
+                        }
+                    }
+                }
+            }
+        }
+        let slot = self.lookup_method(&type_name, &plain)
+        if slot == "" {
+            return None
+        }
+        match self.method_sig(&type_name, &slot) {
+            Some(sig) => {
+                return Some(MethodHit { type_name: type_name, slot: slot, sig: sig })
+            }
+            None => {
+                return None
+            },
+        }
+    }
+
+    // types des arguments d'un appel
+    fn call_arg_tys(&mut self, args: usize) -> Vec<usize> {
+        let list = self.kids(args)
+        let mut out: Vec<usize> = Vec::new()
+        let mut i: usize = 0
+        while i < list.len() {
+            out.push(self.expr_ty(*list.get(i)))
+            i += 1
+        }
+        return out
+    }
+
+    // ----- balayage -----
+
+    fn push_pending(&mut self, pending: &mut Vec<Pending>, done: &HashMap<string, bool>, orig: &str, args: Vec<usize>) {
+        let mir = self.instance_mir_name(orig, &args)
+        if !done.contains_key(&mir) {
+            pending.push(Pending { orig: cp(orig), args: args })
+        }
+    }
+
+    // `scan_call` : enfile l'instance générique qu'un appel demande
+    fn scan_call(&mut self, call: usize, pending: &mut Vec<Pending>, done: &HashMap<string, bool>) {
+        let callee = self.kid(call, 0)
+        let type_args = self.kid(call, 1)
+        let args = self.kid(call, 2)
+        let s = self.start(callee)
+        let t = self.end(callee)
+        // `base.méthode(...)`
+        if self.is(callee, "Member") {
+            let base = self.kid(callee, 0)
+            let field = self.text(self.kid(callee, 1))
+            let mut recv_ty = self.expr_ty(base)
+            if self.box_autoderef(s, t) {
+                recv_ty = self.box_receiver_ty(recv_ty)
+            }
+            match self.resolve_method(s, t, recv_ty, &field) {
+                Some(hit) => {
+                    if hit.sig.type_params.len() == 0 {
+                        return
+                    }
+                    let pre = self.impl_pre_bound(&hit.sig, recv_ty)
+                    let arg_tys = self.call_arg_tys(args)
+                    let mut ok = false
+                    let iargs = self.instance_args(&hit.sig, type_args, &arg_tys, &pre, s, t, &mut ok)
+                    if ok {
+                        let orig = resolve::quoted(&hit.type_name, "::", &hit.slot)
+                        self.push_pending(pending, done, &orig, iargs)
+                    }
+                }
+                None => {
+                },
+            }
+            return
+        }
+        if !self.is(callee, "EPath") {
+            return
+        }
+        let segs = self.segs(self.kid(callee, 0))
+        let mut free_name = String.from("")
+        let mut found = false
+        let mut sig = check::empty_sig()
+        let mut pre_bound: Vec<Entry> = Vec::new()
+        if segs.len() == 2 {
+            let recv0 = self.sem_ty(segs.get(0))
+            if recv0 != no_ty() {
+                let mut recv_ty = recv0
+                if self.box_autoderef(s, t) {
+                    recv_ty = self.box_receiver_ty(recv_ty)
+                }
+                match self.resolve_method(s, t, recv_ty, segs.get(1)) {
+                    Some(hit) => {
+                        pre_bound = self.impl_pre_bound(&hit.sig, recv_ty)
+                        free_name = resolve::quoted(&hit.type_name, "::", &hit.slot)
+                        sig = check::copy_sig(&hit.sig)
+                        found = true
+                    }
+                    None => {
+                    },
+                }
+            }
+            if !found {
+                // fonction associée d'une interface : `Type::f()` ou `T::f()`
+                let target = self.static_call_target(s, t, segs.get(0), segs.get(1))
+                if target.found {
+                    match self.sig_of(&target.name) {
+                        Some(so) => {
+                            if target.concrete != no_ty() {
+                                pre_bound = self.impl_pre_bound(&so.sig, target.concrete)
+                            }
+                            sig = check::copy_sig(&so.sig)
+                            free_name = cp(&target.name)
+                            found = true
+                        }
+                        None => {
+                        },
+                    }
+                }
+            }
+            if !found {
+                // fonction qualifiée `A::f` ou méthode statique `Type::m`
+                let joined = codegen::join(&segs, "::")
+                match self.sig_of(&joined) {
+                    Some(so) => {
+                        sig = check::copy_sig(&so.sig)
+                        free_name = joined
+                        found = true
+                    }
+                    None => {
+                    },
+                }
+            }
+        } else if segs.len() == 1 {
+            let name = segs.get(0)
+            let builtin = (name == "try_as" || name == "spawn" || name == "block_on" || name == "print") && !self.has_function(name)
+            if !builtin {
+                match self.function_sig(name) {
+                    Some(fsig) => {
+                        sig = fsig
+                        free_name = String.from(name)
+                        found = true
+                    }
+                    None => {
+                    },
+                }
+            }
+        }
+        if !found || sig.type_params.len() == 0 {
+            return
+        }
+        let arg_tys = self.call_arg_tys(args)
+        let mut ok = false
+        let iargs = self.instance_args(&sig, type_args, &arg_tys, &pre_bound, s, t, &mut ok)
+        if ok {
+            self.push_pending(pending, done, &free_name, iargs)
+        }
+    }
+
+    // `scan_expr` : appels génériques d'une expression MIR
+    fn scan_expr(&mut self, e: usize, pending: &mut Vec<Pending>, done: &HashMap<string, bool>) {
+        if self.failed() {
+            return
+        }
+        // coercion `&T → &dyn I` : la vtable référence les méthodes de l'impl
+        let key = check::span_key("@coerce:", self.start(e), self.end(e))
+        let coerce = self.binding_ty(&key)
+        if coerce != no_ty() && self.kind(coerce) == 10 {
+            let name = self.tname(coerce)
+            let cargs = self.tkids(coerce)
+            if (name == "@dyn" || name == "@dynbox") && cargs.len() == 2 {
+                let source = *cargs.get(0)
+                let target = *cargs.get(1)
+                let mut seen: Vec<Pending> = Vec::new()
+                self.queue_drop_instances(source, pending, &mut seen)
+                if self.kind(target) == 13 {
+                    let iface = self.tname(target)
+                    let iargs = self.tkids(target)
+                    let methods = self.vtable_methods(source, &iface, &iargs)
+                    if self.failed() {
+                        return
+                    }
+                    let mut i: usize = 0
+                    while i < methods.len() {
+                        let m = methods.get(i)
+                        if m.args.len() > 0 {
+                            let orig = String.from(&m.orig)
+                            let margs = resolve::copy_usizes(&m.args)
+                            self.push_pending(pending, done, &orig, margs)
+                        }
+                        i += 1
+                    }
+                }
+            }
+        }
+        if self.is(e, "Call") {
+            self.scan_call(e, pending, done)
+            let callee = self.kid(e, 0)
+            if self.is(callee, "Member") {
+                self.scan_expr(self.kid(callee, 0), pending, done)
+            } else if !self.is(callee, "EPath") {
+                // appel indirect : le callee peut lui-même appeler des génériques
+                self.scan_expr(callee, pending, done)
+            }
+            let args = self.kids(self.kid(e, 2))
+            let mut i: usize = 0
+            while i < args.len() {
+                self.scan_expr(*args.get(i), pending, done)
+                i += 1
+            }
+        } else if self.is(e, "Member") {
+            self.scan_expr(self.kid(e, 0), pending, done)
+        } else if self.is(e, "Index") || self.is(e, "Binary") {
+            self.scan_expr(self.kid(e, 0), pending, done)
+            self.scan_expr(self.kid(e, 1), pending, done)
+        } else if self.is(e, "Unary") || self.is(e, "Paren") || self.is(e, "Question") || self.is(e, "Await") || self.is(e, "Borrow") || self.is(e, "Cast") {
+            self.scan_expr(self.kid(e, 0), pending, done)
+        } else if self.is(e, "ArrayLit") {
+            let elements = self.kids(self.kid(e, 0))
+            let mut i: usize = 0
+            while i < elements.len() {
+                self.scan_expr(*elements.get(i), pending, done)
+                i += 1
+            }
+        } else if self.is(e, "StructLit") {
+            let fields = self.kids(self.kid(e, 1))
+            let mut i: usize = 0
+            while i < fields.len() {
+                self.scan_expr(self.kid(*fields.get(i), 1), pending, done)
+                i += 1
+            }
+        } else if self.is(e, "EPath") {
+            // fonction générique prise comme valeur : son instance doit exister
+            let path = self.kid(e, 0)
+            let fv = self.function_value(path)
+            if fv.found {
+                match self.function_sig(&fv.name) {
+                    Some(sig) => {
+                        if sig.type_params.len() > 0 {
+                            let mut ok = false
+                            let inst = self.function_value_instance(path, &sig, &mut ok)
+                            if ok {
+                                self.push_pending(pending, done, &fv.name, inst)
+                            }
+                        }
+                    }
+                    None => {
+                    },
+                }
+            }
+        }
+    }
+
+    // `queue_drop_instances` : instances `Type::drop` des types détruits
+    // implicitement par une valeur de type `ty`
+    fn queue_drop_instances(&mut self, ty: usize, pending: &mut Vec<Pending>, seen: &mut Vec<Pending>) {
+        let k = self.kind(ty)
+        if k == 9 {
+            self.queue_drop_instances(self.tkid(ty, 0), pending, seen)
+            return
+        }
+        if k != 10 {
+            return
+        }
+        let name = self.tname(ty)
+        let args = self.tkids(ty)
+        match self.method_sig(&name, "drop") {
+            Some(msig) => {
+                if msig.type_params.len() > 0 {
+                    let bound = self.impl_pre_bound(&msig, ty)
+                    let mut inst: Vec<usize> = Vec::new()
+                    let mut complete = true
+                    let mut p: usize = 0
+                    while p < msig.type_params.len() {
+                        match check::entry_position(&bound, msig.type_params.get(p)) {
+                            Some(i) => {
+                                let e = bound.get(i)
+                                inst.push(e.ty)
+                            }
+                            None => {
+                                complete = false
+                            },
+                        }
+                        p += 1
+                    }
+                    if complete {
+                        let mut concrete = true
+                        let mut q: usize = 0
+                        while q < inst.len() {
+                            if self.is_error(*inst.get(q)) || self.contains_type_param(*inst.get(q)) {
+                                concrete = false
+                            }
+                            q += 1
+                        }
+                        if concrete {
+                            pending.push(Pending { orig: resolve::quoted(&name, "::drop", ""), args: inst })
+                        }
+                    }
+                }
+            }
+            None => {
+            },
+        }
+        let mut s: usize = 0
+        while s < seen.len() {
+            let entry = seen.get(s)
+            if entry.orig == name && types::tys_eq(&self.m.o.c.r, &entry.args, &args) {
+                return
+            }
+            s += 1
+        }
+        seen.push(Pending { orig: cp(&name), args: resolve::copy_usizes(&args) })
+        let mut a: usize = 0
+        while a < args.len() {
+            self.queue_drop_instances(*args.get(a), pending, seen)
+            a += 1
+        }
+        let mut children: Vec<usize> = Vec::new()
+        let si = self.struct_index(&name)
+        if si != no_ty() {
+            let info = self.m.o.c.r.program.structs.get(si)
+            let params = resolve::copy_strings(&info.type_params)
+            let mut ftys: Vec<usize> = Vec::new()
+            let mut f: usize = 0
+            while f < info.fields.len() {
+                let field = info.fields.get(f)
+                ftys.push(field.ty)
+                f += 1
+            }
+            let mut j: usize = 0
+            while j < ftys.len() {
+                children.push(self.inst(*ftys.get(j), &params, &args))
+                j += 1
+            }
+        } else {
+            let ei = self.enum_index(&name)
+            if ei != no_ty() {
+                let info = self.m.o.c.r.program.enums.get(ei)
+                let params = resolve::copy_strings(&info.type_params)
+                let mut ptys: Vec<usize> = Vec::new()
+                let mut v: usize = 0
+                while v < info.variants.len() {
+                    let variant = info.variants.get(v)
+                    let mut p: usize = 0
+                    while p < variant.payload.len() {
+                        ptys.push(*variant.payload.get(p))
+                        p += 1
+                    }
+                    v += 1
+                }
+                let mut j: usize = 0
+                while j < ptys.len() {
+                    children.push(self.inst(*ptys.get(j), &params, &args))
+                    j += 1
+                }
+            }
+        }
+        let mut c: usize = 0
+        while c < children.len() {
+            self.queue_drop_instances(*children.get(c), pending, seen)
+            c += 1
+        }
+        let ignored = seen.pop()
+    }
+
+    // `variant_slot_ty` : type du champ `field` de la variante `variant`
+    fn variant_slot_ty(&mut self, sty: usize, variant: &str, field: usize) -> usize {
+        if !self.as_enum(sty) {
+            return self.err_ty()
+        }
+        let name = self.tname(sty)
+        let args = self.tkids(sty)
+        let layout = self.enum_layout(&name, &args)
+        if layout == no_ty() {
+            return self.err_ty()
+        }
+        let v = self.layout_variant(layout, variant)
+        if v == no_ty() || field >= self.slot_count(layout, v) {
+            return self.err_ty()
+        }
+        let slot = self.slot_of(layout, v, field)
+        return slot.ty
+    }
+
+    // `scan_function_calls` : types des temporaires MIR, destructeurs de
+    // tous les types liés, puis appels génériques des instructions
+    fn scan_function_calls(&mut self, f: usize, env: usize, subst_params: &Vec<string>, subst_args: &Vec<usize>, pending: &mut Vec<Pending>, done: &HashMap<string, bool>) {
+        let mf = self.fns.get(f)
+        let file = mf.file
+        self.reset_function(file, env)
+        self.ret_ty = codegen::l_void()
+        self.subst_params = resolve::copy_strings(subst_params)
+        self.subst_args = resolve::copy_usizes(subst_args)
+        let n = self.block_count(f)
+        let mut b: usize = 0
+        while b < n {
+            if self.block_alive(f, b) {
+                let count = self.stmt_count(f, b)
+                let mut i: usize = 0
+                while i < count {
+                    let st = self.stmt_at(f, b, i)
+                    if st.kind == 9 {
+                        let ty = self.expr_ty(st.a)
+                        self.set_sem(&st.name, ty)
+                    } else if st.kind == 1 {
+                        let mut ty = self.binding_ty(&st.name)
+                        if ty == no_ty() {
+                            ty = self.expr_ty(st.a)
+                        }
+                        self.set_sem(&st.name, ty)
+                    } else if st.kind == 6 {
+                        let mut sty = self.sem_ty(&st.subject)
+                        if sty == no_ty() {
+                            sty = self.err_ty()
+                        }
+                        let slot = self.variant_slot_ty(sty, &st.variant, st.field)
+                        self.set_sem(&st.name, slot)
+                    } else if st.kind == 7 {
+                        let sty = self.sem_ty(&st.subject)
+                        let mut ty = no_ty()
+                        if sty != no_ty() && self.kind(sty) == 7 {
+                            let slot = self.variant_slot_ty(self.tkid(sty, 0), &st.variant, st.field)
+                            ty = self.ref_ty(self.tflag(sty), slot)
+                        } else {
+                            ty = self.err_ty()
+                        }
+                        self.set_sem(&st.name, ty)
+                    }
+                    i += 1
+                }
+            }
+            b += 1
+        }
+        // toute liaison peut être détruite sur le chemin d'une exception : les
+        // destructeurs de tous les types liés sont instanciés, dans l'ordre
+        // des noms (TypeEnv, puis temporaires)
+        let mut names: Vec<string> = Vec::new()
+        let mut tys: Vec<usize> = Vec::new()
+        self.sorted_bindings(true, &mut names, &mut tys)
+        self.sorted_bindings(false, &mut names, &mut tys)
+        let mut j: usize = 0
+        while j < names.len() {
+            let ty = *tys.get(j)
+            if !codegen::starts_with(names.get(j), "@") && !self.is_error(ty) {
+                let mut seen: Vec<Pending> = Vec::new()
+                self.queue_drop_instances(ty, pending, &mut seen)
+            }
+            j += 1
+        }
+        b = 0
+        while b < n && !self.failed() {
+            let count = self.stmt_count(f, b)
+            let mut i: usize = 0
+            while i < count {
+                let st = self.stmt_at(f, b, i)
+                if st.kind == 1 {
+                    self.scan_expr(st.a, pending, done)
+                } else if st.kind == 2 {
+                    self.scan_expr(st.a, pending, done)
+                    self.scan_expr(st.b, pending, done)
+                    // l'ancienne valeur de la cible est détruite
+                    let ty = self.expr_ty(st.a)
+                    if !self.is_error(ty) {
+                        let mut seen: Vec<Pending> = Vec::new()
+                        self.queue_drop_instances(ty, pending, &mut seen)
+                    }
+                } else if st.kind == 3 || st.kind == 5 || st.kind == 9 {
+                    self.scan_expr(st.a, pending, done)
+                } else if st.kind == 4 {
+                    let ty = self.sem_ty(&st.name)
+                    if ty != no_ty() {
+                        let mut seen: Vec<Pending> = Vec::new()
+                        self.queue_drop_instances(ty, pending, &mut seen)
+                    }
+                }
+                i += 1
+            }
+            let term = self.term_at(f, b)
+            if term.kind == 2 {
+                self.scan_expr(term.expr, pending, done)
+            } else if (term.kind == 3 && term.expr != 0) || term.kind == 4 {
+                self.scan_expr(term.expr, pending, done)
+            }
+            b += 1
+        }
+    }
+
+    // liaisons du TypeEnv (`env`) ou temporaires (`sem_vars`), triées par nom
+    fn sorted_bindings(&self, env: bool, names: &mut Vec<string>, tys: &mut Vec<usize>) {
+        let mut keys: Vec<string> = Vec::new()
+        if env {
+            let mut slot: usize = 0
+            while slot < self.fn_env.slots() {
+                if self.fn_env.occupied(slot) {
+                    keys.push(String.from(self.fn_env.key_at(slot)))
+                }
+                slot += 1
+            }
+        } else {
+            let mut slot: usize = 0
+            while slot < self.sem_vars.slots() {
+                if self.sem_vars.occupied(slot) {
+                    keys.push(String.from(self.sem_vars.key_at(slot)))
+                }
+                slot += 1
+            }
+        }
+        keys.sort_by(string_less)
+        let mut i: usize = 0
+        while i < keys.len() {
+            let key = keys.get(i)
+            names.push(String.from(key))
+            if env {
+                tys.push(self.binding_ty(key))
+            } else {
+                match self.sem_vars.get(key) {
+                    Some(t) => { tys.push(*t) },
+                    None => { tys.push(no_ty()) },
+                }
+            }
+            i += 1
+        }
+    }
+
+    // `monomorphize` : instances des génériques appelées depuis les
+    // fonctions concrètes, puis récursivement depuis les instances
+    fn monomorphize(&mut self) -> Vec<Inst> {
+        let mut insts: Vec<Inst> = Vec::new()
+        let mut pending: Vec<Pending> = Vec::new()
+        let mut done: HashMap<string, bool> = HashMap::new()
+        let mut first_at: HashMap<string, usize> = HashMap::new()
+        let mut f: usize = 0
+        while f < self.fns.len() {
+            let name = self.fn_name(f)
+            if !first_at.contains_key(&name) {
+                let ignored = first_at.insert(cp(&name), f)
+            }
+            f += 1
+        }
+        // graines : toutes les fonctions non génériques du module
+        f = 0
+        while f < self.fns.len() && !self.failed() {
+            let name = self.fn_name(f)
+            match self.sig_of(&name) {
+                Some(so) => {
+                    if so.sig.type_params.len() == 0 {
+                        let env = self.env_of(&name)
+                        if env != no_ty() {
+                            let none_p: Vec<string> = Vec::new()
+                            let none_a: Vec<usize> = Vec::new()
+                            self.scan_function_calls(f, env, &none_p, &none_a, &mut pending, &done)
+                        }
+                    }
+                }
+                None => {
+                },
+            }
+            f += 1
+        }
+        while pending.len() > 0 && !self.failed() {
+            let mut orig = String.from("")
+            let mut args: Vec<usize> = Vec::new()
+            match pending.pop() {
+                Some(p) => {
+                    orig = cp(&p.orig)
+                    args = resolve::copy_usizes(&p.args)
+                }
+                None => {
+                },
+            }
+            let mir_name = self.instance_mir_name(&orig, &args)
+            if done.contains_key(&mir_name) {
+                continue
+            }
+            let ignored = done.insert(cp(&mir_name), true)
+            let mut sig = check::empty_sig()
+            match self.sig_of(&orig) {
+                Some(so) => {
+                    sig = check::copy_sig(&so.sig)
+                }
+                None => {
+                    self.fail(resolve::quoted("signature introuvable pour '", &orig, "'"))
+                    return insts
+                },
+            }
+            let mut template = no_ty()
+            match first_at.get(&orig) {
+                Some(i) => {
+                    template = *i
+                }
+                None => {
+                },
+            }
+            if template == no_ty() {
+                self.fail(resolve::quoted("gabarit MIR introuvable pour '", &orig, "'"))
+                return insts
+            }
+            // TypeEnv de l'instance : mêmes liaisons, types substitués
+            let mut entries: Vec<Entry> = Vec::new()
+            let orig_env = self.env_of(&orig)
+            if orig_env != no_ty() {
+                let fe = self.m.o.c.env.get(orig_env)
+                let source = copy_entries(&fe.entries)
+                let mut e: usize = 0
+                while e < source.len() {
+                    let entry = source.get(e)
+                    let ty = self.inst(entry.ty, &sig.type_params, &args)
+                    entries.push(Entry { name: String.from(&entry.name), ty: ty })
+                    e += 1
+                }
+            }
+            self.m.o.c.env.push(FnEnv { key: cp(&mir_name), entries: entries })
+            let env = self.m.o.c.env.len() - 1
+            let ignored2 = self.env_at.insert(cp(&mir_name), env)
+            // le corps de l'instance peut appeler d'autres génériques
+            self.scan_function_calls(template, env, &sig.type_params, &args, &mut pending, &done)
+            insts.push(Inst { name: cp(&mir_name), orig: orig, args: args, template: template, env: env })
+        }
+        return insts
+    }
+}

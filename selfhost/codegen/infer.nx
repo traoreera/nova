@@ -1,0 +1,737 @@
+// Types sémantiques des expressions vus du codegen (`codegen/infer.rs`) :
+// retours d'appels, champs, instanciations.
+
+use std::collections::vec::Vec;
+use std::text;
+use std::text::StringBuilder;
+use resolve::FnSig;
+use check::Entry;
+use codegen::Gen;
+use codegen::Val;
+use codegen::cp;
+use codegen::s1;
+use codegen::s2;
+use codegen::s3;
+use codegen::s4;
+use codegen::fmt;
+use codegen::no_ty;
+use codegen::arith::bad;
+use codegen::arith::val;
+
+// fonction nommée prise comme valeur : nom et type `fn(..)`
+struct FnValue {
+    found: bool,
+    name: string,
+    ty: usize,
+}
+
+// cible d'une fonction associée `A::f(..)` : nom MIR et type concret (ou `no_ty()`)
+struct StaticTarget {
+    found: bool,
+    name: string,
+    concrete: usize,
+}
+
+// variante désignée par un chemin
+struct VariantRef {
+    found: bool,
+    enum_name: string,
+    variant: string,
+}
+
+fn no_fn_value() -> FnValue {
+    return FnValue { found: false, name: String.from(""), ty: no_ty() }
+}
+
+// le premier élément d'une liste, ou 0
+fn split_plain(method: &str) -> string {
+    let n = mem.str_len(method)
+    let mut i: usize = 0
+    while i < n {
+        if text::byte_at(method, i) == 64 {
+            return text::substring(method, 0, i)
+        }
+        i += 1
+    }
+    return cp(method)
+}
+
+impl Gen {
+    // `types::is_text_ty`
+    fn is_text_ty(&self, ty: usize) -> bool {
+        if ty == no_ty() {
+            return false
+        }
+        let k = self.kind(ty)
+        if k == 5 || k == 6 {
+            return true
+        }
+        if k == 7 {
+            let ik = self.kind(self.tkid(ty, 0))
+            return ik == 5 || ik == 6
+        }
+        return false
+    }
+
+    // `is_place_in` (`types::is_place_expr_with`)
+    fn is_place_in(&self, e: usize) -> bool {
+        if self.is(e, "EPath") {
+            let parts = self.segs(self.kid(e, 0))
+            return parts.len() == 1 || self.sem_ty(parts.get(0)) != no_ty()
+        }
+        if self.is(e, "Member") || self.is(e, "Index") || self.is(e, "Paren") {
+            return self.is_place_in(self.kid(e, 0))
+        }
+        if self.is(e, "Unary") {
+            return self.word(e) == "Deref"
+        }
+        return false
+    }
+
+    // `expr_ty`
+    fn expr_ty(&mut self, e: usize) -> usize {
+        if self.is(e, "Lit") {
+            return self.literal_ty(e)
+        }
+        if self.is(e, "EPath") {
+            let path = self.kid(e, 0)
+            let parts = self.segs(path)
+            if parts.len() == 1 {
+                let st = self.sem_ty(parts.get(0))
+                if st != no_ty() {
+                    return st
+                }
+                let vr = self.variant_ref(path)
+                if vr.found {
+                    let ei = self.enum_index(&vr.enum_name)
+                    let mut nparams: usize = 0
+                    if ei != no_ty() {
+                        let info = self.m.o.c.r.program.enums.get(ei)
+                        nparams = info.type_params.len()
+                    }
+                    let mut args: Vec<usize> = Vec::new()
+                    let mut i: usize = 0
+                    while i < nparams {
+                        args.push(self.err_ty())
+                        i += 1
+                    }
+                    return self.adt_ty(&vr.enum_name, args)
+                }
+                let fv = self.function_value(path)
+                if fv.found {
+                    return fv.ty
+                }
+                return self.err_ty()
+            }
+            let fv = self.function_value(path)
+            if fv.found {
+                return fv.ty
+            }
+            let mut ty = self.binding_ty(parts.get(0))
+            if ty == no_ty() {
+                ty = self.err_ty()
+            }
+            let mut i: usize = 1
+            while i < parts.len() {
+                ty = self.field_ty_of(ty, parts.get(i))
+                i += 1
+            }
+            return ty
+        }
+        if self.is(e, "Paren") {
+            return self.expr_ty(self.kid(e, 0))
+        }
+        if self.is(e, "Unary") {
+            let op = self.word(e)
+            if op == "Not" {
+                return self.simple(1)
+            }
+            if op == "Deref" {
+                let inner = self.expr_ty(self.kid(e, 0))
+                if self.is_ref_or_raw(inner) {
+                    return self.tkid(inner, 0)
+                }
+                return self.err_ty()
+            }
+            return self.expr_ty(self.kid(e, 0))
+        }
+        if self.is(e, "Binary") {
+            let op = self.word(e)
+            if op == "Eq" || op == "NotEq" || op == "Less" || op == "LessEq" || op == "Greater" || op == "GreaterEq" || op == "Or" || op == "And" {
+                return self.simple(1)
+            }
+            return self.expr_ty(self.kid(e, 0))
+        }
+        if self.is(e, "Cast") {
+            return self.ty_of(self.kid(e, 1))
+        }
+        if self.is(e, "Borrow") {
+            let inner = self.expr_ty(self.kid(e, 0))
+            return self.ref_ty(self.atoms_start(e, " mut"), inner)
+        }
+        if self.is(e, "Call") {
+            return self.call_ret_ty(e)
+        }
+        if self.is(e, "Await") {
+            let inner = self.expr_ty(self.kid(e, 0))
+            if inner != no_ty() && self.kind(inner) == 11 {
+                return self.tkid(inner, 0)
+            }
+            return self.err_ty()
+        }
+        if self.is(e, "Member") {
+            let field = self.text(self.kid(e, 1))
+            return self.field_ty(self.kid(e, 0), &field)
+        }
+        if self.is(e, "Index") {
+            let base = self.expr_ty(self.kid(e, 0))
+            if base != no_ty() && self.kind(base) == 9 {
+                return self.tkid(base, 0)
+            }
+            return self.err_ty()
+        }
+        if self.is(e, "Question") {
+            let inner = self.expr_ty(self.kid(e, 0))
+            if inner != no_ty() && self.kind(inner) == 10 {
+                let name = self.tname(inner)
+                if (name == "Option" || name == "Result") && self.is_enum(&name) {
+                    let args = self.tkids(inner)
+                    if args.len() > 0 {
+                        return *args.get(0)
+                    }
+                }
+            }
+            return self.err_ty()
+        }
+        if self.is(e, "ArrayLit") {
+            let elems = self.kids(self.kid(e, 0))
+            let mut elem = no_ty()
+            if elems.len() > 0 {
+                elem = self.expr_ty(*elems.get(0))
+            } else {
+                elem = self.err_ty()
+            }
+            let mut kids: Vec<usize> = Vec::new()
+            kids.push(elem)
+            return self.mk(9, "", false, try_as<u64>(elems.len()).unwrap(), kids)
+        }
+        if self.is(e, "StructLit") {
+            let parts = self.segs(self.kid(e, 0))
+            let mut name = String.from("")
+            if parts.len() > 0 {
+                name = cp(parts.get(parts.len() - 1))
+            }
+            let args = self.struct_literal_args(&name, self.kid(e, 1))
+            return self.adt_ty(&name, args)
+        }
+        return self.err_ty()
+    }
+
+    // `function_value` : `path` nœud `Path`
+    fn function_value(&mut self, path: usize) -> FnValue {
+        let parts = self.segs(path)
+        if parts.len() == 0 {
+            return no_fn_value()
+        }
+        let first = parts.get(0)
+        if self.has_var(first) || self.binding_ty(first) != no_ty() {
+            return no_fn_value()
+        }
+        let joined = codegen::join(&parts, "::")
+        let mut sig = check::empty_sig()
+        match self.function_sig(&joined) {
+            Some(found) => {
+                sig = found
+            },
+            None => {
+                return no_fn_value()
+            },
+        }
+        let c_abi = sig.is_extern || sig.is_export
+        if sig.type_params.len() == 0 {
+            let mut kids = resolve::copy_usizes(&sig.params)
+            kids.push(sig.ret)
+            let ty = self.mk(12, "", c_abi, 0, kids)
+            return FnValue { found: true, name: joined, ty: ty }
+        }
+        let mut ok = false
+        let inst = self.function_value_instance(path, &sig, &mut ok)
+        if !ok {
+            return no_fn_value()
+        }
+        let params = resolve::copy_strings(&sig.type_params)
+        let mut kids: Vec<usize> = Vec::new()
+        let mut i: usize = 0
+        while i < sig.params.len() {
+            let p = types::substitute_params(&mut self.m.o.c.r, *sig.params.get(i), &params)
+            kids.push(self.inst(p, &params, &inst))
+            i += 1
+        }
+        let r = types::substitute_params(&mut self.m.o.c.r, sig.ret, &params)
+        kids.push(self.inst(r, &params, &inst))
+        let ty = self.mk(12, "", c_abi, 0, kids)
+        return FnValue { found: true, name: joined, ty: ty }
+    }
+
+    // `function_value_instance` : `@inst` enregistré sur l'étendue du chemin
+    fn function_value_instance(&mut self, path: usize, sig: &FnSig, ok: &mut bool) -> Vec<usize> {
+        *ok = false
+        let n = self.kcount(path)
+        let mut s: usize = 0
+        let mut t: usize = 0
+        if n > 0 {
+            s = self.start(self.kid(path, 0))
+            t = self.end(self.kid(path, n - 1))
+        }
+        let key = check::span_key("@inst:", s, t)
+        let ty = self.binding_ty(&key)
+        if ty == no_ty() || self.kind(ty) != 10 || self.tname(ty) != "@inst" {
+            return Vec::new()
+        }
+        let args = self.tkids(ty)
+        if args.len() != sig.type_params.len() {
+            return Vec::new()
+        }
+        let mut i: usize = 0
+        while i < args.len() {
+            let a = *args.get(i)
+            if self.is_error(a) || self.contains_type_param(a) {
+                return Vec::new()
+            }
+            i += 1
+        }
+        *ok = true
+        return args
+    }
+
+    // `literal_ty` : nœud `Lit`
+    fn literal_ty(&mut self, e: usize) -> usize {
+        let lit = self.kid(e, 0)
+        if self.is(lit, "LBool") {
+            return self.simple(1)
+        }
+        if self.is(lit, "LChar") {
+            return self.simple(2)
+        }
+        if self.is(lit, "LInt") {
+            let tmp2 = self.text(lit)
+            let suffix = check::int_suffix(&tmp2)
+            if mem.str_len(&suffix) > 0 {
+                let named = self.m.o.c.r.int_named(&suffix)
+                if named != no_ty() {
+                    return named
+                }
+            }
+            return self.int_ty(true, 32)
+        }
+        if self.is(lit, "LFloat") {
+            let value = self.text(lit)
+            if check::has_float_suffix(&value) && codegen::ends_with(&value, "f32") {
+                return self.mk(4, "", false, 32, Vec::new())
+            }
+            return self.mk(4, "", false, 64, Vec::new())
+        }
+        if self.is(lit, "LStr") {
+            let s = self.simple(6)
+            return self.ref_ty(false, s)
+        }
+        let u8t = self.int_ty(false, 8)
+        return self.raw_ty(false, u8t)
+    }
+
+    // `call_ret_ty` : nœud `Call`
+    fn call_ret_ty(&mut self, call: usize) -> usize {
+        let callee = self.kid(call, 0)
+        let type_args = self.kid(call, 1)
+        let args = self.kid(call, 2)
+        let mut indirect = false
+        if self.is(callee, "EPath") {
+            let parts = self.segs(self.kid(callee, 0))
+            if parts.len() == 1 && self.has_var(parts.get(0)) {
+                let ct = self.expr_ty(callee)
+                indirect = ct != no_ty() && self.kind(ct) == 12
+            }
+        } else if !self.is(callee, "Member") {
+            indirect = true
+        }
+        if indirect {
+            let ct = self.expr_ty(callee)
+            if ct != no_ty() && self.kind(ct) == 12 {
+                let kids = self.tkids(ct)
+                return *kids.get(kids.len() - 1)
+            }
+            return self.err_ty()
+        }
+        if self.is(callee, "Member") {
+            let base = self.kid(callee, 0)
+            let field = self.text(self.kid(callee, 1))
+            let recv_ty = self.expr_ty(base)
+            let r = self.method_ret_ty(callee, recv_ty, &field, args, type_args)
+            if r == no_ty() {
+                return self.err_ty()
+            }
+            return r
+        }
+        let path = self.kid(callee, 0)
+        let parts = self.segs(path)
+        let rb = self.runtime_builtin_ret_ty(&parts, args, type_args)
+        if rb != no_ty() {
+            return rb
+        }
+        if parts.len() == 2 && parts.get(0) == "mem" && !self.has_function("mem::alloc") {
+            return self.mem_builtin_ret_ty(parts.get(1), type_args)
+        }
+        if parts.len() == 1 {
+            return self.free_call_ret_ty(callee, path, args, type_args)
+        }
+        if parts.len() == 2 {
+            let r = self.path_method_ret_ty(callee, &parts, args, type_args)
+            if r != no_ty() {
+                return r
+            }
+        }
+        return self.err_ty()
+    }
+
+    // `method_ret_ty` : `no_ty()` si la méthode est introuvable
+    fn method_ret_ty(&mut self, callee: usize, recv0: usize, method: &str, args: usize, type_args: usize) -> usize {
+        let s = self.start(callee)
+        let t = self.end(callee)
+        let mut recv_ty = recv0
+        if self.box_autoderef(s, t) {
+            recv_ty = self.box_receiver_ty(recv_ty)
+        }
+        let dt = self.dyn_target(recv_ty)
+        if dt.found {
+            let plain = split_plain(method)
+            match self.dyn_method_sig(&dt.iface, &dt.args, &plain) {
+                Some(hit) => {
+                    return hit.sig.ret
+                },
+                None => {
+                    return self.err_ty()
+                },
+            }
+        }
+        match self.resolve_method(s, t, recv_ty, method) {
+            Some(hit) => {
+                let pre = self.impl_pre_bound(&hit.sig, recv_ty)
+                return self.generic_ret_ty(&hit.sig, type_args, args, &pre, s, t)
+            },
+            None => {
+                return no_ty()
+            },
+        }
+    }
+
+    // `runtime_builtin_ret_ty` : `no_ty()` hors builtins
+    fn runtime_builtin_ret_ty(&mut self, parts: &Vec<string>, args: usize, type_args: usize) -> usize {
+        if parts.len() == 1 && parts.get(0) == "try_as" && !self.has_function("try_as") {
+            let mut target = self.err_ty()
+            if type_args != 0 && self.kcount(type_args) > 0 {
+                let first = self.kid(type_args, 0)
+                if !self.is(first, "Lifetime") {
+                    target = self.ty_of(first)
+                }
+            }
+            let conv = self.adt_ty("ConversionError", Vec::new())
+            let mut kids: Vec<usize> = Vec::new()
+            kids.push(target)
+            kids.push(conv)
+            return self.adt_ty("Result", kids)
+        }
+        if parts.len() == 1 && (parts.get(0) == "spawn" || parts.get(0) == "block_on") && !self.has_function(parts.get(0)) {
+            let list = self.kids(args)
+            if list.len() == 0 {
+                return self.err_ty()
+            }
+            let at = self.expr_ty(*list.get(0))
+            let inner = self.as_future(at)
+            if inner == no_ty() {
+                return self.err_ty()
+            }
+            if parts.get(0) == "spawn" {
+                let mut kids: Vec<usize> = Vec::new()
+                kids.push(inner)
+                return self.mk(11, "", false, 0, kids)
+            }
+            return inner
+        }
+        if parts.len() == 2 && parts.get(0) == "String" && parts.get(1) == "from" {
+            return self.simple(5)
+        }
+        return no_ty()
+    }
+
+    // premier argument de type explicite (type sémantique), sinon `no_ty()`
+    fn first_type_arg(&mut self, type_args: usize) -> usize {
+        if type_args == 0 || self.kcount(type_args) == 0 {
+            return no_ty()
+        }
+        let first = self.kid(type_args, 0)
+        if self.is(first, "Lifetime") {
+            return no_ty()
+        }
+        return self.ty_of(first)
+    }
+
+    // `mem_builtin_ret_ty`
+    fn mem_builtin_ret_ty(&mut self, name: &str, type_args: usize) -> usize {
+        if name == "alloc" || name == "alloc_aligned" || name == "realloc" {
+            let u8t = self.int_ty(false, 8)
+            return self.raw_ty(true, u8t)
+        }
+        if name == "cast" || name == "addr" || name == "read" {
+            let ty = self.first_type_arg(type_args)
+            if ty == no_ty() {
+                return self.err_ty()
+            }
+            if name == "read" {
+                return ty
+            }
+            return self.raw_ty(true, ty)
+        }
+        if name == "size_of" || name == "align_of" || name == "str_len" || name == "hash" {
+            return self.int_ty(false, 64)
+        }
+        if name == "equal" || name == "is_null" {
+            return self.simple(1)
+        }
+        if name == "str_ptr" {
+            let u8t = self.int_ty(false, 8)
+            return self.raw_ty(false, u8t)
+        }
+        if name == "str_from_raw" {
+            let st = self.simple(6)
+            return self.ref_ty(false, st)
+        }
+        if name == "string_from_raw" {
+            return self.simple(5)
+        }
+        return self.simple(0)
+    }
+
+    // `free_call_ret_ty`
+    fn free_call_ret_ty(&mut self, callee: usize, path: usize, args: usize, type_args: usize) -> usize {
+        let parts = self.segs(path)
+        let name = parts.get(0)
+        if name == "print" && !self.has_function(name) {
+            return self.simple(0)
+        }
+        match self.function_sig(name) {
+            Some(sig) => {
+                let pre: Vec<Entry> = Vec::new()
+                return self.generic_ret_ty(&sig, type_args, args, &pre, self.start(callee), self.end(callee))
+            },
+            None => {
+            },
+        }
+        let vr = self.variant_ref(path)
+        if vr.found {
+            let arg_tys = self.call_arg_tys(args)
+            let mut ok = true
+            let eargs = self.infer_variant_args(&vr.enum_name, &vr.variant, &arg_tys, &mut ok)
+            if ok {
+                return self.adt_ty(&vr.enum_name, eargs)
+            }
+            return self.err_ty()
+        }
+        return self.err_ty()
+    }
+
+    // `path_method_ret_ty` : `no_ty()` si rien ne correspond
+    fn path_method_ret_ty(&mut self, callee: usize, parts: &Vec<string>, args: usize, type_args: usize) -> usize {
+        let s = self.start(callee)
+        let t = self.end(callee)
+        let recv = parts.get(0)
+        let method = parts.get(1)
+        let recv_ty = self.binding_ty(recv)
+        if recv_ty != no_ty() {
+            let r = self.method_ret_ty(callee, recv_ty, method, args, type_args)
+            if r != no_ty() {
+                return r
+            }
+        }
+        let target = self.static_call_target(s, t, recv, method)
+        if target.found {
+            match self.sig_of(&target.name) {
+                Some(so) => {
+                    let mut pre: Vec<Entry> = Vec::new()
+                    if target.concrete != no_ty() {
+                        pre = self.impl_pre_bound(&so.sig, target.concrete)
+                    }
+                    return self.generic_ret_ty(&so.sig, type_args, args, &pre, s, t)
+                },
+                None => {
+                },
+            }
+        }
+        let joined = codegen::join(parts, "::")
+        match self.sig_of(&joined) {
+            Some(so) => {
+                let pre: Vec<Entry> = Vec::new()
+                return self.generic_ret_ty(&so.sig, type_args, args, &pre, s, t)
+            },
+            None => {
+                return no_ty()
+            },
+        }
+    }
+
+    // `struct_literal_args` : `fields` liste de `FieldInit`
+    fn struct_literal_args(&mut self, name: &str, fields: usize) -> Vec<usize> {
+        let si = self.struct_index(name)
+        if si == no_ty() {
+            return Vec::new()
+        }
+        let info = self.m.o.c.r.program.structs.get(si)
+        let params = resolve::copy_strings(&info.type_params)
+        if params.len() == 0 {
+            return Vec::new()
+        }
+        let mut fnames: Vec<string> = Vec::new()
+        let mut ftys: Vec<usize> = Vec::new()
+        let mut q: usize = 0
+        while q < info.fields.len() {
+            let fi = info.fields.get(q)
+            fnames.push(cp(&fi.name))
+            ftys.push(fi.ty)
+            q += 1
+        }
+        let mut bound: Vec<Entry> = Vec::new()
+        let list = self.kids(fields)
+        let mut i: usize = 0
+        while i < list.len() {
+            let f = *list.get(i)
+            let fname = self.text(self.kid(f, 0))
+            let mut k: usize = 0
+            let mut at = no_ty()
+            while k < fnames.len() {
+                if fnames.get(k) == fname {
+                    at = k
+                    break
+                }
+                k += 1
+            }
+            if at != no_ty() {
+                let param_form = types::substitute_params(&mut self.m.o.c.r, *ftys.get(at), &params)
+                let val_ty = self.expr_ty(self.kid(f, 1))
+                self.collect_params(param_form, val_ty, &mut bound)
+            }
+            i += 1
+        }
+        let mut out: Vec<usize> = Vec::new()
+        let mut p: usize = 0
+        while p < params.len() {
+            out.push(self.entry_or_error(&bound, params.get(p)))
+            p += 1
+        }
+        return out
+    }
+
+    // `generic_ret_ty`
+    fn generic_ret_ty(&mut self, sig: &FnSig, type_args: usize, args: usize, pre_bound: &Vec<Entry>, s: usize, t: usize) -> usize {
+        if sig.type_params.len() == 0 {
+            return sig.ret
+        }
+        let arg_tys = self.call_arg_tys(args)
+        let mut ok = false
+        let iargs = self.instance_args(sig, type_args, &arg_tys, pre_bound, s, t, &mut ok)
+        if ok {
+            let params = resolve::copy_strings(&sig.type_params)
+            return self.inst(sig.ret, &params, &iargs)
+        }
+        return sig.ret
+    }
+
+    // `field_ty_of`
+    fn field_ty_of(&mut self, bty0: usize, field: &str) -> usize {
+        let mut bty = bty0
+        if bty != no_ty() && self.is_ref_or_raw(bty) {
+            bty = self.tkid(bty, 0)
+        }
+        if bty != no_ty() && self.kind(bty) == 10 {
+            let tmp1 = self.tname(bty)
+            let si = self.struct_index(&tmp1)
+            if si != no_ty() {
+                let info = self.m.o.c.r.program.structs.get(si)
+                let params = resolve::copy_strings(&info.type_params)
+                let mut fty = no_ty()
+                let mut q: usize = 0
+                while q < info.fields.len() {
+                    let fi = info.fields.get(q)
+                    if fi.name == field {
+                        fty = fi.ty
+                        break
+                    }
+                    q += 1
+                }
+                if fty != no_ty() {
+                    let args = self.tkids(bty)
+                    return self.inst(fty, &params, &args)
+                }
+            }
+        }
+        return self.err_ty()
+    }
+
+    // indice et type déclaré du champ `field` de la struct `adt`, sinon `no_ty()`
+    fn field_index(&self, adt: &str, field: &str) -> usize {
+        let si = self.struct_index(adt)
+        if si == no_ty() {
+            return no_ty()
+        }
+        let info = self.m.o.c.r.program.structs.get(si)
+        let mut q: usize = 0
+        while q < info.fields.len() {
+            let fi = info.fields.get(q)
+            if fi.name == field {
+                return q
+            }
+            q += 1
+        }
+        return no_ty()
+    }
+
+    fn field_decl_ty(&self, adt: &str, idx: usize) -> usize {
+        let si = self.struct_index(adt)
+        let info = self.m.o.c.r.program.structs.get(si)
+        let fi = info.fields.get(idx)
+        return fi.ty
+    }
+
+    // `extract_field`
+    fn extract_field(&mut self, v: &str, lty: usize, sty: usize, field: &str) -> Val {
+        let mut adt = String.from("")
+        if sty != no_ty() && self.kind(sty) == 10 {
+            adt = self.tname(sty)
+        }
+        if self.struct_index(&adt) == no_ty() {
+            self.fail(resolve::quoted("champ '", field, "' sur un non-struct"))
+            return bad()
+        }
+        let idx = self.field_index(&adt, field)
+        if idx == no_ty() {
+            self.fail(fmt("champ '{}' inconnu sur '{}'", s2(cp(field), adt)))
+            return bad()
+        }
+        let field_ty = self.field_decl_ty(&adt, idx)
+        let field_lt = self.ty_llvm(field_ty)
+        if self.failed() {
+            return bad()
+        }
+        if self.lkind(lty) != 5 {
+            self.fail(String.from("extractvalue sur un non-struct"))
+            return bad()
+        }
+        let t = self.fresh_var("fld")
+        self.wf("  {} = extractvalue {} {}, {}", s4(cp(&t), self.ll(lty), cp(v), codegen::num(idx)))
+        return val(field_lt, t)
+    }
+
+    // `field_ty`
+    fn field_ty(&mut self, base: usize, field: &str) -> usize {
+        let bt = self.expr_ty(base)
+        return self.field_ty_of(bt, field)
+    }
+}

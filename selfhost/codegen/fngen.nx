@@ -1,0 +1,438 @@
+// État de génération d'une fonction (`FnGen` de `codegen/fngen.rs`) : noms
+// frais, liaisons, globals partagés (littéraux, tags d'exception, vtables) et
+// utilitaires des objets-interface.
+
+use std::collections::vec::Vec;
+use std::collections::hash_map::HashMap;
+use std::text::StringBuilder;
+use resolve::FnSig;
+use check::Entry;
+use codegen::Gen;
+use codegen::Var;
+use codegen::ExcTag;
+use codegen::cp;
+use codegen::num;
+use codegen::s1;
+use codegen::s2;
+use codegen::s3;
+use codegen::fmt;
+use codegen::no_ty;
+
+// entrées de vtable avant les méthodes : destructeur (ou null) et taille
+fn vtable_header() -> usize {
+    return 2
+}
+
+// méthode référencée par une vtable : nom MIR « Type::slot », arguments
+// d'instance, symbole LLVM
+struct VtMethod {
+    orig: string,
+    args: Vec<usize>,
+    symbol: string,
+}
+
+impl Gen {
+    // numéro unique dans le module
+    fn fresh_id(&mut self) -> usize {
+        self.label += 1
+        return self.label
+    }
+
+    fn fresh_var(&mut self, base: &str) -> string {
+        self.label += 1
+        let mut out = StringBuilder::from("%")
+        let tmp18 = codegen::sanitize(base)
+        out.push_str(&tmp18)
+        out.push_str("_")
+        tree::push_usize(&mut out, self.label)
+        return out.to_string()
+    }
+
+    fn fresh_block(&mut self, prefix: &str) -> string {
+        self.deferred_n += 1
+        let mut out = StringBuilder::from(prefix)
+        out.push_str("_")
+        tree::push_usize(&mut out, self.deferred_n)
+        return out.to_string()
+    }
+
+    fn lookup(&self, name: &str) -> Option<Var> {
+        let tmp17 = cp(name)
+        match self.vars.get(&tmp17) {
+            Some(v) => {
+                return Some(Var { alloca: String.from(&v.alloca), lty: v.lty })
+            }
+            None => {
+                return None
+            },
+        }
+    }
+
+    fn has_var(&self, name: &str) -> bool {
+        let tmp16 = cp(name)
+        return self.vars.contains_key(&tmp16)
+    }
+
+    fn set_var(&mut self, name: &str, alloca: &str, lty: usize) {
+        let ignored = self.vars.insert(cp(name), Var { alloca: cp(alloca), lty: lty })
+    }
+
+    fn set_sem(&mut self, name: &str, ty: usize) {
+        let ignored = self.sem_vars.insert(cp(name), ty)
+    }
+
+    // type statique d'une liaison (TypeEnv), sinon `no_ty()`
+    fn binding_ty(&self, name: &str) -> usize {
+        let tmp15 = cp(name)
+        match self.fn_env.get(&tmp15) {
+            Some(t) => {
+                return *t
+            }
+            None => {
+                return no_ty()
+            },
+        }
+    }
+
+    // type sémantique d'une liaison : temporaires MIR puis TypeEnv
+    fn sem_ty(&self, name: &str) -> usize {
+        let tmp14 = cp(name)
+        match self.sem_vars.get(&tmp14) {
+            Some(t) => {
+                return *t
+            }
+            None => {
+                return self.binding_ty(name)
+            },
+        }
+    }
+
+    // type AST vu depuis l'instance monomorphisée
+    fn ty_of(&mut self, ast_ty: usize) -> usize {
+        // l'arène est sortie de `self` le temps de l'appel (`ty_of` modifie
+        // l'arène des types)
+        let file = self.file
+        let arena = self.arenas.replace(file, Vec::new())
+        let ty = self.m.o.c.r.ty_of(&arena, ast_ty)
+        let emptied = self.arenas.replace(file, arena)
+        if self.subst_params.len() == 0 {
+            return ty
+        }
+        let params = resolve::copy_strings(&self.subst_params)
+        let args = resolve::copy_usizes(&self.subst_args)
+        return self.inst(ty, &params, &args)
+    }
+
+    fn env_ty(&mut self, e: usize) -> usize {
+        return self.expr_ty(e)
+    }
+
+    // global `c"…"` d'un littéral chaîne : (@nom, len)
+    fn string_global(&mut self, value: &str) -> string {
+        let tmp13 = cp(value)
+        match self.str_lits.get(&tmp13) {
+            Some(name) => {
+                return String.from(name)
+            }
+            None => {
+            },
+        }
+        self.label += 1
+        let tmp12 = num(self.label)
+        let name = resolve::quoted("@.nova_str_", &tmp12, "")
+        self.globals.push(codegen::c_string_global(&name, value))
+        let ignored = self.str_lits.insert(cp(value), cp(&name))
+        return name
+    }
+
+    // global du tag d'exception (display du type, NUL-terminé)
+    fn exc_tag_global(&mut self, display: &str) -> ExcTag {
+        let tmp11 = cp(display)
+        match self.exc_tags.get(&tmp11) {
+            Some(tag) => {
+                return ExcTag { name: String.from(&tag.name), len: tag.len }
+            }
+            None => {
+            },
+        }
+        self.label += 1
+        let tmp10 = num(self.label)
+        let name = resolve::quoted("@.nova_exc_", &tmp10, "")
+        let len = mem.str_len(display) + 1
+        self.globals.push(codegen::c_string_global(&name, display))
+        let ignored = self.exc_tags.insert(cp(display), ExcTag { name: cp(&name), len: len })
+        return ExcTag { name: name, len: len }
+    }
+
+    // Fonction `void (ptr)` qui détruit une valeur de type `source` rangée à
+    // l'adresse reçue — l'entrée 0 d'une vtable. "" si rien à détruire.
+    fn drop_glue(&mut self, source: usize) -> string {
+        let mut seen: Vec<string> = Vec::new()
+        if !self.needs_drop(source, &mut seen) {
+            return String.from("")
+        }
+        let lty = self.ty_llvm(source)
+        self.label += 1
+        let tmp9 = num(self.label)
+        let name = resolve::quoted(".nova_dropglue_", &tmp9, "")
+        let saved = self.out.to_string()
+        self.out = StringBuilder::new()
+        self.wf("define internal void @{}(ptr %obj) {", s1(cp(&name)))
+        let value = self.fresh_var("glue_val")
+        self.wf("  {} = load {}, ptr %obj", s2(cp(&value), self.ll(lty)))
+        self.emit_deep_free(source, lty, &value)
+        self.w("  ret void\n}\n")
+        let body = self.out.to_string()
+        self.out = StringBuilder::from(&saved)
+        self.globals.push(body)
+        return name
+    }
+
+    // vtable de `source` pour `dyn_ty` : `[N x ptr]` émise une seule fois
+    fn vtable_global(&mut self, source: usize, dyn_ty: usize) -> string {
+        if self.kind(dyn_ty) != 13 {
+            let tmp8 = self.show(dyn_ty)
+            self.fail(resolve::quoted("vtable : '", &tmp8, "' n'est pas un objet-interface"))
+            return String.from("")
+        }
+        let iface = self.tname(dyn_ty)
+        let iargs = self.tkids(dyn_ty)
+        let mut key = StringBuilder::new()
+        let tmp7 = self.show(source)
+        key.push_str(&tmp7)
+        key.push_str("|")
+        let tmp6 = self.show(dyn_ty)
+        key.push_str(&tmp6)
+        let k = key.to_string()
+        match self.vtables.get(&k) {
+            Some(name) => {
+                return String.from(name)
+            }
+            None => {
+            },
+        }
+        let methods = self.vtable_methods(source, &iface, &iargs)
+        if self.failed() {
+            return String.from("")
+        }
+        let source_llvm = self.ll(self.ty_llvm(source))
+        let glue = self.drop_glue(source)
+        let mut entries: Vec<string> = Vec::new()
+        if glue == "" {
+            entries.push(cp("ptr null"))
+        } else {
+            entries.push(resolve::quoted("ptr @", &glue, ""))
+        }
+        entries.push(fmt("ptr inttoptr (i64 ptrtoint (ptr getelementptr ({}, ptr null, i32 1) to i64) to ptr)", s1(source_llvm)))
+        let mut i: usize = 0
+        while i < methods.len() {
+            let m = methods.get(i)
+            entries.push(resolve::quoted("ptr @", &m.symbol, ""))
+            i += 1
+        }
+        self.label += 1
+        let tmp5 = num(self.label)
+        let name = resolve::quoted("@.nova_vtable_", &tmp5, "")
+        self.globals.push(fmt("{} = private unnamed_addr constant [{} x ptr] [{}]", s3(cp(&name), num(entries.len()), codegen::join(&entries, ", "))))
+        let ignored = self.vtables.insert(k, cp(&name))
+        return name
+    }
+
+    // `needs_drop` : destructeur utilisateur, chaîne ou future possédées, ou
+    // champ qui en a besoin
+    fn needs_drop(&mut self, ty: usize, seen: &mut Vec<string>) -> bool {
+        let k = self.kind(ty)
+        if k == 5 || k == 11 {
+            return true
+        }
+        if k == 9 {
+            return self.needs_drop(self.tkid(ty, 0), seen)
+        }
+        if k != 10 {
+            return false
+        }
+        let name = self.tname(ty)
+        if self.has_method(&name, "drop") {
+            return true
+        }
+        let args = self.tkids(ty)
+        let mut key = StringBuilder::from(&name)
+        key.push_str("<")
+        let tmp4 = self.instance_argsig(&args)
+        key.push_str(&tmp4)
+        key.push_str(">")
+        let k2 = key.to_string()
+        if tree::contains_string(&*seen, &k2) {
+            return false
+        }
+        seen.push(k2)
+        let e = self.enum_index(&name)
+        if e != no_ty() {
+            let info = self.m.o.c.r.program.enums.get(e)
+            let params = resolve::copy_strings(&info.type_params)
+            let mut payloads: Vec<usize> = Vec::new()
+            let mut v: usize = 0
+            while v < info.variants.len() {
+                let variant = info.variants.get(v)
+                let mut p: usize = 0
+                while p < variant.payload.len() {
+                    payloads.push(*variant.payload.get(p))
+                    p += 1
+                }
+                v += 1
+            }
+            let mut i: usize = 0
+            while i < payloads.len() {
+                let t = self.inst(*payloads.get(i), &params, &args)
+                if self.needs_drop(t, seen) {
+                    return true
+                }
+                i += 1
+            }
+            return false
+        }
+        let s = self.struct_index(&name)
+        if s != no_ty() {
+            let info = self.m.o.c.r.program.structs.get(s)
+            let params = resolve::copy_strings(&info.type_params)
+            let mut fields: Vec<usize> = Vec::new()
+            let mut f: usize = 0
+            while f < info.fields.len() {
+                let field = info.fields.get(f)
+                fields.push(field.ty)
+                f += 1
+            }
+            let mut i: usize = 0
+            while i < fields.len() {
+                let t = self.inst(*fields.get(i), &params, &args)
+                if self.needs_drop(t, seen) {
+                    return true
+                }
+                i += 1
+            }
+        }
+        return false
+    }
+
+    // `types::dyn_dispatchable` : `&self`/`&mut self`, sans paramètre de
+    // type propre, ni async, ni `Self` dans les paramètres ou le retour
+    fn dyn_dispatchable(&self, sig: &FnSig) -> bool {
+        return self.m.o.c.dyn_dispatchable(sig)
+    }
+
+    // `dyn_slot_index` : indice de `method` dans la vtable de `iface`
+    fn dyn_slot_index(&self, iface: &str, method: &str) -> usize {
+        let k = self.iface_index(iface)
+        if k == no_ty() {
+            return no_ty()
+        }
+        let info = self.m.o.c.r.program.interfaces.get(k)
+        let mut index = vtable_header()
+        let mut i: usize = 0
+        while i < info.methods.len() {
+            let m = info.methods.get(i)
+            if self.dyn_dispatchable(&m.sig) {
+                if m.name == method {
+                    return index
+                }
+                index += 1
+            }
+            i += 1
+        }
+        return no_ty()
+    }
+
+    // `vtable_methods` : méthodes de l'impl de `iface` pour `source`
+    fn vtable_methods(&mut self, source: usize, iface: &str, args: &Vec<usize>) -> Vec<VtMethod> {
+        let mut out: Vec<VtMethod> = Vec::new()
+        let k = self.iface_index(iface)
+        if k == no_ty() {
+            self.fail(resolve::quoted("interface '", iface, "' inconnue"))
+            return out
+        }
+        let imp = self.find_impl(source, iface, args)
+        if imp == no_ty() {
+            let mut message = StringBuilder::from("'")
+            let tmp3 = self.show(source)
+            message.push_str(&tmp3)
+            message.push_str("' n'implémente pas '")
+            message.push_str(iface)
+            message.push_str("' : vtable impossible")
+            self.fail(message.to_string())
+            return out
+        }
+        let type_key = self.method_owner_key(source)
+        let mut names: Vec<string> = Vec::new()
+        let info = self.m.o.c.r.program.interfaces.get(k)
+        let mut i: usize = 0
+        while i < info.methods.len() {
+            let m = info.methods.get(i)
+            if self.dyn_dispatchable(&m.sig) {
+                names.push(String.from(&m.name))
+            }
+            i += 1
+        }
+        let mut j: usize = 0
+        while j < names.len() {
+            let name = names.get(j)
+            let slot = self.impl_slot(imp, name)
+            match self.method_sig(&type_key, &slot) {
+                Some(msig) => {
+                    let llvm_name = self.method_symbol(&type_key, &slot, msig.is_export)
+                    let mut orig = StringBuilder::from(&type_key)
+                    orig.push_str("::")
+                    orig.push_str(&slot)
+                    if msig.type_params.len() == 0 {
+                        out.push(VtMethod { orig: orig.to_string(), args: Vec::new(), symbol: self.internal_call_name(&llvm_name, &msig) })
+                    } else {
+                        let pre = self.impl_pre_bound(&msig, source)
+                        let mut inst: Vec<usize> = Vec::new()
+                        let mut ok = true
+                        let mut p: usize = 0
+                        while p < msig.type_params.len() {
+                            match check::entry_position(&pre, msig.type_params.get(p)) {
+                                Some(at) => {
+                                    let e = pre.get(at)
+                                    if self.is_error(e.ty) || self.contains_type_param(e.ty) {
+                                        ok = false
+                                    }
+                                    inst.push(e.ty)
+                                }
+                                None => {
+                                    ok = false
+                                },
+                            }
+                            p += 1
+                        }
+                        if !ok {
+                            let mut message = StringBuilder::from("arguments de type de '")
+                            message.push_str(name)
+                            message.push_str("' non inférés pour la vtable de '")
+                            let tmp2 = self.show(source)
+                            message.push_str(&tmp2)
+                            message.push_str("'")
+                            self.fail(message.to_string())
+                            return out
+                        }
+                        let symbol = self.instance_symbol(&llvm_name, &inst)
+                        out.push(VtMethod { orig: orig.to_string(), args: inst, symbol: symbol })
+                    }
+                }
+                None => {
+                    let mut message = StringBuilder::from("méthode '")
+                    message.push_str(name)
+                    message.push_str("' de '")
+                    message.push_str(iface)
+                    message.push_str("' introuvable pour '")
+                    let tmp1 = self.show(source)
+                    message.push_str(&tmp1)
+                    message.push_str("'")
+                    self.fail(message.to_string())
+                    return out
+                },
+            }
+            j += 1
+        }
+        return out
+    }
+}

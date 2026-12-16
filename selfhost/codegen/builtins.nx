@@ -1,0 +1,765 @@
+// Builtins (`codegen/builtins.rs`) : `String.from`, `mem.*`, `hash`/`equal`
+// structurels, alignements.
+
+use std::collections::vec::Vec;
+use std::text::StringBuilder;
+use codegen::Gen;
+use codegen::Val;
+use codegen::Slot;
+use codegen::cp;
+use codegen::num;
+use codegen::s1;
+use codegen::s2;
+use codegen::s3;
+use codegen::s4;
+use codegen::s5;
+use codegen::fmt;
+use codegen::no_ty;
+use codegen::l_void;
+use codegen::l_bool;
+use codegen::l_ptr;
+use codegen::l_i64;
+use codegen::l_str;
+use codegen::l_dyn;
+use codegen::arith::bad;
+use codegen::arith::val;
+
+impl Gen {
+    // `&string` évalué en pointeur : la paire `{ptr, len}` lue sur place
+    fn is_string_ref_arg(&mut self, lty: usize, arg: usize) -> bool {
+        if lty != l_ptr() {
+            return false
+        }
+        let at = self.expr_ty(arg)
+        return self.kind(at) == 7 && self.kind(self.tkid(at, 0)) == 5
+    }
+
+    // `emit_string_from`
+    fn emit_string_from(&mut self, args: usize) -> Val {
+        let list = self.kids(args)
+        if list.len() != 1 {
+            self.fail(String.from("String.from attend exactement 1 argument"))
+            return bad()
+        }
+        let arg = *list.get(0)
+        let r = self.eval_expr(arg)
+        if self.failed() {
+            return bad()
+        }
+        let mut t = r.lty
+        let mut v = cp(&r.v)
+        if self.is_string_ref_arg(t, arg) {
+            let pair = self.fresh_var("strref")
+            self.wf("  {} = load { ptr, i64 }, ptr {}", s2(cp(&pair), v))
+            v = pair
+            t = l_str()
+        }
+        let mut src = String.from("")
+        let mut len = String.from("")
+        if self.is_str_fat(t) {
+            src = self.fresh_var("ssrc")
+            self.wf("  {} = extractvalue { ptr, i64 } {}, 0", s2(cp(&src), cp(&v)))
+            len = self.fresh_var("slen")
+            self.wf("  {} = extractvalue { ptr, i64 } {}, 1", s2(cp(&len), cp(&v)))
+        } else if t == l_ptr() {
+            len = self.fresh_var("slen")
+            self.wf("  {} = call i64 @strlen(ptr {})", s2(cp(&len), cp(&v)))
+            src = cp(&v)
+        } else {
+            self.fail(String.from("String.from attend un &str"))
+            return bad()
+        }
+        return self.copy_to_string(&src, &len)
+    }
+
+    // buffer alloué de `len + 1` octets, copie, NUL final, paire `{ ptr, i64 }`
+    fn copy_to_string(&mut self, src: &str, len: &str) -> Val {
+        let size = self.fresh_var("ssz")
+        self.wf("  {} = add i64 {}, 1", s2(cp(&size), cp(len)))
+        let buf = self.fresh_var("sbuf")
+        self.wf("  {} = call ptr @nova_rt_alloc(i64 {})", s2(cp(&buf), size))
+        self.wf("  call ptr @memcpy(ptr {}, ptr {}, i64 {})", s3(cp(&buf), cp(src), cp(len)))
+        let end = self.fresh_var("send")
+        self.wf("  {} = getelementptr i8, ptr {}, i64 {}", s3(cp(&end), cp(&buf), cp(len)))
+        self.wf("  store i8 0, ptr {}", s1(end))
+        return self.str_pair(&buf, len)
+    }
+
+    // `{ data, len }` (`sp0`, `sp`)
+    fn str_pair(&mut self, data: &str, len: &str) -> Val {
+        let p0 = self.fresh_var("sp0")
+        self.wf("  {} = insertvalue { ptr, i64 } undef, ptr {}, 0", s2(cp(&p0), cp(data)))
+        let p1 = self.fresh_var("sp")
+        self.wf("  {} = insertvalue { ptr, i64 } {}, i64 {}, 1", s3(cp(&p1), p0, cp(len)))
+        return val(l_str(), p1)
+    }
+
+    // `coerce_int`
+    fn coerce_int(&mut self, v: &str, from: usize, to: usize) -> string {
+        if self.lkind(from) != 2 || self.lkind(to) != 2 {
+            return cp(v)
+        }
+        let fb = self.lbits(from)
+        let tb = self.lbits(to)
+        if fb == tb {
+            return cp(v)
+        }
+        let t = self.fresh_var("ci")
+        if tb > fb {
+            let mut op = "zext"
+            if self.lsigned(from) {
+                op = "sext"
+            }
+            self.wf("  {} = {} i{} {} to i{}", s5(cp(&t), cp(op), codegen::num64(fb), cp(v), codegen::num64(tb)))
+        } else {
+            self.wf("  {} = trunc i{} {} to i{}", s4(cp(&t), codegen::num64(fb), cp(v), codegen::num64(tb)))
+        }
+        return t
+    }
+
+    // `emit_sizeof`
+    fn emit_sizeof(&mut self, lty: usize) -> string {
+        let gep = self.fresh_var("eszp")
+        let sz = self.fresh_var("esz")
+        self.wf("  {} = getelementptr {}, ptr null, i64 1", s2(cp(&gep), self.ll(lty)))
+        self.wf("  {} = ptrtoint ptr {} to i64", s2(cp(&sz), gep))
+        return sz
+    }
+
+    // `emit_elem_addr`
+    fn emit_elem_addr(&mut self, ptr: &str, index: &str, lty: usize) -> string {
+        let sz = self.emit_sizeof(lty)
+        let off = self.fresh_var("eoff")
+        self.wf("  {} = mul i64 {}, {}", s3(cp(&off), cp(index), sz))
+        let p = self.fresh_var("ep")
+        self.wf("  {} = getelementptr i8, ptr {}, i64 {}", s3(cp(&p), cp(ptr), off))
+        return p
+    }
+
+    // `mem_elem_ty`
+    fn mem_elem_ty(&mut self, name: &str, args: usize, type_args: usize) -> usize {
+        let first = self.first_type_arg(type_args)
+        if first != no_ty() {
+            return first
+        }
+        if name == "write" {
+            let list = self.kids(args)
+            let value = *list.get(2)
+            let value_ty = self.expr_ty(value)
+            let pointer_ty = self.expr_ty(*list.get(0))
+            if self.kind(pointer_ty) == 8 {
+                let inner = self.tkid(pointer_ty, 0)
+                let vk = self.kind(value_ty)
+                let ik = self.kind(inner)
+                if ((vk == 3 && ik == 3) || (vk == 4 && ik == 4)) && check::is_untyped_numeric_literal(self.arenas.get(self.file), value) {
+                    return inner
+                }
+            }
+            return value_ty
+        }
+        self.fail(resolve::quoted("mem.", name, " exige un argument de type"))
+        return no_ty()
+    }
+
+    // `emit_mem_call`
+    fn emit_mem_call(&mut self, name: &str, args: usize, type_args: usize) -> Val {
+        let list = self.kids(args)
+        if name == "alloc" || name == "alloc_aligned" || name == "realloc" || name == "free" {
+            return self.emit_mem_alloc(name, &list)
+        }
+        if name == "cast" {
+            return self.emit_mem_cast(&list, type_args)
+        }
+        if name == "size_of" {
+            let elem = self.mem_elem_ty(name, args, type_args)
+            if self.failed() {
+                return bad()
+            }
+            let lty = self.ty_llvm(elem)
+            if self.failed() {
+                return bad()
+            }
+            let sz = self.emit_sizeof(lty)
+            return val(self.lt_int(64, false), sz)
+        }
+        if name == "align_of" {
+            let elem = self.mem_elem_ty(name, args, type_args)
+            if self.failed() {
+                return bad()
+            }
+            let a = self.ty_align_bytes(elem, 0)
+            return val(self.lt_int(64, false), codegen::num64(a))
+        }
+        if name == "hash" || name == "equal" {
+            return self.emit_mem_hash_equal(name, args, type_args)
+        }
+        if name == "is_null" {
+            let r = self.eval_expr(*list.get(0))
+            if self.failed() {
+                return bad()
+            }
+            if r.lty != l_ptr() {
+                self.fail(String.from("mem.is_null attend un pointeur brut fin (pas un objet dyn)"))
+                return bad()
+            }
+            let t = self.fresh_var("isnull")
+            self.wf("  {} = icmp eq ptr {}, null", s2(cp(&t), cp(&r.v)))
+            return val(l_bool(), t)
+        }
+        if name == "str_ptr" || name == "str_len" {
+            return self.emit_mem_str_part(name, &list)
+        }
+        if name == "str_from_raw" || name == "string_from_raw" {
+            let r = self.eval_expr(*list.get(0))
+            if self.failed() {
+                return bad()
+            }
+            let len = self.eval_i64_arg(*list.get(1))
+            if self.failed() {
+                return bad()
+            }
+            if name == "str_from_raw" {
+                return self.str_pair(&r.v, &len)
+            }
+            return self.copy_to_string(&r.v, &len)
+        }
+        if name == "addr" || name == "read" || name == "write" || name == "drop_in_place" {
+            return self.emit_mem_elem_access(name, args, type_args)
+        }
+        self.fail(resolve::quoted("mem.", name, " inconnu"))
+        return bad()
+    }
+
+    // `eval_i64_arg`
+    fn eval_i64_arg(&mut self, arg: usize) -> string {
+        let r = self.eval_expr(arg)
+        if self.failed() {
+            return String.from("")
+        }
+        return self.to_i64(&r.v, r.lty)
+    }
+
+    // `emit_mem_alloc`
+    fn emit_mem_alloc(&mut self, name: &str, list: &Vec<usize>) -> Val {
+        if name == "alloc" {
+            let i = self.eval_i64_arg(*list.get(0))
+            if self.failed() {
+                return bad()
+            }
+            let r = self.fresh_var("memp")
+            self.wf("  {} = call ptr @nova_rt_alloc(i64 {})", s2(cp(&r), i))
+            return val(l_ptr(), r)
+        }
+        if name == "alloc_aligned" {
+            let s = self.eval_i64_arg(*list.get(0))
+            if self.failed() {
+                return bad()
+            }
+            let a = self.eval_i64_arg(*list.get(1))
+            if self.failed() {
+                return bad()
+            }
+            let r = self.fresh_var("memp")
+            self.wf("  {} = call ptr @nova_rt_alloc_aligned(i64 {}, i64 {})", s3(cp(&r), s, a))
+            return val(l_ptr(), r)
+        }
+        if name == "realloc" {
+            let p = self.eval_expr(*list.get(0))
+            if self.failed() {
+                return bad()
+            }
+            let i = self.eval_i64_arg(*list.get(1))
+            if self.failed() {
+                return bad()
+            }
+            let r = self.fresh_var("memp")
+            self.wf("  {} = call ptr @nova_rt_realloc(ptr {}, i64 {})", s3(cp(&r), cp(&p.v), i))
+            return val(l_ptr(), r)
+        }
+        let p = self.eval_expr(*list.get(0))
+        if self.failed() {
+            return bad()
+        }
+        self.wf("  call void @free(ptr {})", s1(cp(&p.v)))
+        return val(l_void(), String.from(""))
+    }
+
+    // `emit_mem_cast`
+    fn emit_mem_cast(&mut self, list: &Vec<usize>, type_args: usize) -> Val {
+        let r = self.eval_expr(*list.get(0))
+        if self.failed() {
+            return bad()
+        }
+        if r.lty == l_dyn() {
+            let target = self.first_type_arg(type_args)
+            if target != no_ty() && self.kind(target) == 13 {
+                return r
+            }
+            let thin = self.fresh_var("dyn_thin")
+            self.wf("  {} = extractvalue { ptr, ptr } {}, 0", s2(cp(&thin), cp(&r.v)))
+            return val(l_ptr(), thin)
+        }
+        return val(l_ptr(), cp(&r.v))
+    }
+
+    // `emit_mem_hash_equal`
+    fn emit_mem_hash_equal(&mut self, name: &str, args: usize, type_args: usize) -> Val {
+        let key = self.mem_elem_ty(name, args, type_args)
+        if self.failed() {
+            return bad()
+        }
+        let lty = self.ty_llvm(key)
+        if self.failed() {
+            return bad()
+        }
+        let list = self.kids(args)
+        let mut loaded: Vec<string> = Vec::new()
+        let mut i: usize = 0
+        while i < list.len() {
+            self.expected = self.ref_ty(false, key)
+            let r = self.eval_expr(*list.get(i))
+            self.expected = no_ty()
+            if self.failed() {
+                return bad()
+            }
+            let v = self.fresh_var("hkey")
+            self.wf("  {} = load {}, ptr {}", s3(cp(&v), self.ll(lty), cp(&r.v)))
+            loaded.push(v)
+            i += 1
+        }
+        if name == "hash" {
+            let h = self.emit_hash_value(key, lty, loaded.get(0))
+            if self.failed() {
+                return bad()
+            }
+            return val(self.lt_int(64, false), h)
+        }
+        let e = self.emit_equal_value(key, lty, loaded.get(0), loaded.get(1))
+        if self.failed() {
+            return bad()
+        }
+        return val(l_bool(), e)
+    }
+
+    // `emit_mem_str_part`
+    fn emit_mem_str_part(&mut self, name: &str, list: &Vec<usize>) -> Val {
+        let arg = *list.get(0)
+        let r = self.eval_expr(arg)
+        if self.failed() {
+            return bad()
+        }
+        let mut v = cp(&r.v)
+        if self.is_string_ref_arg(r.lty, arg) {
+            let pair = self.fresh_var("strref")
+            self.wf("  {} = load { ptr, i64 }, ptr {}", s2(cp(&pair), v))
+            v = pair
+        } else if !self.is_str_fat(r.lty) {
+            self.fail(resolve::quoted("mem.", name, " attend une chaîne (&str, string ou &string)"))
+            return bad()
+        }
+        let mut field = "1"
+        if name == "str_ptr" {
+            field = "0"
+        }
+        let t = self.fresh_var("mstr")
+        self.wf("  {} = extractvalue { ptr, i64 } {}, {}", s3(cp(&t), v, cp(field)))
+        if name == "str_ptr" {
+            return val(l_ptr(), t)
+        }
+        return val(self.lt_int(64, false), t)
+    }
+
+    // `emit_mem_elem_access`
+    fn emit_mem_elem_access(&mut self, name: &str, args: usize, type_args: usize) -> Val {
+        let elem = self.mem_elem_ty(name, args, type_args)
+        if self.failed() {
+            return bad()
+        }
+        let list = self.kids(args)
+        if self.kind(elem) == 13 {
+            return self.emit_mem_dyn(name, elem, &list)
+        }
+        let lty = self.ty_llvm(elem)
+        if self.failed() {
+            return bad()
+        }
+        let pv = self.eval_expr(*list.get(0))
+        if self.failed() {
+            return bad()
+        }
+        let idx = self.eval_i64_arg(*list.get(1))
+        if self.failed() {
+            return bad()
+        }
+        let p = self.emit_elem_addr(&pv.v, &idx, lty)
+        if name == "addr" {
+            return val(l_ptr(), p)
+        }
+        if name == "read" {
+            let v = self.fresh_var("mrd")
+            self.wf("  {} = load {}, ptr {}", s3(cp(&v), self.ll(lty), p))
+            return val(lty, v)
+        }
+        if name == "write" {
+            let saved = self.expected
+            self.expected = elem
+            let value = self.eval_expr(*list.get(2))
+            self.expected = saved
+            if self.failed() {
+                return bad()
+            }
+            let cv = self.coerce_int(&value.v, value.lty, lty)
+            self.wf("  store {} {}, ptr {}", s3(self.ll(lty), cv, p))
+            return val(l_void(), String.from(""))
+        }
+        let v = self.fresh_var("mdr")
+        self.wf("  {} = load {}, ptr {}", s3(cp(&v), self.ll(lty), p))
+        self.emit_deep_free(elem, lty, &v)
+        if self.failed() {
+            return bad()
+        }
+        return val(l_void(), String.from(""))
+    }
+
+    // `emit_mem_dyn`
+    fn emit_mem_dyn(&mut self, name: &str, elem: usize, list: &Vec<usize>) -> Val {
+        if name != "addr" && name != "drop_in_place" {
+            self.fail(fmt("mem.{}<{}> : un objet-interface n'a pas de taille connue", s2(cp(name), self.show(elem))))
+            return bad()
+        }
+        let fat = self.eval_expr(*list.get(0))
+        if self.failed() {
+            return bad()
+        }
+        let ignored = self.eval_expr(*list.get(1))
+        if self.failed() {
+            return bad()
+        }
+        if name == "addr" {
+            return val(l_dyn(), cp(&fat.v))
+        }
+        let data = self.fresh_var("dyn_obj")
+        let vtable = self.fresh_var("dyn_vtable")
+        let glue = self.fresh_var("dyn_glue")
+        let has_glue = self.fresh_var("dyn_has_glue")
+        let call_label = self.fresh_block("dyn_drop")
+        let end_label = self.fresh_block("dyn_drop_end")
+        self.wf("  {} = extractvalue { ptr, ptr } {}, 0", s2(cp(&data), cp(&fat.v)))
+        self.wf("  {} = extractvalue { ptr, ptr } {}, 1", s2(cp(&vtable), cp(&fat.v)))
+        self.wf("  {} = load ptr, ptr {}", s2(cp(&glue), vtable))
+        self.wf("  {} = icmp ne ptr {}, null", s2(cp(&has_glue), cp(&glue)))
+        self.wf("  br i1 {}, label %{}, label %{}", s3(has_glue, cp(&call_label), cp(&end_label)))
+        self.wf("{}:", s1(call_label))
+        self.wf("  call void {}(ptr {})", s2(glue, data))
+        self.wf("  br label %{}", s1(cp(&end_label)))
+        self.wf("{}:", s1(end_label))
+        return val(l_void(), String.from(""))
+    }
+
+    // `unhashable_error`
+    fn unhashable_error(&mut self, ty: usize) {
+        let tmp1 = self.show(ty)
+        self.fail(resolve::quoted("le type '", &tmp1, "' n'est pas hachable : clés admises = entiers, bool, char, chaînes et agrégats de ces types (pas de flottants, références ni pointeurs)"))
+    }
+
+    // `aggregate_fields` : cases (indice, LTy, Ty)
+    fn aggregate_fields(&mut self, ty: usize) -> Vec<Slot> {
+        let mut out: Vec<Slot> = Vec::new()
+        if self.kind(ty) != 10 {
+            self.unhashable_error(ty)
+            return out
+        }
+        let name = self.tname(ty)
+        let args = self.tkids(ty)
+        if self.is_enum(&name) {
+            let layout = self.layout_or_fail(&name, &args)
+            if self.failed() {
+                return out
+            }
+            out.push(Slot { idx: 0, lty: l_i64(), ty: self.int_ty(true, 64) })
+            let nv = self.variant_count(layout)
+            let mut v: usize = 0
+            while v < nv {
+                let ns = self.slot_count(layout, v)
+                let mut s: usize = 0
+                while s < ns {
+                    out.push(self.slot_of(layout, v, s))
+                    s += 1
+                }
+                v += 1
+            }
+            return out
+        }
+        let si = self.struct_index(&name)
+        if si == no_ty() {
+            self.unhashable_error(ty)
+            return out
+        }
+        let info = self.m.o.c.r.program.structs.get(si)
+        let params = resolve::copy_strings(&info.type_params)
+        let mut ftys: Vec<usize> = Vec::new()
+        let mut q: usize = 0
+        while q < info.fields.len() {
+            let fi = info.fields.get(q)
+            ftys.push(fi.ty)
+            q += 1
+        }
+        let mut idx: usize = 0
+        while idx < ftys.len() {
+            let fty = self.inst(*ftys.get(idx), &params, &args)
+            let flt = self.ty_llvm(fty)
+            if self.failed() {
+                return out
+            }
+            out.push(Slot { idx: idx, lty: flt, ty: fty })
+            idx += 1
+        }
+        return out
+    }
+
+    // `emit_hash_value`
+    fn emit_hash_value(&mut self, ty: usize, lty: usize, v: &str) -> string {
+        let k = self.kind(ty)
+        if k == 1 || k == 2 || k == 3 {
+            if k == 3 && self.tnum(ty) > 64 {
+                self.unhashable_error(ty)
+                return String.from("")
+            }
+            let x = self.to_i64(v, lty)
+            if self.failed() {
+                return String.from("")
+            }
+            let r = self.fresh_var("hmix")
+            self.wf("  {} = call i64 @nova_rt_mix64(i64 {})", s2(cp(&r), x))
+            return r
+        }
+        if k == 5 || k == 6 || (k == 7 && !self.tflag(ty) && self.kind(self.tkid(ty, 0)) == 6) {
+            return self.emit_hash_text(v)
+        }
+        if k == 9 {
+            if self.lkind(lty) != 6 {
+                self.unhashable_error(ty)
+                return String.from("")
+            }
+            let elem = self.tkid(ty, 0)
+            let elem_lty = self.lkid(lty, 0)
+            let mut acc = String.from("1469598103934665603")
+            let n = self.tnum(ty)
+            let mut i: u64 = 0
+            while i < n {
+                let sub = self.fresh_var("hsub")
+                self.wf("  {} = extractvalue {} {}, {}", s4(cp(&sub), self.ll(lty), cp(v), codegen::num64(i)))
+                let h = self.emit_hash_value(elem, elem_lty, &sub)
+                if self.failed() {
+                    return String.from("")
+                }
+                acc = self.emit_hash_combine(&acc, &h)
+                i += 1
+            }
+            return acc
+        }
+        if k == 10 {
+            let fields = self.aggregate_fields(ty)
+            if self.failed() {
+                return String.from("")
+            }
+            let mut acc = String.from("1469598103934665603")
+            let mut i: usize = 0
+            while i < fields.len() {
+                let f = fields.get(i)
+                let sub = self.fresh_var("hsub")
+                self.wf("  {} = extractvalue {} {}, {}", s4(cp(&sub), self.ll(lty), cp(v), num(f.idx)))
+                let h = self.emit_hash_value(f.ty, f.lty, &sub)
+                if self.failed() {
+                    return String.from("")
+                }
+                acc = self.emit_hash_combine(&acc, &h)
+                i += 1
+            }
+            return acc
+        }
+        self.unhashable_error(ty)
+        return String.from("")
+    }
+
+    fn emit_hash_combine(&mut self, acc: &str, h: &str) -> string {
+        let r = self.fresh_var("hcomb")
+        self.wf("  {} = call i64 @nova_rt_hash_combine(i64 {}, i64 {})", s3(cp(&r), cp(acc), cp(h)))
+        return r
+    }
+
+    fn emit_hash_text(&mut self, v: &str) -> string {
+        let p = self.fresh_var("htp")
+        self.wf("  {} = extractvalue { ptr, i64 } {}, 0", s2(cp(&p), cp(v)))
+        let n = self.fresh_var("htn")
+        self.wf("  {} = extractvalue { ptr, i64 } {}, 1", s2(cp(&n), cp(v)))
+        let r = self.fresh_var("hbytes")
+        self.wf("  {} = call i64 @nova_rt_hash_bytes(ptr {}, i64 {})", s3(cp(&r), p, n))
+        return r
+    }
+
+    // `emit_equal_value`
+    fn emit_equal_value(&mut self, ty: usize, lty: usize, a: &str, b: &str) -> string {
+        let k = self.kind(ty)
+        if k == 1 || k == 2 || k == 3 {
+            if k == 3 && self.tnum(ty) > 64 {
+                self.unhashable_error(ty)
+                return String.from("")
+            }
+            let r = self.fresh_var("eq")
+            self.wf("  {} = icmp eq {} {}, {}", s4(cp(&r), self.ll(lty), cp(a), cp(b)))
+            return r
+        }
+        if k == 5 || k == 6 || (k == 7 && !self.tflag(ty) && self.kind(self.tkid(ty, 0)) == 6) {
+            return self.emit_equal_text(a, b)
+        }
+        if k == 9 {
+            if self.lkind(lty) != 6 {
+                self.unhashable_error(ty)
+                return String.from("")
+            }
+            let elem = self.tkid(ty, 0)
+            let elem_lty = self.lkid(lty, 0)
+            let mut acc = String.from("true")
+            let n = self.tnum(ty)
+            let mut i: u64 = 0
+            while i < n {
+                let sa = self.fresh_var("easub")
+                let sb = self.fresh_var("ebsub")
+                self.wf("  {} = extractvalue {} {}, {}", s4(cp(&sa), self.ll(lty), cp(a), codegen::num64(i)))
+                self.wf("  {} = extractvalue {} {}, {}", s4(cp(&sb), self.ll(lty), cp(b), codegen::num64(i)))
+                let e = self.emit_equal_value(elem, elem_lty, &sa, &sb)
+                if self.failed() {
+                    return String.from("")
+                }
+                acc = self.emit_and(&acc, &e)
+                i += 1
+            }
+            return acc
+        }
+        if k == 10 {
+            let fields = self.aggregate_fields(ty)
+            if self.failed() {
+                return String.from("")
+            }
+            let mut acc = String.from("true")
+            let mut i: usize = 0
+            while i < fields.len() {
+                let f = fields.get(i)
+                let sa = self.fresh_var("easub")
+                let sb = self.fresh_var("ebsub")
+                self.wf("  {} = extractvalue {} {}, {}", s4(cp(&sa), self.ll(lty), cp(a), num(f.idx)))
+                self.wf("  {} = extractvalue {} {}, {}", s4(cp(&sb), self.ll(lty), cp(b), num(f.idx)))
+                let e = self.emit_equal_value(f.ty, f.lty, &sa, &sb)
+                if self.failed() {
+                    return String.from("")
+                }
+                acc = self.emit_and(&acc, &e)
+                i += 1
+            }
+            return acc
+        }
+        self.unhashable_error(ty)
+        return String.from("")
+    }
+
+    fn emit_and(&mut self, acc: &str, e: &str) -> string {
+        let r = self.fresh_var("eand")
+        self.wf("  {} = and i1 {}, {}", s3(cp(&r), cp(acc), cp(e)))
+        return r
+    }
+
+    fn emit_equal_text(&mut self, a: &str, b: &str) -> string {
+        let pa = self.fresh_var("epa")
+        let la = self.fresh_var("ela")
+        let pb = self.fresh_var("epb")
+        let lb = self.fresh_var("elb")
+        self.wf("  {} = extractvalue { ptr, i64 } {}, 0", s2(cp(&pa), cp(a)))
+        self.wf("  {} = extractvalue { ptr, i64 } {}, 1", s2(cp(&la), cp(a)))
+        self.wf("  {} = extractvalue { ptr, i64 } {}, 0", s2(cp(&pb), cp(b)))
+        self.wf("  {} = extractvalue { ptr, i64 } {}, 1", s2(cp(&lb), cp(b)))
+        let r = self.fresh_var("eqbytes")
+        self.wf("  {} = call i1 @nova_rt_eq_bytes(ptr {}, i64 {}, ptr {}, i64 {})", s5(cp(&r), pa, la, pb, lb))
+        return r
+    }
+
+    // `ty_align_bytes`
+    fn ty_align_bytes(&mut self, ty: usize, depth: u64) -> u64 {
+        if depth > 16 {
+            return 8
+        }
+        let k = self.kind(ty)
+        if k == 1 || k == 2 {
+            return 1
+        }
+        if k == 3 || k == 4 {
+            let mut a = self.tnum(ty) / 8
+            if a < 1 {
+                a = 1
+            }
+            if a > 16 {
+                a = 16
+            }
+            return a
+        }
+        if k == 9 {
+            return self.ty_align_bytes(self.tkid(ty, 0), depth + 1)
+        }
+        if k == 10 {
+            let name = self.tname(ty)
+            let args = self.tkids(ty)
+            let mut a: u64 = 1
+            let si = self.struct_index(&name)
+            if si != no_ty() {
+                let info = self.m.o.c.r.program.structs.get(si)
+                let params = resolve::copy_strings(&info.type_params)
+                let mut ftys: Vec<usize> = Vec::new()
+                let mut q: usize = 0
+                while q < info.fields.len() {
+                    let fi = info.fields.get(q)
+                    ftys.push(fi.ty)
+                    q += 1
+                }
+                let mut i: usize = 0
+                while i < ftys.len() {
+                    let ft = self.inst(*ftys.get(i), &params, &args)
+                    let fa = self.ty_align_bytes(ft, depth + 1)
+                    if fa > a {
+                        a = fa
+                    }
+                    i += 1
+                }
+            }
+            let ei = self.enum_index(&name)
+            if ei != no_ty() {
+                let info = self.m.o.c.r.program.enums.get(ei)
+                let params = resolve::copy_strings(&info.type_params)
+                let mut ftys: Vec<usize> = Vec::new()
+                let mut v: usize = 0
+                while v < info.variants.len() {
+                    let variant = info.variants.get(v)
+                    let mut p: usize = 0
+                    while p < variant.payload.len() {
+                        ftys.push(*variant.payload.get(p))
+                        p += 1
+                    }
+                    v += 1
+                }
+                let mut i: usize = 0
+                while i < ftys.len() {
+                    let ft = self.inst(*ftys.get(i), &params, &args)
+                    let fa = self.ty_align_bytes(ft, depth + 1)
+                    if fa > a {
+                        a = fa
+                    }
+                    i += 1
+                }
+            }
+            if a > 16 {
+                a = 16
+            }
+            return a
+        }
+        return 8
+    }
+}
