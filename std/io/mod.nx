@@ -108,46 +108,23 @@ fn last_error() -> IoError {
         code = sys::nova_rt_errno()
         kind = sys::nova_rt_errno_kind(code)
     }
-    if kind == 1 {
-        return NotFound
+
+    match kind {
+        1 => { return NotFound },
+        2 => { return PermissionDenied },
+        3 => { return AlreadyExists },
+        4 => { return NotADirectory },
+        5 => { return IsADirectory },
+        6 => { return DirectoryNotEmpty },
+        7 => { return ConnectionRefused },
+        8 => { return ConnectionReset },
+        9 => { return BrokenPipe },
+        10 => { return AddrInUse },
+        11 => { return AddrNotAvailable },
+        12 => { return TimedOut },
+        14 => { return NotConnected },
+        _ => { return Other(code) },
     }
-    if kind == 2 {
-        return PermissionDenied
-    }
-    if kind == 3 {
-        return AlreadyExists
-    }
-    if kind == 4 {
-        return NotADirectory
-    }
-    if kind == 5 {
-        return IsADirectory
-    }
-    if kind == 6 {
-        return DirectoryNotEmpty
-    }
-    if kind == 7 {
-        return ConnectionRefused
-    }
-    if kind == 8 {
-        return ConnectionReset
-    }
-    if kind == 9 {
-        return BrokenPipe
-    }
-    if kind == 10 {
-        return AddrInUse
-    }
-    if kind == 11 {
-        return AddrNotAvailable
-    }
-    if kind == 12 {
-        return TimedOut
-    }
-    if kind == 14 {
-        return NotConnected
-    }
-    return Other(code)
 }
 
 // Copie NUL-terminée de `text`, à passer à une fonction C.
