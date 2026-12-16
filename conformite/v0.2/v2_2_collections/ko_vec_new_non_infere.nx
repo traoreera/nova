@@ -1,0 +1,8 @@
+// V2.2 — `Vec::new()` sans type attendu ni argument : `T` n'est pas inféré.
+// erreur: non inféré
+use std::collections::vec::Vec;
+
+fn main() -> i32 {
+    let v = Vec::new()
+    return 0
+}

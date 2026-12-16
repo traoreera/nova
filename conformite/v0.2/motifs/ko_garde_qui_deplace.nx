@@ -1,0 +1,14 @@
+// §23.8 — une garde ne peut pas déplacer une valeur.
+// erreur: la garde d'un bras ne peut pas déplacer 's'
+fn prendre(s: string) -> bool {
+    return true
+}
+
+fn main() -> i32 {
+    let o: Option<string> = Some(String.from("a"))
+    match o {
+        Some(s) if prendre(s) => print("oui")
+        _ => print("non")
+    }
+    return 0
+}

@@ -1,0 +1,21 @@
+// V2.2 — `Vec<string>` : push, get, pop, replace ; les éléments restants
+// sont détruits avec le vecteur.
+// sortie: 3 b
+// sortie: c
+// sortie: a z 2
+use std::collections::vec::Vec;
+
+fn main() -> i32 {
+    let mut v: Vec<string> = Vec::new()
+    v.push(String.from("a"))
+    v.push(String.from("b"))
+    v.push(String.from("c"))
+    print(v.len(), *v.get(1))
+    match v.pop() {
+        Some(s) => print(s)
+        None => print("vide")
+    }
+    let premier = v.replace(0, String.from("z"))
+    print(premier, *v.get(0), v.len())
+    return 0
+}

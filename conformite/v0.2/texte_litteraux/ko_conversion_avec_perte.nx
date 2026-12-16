@@ -1,0 +1,7 @@
+// §22.6 — `as` refuse une conversion avec perte : `try_as` à la place.
+// erreur: conversion 'i64' → 'u8' interdite : utiliser try_as<T>()
+fn main() -> i32 {
+    let x: i64 = 300
+    let y = x as u8
+    return 0
+}

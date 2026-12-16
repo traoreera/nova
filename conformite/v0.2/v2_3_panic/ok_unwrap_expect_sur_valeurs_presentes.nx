@@ -1,0 +1,16 @@
+// V2.3 — `unwrap`/`expect`/`unwrap_or` sur `Option` et `Result` présents.
+// sortie: 4 5 9
+fn moitie(n: i64) -> Result<i64, string> {
+    if n % 2 == 0 {
+        return Ok(n / 2)
+    }
+    return Err(String.from("impair"))
+}
+
+fn main() -> i32 {
+    let a: Option<i64> = Some(4)
+    let b = moitie(10).expect("pair")
+    let c = moitie(3).unwrap_or(9)
+    print(a.unwrap(), b, c)
+    return 0
+}

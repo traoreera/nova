@@ -1,0 +1,13 @@
+// V2.4 — `std::env` : arguments du programme (le lanceur passe `arg1 arg2`)
+// et variables d'environnement.
+// sortie: 3 arg1 arg2
+// sortie: true false
+use std::env;
+use std::collections::vec::Vec;
+
+fn main() -> i32 {
+    let a = env::args()
+    print(a.len(), *a.get(1), *a.get(2))
+    print(env::var("PATH").is_some(), env::var("NOVA_CONFORMITE_ABSENTE").is_some())
+    return 0
+}

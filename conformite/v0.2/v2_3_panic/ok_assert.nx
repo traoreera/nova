@@ -1,0 +1,13 @@
+// V2.3 — `assert` vrai ne fait rien ; faux panique.
+// sortie: un
+// sortie: NOVA panic: deux
+// code: 134
+use std::core::assert;
+use std::core::assert_msg;
+
+fn main() -> i32 {
+    assert(1 + 1 == 2)
+    print("un")
+    assert_msg(1 + 1 == 3, "deux")
+    return 0
+}

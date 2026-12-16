@@ -1,0 +1,17 @@
+// §23.5 — comparaisons de textes (`string`, `&str`, `&string`) par contenu,
+// ordre lexicographique, `&string` accepté là où `&str` est attendu.
+// sortie: true true false true
+// sortie: 4
+fn longueur(s: &str) -> usize {
+    return mem.str_len(s)
+}
+
+fn main() -> i32 {
+    let a = String.from("abc")
+    let b = String.from("abd")
+    let r = &a
+    print(a == "abc", a < b, r > &b, "z" >= "abc")
+    let s = String.from("nova")
+    print(longueur(&s))
+    return 0
+}

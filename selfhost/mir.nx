@@ -2354,7 +2354,9 @@ impl Mir {
             self.drop_scopes_to(scope_len)
             self.seal(term(1, parent_dispatch, 0, 0))
         } else {
+            // sortie de la fonction : les locaux d'avant le `try` aussi
             let value = self.path_expr(&exc, bs, bt)
+            self.drop_scopes_to(0)
             self.seal(term(4, 0, 0, value))
         }
         i = 0

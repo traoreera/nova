@@ -1,0 +1,12 @@
+// §23.22 — littéraux `0x`/`0o`/`0b`, séparateurs `_`, suffixes ;
+// §22.5 — `+ - *` entiers enveloppent modulo 2^N.
+// sortie: 255 511 10 4294967295
+// sortie: 0 -128
+fn main() -> i32 {
+    let a: u64 = 0xFFFF_FFFF
+    let m: u8 = 0xffu8
+    let k: i8 = 0x7fi8
+    print(0xff, 0o777, 0b1010, a)
+    print(m + 1u8, k + 1i8)
+    return 0
+}

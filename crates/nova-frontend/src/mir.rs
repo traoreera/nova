@@ -2062,6 +2062,8 @@ impl<'a> FnCtx<'a> {
             self.drop_scopes_to(scope_len);
             self.seal(Terminator::Goto(dispatch));
         } else {
+            // sortie de la fonction : les locaux d'avant le `try` aussi
+            self.drop_scopes_to(0);
             self.seal(Terminator::Raise {
                 value: path_expr(&exc, span),
             });

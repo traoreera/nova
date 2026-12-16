@@ -1,0 +1,93 @@
+// V2.6 — `spawn`/`join`, compteur atomique et `Mutex` partagés par
+// `Shared`, canal MPMC fermé puis vidé.
+// sortie: 49 monde
+// sortie: 4000 10000 1
+// sortie: 10100
+use std::threading;
+use std::threading::Thread;
+use std::threading::Shared;
+use std::threading::Mutex;
+use std::threading::AtomicI64;
+use std::threading::Channel;
+use std::collections::vec::Vec;
+
+fn carre(x: i64) -> i64 {
+    return x * x
+}
+
+fn salut(nom: string) -> string {
+    return nom
+}
+
+struct Travail {
+    compteur: Shared<AtomicI64>,
+    total: Shared<Mutex<i64>>,
+    debut: i64,
+}
+
+fn travailler(t: Travail) -> i64 {
+    let mut i: i64 = 0
+    while i < 1000 {
+        t.compteur.get().fetch_add(1)
+        let mut g = t.total.get().lock()
+        let v = *g.get()
+        g.set(v + t.debut)
+        i += 1
+    }
+    return t.debut
+}
+
+fn producteur(c: Channel<i64>) -> i64 {
+    let mut i: i64 = 1
+    while i <= 100 {
+        c.send(i)
+        i += 1
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    let t: Thread<i64> = threading::spawn(carre, 7)
+    let u: Thread<string> = threading::spawn(salut, String.from("monde"))
+    print(t.join(), u.join())
+
+    let compteur = Shared::new(AtomicI64::new(0))
+    let total = Shared::new(Mutex::new(0i64))
+    let mut fils: Vec<Thread<i64>> = Vec::new()
+    let mut k: i64 = 1
+    while k <= 4 {
+        fils.push(threading::spawn(travailler, Travail { compteur: compteur.clone(), total: total.clone(), debut: k }))
+        k += 1
+    }
+    while fils.len() > 0 {
+        match fils.pop() {
+            Some(f) => {
+                f.join()
+            }
+            None => {}
+        }
+    }
+    let g = total.get().lock()
+    print(compteur.get().load(), *g.get(), compteur.holders())
+
+    let c: Channel<i64> = Channel::new()
+    let p1: Thread<i64> = threading::spawn(producteur, c.clone())
+    let p2: Thread<i64> = threading::spawn(producteur, c.clone())
+    p1.join()
+    p2.join()
+    c.close()
+    let mut somme: i64 = 0
+    let mut fini = false
+    while !fini {
+        match c.recv() {
+            Some(v) => {
+                somme += v
+            }
+            None => {
+                fini = true
+            }
+        }
+    }
+    print(somme)
+    return 0
+}

@@ -1,0 +1,14 @@
+// V2.6 — `spawn` exige `T: Send` : une référence ne traverse pas les threads.
+// erreur: le type '&i64' n'implémente pas l'interface 'std::threading::Send'
+use std::threading;
+use std::threading::Thread;
+
+fn lire(x: &i64) -> i64 {
+    return *x
+}
+
+fn main() -> i32 {
+    let n: i64 = 3
+    let t: Thread<i64> = threading::spawn(lire, &n)
+    return 0
+}

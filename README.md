@@ -202,6 +202,13 @@ la modifier est refusé tant que la référence est utilisée.
   sont implémentés via un runtime de fibres ; les fonctions `async` génériques
   sont rejetées (§1650).
 
+## Corpus de conformité
+
+[`conformite/`](conformite/README.md) rassemble un programme accepté ou rejeté
+par fichier, pour chaque chantier de la v0.2 (`cargo test -p nova-cli --test
+conformite`) ; le compilateur auto-hébergé est comparé au compilateur Rust
+sur les mêmes sources.
+
 ## Reportés (§22.9)
 
 Les plugins dynamiques, les blocs C++ dans les sources `.nx` et l'intégration

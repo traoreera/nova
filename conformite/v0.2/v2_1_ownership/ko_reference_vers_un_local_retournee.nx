@@ -1,0 +1,10 @@
+// V2.1 — une référence vers un local ne survit pas à la fonction.
+// erreur: la référence retournée ne provient pas
+fn mauvais<'a>(p: &'a i64) -> &'a i64 {
+    let x: i64 = 1
+    return &x
+}
+
+fn main() -> i32 {
+    return 0
+}

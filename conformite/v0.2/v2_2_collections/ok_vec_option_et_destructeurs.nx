@@ -1,0 +1,33 @@
+// V2.2 — `Vec<Option<T>>` dont T a un destructeur : chaque valeur est
+// détruite exactement une fois, à la destruction du vecteur.
+// sortie: 2
+// sortie: x
+// sortie: y
+use std::collections::vec::Vec;
+
+struct Trace {
+    nom: string,
+}
+
+impl Trace {
+    fn drop(&mut self) {
+        print(self.nom)
+    }
+}
+
+fn main() -> i32 {
+    let mut v: Vec<Option<Trace>> = Vec::new()
+    v.push(Some(Trace { nom: String.from("x") }))
+    v.push(None)
+    v.push(Some(Trace { nom: String.from("y") }))
+    let mut n: i64 = 0
+    let mut i: usize = 0
+    while i < v.len() {
+        if v.get(i).is_some() {
+            n += 1
+        }
+        i += 1
+    }
+    print(n)
+    return 0
+}

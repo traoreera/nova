@@ -1,0 +1,9 @@
+// V2.1 — tant que le porteur est encore lu, l'emprunt interdit l'affectation.
+// erreur: emprunté
+fn main() -> i32 {
+    let mut x: i64 = 1
+    let r = &x
+    x = 2
+    print(*r)
+    return 0
+}

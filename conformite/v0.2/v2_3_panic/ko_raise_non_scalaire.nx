@@ -1,0 +1,10 @@
+// V2.3 — `raise` ne transporte qu'un scalaire (charge utile i64).
+// erreur: raise exige un type scalaire, reçu 'P'
+struct P {
+    a: string,
+}
+
+fn main() -> i32 {
+    raise P { a: String.from("x") }
+    return 0
+}

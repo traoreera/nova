@@ -1,0 +1,10 @@
+// V2.5 — le type du pointeur doit correspondre à la signature.
+// erreur: 'fn(i64) -> i64' au lieu de 'fn(i64) -> bool'
+fn double(x: i64) -> i64 {
+    return x * 2
+}
+
+fn main() -> i32 {
+    let f: fn(i64) -> bool = double
+    return 0
+}

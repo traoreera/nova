@@ -1,0 +1,64 @@
+// §23.1, §23.8, §23.18 — `match` sur `&E` (liaisons par référence), motifs
+// imbriqués et de structure, gardes, plages entières et de caractères.
+// sortie: 5 rien
+// sortie: paire 3 4
+// sortie: grand petit négatif
+// sortie: chiffre lettre autre
+enum Arbre {
+    Feuille(i64),
+    Noeud(Option<i64>, Option<i64>),
+    Vide,
+}
+
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+fn valeur(a: &Arbre) -> i64 {
+    match a {
+        Feuille(v) => { return *v }
+        Noeud(Some(g), Some(d)) => { return *g + *d }
+        Noeud(_, _) => { return -1 }
+        Vide => { return 0 }
+    }
+}
+
+fn decrire(p: Point) {
+    match p {
+        Point { x: 0, y: 0 } => print("origine")
+        Point { x, y } if x == y => print("diagonale", x)
+        Point { x, y } => print("paire", x, y)
+    }
+}
+
+fn classe(n: i64) -> &'static str {
+    match n {
+        -9223372036854775808..0 => { return "négatif" }
+        0..=9 => { return "petit" }
+        _ => { return "grand" }
+    }
+}
+
+fn genre(c: char) -> &'static str {
+    match c {
+        '0'..='9' => { return "chiffre" }
+        'a'..='z' => { return "lettre" }
+        'A'..='Z' => { return "lettre" }
+        _ => { return "autre" }
+    }
+}
+
+fn main() -> i32 {
+    let a = Noeud(Some(2), Some(3))
+    let b = Vide
+    let mut texte = "quelque chose"
+    if valeur(&b) == 0 {
+        texte = "rien"
+    }
+    print(valeur(&a), texte)
+    decrire(Point { x: 3, y: 4 })
+    print(classe(42), classe(7), classe(-3))
+    print(genre('7'), genre('q'), genre('#'))
+    return 0
+}

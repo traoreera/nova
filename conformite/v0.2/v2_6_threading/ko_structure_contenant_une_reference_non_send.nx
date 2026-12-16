@@ -1,0 +1,18 @@
+// V2.6 — `Send` est structurel : un champ référence suffit à l'exclure.
+// erreur: le type 'Vue' n'implémente pas l'interface 'std::threading::Send'
+use std::threading;
+use std::threading::Thread;
+
+struct Vue<'a> {
+    x: &'a i64,
+}
+
+fn lire(v: Vue) -> i64 {
+    return *v.x
+}
+
+fn main() -> i32 {
+    let n: i64 = 3
+    let t: Thread<i64> = threading::spawn(lire, Vue { x: &n })
+    return 0
+}

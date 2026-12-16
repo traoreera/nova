@@ -6,7 +6,7 @@
 //!
 //! Le programme `selfhost/main.nx` est compilé par le vrai binaire `nova`,
 //! puis exécuté (`tokens`, `ast`, `parsed`, `resolve` ou `project`) sur chaque fichier `.nx` de `std/`,
-//! `examples/` et `selfhost/`, sur chaque source `r#"…"#` des tests Rust du
+//! `examples/`, `selfhost/` et `conformite/`, sur chaque source `r#"…"#` des tests Rust du
 //! dépôt (programmes acceptés et rejetés : le corpus du parseur, les cas de
 //! typage et d'ownership…) et sur des sources d'erreur écrites ici. Sa sortie
 //! est comparée octet pour octet à celle de la commande `nova` du même nom,
@@ -293,7 +293,7 @@ fn comparer(mode: &str, sources_ecrites: &[(&str, &str)], avec_tests: bool) {
     let executable = construire(&racine, &bac);
 
     let mut sources = Vec::new();
-    for dir in ["std", "examples", "selfhost"] {
+    for dir in ["std", "examples", "selfhost", "conformite"] {
         fichiers_nx(&racine.join(dir), &mut sources);
     }
     assert!(sources.len() > 30, "sources trouvées : {}", sources.len());
@@ -630,7 +630,7 @@ fn project_nova_identique_au_rust() {
     std::os::unix::fs::symlink("alias_a.nx", projet.join("alias_b.nx")).expect("lien");
 
     let mut sources = Vec::new();
-    for dir in ["std", "examples", "selfhost"] {
+    for dir in ["std", "examples", "selfhost", "conformite"] {
         fichiers_nx(&racine.join(dir), &mut sources);
     }
     sources.push(principal);

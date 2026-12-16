@@ -1,0 +1,74 @@
+// V2.7 — interface générique, méthode par défaut, bornes `T: I + J`,
+// clause `where`, même méthode fournie par deux interfaces (appel qualifié), fonction associée.
+// sortie: carré 4 4
+// sortie: 9 0
+// sortie: 3 100 30
+interface Forme {
+    fn aire(&self) -> i64
+    fn nom(&self) -> &str
+    fn etiquette(&self) -> i64 {
+        return self.aire()
+    }
+}
+
+interface Zero {
+    fn zero() -> Self
+}
+
+interface Metrique<T> {
+    fn mesure(&self) -> T
+}
+
+interface Texte {
+    fn mesure(&self) -> i64
+}
+
+struct Carre {
+    c: i64,
+}
+
+impl Forme for Carre {
+    fn aire(&self) -> i64 {
+        return self.c * self.c
+    }
+
+    fn nom(&self) -> &str {
+        return "carré"
+    }
+}
+
+impl Zero for Carre {
+    fn zero() -> Carre {
+        return Carre { c: 0 }
+    }
+}
+
+impl Metrique<i64> for Carre {
+    fn mesure(&self) -> i64 {
+        return self.c
+    }
+}
+
+impl Texte for Carre {
+    fn mesure(&self) -> i64 {
+        return 100
+    }
+}
+
+fn decrire<T: Forme>(x: &T) {
+    print(x.nom(), x.aire(), x.etiquette())
+}
+
+fn total<T>(a: &T, b: &T) -> i64 where T: Forme + Zero {
+    return a.aire() + b.aire() + T::zero().aire()
+}
+
+fn main() -> i32 {
+    let a = Carre { c: 2 }
+    decrire(&a)
+    let z = Carre::zero()
+    let b = Carre { c: 3 }
+    print(b.aire(), z.aire())
+    print(Metrique::mesure(&b), Texte::mesure(&b), total(&b, &b) + 12)
+    return 0
+}

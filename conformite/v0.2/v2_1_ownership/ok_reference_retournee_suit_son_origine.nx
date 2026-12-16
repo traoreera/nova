@@ -1,0 +1,15 @@
+// V2.1 — résumé d'appel : la référence retournée emprunte seulement
+// l'argument qui peut l'alimenter.
+// sortie: 5 7
+fn premier<'a>(a: &'a i64, b: &i64) -> &'a i64 {
+    return a
+}
+
+fn main() -> i32 {
+    let x: i64 = 5
+    let mut y: i64 = 6
+    let r = premier(&x, &y)
+    y = 7
+    print(*r, y)
+    return 0
+}

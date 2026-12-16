@@ -1,0 +1,8 @@
+// V2.8 — `std::math` travaille en `f64` : pas de conversion implicite.
+// erreur: type inattendu pour argument : 'i32' au lieu de 'f64'
+use std::math;
+
+fn main() -> i32 {
+    let r = math::sqrt(16)
+    return 0
+}

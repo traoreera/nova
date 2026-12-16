@@ -1,0 +1,76 @@
+// V2.7 — `&dyn I` (coercion depuis `&T`), `Box<dyn I>` dans un `Vec`,
+// destruction par la vtable, auto-déréférencement de `Box`.
+// sortie: miaou 4
+// sortie: ouaf 2
+// sortie: total 6
+// sortie: fin
+// sortie: tom
+// sortie: rex
+use std::boxed::Box;
+use std::collections::vec::Vec;
+
+interface Animal {
+    fn cri(&self) -> &str
+    fn pattes(&self) -> i64
+}
+
+struct Chat {
+    nom: string,
+}
+
+struct Oiseau {
+    nom: string,
+}
+
+impl Animal for Chat {
+    fn cri(&self) -> &str {
+        return "miaou"
+    }
+
+    fn pattes(&self) -> i64 {
+        return 4
+    }
+}
+
+impl Animal for Oiseau {
+    fn cri(&self) -> &str {
+        return "ouaf"
+    }
+
+    fn pattes(&self) -> i64 {
+        return 2
+    }
+}
+
+impl Chat {
+    fn drop(&mut self) {
+        print(self.nom)
+    }
+}
+
+impl Oiseau {
+    fn drop(&mut self) {
+        print(self.nom)
+    }
+}
+
+fn montrer(a: &dyn Animal) {
+    print(a.cri(), a.pattes())
+}
+
+fn main() -> i32 {
+    let mut zoo: Vec<Box<dyn Animal>> = Vec::new()
+    zoo.push(Box::new(Chat { nom: String.from("tom") }))
+    zoo.push(Box::new(Oiseau { nom: String.from("rex") }))
+    let mut total: i64 = 0
+    let mut i: usize = 0
+    while i < zoo.len() {
+        let b = zoo.get(i)
+        montrer(b.as_ref())
+        total += b.pattes()
+        i += 1
+    }
+    print("total", total)
+    print("fin")
+    return 0
+}
