@@ -111,3 +111,10 @@ impl Ord for char {
         return *self < *other
     }
 }
+
+// Ordre lexicographique des octets (comme `==`/`<` sur les textes, nova.md §23.5).
+impl Ord for string {
+    fn less(&self, other: &string) -> bool {
+        return *self < *other
+    }
+}

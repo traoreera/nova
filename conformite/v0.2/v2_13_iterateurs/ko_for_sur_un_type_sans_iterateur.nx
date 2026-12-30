@@ -1,0 +1,10 @@
+// §23.47 — `for x in expr` exige que le type de `expr` implémente
+// `std::iter::Iterator<T>` ; un entier n'est pas un itérateur.
+// erreur: n'implémente pas l'interface 'std::iter::Iterator'
+fn main() -> i32 {
+    let n: i64 = 5
+    for x in n {
+        print(x)
+    }
+    return 0
+}

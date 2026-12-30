@@ -1,0 +1,69 @@
+// §23.47 — un type du programme qui implémente `Iterator<T>` (seule `next` est
+// requise) reçoit tous les adaptateurs (méthodes par défaut) et se parcourt avec
+// `for`. Une fonction générique `fn f<I: Iterator<T>, T>(it: I)` prend n'importe
+// quel itérateur, et `T` se déduit de la borne (`first(compteur)`).
+// sortie: 5 6 7
+// sortie: 10 12 14
+// sortie: 5
+// sortie: 3 4
+// sortie: 5 7 5
+use std::collections::vec::Vec;
+use std::iter;
+use std::iter::Iterator;
+
+struct Compteur {
+    courant: i64,
+    fin: i64,
+}
+
+impl Iterator<i64> for Compteur {
+    fn next(&mut self) -> Option<i64> {
+        let n: i64 = self.courant
+        if n >= self.fin {
+            return None
+        }
+        self.courant = n + 1
+        return Some(n)
+    }
+}
+
+fn double(x: i64) -> i64 {
+    return x * 2
+}
+
+fn premier<I: Iterator<T>, T>(it: I) -> Option<T> {
+    let mut suite = it
+    return suite.next()
+}
+
+fn compter<I: Iterator<T>, T>(it: I) -> usize {
+    let mut n: usize = 0
+    for _x in it {
+        n += 1
+    }
+    return n
+}
+
+fn main() -> i32 {
+    let mut vus: Vec<i64> = Vec::new()
+    let trois = Compteur { courant: 5, fin: 8 }
+    for n in trois {
+        vus.push(n)
+    }
+    print(*vus.get(0), *vus.get(1), *vus.get(2))
+    let quatre = Compteur { courant: 5, fin: 8 }
+    let doubles: Vec<i64> = quatre.map(double).collect()
+    print(*doubles.get(0), *doubles.get(1), *doubles.get(2))
+    let cinq = Compteur { courant: 5, fin: 8 }
+    let debut: i64 = premier(cinq).unwrap()
+    print(debut)
+    let six = Compteur { courant: 0, fin: 3 }
+    let total: usize = compter(six)
+    let pas: usize = compter(iter::range(0, 10).step_by(3))
+    print(total, pas)
+    let sept = Compteur { courant: 7, fin: 8 }
+    let cinq_seul: i64 = 5
+    let m: Vec<i64> = iter::range(0, 3).chain(sept).chain(iter::once(cinq_seul)).collect()
+    print(m.len(), *m.get(3), *m.get(4))
+    return 0
+}

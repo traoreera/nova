@@ -1,0 +1,927 @@
+// Itérateurs (nova.md §23.47) : l'interface `Iterator<T>`, ses adaptateurs et
+// ses sources, en NOVA pur.
+//
+// Usage :
+//   for x in v.iter() { … }
+//   let doubles: Vec<i64> = v.iter().map(double).collect()
+//   let n: usize = iter::range(0, 10).filter(est_pair).count()
+//
+// `for x in expr { corps }` (sans `..`) s'écrit comme
+//   let mut it = expr ; while true { match it.next() { Some(x) => { corps }, None => { break } } }
+// pour tout `expr` dont le type implémente `Iterator<T>`. `continue` et
+// `break` du corps agissent sur cette boucle. `for i in a..b` garde sa
+// forme d'intervalle.
+//
+// Il n'y a pas de fermetures en v0.2 : les rappels sont des pointeurs de
+// fonction (`fn(T) -> U`) sans capture. Pour porter un contexte, rangez-le
+// dans les éléments (`zip` avec `repeat`) ou écrivez la boucle.
+//
+// Propriété : un adaptateur possède l'itérateur qu'il enveloppe ; un
+// itérateur sur `&Vec<T>` emprunte le vecteur tant qu'il vit (le vecteur ne
+// peut pas être modifié pendant la boucle). `VecIter` rend `&T`, `VecIterMut`
+// rend `&mut T`, `VecIntoIter` possède les éléments (ceux qui ne sont pas lus
+// sont détruits avec lui).
+//
+// Les paramètres de type d'un adaptateur portent aussi le type de l'élément
+// (`Map<I, A, B>`, `Enumerate<I, A>`…) : sans associé de type, c'est ce qui
+// permet de retrouver `Item` d'une impl. Les méthodes par défaut de
+// `Iterator` sont recopiées dans chaque impl : leurs paramètres de type
+// propres (`Out`, `Acc`, `Oth`, `OthItem`) ont des noms que les impls de la std
+// n'emploient pas, pour ne pas se confondre avec les leurs.
+
+use std::collections::vec::Vec;
+use std::collections::clone::Clone;
+use std::cmp::Ord;
+
+// Paire d'éléments (`zip`) et élément numéroté (`enumerate`) : pas de tuples.
+struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+struct Indexed<A> {
+    index: usize,
+    value: A,
+}
+
+interface Iterator<T> {
+    // L'élément suivant, ou `None` quand l'itérateur est épuisé (et ensuite).
+    fn next(&mut self) -> Option<T>
+
+    // ----- consommateurs -----
+
+    fn collect(self) -> Vec<T> {
+        let mut it = self
+        let mut out: Vec<T> = Vec::new()
+        while true {
+            match it.next() {
+                Some(x) => { out.push(x) },
+                None => { break },
+            }
+        }
+        return out
+    }
+
+    fn count(self) -> usize {
+        let mut it = self
+        let mut n: usize = 0
+        while true {
+            match it.next() {
+                Some(_) => { n += 1 },
+                None => { break },
+            }
+        }
+        return n
+    }
+
+    fn last(self) -> Option<T> {
+        let mut it = self
+        let mut found: Option<T> = None
+        while true {
+            match it.next() {
+                Some(x) => { found = Some(x) },
+                None => { break },
+            }
+        }
+        return found
+    }
+
+    // Le n-ième élément restant (0 = le prochain) ; les précédents sont perdus.
+    fn nth(&mut self, n: usize) -> Option<T> {
+        let mut skipped: usize = 0
+        while skipped < n {
+            match self.next() {
+                Some(_) => { skipped += 1 },
+                None => { return None },
+            }
+        }
+        return self.next()
+    }
+
+    fn fold<Acc>(self, init: Acc, f: fn(Acc, T) -> Acc) -> Acc {
+        let mut it = self
+        let mut acc: Acc = init
+        while true {
+            match it.next() {
+                Some(x) => { acc = f(acc, x) },
+                None => { break },
+            }
+        }
+        return acc
+    }
+
+    fn for_each(self, f: fn(T)) {
+        let mut it = self
+        while true {
+            match it.next() {
+                Some(x) => { f(x) },
+                None => { break },
+            }
+        }
+    }
+
+    fn any(&mut self, f: fn(&T) -> bool) -> bool {
+        while true {
+            match self.next() {
+                Some(x) => {
+                    if f(&x) {
+                        return true
+                    }
+                },
+                None => { break },
+            }
+        }
+        return false
+    }
+
+    fn all(&mut self, f: fn(&T) -> bool) -> bool {
+        while true {
+            match self.next() {
+                Some(x) => {
+                    if !f(&x) {
+                        return false
+                    }
+                },
+                None => { break },
+            }
+        }
+        return true
+    }
+
+    fn find(&mut self, f: fn(&T) -> bool) -> Option<T> {
+        while true {
+            match self.next() {
+                Some(x) => {
+                    if f(&x) {
+                        return Some(x)
+                    }
+                },
+                None => { break },
+            }
+        }
+        return None
+    }
+
+    fn position(&mut self, f: fn(&T) -> bool) -> Option<usize> {
+        let mut index: usize = 0
+        while true {
+            match self.next() {
+                Some(x) => {
+                    if f(&x) {
+                        return Some(index)
+                    }
+                    index += 1
+                },
+                None => { break },
+            }
+        }
+        return None
+    }
+
+    // ----- adaptateurs -----
+
+    fn map<Out>(self, f: fn(T) -> Out) -> Map<Self, T, Out> {
+        return Map { inner: self, f: f }
+    }
+
+    fn filter(self, f: fn(&T) -> bool) -> Filter<Self, T> {
+        return Filter { inner: self, pred: f }
+    }
+
+    fn filter_map<Out>(self, f: fn(T) -> Option<Out>) -> FilterMap<Self, T, Out> {
+        return FilterMap { inner: self, f: f }
+    }
+
+    fn enumerate(self) -> Enumerate<Self, T> {
+        return Enumerate { inner: self, index: 0 }
+    }
+
+    fn zip<Oth: Iterator<OthItem>, OthItem>(self, other: Oth) -> Zip<Self, Oth, T, OthItem> {
+        return Zip { left: self, right: other }
+    }
+
+    fn take(self, n: usize) -> Take<Self, T> {
+        return Take { inner: self, left: n }
+    }
+
+    fn skip(self, n: usize) -> Skip<Self, T> {
+        return Skip { inner: self, to_skip: n }
+    }
+
+    fn take_while(self, f: fn(&T) -> bool) -> TakeWhile<Self, T> {
+        return TakeWhile { inner: self, pred: f, done: false }
+    }
+
+    fn skip_while(self, f: fn(&T) -> bool) -> SkipWhile<Self, T> {
+        return SkipWhile { inner: self, pred: f, started: false }
+    }
+
+    // Un élément sur `step` (le premier, puis chaque `step`-ième) ; `step` doit
+    // être non nul (0 compte pour 1).
+    fn step_by(self, step: usize) -> StepBy<Self, T> {
+        let mut s: usize = step
+        if s == 0 {
+            s = 1
+        }
+        return StepBy { inner: self, step: s, first: true }
+    }
+
+    fn chain<Oth: Iterator<T>>(self, other: Oth) -> Chain<Self, Oth, T> {
+        return Chain { first: self, second: other, first_done: false }
+    }
+
+    fn peekable(self) -> Peekable<Self, T> {
+        return Peekable { inner: self, peeked: Vec::new() }
+    }
+
+    fn inspect(self, f: fn(&T)) -> Inspect<Self, T> {
+        return Inspect { inner: self, f: f }
+    }
+}
+
+// ----- adaptateurs -----
+
+struct Map<I, A, B> {
+    inner: I,
+    f: fn(A) -> B,
+}
+
+impl<I: Iterator<A>, A, B> Iterator<B> for Map<I, A, B> {
+    fn next(&mut self) -> Option<B> {
+        let f: fn(A) -> B = self.f
+        match self.inner.next() {
+            Some(x) => { return Some(f(x)) },
+            None => { return None },
+        }
+        return None
+    }
+}
+
+struct Filter<I, A> {
+    inner: I,
+    pred: fn(&A) -> bool,
+}
+
+impl<I: Iterator<A>, A> Iterator<A> for Filter<I, A> {
+    fn next(&mut self) -> Option<A> {
+        let pred: fn(&A) -> bool = self.pred
+        while true {
+            match self.inner.next() {
+                Some(x) => {
+                    if pred(&x) {
+                        return Some(x)
+                    }
+                },
+                None => { break },
+            }
+        }
+        return None
+    }
+}
+
+struct FilterMap<I, A, B> {
+    inner: I,
+    f: fn(A) -> Option<B>,
+}
+
+impl<I: Iterator<A>, A, B> Iterator<B> for FilterMap<I, A, B> {
+    fn next(&mut self) -> Option<B> {
+        let f: fn(A) -> Option<B> = self.f
+        while true {
+            match self.inner.next() {
+                Some(x) => {
+                    match f(x) {
+                        Some(y) => { return Some(y) },
+                        None => {},
+                    }
+                },
+                None => { break },
+            }
+        }
+        return None
+    }
+}
+
+// `A` (type des éléments de `I`) n'apparaît dans aucun champ : il est donné par
+// le type attendu (`-> Enumerate<Self, T>`), et c'est lui qui relie l'adaptateur à
+// l'impl `Iterator<Indexed<A>>`.
+struct Enumerate<I, A> {
+    inner: I,
+    index: usize,
+}
+
+impl<I: Iterator<A>, A> Iterator<Indexed<A>> for Enumerate<I, A> {
+    fn next(&mut self) -> Option<Indexed<A>> {
+        match self.inner.next() {
+            Some(x) => {
+                let i: usize = self.index
+                self.index = i + 1
+                return Some(Indexed { index: i, value: x })
+            },
+            None => { return None },
+        }
+        return None
+    }
+}
+
+struct Zip<I, J, A, B> {
+    left: I,
+    right: J,
+}
+
+impl<I: Iterator<A>, J: Iterator<B>, A, B> Iterator<Pair<A, B>> for Zip<I, J, A, B> {
+    fn next(&mut self) -> Option<Pair<A, B>> {
+        match self.left.next() {
+            Some(a) => {
+                match self.right.next() {
+                    Some(b) => { return Some(Pair { first: a, second: b }) },
+                    None => { return None },
+                }
+            },
+            None => { return None },
+        }
+        return None
+    }
+}
+
+struct Take<I, A> {
+    inner: I,
+    left: usize,
+}
+
+impl<I: Iterator<A>, A> Iterator<A> for Take<I, A> {
+    fn next(&mut self) -> Option<A> {
+        if self.left == 0 {
+            return None
+        }
+        self.left = self.left - 1
+        return self.inner.next()
+    }
+}
+
+struct Skip<I, A> {
+    inner: I,
+    to_skip: usize,
+}
+
+impl<I: Iterator<A>, A> Iterator<A> for Skip<I, A> {
+    fn next(&mut self) -> Option<A> {
+        while self.to_skip > 0 {
+            self.to_skip = self.to_skip - 1
+            match self.inner.next() {
+                Some(_) => {},
+                None => { return None },
+            }
+        }
+        return self.inner.next()
+    }
+}
+
+struct TakeWhile<I, A> {
+    inner: I,
+    pred: fn(&A) -> bool,
+    done: bool,
+}
+
+impl<I: Iterator<A>, A> Iterator<A> for TakeWhile<I, A> {
+    fn next(&mut self) -> Option<A> {
+        if self.done {
+            return None
+        }
+        let pred: fn(&A) -> bool = self.pred
+        match self.inner.next() {
+            Some(x) => {
+                if pred(&x) {
+                    return Some(x)
+                }
+                self.done = true
+                return None
+            },
+            None => {
+                self.done = true
+                return None
+            },
+        }
+        return None
+    }
+}
+
+struct SkipWhile<I, A> {
+    inner: I,
+    pred: fn(&A) -> bool,
+    started: bool,
+}
+
+impl<I: Iterator<A>, A> Iterator<A> for SkipWhile<I, A> {
+    fn next(&mut self) -> Option<A> {
+        if self.started {
+            return self.inner.next()
+        }
+        let pred: fn(&A) -> bool = self.pred
+        while true {
+            match self.inner.next() {
+                Some(x) => {
+                    if !pred(&x) {
+                        self.started = true
+                        return Some(x)
+                    }
+                },
+                None => {
+                    self.started = true
+                    return None
+                },
+            }
+        }
+        return None
+    }
+}
+
+struct StepBy<I, A> {
+    inner: I,
+    step: usize,
+    first: bool,
+}
+
+impl<I: Iterator<A>, A> Iterator<A> for StepBy<I, A> {
+    fn next(&mut self) -> Option<A> {
+        if self.first {
+            self.first = false
+            return self.inner.next()
+        }
+        let mut skipped: usize = 1
+        while skipped < self.step {
+            skipped += 1
+            match self.inner.next() {
+                Some(_) => {},
+                None => { return None },
+            }
+        }
+        return self.inner.next()
+    }
+}
+
+struct Chain<I, J, A> {
+    first: I,
+    second: J,
+    first_done: bool,
+}
+
+impl<I: Iterator<A>, J: Iterator<A>, A> Iterator<A> for Chain<I, J, A> {
+    fn next(&mut self) -> Option<A> {
+        if !self.first_done {
+            match self.first.next() {
+                Some(x) => { return Some(x) },
+                None => { self.first_done = true },
+            }
+        }
+        return self.second.next()
+    }
+}
+
+struct Peekable<I, A> {
+    inner: I,
+    // vide : rien d'avancé ; un élément : le résultat déjà tiré de
+    // `inner.next()` (lui-même `None` en fin de flux). Un `Vec` sert de case
+    // dont on peut retirer la valeur sans déplacement partiel.
+    peeked: Vec<Option<A>>,
+}
+
+impl<I: Iterator<A>, A> Peekable<I, A> {
+    // L'élément suivant, sans le consommer.
+    fn peek(&mut self) -> Option<&A> {
+        if self.peeked.len() == 0 {
+            let item: Option<A> = self.inner.next()
+            self.peeked.push(item)
+        }
+        let slot: &Option<A> = self.peeked.get(0)
+        match slot {
+            Some(value) => { return Some(value) },
+            None => { return None },
+        }
+        return None
+    }
+}
+
+impl<I: Iterator<A>, A> Iterator<A> for Peekable<I, A> {
+    fn next(&mut self) -> Option<A> {
+        match self.peeked.pop() {
+            Some(item) => { return item },
+            None => { return self.inner.next() },
+        }
+        return None
+    }
+}
+
+struct Inspect<I, A> {
+    inner: I,
+    f: fn(&A),
+}
+
+impl<I: Iterator<A>, A> Iterator<A> for Inspect<I, A> {
+    fn next(&mut self) -> Option<A> {
+        let f: fn(&A) = self.f
+        match self.inner.next() {
+            Some(x) => {
+                f(&x)
+                return Some(x)
+            },
+            None => { return None },
+        }
+        return None
+    }
+}
+
+// `&A` → `A` pour `A: Clone` : `v.iter().cloned()` s'écrit `cloned(v.iter())`.
+struct Cloned<I, A> {
+    inner: I,
+}
+
+impl<I: Iterator<&A>, A: Clone> Iterator<A> for Cloned<I, A> {
+    fn next(&mut self) -> Option<A> {
+        match self.inner.next() {
+            Some(x) => { return Some(x.clone()) },
+            None => { return None },
+        }
+        return None
+    }
+}
+
+fn cloned<I: Iterator<&A>, A: Clone>(it: I) -> Cloned<I, A> {
+    return Cloned { inner: it }
+}
+
+// ----- consommateurs libres (bornes sur l'élément) -----
+
+fn sum_i64<I: Iterator<i64>>(it: I) -> i64 {
+    let mut it2 = it
+    let mut total: i64 = 0
+    while true {
+        match it2.next() {
+            Some(x) => { total += x },
+            None => { break },
+        }
+    }
+    return total
+}
+
+fn sum_u64<I: Iterator<u64>>(it: I) -> u64 {
+    let mut it2 = it
+    let mut total: u64 = 0
+    while true {
+        match it2.next() {
+            Some(x) => { total += x },
+            None => { break },
+        }
+    }
+    return total
+}
+
+fn sum_usize<I: Iterator<usize>>(it: I) -> usize {
+    let mut it2 = it
+    let mut total: usize = 0
+    while true {
+        match it2.next() {
+            Some(x) => { total += x },
+            None => { break },
+        }
+    }
+    return total
+}
+
+fn sum_f64<I: Iterator<f64>>(it: I) -> f64 {
+    let mut it2 = it
+    let mut total: f64 = 0.0
+    while true {
+        match it2.next() {
+            Some(x) => { total += x },
+            None => { break },
+        }
+    }
+    return total
+}
+
+// Le plus petit / le plus grand ; à égalité, le premier rencontré. Le meilleur
+// courant est rangé dans un `Vec` (case dont on retire la valeur sans
+// déplacement partiel).
+fn min_of<I: Iterator<A>, A: Ord>(it: I) -> Option<A> {
+    let mut it2 = it
+    let mut best: Vec<A> = Vec::new()
+    while true {
+        match it2.next() {
+            Some(x) => {
+                if best.len() == 0 {
+                    best.push(x)
+                } else if x.less(best.get(0)) {
+                    best.set(0, x)
+                }
+            },
+            None => { break },
+        }
+    }
+    return best.pop()
+}
+
+fn max_of<I: Iterator<A>, A: Ord>(it: I) -> Option<A> {
+    let mut it2 = it
+    let mut best: Vec<A> = Vec::new()
+    while true {
+        match it2.next() {
+            Some(x) => {
+                if best.len() == 0 {
+                    best.push(x)
+                } else if best.get(0).less(&x) {
+                    best.set(0, x)
+                }
+            },
+            None => { break },
+        }
+    }
+    return best.pop()
+}
+
+// ----- sources -----
+
+// Entiers de `cur` (inclus) à `end` (exclu).
+struct Range {
+    cur: i64,
+    end: i64,
+}
+
+impl Iterator<i64> for Range {
+    fn next(&mut self) -> Option<i64> {
+        if self.cur >= self.end {
+            return None
+        }
+        let v: i64 = self.cur
+        self.cur = v + 1
+        return Some(v)
+    }
+}
+
+fn range(start: i64, end: i64) -> Range {
+    return Range { cur: start, end: end }
+}
+
+// Entiers de `start` à `end` inclus.
+fn range_inclusive(start: i64, end: i64) -> Range {
+    if end == 9223372036854775807 {
+        return Range { cur: start, end: end }
+    }
+    return Range { cur: start, end: end + 1 }
+}
+
+struct RangeUsize {
+    cur: usize,
+    end: usize,
+}
+
+impl Iterator<usize> for RangeUsize {
+    fn next(&mut self) -> Option<usize> {
+        if self.cur >= self.end {
+            return None
+        }
+        let v: usize = self.cur
+        self.cur = v + 1
+        return Some(v)
+    }
+}
+
+fn range_usize(start: usize, end: usize) -> RangeUsize {
+    return RangeUsize { cur: start, end: end }
+}
+
+// Valeur répétée à l'infini (`take(n)` pour la borner).
+struct Repeat<A> {
+    value: A,
+}
+
+impl<A: Clone> Iterator<A> for Repeat<A> {
+    fn next(&mut self) -> Option<A> {
+        return Some(self.value.clone())
+    }
+}
+
+fn repeat<A: Clone>(value: A) -> Repeat<A> {
+    return Repeat { value: value }
+}
+
+// Un seul élément (rangé dans un `Vec` pour pouvoir le retirer).
+struct Once<A> {
+    value: Vec<A>,
+}
+
+impl<A> Iterator<A> for Once<A> {
+    fn next(&mut self) -> Option<A> {
+        return self.value.pop()
+    }
+}
+
+fn once<A>(value: A) -> Once<A> {
+    let mut cell: Vec<A> = Vec::new()
+    cell.push(value)
+    return Once { value: cell }
+}
+
+struct Empty<A> {
+}
+
+impl<A> Iterator<A> for Empty<A> {
+    fn next(&mut self) -> Option<A> {
+        return None
+    }
+}
+
+fn empty<A>() -> Empty<A> {
+    return Empty {}
+}
+
+// Éléments produits par `f` jusqu'à ce qu'elle rende `None`.
+struct FromFn<A> {
+    f: fn() -> Option<A>,
+}
+
+impl<A> Iterator<A> for FromFn<A> {
+    fn next(&mut self) -> Option<A> {
+        let f: fn() -> Option<A> = self.f
+        return f()
+    }
+}
+
+fn from_fn<A>(f: fn() -> Option<A>) -> FromFn<A> {
+    return FromFn { f: f }
+}
+
+// Parcours d'un `Vec<T>` par référence : éléments `&T`.
+struct VecIter<T> {
+    items: &Vec<T>,
+    pos: usize,
+}
+
+impl<T> Iterator<&T> for VecIter<T> {
+    fn next(&mut self) -> Option<&T> {
+        let pos: usize = self.pos
+        if pos >= self.items.len() {
+            return None
+        }
+        self.pos = pos + 1
+        let item: &T = self.items.get(pos)
+        return Some(item)
+    }
+}
+
+fn vec_iter<T>(items: &Vec<T>) -> VecIter<T> {
+    return VecIter { items: items, pos: 0 }
+}
+
+// Parcours d'un `Vec<T>` par référence mutable : éléments `&mut T`.
+struct VecIterMut<T> {
+    items: &mut Vec<T>,
+    pos: usize,
+}
+
+impl<T> Iterator<&mut T> for VecIterMut<T> {
+    fn next(&mut self) -> Option<&mut T> {
+        let pos: usize = self.pos
+        if pos >= self.items.len() {
+            return None
+        }
+        self.pos = pos + 1
+        let item: &mut T = self.items.get_mut(pos)
+        return Some(item)
+    }
+}
+
+fn vec_iter_mut<T>(items: &mut Vec<T>) -> VecIterMut<T> {
+    return VecIterMut { items: items, pos: 0 }
+}
+
+// Parcours d'un `Vec<T>` possédé : éléments `T` (les restants sont détruits
+// avec l'itérateur). Le vecteur est retourné une fois (`reverse`), puis vidé
+// par `pop` : l'ordre est celui du vecteur d'origine.
+struct VecIntoIter<T> {
+    rest: Vec<T>,
+}
+
+impl<T> Iterator<T> for VecIntoIter<T> {
+    fn next(&mut self) -> Option<T> {
+        return self.rest.pop()
+    }
+}
+
+fn vec_into_iter<T>(items: Vec<T>) -> VecIntoIter<T> {
+    let mut rest: Vec<T> = items
+    rest.reverse()
+    return VecIntoIter { rest: rest }
+}
+
+// Parcours d'un `Vec<T>` de la fin au début : éléments `&T`.
+struct VecRevIter<T> {
+    items: &Vec<T>,
+    left: usize,
+}
+
+impl<T> Iterator<&T> for VecRevIter<T> {
+    fn next(&mut self) -> Option<&T> {
+        let left: usize = self.left
+        if left == 0 {
+            return None
+        }
+        self.left = left - 1
+        let item: &T = self.items.get(left - 1)
+        return Some(item)
+    }
+}
+
+fn vec_rev_iter<T>(items: &Vec<T>) -> VecRevIter<T> {
+    let count: usize = items.len()
+    return VecRevIter { items: items, left: count }
+}
+
+// Octets d'un texte.
+struct Bytes {
+    text: &str,
+    pos: usize,
+}
+
+impl Iterator<u8> for Bytes {
+    fn next(&mut self) -> Option<u8> {
+        let pos: usize = self.pos
+        if pos >= mem.str_len(self.text) {
+            return None
+        }
+        self.pos = pos + 1
+        unsafe {
+            let p: *const u8 = mem.str_ptr(self.text)
+            return Some(mem.read<u8>(p, pos))
+        }
+    }
+}
+
+fn bytes(text: &str) -> Bytes {
+    return Bytes { text: text, pos: 0 }
+}
+
+// Points de code d'un texte UTF-8 (`char`). Une séquence invalide (octet de
+// suite isolé, séquence tronquée, trop longue, substitut, > U+10FFFF) rend
+// U+FFFD (`\u{FFFD}`) et avance d'un octet : le parcours ne s'arrête jamais
+// et n'accède jamais hors du texte.
+struct Chars {
+    text: &str,
+    pos: usize,
+}
+
+impl Iterator<char> for Chars {
+    fn next(&mut self) -> Option<char> {
+        let pos: usize = self.pos
+        let total: usize = mem.str_len(self.text)
+        if pos >= total {
+            return None
+        }
+        let mut width: usize = 1
+        let mut code: u32 = 65533
+        unsafe {
+            let p: *const u8 = mem.str_ptr(self.text)
+            let b0: u32 = mem.read<u8>(p, pos) as u32
+            if b0 < 128 {
+                code = b0
+            } else if b0 >= 194 && b0 <= 223 && pos + 1 < total {
+                let b1: u32 = mem.read<u8>(p, pos + 1) as u32
+                if b1 >= 128 && b1 <= 191 {
+                    code = ((b0 & 31) << 6) | (b1 & 63)
+                    width = 2
+                }
+            } else if b0 >= 224 && b0 <= 239 && pos + 2 < total {
+                let b1: u32 = mem.read<u8>(p, pos + 1) as u32
+                let b2: u32 = mem.read<u8>(p, pos + 2) as u32
+                if b1 >= 128 && b1 <= 191 && b2 >= 128 && b2 <= 191 {
+                    let c: u32 = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+                    if c >= 2048 && (c < 55296 || c > 57343) {
+                        code = c
+                        width = 3
+                    }
+                }
+            } else if b0 >= 240 && b0 <= 244 && pos + 3 < total {
+                let b1: u32 = mem.read<u8>(p, pos + 1) as u32
+                let b2: u32 = mem.read<u8>(p, pos + 2) as u32
+                let b3: u32 = mem.read<u8>(p, pos + 3) as u32
+                if b1 >= 128 && b1 <= 191 && b2 >= 128 && b2 <= 191 && b3 >= 128 && b3 <= 191 {
+                    let c: u32 = ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63)
+                    if c >= 65536 && c <= 1114111 {
+                        code = c
+                        width = 4
+                    }
+                }
+            }
+        }
+        self.pos = pos + width
+        match try_as<char>(code) {
+            Ok(c) => { return Some(c) },
+            Err(_) => { return None },
+        }
+        return None
+    }
+}
+
+fn chars(text: &str) -> Chars {
+    return Chars { text: text, pos: 0 }
+}

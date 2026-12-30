@@ -1,0 +1,13 @@
+// §23.47 — `v.iter()` emprunte `v` tant que l'itérateur sert : empiler dans le
+// vecteur pendant la boucle est refusé (le tampon pourrait être réalloué).
+// erreur: emprunté
+use std::collections::vec::Vec;
+
+fn main() -> i32 {
+    let mut v: Vec<i64> = Vec::new()
+    v.push(1)
+    for x in v.iter() {
+        v.push(*x + 1)
+    }
+    return 0
+}

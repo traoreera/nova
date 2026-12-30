@@ -17,6 +17,7 @@ mod cmp;
 mod boxed;
 mod math;
 mod collections;
+mod iter;
 mod io;
 mod env;
 mod filesystem;

@@ -1,0 +1,660 @@
+// Table ordonnée `BTreeMap<K, V>` : arbre AVL (hauteur ≤ 1,44·log2(n+2)) rangé
+// dans une arène de trois `Vec` parallèles (clés, valeurs, liens), sans
+// pointeur brut. Chaque nœud retient la taille de son sous-arbre, ce qui donne,
+// en plus de `get`/`insert`/`remove` en O(log n), l'accès par rang
+// (`key_at(i)` : la i-ème plus petite clé) en O(log n).
+//
+// Usage :
+//   use std::collections::btree_map::BTreeMap;
+//   let mut m: BTreeMap<i64, string> = BTreeMap::new()
+//   m.insert(3, String.from("trois"))
+//   m.insert(1, String.from("un"))
+//   let plus_petite = m.first_key()          // Some(&1)
+//   let i = m.lower_bound(&2)                // 1 : rang de la plus petite clé ≥ 2
+//   let k = m.key_at(i)                      // &3
+//
+// Clés : `K: Ord` (`std::cmp`) ; deux clés sont égales quand aucune n'est
+// strictement avant l'autre. `Ord` est implémentée pour les entiers, les
+// flottants (sauf NaN), `char` et `string`/`&str` (ordre lexicographique des
+// octets) ; un type du programme l'implémente par `impl Ord for T { fn less … }`.
+//
+// Propriété : la table possède ses clés et ses valeurs. `insert` sur une clé
+// existante CONSERVE la clé stockée, remplace la valeur et rend l'ancienne ;
+// `remove` détruit la clé et rend la valeur ; `clear` et `drop` détruisent
+// chaque entrée une fois. `pop_first`/`pop_last` rendent l'entrée entière
+// (`Entry`).
+//
+// Parcours dans l'ordre : par rang (`key_at(i)`, `value_at(i)`, `i` dans
+// `0..len()`, O(log n) chacun) ou par `for_each` / `for_each_range` (O(n),
+// O(log n + k) : appellent une fonction sans capture sur chaque entrée).
+// Bornes : `lower_bound(&k)` (nombre de clés < k, donc le rang de la plus
+// petite clé ≥ k), `upper_bound(&k)` (rang de la plus petite clé > k),
+// `range(&a, &b)` (rangs des clés de `[a, b[`) et `range_inclusive(&a, &b)`
+// (`[a, b]`) rendent un `RankRange { start, end }` à parcourir par rang.
+//
+// Les références rendues par `get`/`get_mut`/`key_at`/`value_at`/`first_key`/…
+// empruntent la table : le compilateur refuse toute insertion ou suppression
+// tant qu'elles servent (les rangs changent aussi).
+
+use std::cmp::Ord;
+use std::collections::vec::Vec;
+
+// Nœud de l'arbre. Les « poignées » sont des indices d'arène + 1 ; 0 est
+// l'absence de nœud, de hauteur et de taille nulles.
+struct Link {
+    left: usize,
+    right: usize,
+    height: i64,
+    size: usize,
+}
+
+// Entrée retirée de la table.
+struct Entry<K, V> {
+    key: K,
+    value: V,
+}
+
+// Intervalle de rangs `start..end` (demi-ouvert) rendu par `range`.
+struct RankRange {
+    start: usize,
+    end: usize,
+}
+
+impl RankRange {
+    fn len(&self) -> usize {
+        return self.end - self.start
+    }
+
+    fn is_empty(&self) -> bool {
+        return self.end == self.start
+    }
+}
+
+struct BTreeMap<K, V> {
+    keys: Vec<K>,
+    values: Vec<V>,
+    links: Vec<Link>,
+    // poignée de la racine, 0 si la table est vide
+    root: usize,
+}
+
+impl<K: Ord, V> BTreeMap<K, V> {
+    // Table vide.
+    fn new() -> BTreeMap<K, V> {
+        return BTreeMap { keys: Vec::new(), values: Vec::new(), links: Vec::new(), root: 0 }
+    }
+
+    fn len(&self) -> usize {
+        return self.keys.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        return self.keys.len() == 0
+    }
+
+    // ----- accès aux nœuds (poignées) -----
+
+    fn left(&self, h: usize) -> usize {
+        return self.links.get(h - 1).left
+    }
+
+    fn right(&self, h: usize) -> usize {
+        return self.links.get(h - 1).right
+    }
+
+    fn height_of(&self, h: usize) -> i64 {
+        if h == 0 {
+            return 0
+        }
+        return self.links.get(h - 1).height
+    }
+
+    fn size_of(&self, h: usize) -> usize {
+        if h == 0 {
+            return 0
+        }
+        return self.links.get(h - 1).size
+    }
+
+    fn set_root(&mut self, h: usize) {
+        self.root = h
+    }
+
+    fn set_left(&mut self, h: usize, child: usize) {
+        let link: &mut Link = self.links.get_mut(h - 1)
+        link.left = child
+    }
+
+    fn set_right(&mut self, h: usize, child: usize) {
+        let link: &mut Link = self.links.get_mut(h - 1)
+        link.right = child
+    }
+
+    // La clé du nœud `a` est strictement avant celle du nœud `b`.
+    fn key_less(&self, a: usize, b: usize) -> bool {
+        let ka: &K = self.keys.get(a - 1)
+        let kb: &K = self.keys.get(b - 1)
+        return ka.less(kb)
+    }
+
+    // Recalcule hauteur et taille de `h` d'après ses enfants.
+    fn update(&mut self, h: usize) {
+        let l: usize = self.left(h)
+        let r: usize = self.right(h)
+        let hl: i64 = self.height_of(l)
+        let hr: i64 = self.height_of(r)
+        let mut top: i64 = hl
+        if hr > hl {
+            top = hr
+        }
+        let total: usize = self.size_of(l) + self.size_of(r) + 1
+        let link: &mut Link = self.links.get_mut(h - 1)
+        link.height = top + 1
+        link.size = total
+    }
+
+    // Rotation droite autour de `h` ; rend la nouvelle racine du sous-arbre.
+    fn rotate_right(&mut self, h: usize) -> usize {
+        let l: usize = self.left(h)
+        let lr: usize = self.right(l)
+        self.set_left(h, lr)
+        self.set_right(l, h)
+        self.update(h)
+        self.update(l)
+        return l
+    }
+
+    // Rotation gauche autour de `h` ; rend la nouvelle racine du sous-arbre.
+    fn rotate_left(&mut self, h: usize) -> usize {
+        let r: usize = self.right(h)
+        let rl: usize = self.left(r)
+        self.set_right(h, rl)
+        self.set_left(r, h)
+        self.update(h)
+        self.update(r)
+        return r
+    }
+
+    // Met `h` à jour et rétablit l'équilibre AVL (|hauteur gauche − droite| ≤ 1) ;
+    // rend la nouvelle racine du sous-arbre.
+    fn rebalance(&mut self, h: usize) -> usize {
+        self.update(h)
+        let l: usize = self.left(h)
+        let r: usize = self.right(h)
+        let balance: i64 = self.height_of(l) - self.height_of(r)
+        if balance > 1 {
+            if self.height_of(self.left(l)) < self.height_of(self.right(l)) {
+                let turned: usize = self.rotate_left(l)
+                self.set_left(h, turned)
+            }
+            return self.rotate_right(h)
+        }
+        if balance < -1 {
+            if self.height_of(self.right(r)) < self.height_of(self.left(r)) {
+                let turned: usize = self.rotate_right(r)
+                self.set_right(h, turned)
+            }
+            return self.rotate_left(h)
+        }
+        return h
+    }
+
+    // ----- recherche -----
+
+    // Poignée du nœud de clé `key`, 0 s'il n'y en a pas.
+    fn find(&self, key: &K) -> usize {
+        let mut h: usize = self.root
+        while h != 0 {
+            let candidate: &K = self.keys.get(h - 1)
+            if key.less(candidate) {
+                h = self.left(h)
+            } else if candidate.less(key) {
+                h = self.right(h)
+            } else {
+                return h
+            }
+        }
+        return 0
+    }
+
+    fn contains_key(&self, key: &K) -> bool {
+        return self.find(key) != 0
+    }
+
+    // Référence vers la valeur de `key`, ou `None`.
+    fn get(&self, key: &K) -> Option<&V> {
+        let h: usize = self.find(key)
+        if h == 0 {
+            return None
+        }
+        return Some(self.values.get(h - 1))
+    }
+
+    // Référence mutable vers la valeur de `key`, ou `None`.
+    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        let h: usize = self.find(key)
+        if h == 0 {
+            return None
+        }
+        return Some(self.values.get_mut(h - 1))
+    }
+
+    // ----- insertion -----
+
+    // Accroche le nœud `nh` (déjà dans l'arène, sans enfant) sous `h` ;
+    // rend la nouvelle racine du sous-arbre.
+    fn attach(&mut self, h: usize, nh: usize) -> usize {
+        if h == 0 {
+            return nh
+        }
+        if self.key_less(nh, h) {
+            let child: usize = self.attach(self.left(h), nh)
+            self.set_left(h, child)
+        } else {
+            let child: usize = self.attach(self.right(h), nh)
+            self.set_right(h, child)
+        }
+        return self.rebalance(h)
+    }
+
+    // Associe `value` à `key`. Si la clé existait, la clé stockée est
+    // conservée (`key` est détruite), la valeur remplacée et l'ancienne rendue ;
+    // sinon rend `None`.
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
+        let existing: usize = self.find(&key)
+        if existing != 0 {
+            let old: V = self.values.replace(existing - 1, value)
+            return Some(old)
+        }
+        self.keys.push(key)
+        self.values.push(value)
+        self.links.push(Link { left: 0, right: 0, height: 1, size: 1 })
+        let fresh: usize = self.keys.len()
+        self.root = self.attach(self.root, fresh)
+        return None
+    }
+
+    // Référence mutable vers la valeur de `key`, insérée avec `default` si la
+    // clé manquait (si elle existait, `key` et `default` sont détruits) :
+    //   let c = m.get_or_insert(mot, 0)
+    //   *c += 1
+    fn get_or_insert(&mut self, key: K, default: V) -> &mut V {
+        let mut h: usize = self.find(&key)
+        if h == 0 {
+            self.insert(key, default)
+            // l'arène ne bouge jamais à l'insertion : le nouveau nœud est le dernier
+            h = self.keys.len()
+        }
+        return self.values.get_mut(h - 1)
+    }
+
+    // ----- suppression -----
+
+    // Retire le nœud `t` de l'arbre ; rend la nouvelle racine du sous-arbre `h`.
+    // `t` reste dans l'arène (voir `free_slot`).
+    fn detach(&mut self, h: usize, t: usize) -> usize {
+        if h == t {
+            let l: usize = self.left(h)
+            let r: usize = self.right(h)
+            if l == 0 {
+                return r
+            }
+            if r == 0 {
+                return l
+            }
+            // deux enfants : le successeur (minimum du sous-arbre droit) prend
+            // la place de `t`
+            let mut m: usize = r
+            while self.left(m) != 0 {
+                m = self.left(m)
+            }
+            let rest: usize = self.detach_min(r)
+            self.set_left(m, l)
+            self.set_right(m, rest)
+            return self.rebalance(m)
+        }
+        if self.key_less(t, h) {
+            let child: usize = self.detach(self.left(h), t)
+            self.set_left(h, child)
+        } else {
+            let child: usize = self.detach(self.right(h), t)
+            self.set_right(h, child)
+        }
+        return self.rebalance(h)
+    }
+
+    // Retire le minimum du sous-arbre `h` ; rend la nouvelle racine.
+    fn detach_min(&mut self, h: usize) -> usize {
+        let l: usize = self.left(h)
+        if l == 0 {
+            return self.right(h)
+        }
+        let child: usize = self.detach_min(l)
+        self.set_left(h, child)
+        return self.rebalance(h)
+    }
+
+    // Retire de l'arène le nœud `t`, déjà sorti de l'arbre : le dernier nœud de
+    // l'arène vient prendre sa place (l'arène reste dense) et son parent est
+    // remis à jour. Rend l'entrée de `t`.
+    fn free_slot(&mut self, t: usize) -> Entry<K, V> {
+        let last: usize = self.keys.len()
+        if t == last {
+            let k: K = self.keys.pop().unwrap()
+            let v: V = self.values.pop().unwrap()
+            self.links.pop()
+            return Entry { key: k, value: v }
+        }
+        // parent du dernier nœud : descente par sa clé
+        let mut parent: usize = 0
+        let mut cur: usize = self.root
+        while cur != last {
+            parent = cur
+            if self.key_less(last, cur) {
+                cur = self.left(cur)
+            } else {
+                cur = self.right(cur)
+            }
+        }
+        let moved_key: K = self.keys.pop().unwrap()
+        let moved_value: V = self.values.pop().unwrap()
+        let moved_link: Link = self.links.pop().unwrap()
+        let old_key: K = self.keys.replace(t - 1, moved_key)
+        let old_value: V = self.values.replace(t - 1, moved_value)
+        self.links.set(t - 1, moved_link)
+        if parent == 0 {
+            self.root = t
+        } else if self.left(parent) == last {
+            self.set_left(parent, t)
+        } else {
+            self.set_right(parent, t)
+        }
+        return Entry { key: old_key, value: old_value }
+    }
+
+    // Retire entièrement le nœud `t` (arbre puis arène).
+    fn take_node(&mut self, t: usize) -> Entry<K, V> {
+        let root: usize = self.root
+        let fresh_root: usize = self.detach(root, t)
+        self.set_root(fresh_root)
+        let entry: Entry<K, V> = self.free_slot(t)
+        return entry
+    }
+
+    // Retire `key` : détruit la clé stockée et rend la valeur, ou `None`.
+    fn remove(&mut self, key: &K) -> Option<V> {
+        let t: usize = self.find(key)
+        if t == 0 {
+            return None
+        }
+        let entry: Entry<K, V> = self.take_node(t)
+        match entry {
+            Entry { key: _, value: v } => {
+                return Some(v)
+            },
+        }
+        return None
+    }
+
+    // Retire et rend l'entrée de plus petite clé, ou `None` si la table est vide.
+    fn pop_first(&mut self) -> Option<Entry<K, V>> {
+        if self.root == 0 {
+            return None
+        }
+        let mut h: usize = self.root
+        while self.left(h) != 0 {
+            h = self.left(h)
+        }
+        return Some(self.take_node(h))
+    }
+
+    // Retire et rend l'entrée de plus grande clé, ou `None` si la table est vide.
+    fn pop_last(&mut self) -> Option<Entry<K, V>> {
+        if self.root == 0 {
+            return None
+        }
+        let mut h: usize = self.root
+        while self.right(h) != 0 {
+            h = self.right(h)
+        }
+        return Some(self.take_node(h))
+    }
+
+    // Détruit toutes les entrées.
+    fn clear(&mut self) {
+        self.keys.clear()
+        self.values.clear()
+        self.links.clear()
+        self.root = 0
+    }
+
+    // ----- plus petite et plus grande clé -----
+
+    fn first_key(&self) -> Option<&K> {
+        if self.root == 0 {
+            return None
+        }
+        let mut h: usize = self.root
+        while self.left(h) != 0 {
+            h = self.left(h)
+        }
+        return Some(self.keys.get(h - 1))
+    }
+
+    fn last_key(&self) -> Option<&K> {
+        if self.root == 0 {
+            return None
+        }
+        let mut h: usize = self.root
+        while self.right(h) != 0 {
+            h = self.right(h)
+        }
+        return Some(self.keys.get(h - 1))
+    }
+
+    // ----- accès par rang -----
+
+    // Poignée du nœud de rang `rank` (0 = plus petite clé) ; `panic` hors bornes.
+    fn handle_at(&self, rank: usize) -> usize {
+        if rank >= self.keys.len() {
+            panic("BTreeMap : rang hors bornes")
+        }
+        let mut h: usize = self.root
+        let mut r: usize = rank
+        while h != 0 {
+            let below: usize = self.size_of(self.left(h))
+            if r < below {
+                h = self.left(h)
+            } else if r == below {
+                return h
+            } else {
+                r = r - below - 1
+                h = self.right(h)
+            }
+        }
+        panic("BTreeMap : arbre incohérent")
+    }
+
+    // La clé de rang `rank` ; `panic` si `rank >= len()`.
+    fn key_at(&self, rank: usize) -> &K {
+        return self.keys.get(self.handle_at(rank) - 1)
+    }
+
+    // La valeur de rang `rank` ; `panic` si `rank >= len()`.
+    fn value_at(&self, rank: usize) -> &V {
+        return self.values.get(self.handle_at(rank) - 1)
+    }
+
+    // La valeur mutable de rang `rank` ; `panic` si `rank >= len()`.
+    fn value_at_mut(&mut self, rank: usize) -> &mut V {
+        let h: usize = self.handle_at(rank)
+        return self.values.get_mut(h - 1)
+    }
+
+    // Rang de `key` (nombre de clés strictement plus petites), ou `None` si
+    // elle est absente.
+    fn rank_of(&self, key: &K) -> Option<usize> {
+        let mut h: usize = self.root
+        let mut rank: usize = 0
+        while h != 0 {
+            let candidate: &K = self.keys.get(h - 1)
+            if key.less(candidate) {
+                h = self.left(h)
+            } else if candidate.less(key) {
+                rank = rank + self.size_of(self.left(h)) + 1
+                h = self.right(h)
+            } else {
+                return Some(rank + self.size_of(self.left(h)))
+            }
+        }
+        return None
+    }
+
+    // Nombre de clés strictement plus petites que `key` : le rang de la plus
+    // petite clé ≥ `key` (`len()` s'il n'y en a pas).
+    fn lower_bound(&self, key: &K) -> usize {
+        let mut h: usize = self.root
+        let mut rank: usize = 0
+        while h != 0 {
+            let candidate: &K = self.keys.get(h - 1)
+            if candidate.less(key) {
+                rank = rank + self.size_of(self.left(h)) + 1
+                h = self.right(h)
+            } else {
+                h = self.left(h)
+            }
+        }
+        return rank
+    }
+
+    // Nombre de clés plus petites ou égales à `key` : le rang de la plus
+    // petite clé > `key` (`len()` s'il n'y en a pas).
+    fn upper_bound(&self, key: &K) -> usize {
+        let mut h: usize = self.root
+        let mut rank: usize = 0
+        while h != 0 {
+            let candidate: &K = self.keys.get(h - 1)
+            if key.less(candidate) {
+                h = self.left(h)
+            } else {
+                rank = rank + self.size_of(self.left(h)) + 1
+                h = self.right(h)
+            }
+        }
+        return rank
+    }
+
+    // Rangs des clés de `[from, to[` (vide si `to` n'est pas après `from`).
+    fn range(&self, from: &K, to: &K) -> RankRange {
+        let start: usize = self.lower_bound(from)
+        let mut end: usize = self.lower_bound(to)
+        if end < start {
+            end = start
+        }
+        return RankRange { start: start, end: end }
+    }
+
+    // Rangs des clés de `[from, to]` (vide si `to` est avant `from`).
+    fn range_inclusive(&self, from: &K, to: &K) -> RankRange {
+        let start: usize = self.lower_bound(from)
+        let mut end: usize = self.upper_bound(to)
+        if end < start {
+            end = start
+        }
+        return RankRange { start: start, end: end }
+    }
+
+    // ----- parcours dans l'ordre -----
+
+    fn walk(&self, h: usize, f: fn(&K, &V)) {
+        if h == 0 {
+            return
+        }
+        self.walk(self.left(h), f)
+        f(self.keys.get(h - 1), self.values.get(h - 1))
+        self.walk(self.right(h), f)
+    }
+
+    // Appelle `f(&clé, &valeur)` pour chaque entrée, par clés croissantes.
+    fn for_each(&self, f: fn(&K, &V)) {
+        self.walk(self.root, f)
+    }
+
+    fn walk_range(&self, h: usize, from: &K, to: &K, f: fn(&K, &V)) {
+        if h == 0 {
+            return
+        }
+        let candidate: &K = self.keys.get(h - 1)
+        let above_from: bool = !candidate.less(from)
+        let below_to: bool = candidate.less(to)
+        if above_from {
+            self.walk_range(self.left(h), from, to, f)
+        }
+        if above_from && below_to {
+            f(candidate, self.values.get(h - 1))
+        }
+        if below_to {
+            self.walk_range(self.right(h), from, to, f)
+        }
+    }
+
+    // Appelle `f` sur les entrées de clé dans `[from, to[`, par clés
+    // croissantes, en O(log n + k).
+    fn for_each_range(&self, from: &K, to: &K, f: fn(&K, &V)) {
+        self.walk_range(self.root, from, to, f)
+    }
+
+    // ----- contrôle interne -----
+
+    // Hauteur de l'arbre (0 s'il est vide).
+    fn tree_height(&self) -> i64 {
+        return self.height_of(self.root)
+    }
+
+    // Vérifie les invariants : ordre strict des clés, hauteurs et tailles
+    // exactes, équilibre AVL, arène dense. Pour les tests.
+    fn validate(&self) -> bool {
+        if self.keys.len() != self.values.len() || self.keys.len() != self.links.len() {
+            return false
+        }
+        if self.size_of(self.root) != self.keys.len() {
+            return false
+        }
+        return self.validate_node(self.root, 0, 0)
+    }
+
+    // `lo`/`hi` : poignées bornant strictement les clés du sous-arbre (0 = pas de borne).
+    fn validate_node(&self, h: usize, lo: usize, hi: usize) -> bool {
+        if h == 0 {
+            return true
+        }
+        if h > self.keys.len() {
+            return false
+        }
+        if lo != 0 && !self.key_less(lo, h) {
+            return false
+        }
+        if hi != 0 && !self.key_less(h, hi) {
+            return false
+        }
+        let l: usize = self.left(h)
+        let r: usize = self.right(h)
+        let hl: i64 = self.height_of(l)
+        let hr: i64 = self.height_of(r)
+        let balance: i64 = hl - hr
+        if balance > 1 || balance < -1 {
+            return false
+        }
+        let mut top: i64 = hl
+        if hr > hl {
+            top = hr
+        }
+        if self.height_of(h) != top + 1 {
+            return false
+        }
+        if self.size_of(h) != self.size_of(l) + self.size_of(r) + 1 {
+            return false
+        }
+        return self.validate_node(l, lo, h) && self.validate_node(r, h, hi)
+    }
+}
