@@ -19,6 +19,22 @@
 // (le suivi des emprunts ne voit pas à travers le pointeur brut).
 
 use std::collections::vec::Vec;
+use std::io;
+
+// ----- conversions de flottants : fonctions C de `mod.c` (nova.md §23.20) -----
+
+@extern("C")
+fn nova_rt_f64_valid(text: *mut u8) -> i32
+
+@extern("C")
+fn nova_rt_f64_parse(text: *mut u8) -> f64
+
+@extern("C")
+fn nova_rt_f64_is_finite(value: f64) -> i32
+
+@extern("C")
+@link("m")
+fn nova_rt_f64_format(value: f64, buffer: *mut u8, capacity: i64) -> i64
 
 struct StringBuilder {
     bytes: Vec<u8>,
@@ -97,7 +113,15 @@ impl StringBuilder {
         let count: usize = mem.str_len(text)
         let bytes = &mut self.bytes
         let wanted: usize = bytes.len() + count
-        bytes.reserve(wanted)
+        // croissance géométrique : un `reserve` au plus juste rendrait une
+        // suite de `push_str` quadratique quand `realloc` recopie
+        if wanted > bytes.capacity() {
+            let mut grown: usize = bytes.capacity() * 2
+            if grown < wanted {
+                grown = wanted
+            }
+            bytes.reserve(grown)
+        }
         unsafe {
             let source: *const u8 = mem.str_ptr(text)
             let mut i: usize = 0
@@ -175,4 +199,300 @@ impl StringBuilder {
             return mem.string_from_raw(bytes.ptr, bytes.len)
         }
     }
+}
+
+// ----- fonctions sur les textes (nova.md §23.26) -----
+//
+// Recherche, découpe et conversions ; les textes sont des octets (ASCII pour la
+// casse et les espaces), `&str` et `string` s'y passent indifféremment.
+
+// Vrai si `text` commence par `prefix`.
+fn starts_with(text: &str, prefix: &str) -> bool {
+    let count: usize = mem.str_len(prefix)
+    if count > mem.str_len(text) {
+        return false
+    }
+    let mut i: usize = 0
+    while i < count {
+        if byte_at(text, i) != byte_at(prefix, i) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// Vrai si `text` finit par `suffix`.
+fn ends_with(text: &str, suffix: &str) -> bool {
+    let count: usize = mem.str_len(suffix)
+    let total: usize = mem.str_len(text)
+    if count > total {
+        return false
+    }
+    let offset: usize = total - count
+    let mut i: usize = 0
+    while i < count {
+        if byte_at(text, offset + i) != byte_at(suffix, i) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// Premier indice, à partir de `from`, où `needle` apparaît dans `text`.
+// Un `needle` vide se trouve à `from` (si `from` ne dépasse pas le texte).
+fn find_from(text: &str, needle: &str, from: usize) -> Option<usize> {
+    let total: usize = mem.str_len(text)
+    let count: usize = mem.str_len(needle)
+    if from > total || count > total - from {
+        return None
+    }
+    let last: usize = total - count
+    let mut start: usize = from
+    while start <= last {
+        let mut j: usize = 0
+        while j < count && byte_at(text, start + j) == byte_at(needle, j) {
+            j += 1
+        }
+        if j == count {
+            return Some(start)
+        }
+        start += 1
+    }
+    return None
+}
+
+// Premier indice où `needle` apparaît dans `text`.
+fn find(text: &str, needle: &str) -> Option<usize> {
+    return find_from(text, needle, 0)
+}
+
+// Vrai si `needle` apparaît dans `text`.
+fn contains(text: &str, needle: &str) -> bool {
+    return find_from(text, needle, 0).is_some()
+}
+
+fn is_space(byte: u8) -> bool {
+    return byte == 32 || byte == 9 || byte == 10 || byte == 13
+}
+
+// Copie de `text` sans les espaces, tabulations et retours à la ligne de
+// début et de fin.
+fn trim(text: &str) -> string {
+    let total: usize = mem.str_len(text)
+    let mut start: usize = 0
+    let mut end: usize = total
+    while start < end && is_space(byte_at(text, start)) {
+        start += 1
+    }
+    while end > start && is_space(byte_at(text, end - 1)) {
+        end -= 1
+    }
+    return substring(text, start, end)
+}
+
+fn lower_byte(byte: u8) -> u8 {
+    if byte >= 65 && byte <= 90 {
+        return byte + 32
+    }
+    return byte
+}
+
+fn upper_byte(byte: u8) -> u8 {
+    if byte >= 97 && byte <= 122 {
+        return byte - 32
+    }
+    return byte
+}
+
+// Copie en minuscules ASCII (les autres octets sont conservés).
+fn to_lowercase(text: &str) -> string {
+    let mut out = StringBuilder::with_capacity(mem.str_len(text))
+    let mut i: usize = 0
+    while i < mem.str_len(text) {
+        out.push_byte(lower_byte(byte_at(text, i)))
+        i += 1
+    }
+    return out.to_string()
+}
+
+// Copie en majuscules ASCII (les autres octets sont conservés).
+fn to_uppercase(text: &str) -> string {
+    let mut out = StringBuilder::with_capacity(mem.str_len(text))
+    let mut i: usize = 0
+    while i < mem.str_len(text) {
+        out.push_byte(upper_byte(byte_at(text, i)))
+        i += 1
+    }
+    return out.to_string()
+}
+
+// Égalité insensible à la casse ASCII.
+fn equals_ignore_case(a: &str, b: &str) -> bool {
+    let count: usize = mem.str_len(a)
+    if count != mem.str_len(b) {
+        return false
+    }
+    let mut i: usize = 0
+    while i < count {
+        if lower_byte(byte_at(a, i)) != lower_byte(byte_at(b, i)) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// Découpe `text` à chaque `separator` ; les morceaux vides sont conservés
+// (`"a,,b"` donne `a`, ``, `b`). `panic` si `separator` est vide.
+fn split(text: &str, separator: &str) -> Vec<string> {
+    let step: usize = mem.str_len(separator)
+    if step == 0 {
+        panic("std::text::split : séparateur vide")
+    }
+    let mut parts: Vec<string> = Vec::new()
+    let mut start: usize = 0
+    let mut searching = true
+    while searching {
+        match find_from(text, separator, start) {
+            Some(at) => {
+                parts.push(substring(text, start, at))
+                start = at + step
+            },
+            None => {
+                parts.push(substring(text, start, mem.str_len(text)))
+                searching = false
+            },
+        }
+    }
+    return parts
+}
+
+// Écriture décimale de `value`.
+fn from_i64(value: i64) -> string {
+    if value == 0 {
+        return String.from("0")
+    }
+    // on travaille sur des valeurs négatives : `i64::MIN` n'a pas d'opposé
+    let mut rest: i64 = value
+    if value > 0 {
+        rest = 0 - value
+    }
+    let mut digits: Vec<u8> = Vec::new()
+    while rest != 0 {
+        let digit: i64 = 0 - (rest % 10)
+        digits.push(low_byte(try_as<u32>(digit + 48).unwrap()))
+        rest = rest / 10
+    }
+    let mut out = StringBuilder::with_capacity(digits.len() + 1)
+    if value < 0 {
+        out.push_byte(45)
+    }
+    let mut i: usize = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(*digits.get(i))
+    }
+    return out.to_string()
+}
+
+// Valeur décimale de `text` (signe `-` ou `+` facultatif, au moins un
+// chiffre, rien d'autre) ; `None` si le texte n'est pas ainsi ou dépasse `i64`.
+fn parse_i64(text: &str) -> Option<i64> {
+    let count: usize = mem.str_len(text)
+    let mut i: usize = 0
+    let mut negative = false
+    if count > 0 {
+        let first: u8 = byte_at(text, 0)
+        if first == 45 || first == 43 {
+            negative = first == 45
+            i = 1
+        }
+    }
+    if i == count {
+        return None
+    }
+    let lowest: i64 = -9223372036854775807 - 1
+    let mut value: i64 = 0
+    while i < count {
+        let byte: u8 = byte_at(text, i)
+        if byte < 48 || byte > 57 {
+            return None
+        }
+        let digit: i64 = (byte as i64) - 48
+        if value < (lowest + digit) / 10 {
+            return None
+        }
+        value = value * 10 - digit
+        i += 1
+    }
+    if !negative {
+        if value == lowest {
+            return None
+        }
+        value = 0 - value
+    }
+    return Some(value)
+}
+
+// Octets d'un texte (copie).
+fn to_bytes(text: &str) -> Vec<u8> {
+    let count: usize = mem.str_len(text)
+    let mut out: Vec<u8> = Vec::with_capacity(count)
+    let mut i: usize = 0
+    while i < count {
+        out.push(byte_at(text, i))
+        i += 1
+    }
+    return out
+}
+
+// Texte formé des octets de `bytes` (rien ne vérifie l'UTF-8).
+fn from_bytes(bytes: &Vec<u8>) -> string {
+    unsafe {
+        return mem.string_from_raw(bytes.ptr, bytes.len)
+    }
+}
+
+// Nombre décimal de `text` (`-12`, `3.5`, `1e-3`, `.5`), en entier : `None` s'il
+// y a autre chose (espaces, `nan`, `inf`, reste) ou si la valeur déborde.
+fn parse_f64(text: &str) -> Option<f64> {
+    let buffer: Vec<u8> = io::c_string(text)
+    let mut valid: i32 = 0
+    unsafe { valid = nova_rt_f64_valid(buffer.ptr) }
+    if valid == 0 {
+        return None
+    }
+    let mut value: f64 = 0.0
+    unsafe { value = nova_rt_f64_parse(buffer.ptr) }
+    return Some(value)
+}
+
+// Vrai si `value` n'est ni infini ni `nan`.
+fn is_finite_f64(value: f64) -> bool {
+    let mut finite: i32 = 0
+    unsafe { finite = nova_rt_f64_is_finite(value) }
+    return finite != 0
+}
+
+// La plus courte écriture décimale de `value` qui se relit à l'identique
+// (`0.1`, `1e+20`, `-2.5`) ; `nan` et `inf` s'écrivent `nan`, `inf`, `-inf`.
+fn from_f64(value: f64) -> string {
+    if value != value {
+        return String.from("nan")
+    }
+    if !is_finite_f64(value) {
+        if value < 0.0 {
+            return String.from("-inf")
+        }
+        return String.from("inf")
+    }
+    let mut buffer: Vec<u8> = Vec::with_capacity(40)
+    let mut written: i64 = 0
+    unsafe {
+        written = nova_rt_f64_format(value, buffer.ptr, 40)
+        buffer.len = try_as<usize>(written).unwrap()
+    }
+    return from_bytes(&buffer)
 }

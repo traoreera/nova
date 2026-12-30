@@ -18,6 +18,8 @@ fn llvm_of(c: &str) -> String {
         "i32".into()
     } else if c == "int64_t" {
         "i64".into()
+    } else if c == "double" {
+        "double".into()
     } else if c.contains('*') {
         // pointeurs de données comme pointeurs de fonction : `ptr` opaque
         "ptr".into()
@@ -182,6 +184,7 @@ fn llvm_of_nova(ty: &str) -> String {
         "" => "void".into(),
         "i32" => "i32".into(),
         "i64" => "i64".into(),
+        "f64" => "double".into(),
         t if t.starts_with("*mut ") => "ptr".into(),
         t => panic!("type NOVA non prévu par le contrat : {t}"),
     }

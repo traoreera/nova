@@ -1,0 +1,11 @@
+// §23.48 — `{}` exige `Display` : un struct sans `impl Display` est refusé.
+// erreur: n'implémente pas l'interface 'std::fmt::Display'
+struct Compte {
+    n: i64,
+}
+
+fn main() -> i32 {
+    let c: Compte = Compte { n: 1 }
+    let s: string = format("{}", c)
+    return 0
+}
