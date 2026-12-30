@@ -1,0 +1,269 @@
+// Encodages : hexadécimal, base64 (RFC 4648) et pourcent-encodage (RFC 3986)
+// (nova.md §23.27).
+//
+//   use std::encoding;
+//   let b64 = encoding::base64_encode(&text::to_bytes("bonjour"))   // Ym9uam91cg==
+//   match encoding::base64_decode(&b64) { Some(octets) => { .. }, None => { .. } }
+//   encoding::percent_encode("a b&c")                                // a%20b%26c
+//
+// Les décodeurs rendent `None` sur une entrée mal formée (caractère hors
+// alphabet, longueur impossible, `%` incomplet) au lieu de paniquer.
+
+use std::collections::vec::Vec;
+use std::text;
+use std::text::StringBuilder;
+
+fn digit_value(byte: u8) -> Option<u32> {
+    if byte >= 48 && byte <= 57 {
+        return Some((byte as u32) - 48)
+    }
+    if byte >= 97 && byte <= 102 {
+        return Some((byte as u32) - 87)
+    }
+    if byte >= 65 && byte <= 70 {
+        return Some((byte as u32) - 55)
+    }
+    return None
+}
+
+fn hex_digit(value: u32) -> u8 {
+    if value < 10 {
+        return text::low_byte(value + 48)
+    }
+    return text::low_byte(value + 87)
+}
+
+// Hexadécimal minuscule : deux caractères par octet.
+fn hex_encode(data: &Vec<u8>) -> string {
+    let mut out = StringBuilder::with_capacity(data.len() * 2)
+    let mut i: usize = 0
+    while i < data.len() {
+        let byte: u32 = (*data.get(i)) as u32
+        out.push_byte(hex_digit(byte >> 4))
+        out.push_byte(hex_digit(byte & 15))
+        i += 1
+    }
+    return out.to_string()
+}
+
+// Lit du hexadécimal (majuscules ou minuscules) ; `None` si la longueur est
+// impaire ou si un caractère n'est pas un chiffre hexadécimal.
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    let count: usize = mem.str_len(text)
+    if count % 2 != 0 {
+        return None
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(count / 2)
+    let mut i: usize = 0
+    while i < count {
+        let high = digit_value(text::byte_at(text, i))?
+        let low = digit_value(text::byte_at(text, i + 1))?
+        out.push(text::low_byte(high * 16 + low))
+        i += 2
+    }
+    return Some(out)
+}
+
+fn base64_symbol(value: u32, url: bool) -> u8 {
+    if value < 26 {
+        return text::low_byte(value + 65)
+    }
+    if value < 52 {
+        return text::low_byte(value + 71)
+    }
+    if value < 62 {
+        return text::low_byte(value - 4)
+    }
+    if value == 62 {
+        if url {
+            return 45
+        }
+        return 43
+    }
+    if url {
+        return 95
+    }
+    return 47
+}
+
+fn base64_value(byte: u8, url: bool) -> Option<u32> {
+    if byte >= 65 && byte <= 90 {
+        return Some((byte as u32) - 65)
+    }
+    if byte >= 97 && byte <= 122 {
+        return Some((byte as u32) - 71)
+    }
+    if byte >= 48 && byte <= 57 {
+        return Some((byte as u32) + 4)
+    }
+    if (!url && byte == 43) || (url && byte == 45) {
+        return Some(62)
+    }
+    if (!url && byte == 47) || (url && byte == 95) {
+        return Some(63)
+    }
+    return None
+}
+
+fn base64_write(data: &Vec<u8>, url: bool, padded: bool) -> string {
+    let mut out = StringBuilder::with_capacity(data.len() / 3 * 4 + 4)
+    let mut i: usize = 0
+    while i < data.len() {
+        let left: usize = data.len() - i
+        let b0: u32 = (*data.get(i)) as u32
+        let mut b1: u32 = 0
+        let mut b2: u32 = 0
+        if left > 1 {
+            b1 = (*data.get(i + 1)) as u32
+        }
+        if left > 2 {
+            b2 = (*data.get(i + 2)) as u32
+        }
+        let block: u32 = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(base64_symbol((block >> 18) & 63, url))
+        out.push_byte(base64_symbol((block >> 12) & 63, url))
+        if left > 1 {
+            out.push_byte(base64_symbol((block >> 6) & 63, url))
+        } else if padded {
+            out.push_byte(61)
+        }
+        if left > 2 {
+            out.push_byte(base64_symbol(block & 63, url))
+        } else if padded {
+            out.push_byte(61)
+        }
+        i += 3
+    }
+    return out.to_string()
+}
+
+fn base64_read(text: &str, url: bool, padded: bool) -> Option<Vec<u8>> {
+    let mut count: usize = mem.str_len(text)
+    let mut padding: usize = 0
+    while padding < 2 && count > 0 && text::byte_at(text, count - 1) == 61 {
+        count -= 1
+        padding += 1
+    }
+    if padded {
+        if (count + padding) % 4 != 0 {
+            return None
+        }
+    } else if padding > 0 {
+        return None
+    }
+    if count % 4 == 1 {
+        return None
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(count / 4 * 3 + 3)
+    let mut i: usize = 0
+    while i < count {
+        let take: usize = count - i
+        let mut block: u32 = 0
+        let mut j: usize = 0
+        while j < 4 {
+            block = block << 6
+            if j < take {
+                block = block | base64_value(text::byte_at(text, i + j), url)?
+            }
+            j += 1
+        }
+        out.push(text::low_byte((block >> 16) & 255))
+        if take > 2 {
+            out.push(text::low_byte((block >> 8) & 255))
+        }
+        if take > 3 {
+            out.push(text::low_byte(block & 255))
+        }
+        i += 4
+    }
+    return Some(out)
+}
+
+// Base64 standard (`+`, `/`) avec `=` de bourrage.
+fn base64_encode(data: &Vec<u8>) -> string {
+    return base64_write(data, false, true)
+}
+
+// Lit du base64 standard avec bourrage ; `None` si mal formé.
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    return base64_read(text, false, true)
+}
+
+// Base64 pour URL (`-`, `_`) sans bourrage (jetons, JWT).
+fn base64url_encode(data: &Vec<u8>) -> string {
+    return base64_write(data, true, false)
+}
+
+// Lit du base64 pour URL sans bourrage ; `None` si mal formé.
+fn base64url_decode(text: &str) -> Option<Vec<u8>> {
+    return base64_read(text, true, false)
+}
+
+// Vrai pour les caractères que le pourcent-encodage laisse tels quels
+// (RFC 3986 : lettres, chiffres, `-`, `.`, `_`, `~`).
+fn is_unreserved(byte: u8) -> bool {
+    return (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) || byte == 45 || byte == 46 || byte == 95 || byte == 126
+}
+
+fn hex_upper(value: u32) -> u8 {
+    if value < 10 {
+        return text::low_byte(value + 48)
+    }
+    return text::low_byte(value + 55)
+}
+
+// Remplace chaque octet hors `is_unreserved` par `%XX` (majuscules).
+fn percent_encode(text: &str) -> string {
+    let mut out = StringBuilder::with_capacity(mem.str_len(text))
+    let mut i: usize = 0
+    while i < mem.str_len(text) {
+        let byte: u8 = text::byte_at(text, i)
+        if is_unreserved(byte) {
+            out.push_byte(byte)
+        } else {
+            let value: u32 = byte as u32
+            out.push_byte(37)
+            out.push_byte(hex_upper(value >> 4))
+            out.push_byte(hex_upper(value & 15))
+        }
+        i += 1
+    }
+    return out.to_string()
+}
+
+fn percent_read(text: &str, plus_is_space: bool) -> Option<string> {
+    let count: usize = mem.str_len(text)
+    let mut out = StringBuilder::with_capacity(count)
+    let mut i: usize = 0
+    while i < count {
+        let byte: u8 = text::byte_at(text, i)
+        if byte == 37 {
+            if i + 2 >= count {
+                return None
+            }
+            let high = digit_value(text::byte_at(text, i + 1))?
+            let low = digit_value(text::byte_at(text, i + 2))?
+            out.push_byte(text::low_byte(high * 16 + low))
+            i += 3
+        } else if byte == 43 && plus_is_space {
+            out.push_byte(32)
+            i += 1
+        } else {
+            out.push_byte(byte)
+            i += 1
+        }
+    }
+    return Some(out.to_string())
+}
+
+// Défait `percent_encode` ; `None` si un `%` n'est pas suivi de deux chiffres
+// hexadécimaux. `+` reste `+`.
+fn percent_decode(text: &str) -> Option<string> {
+    return percent_read(text, false)
+}
+
+// Comme `percent_decode`, mais `+` devient une espace (formulaires et
+// paramètres de requête `a=b+c`).
+fn percent_decode_form(text: &str) -> Option<string> {
+    return percent_read(text, true)
+}

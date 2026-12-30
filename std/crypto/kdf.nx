@@ -1,0 +1,391 @@
+// Dérivation de clés (nova.md §23.44) : HMAC sur des octets, PBKDF2 (RFC 8018
+// §5.2, avec HMAC-SHA-256 ou HMAC-SHA-512) et HKDF (RFC 5869).
+//
+// Toutes les entrées binaires (mot de passe, sel, clé, `info`…) sont des
+// `&Vec<u8>` : `std::text::to_bytes("mot de passe")` les tire d'un texte. Une
+// entrée hors domaine est une `CryptoError`, jamais une panique.
+//
+// PBKDF2 enchaîne directement les compressions SHA-2 (les états après
+// `clé ^ ipad` et `clé ^ opad` sont calculés une fois) : environ 7 µs par
+// itération pour HMAC-SHA-256 (100 000 itérations ≈ 0,7 s). Le nombre
+// d'itérations n'est pas borné (c'est un coût choisi par l'appelant) ; la
+// longueur de sortie l'est : 1 Mio pour PBKDF2, 255 × taille du hachage
+// pour HKDF-Expand (RFC 5869 §2.3).
+//
+// Usage :
+//   use std::crypto::kdf;
+//   let cle = kdf::pbkdf2_hmac_sha256(&mot_de_passe, &sel, 100000, 32)?
+
+use std::collections::vec::Vec;
+use std::crypto;
+use std::crypto::CryptoError;
+use std::crypto::Sha256;
+use std::crypto::Sha512;
+
+// Borne de la longueur dérivée par PBKDF2 (le standard permet 2^32 - 1 blocs).
+fn pbkdf2_max_length() -> usize {
+    return 1048576
+}
+
+// Clé ramenée à un bloc HMAC : hachée si elle dépasse `block` octets, puis
+// complétée de zéros.
+fn key_block(key: &Vec<u8>, block: usize, wide: bool) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(block)
+    if key.len() > block {
+        if wide {
+            let mut h = Sha512::new()
+            h.update_bytes(key)
+            out = h.finish()
+        } else {
+            let mut h = Sha256::new()
+            h.update_bytes(key)
+            out = h.finish()
+        }
+    } else {
+        let mut i: usize = 0
+        while i < key.len() {
+            out.push(*key.get(i))
+            i += 1
+        }
+    }
+    while out.len() < block {
+        out.push(0)
+    }
+    return out
+}
+
+// HMAC-SHA-256 (RFC 2104) de `message` sous `key`, tous deux en octets ; 32
+// octets en sortie. Pas de limite de taille de clé (une clé de plus de 64
+// octets est hachée d'abord).
+fn hmac_sha256_bytes(key: &Vec<u8>, message: &Vec<u8>) -> Vec<u8> {
+    let padded = key_block(key, 64, false)
+    let mut inner = Sha256::new()
+    let mut outer = Sha256::new()
+    let mut i: usize = 0
+    while i < 64 {
+        let byte = *padded.get(i)
+        inner.update_byte(byte ^ 0x36)
+        outer.update_byte(byte ^ 0x5c)
+        i += 1
+    }
+    inner.update_bytes(message)
+    let digest = inner.finish()
+    outer.update_bytes(&digest)
+    return outer.finish()
+}
+
+// HMAC-SHA-512 de `message` sous `key`, en octets ; 64 octets en sortie.
+fn hmac_sha512_bytes(key: &Vec<u8>, message: &Vec<u8>) -> Vec<u8> {
+    let padded = key_block(key, 128, true)
+    let mut inner = Sha512::new()
+    let mut outer = Sha512::new()
+    let mut i: usize = 0
+    while i < 128 {
+        let byte = *padded.get(i)
+        inner.update_byte(byte ^ 0x36)
+        outer.update_byte(byte ^ 0x5c)
+        i += 1
+    }
+    inner.update_bytes(message)
+    let digest = inner.finish()
+    outer.update_bytes(&digest)
+    return outer.finish()
+}
+
+// Ajoute à `out` tous les octets de `data`.
+fn extend(out: &mut Vec<u8>, data: &Vec<u8>) {
+    let mut i: usize = 0
+    while i < data.len() {
+        out.push(*data.get(i))
+        i += 1
+    }
+}
+
+// HMAC-SHA-256 ou, si `wide`, HMAC-SHA-512.
+fn hmac_bytes(wide: bool, key: &Vec<u8>, message: &Vec<u8>) -> Vec<u8> {
+    if wide {
+        return hmac_sha512_bytes(key, message)
+    }
+    return hmac_sha256_bytes(key, message)
+}
+
+// Mot gros-boutiste de 32 bits lu à l'octet `at` (0 hors du vecteur).
+fn be32(data: &Vec<u8>, at: usize) -> u32 {
+    let mut value: u32 = 0
+    let mut j: usize = 0
+    while j < 4 {
+        value = value << 8
+        if at + j < data.len() {
+            let byte: u8 = *data.get(at + j)
+            value = value | (byte as u32)
+        }
+        j += 1
+    }
+    return value
+}
+
+// Mot gros-boutiste de 64 bits lu à l'octet `at` (0 hors du vecteur).
+fn be64(data: &Vec<u8>, at: usize) -> u64 {
+    let mut value: u64 = 0
+    let mut j: usize = 0
+    while j < 8 {
+        value = value << 8
+        if at + j < data.len() {
+            let byte: u8 = *data.get(at + j)
+            value = value | (byte as u64)
+        }
+        j += 1
+    }
+    return value
+}
+
+// Octets gros-boutistes de `value`, ajoutés à `out`.
+fn push_be32(out: &mut Vec<u8>, value: u32) {
+    let mut shift: u32 = 32
+    while shift > 0 {
+        shift -= 8
+        out.push(crypto::low_byte_u64(((value >> shift) as u64)))
+    }
+}
+
+fn push_be64(out: &mut Vec<u8>, value: u64) {
+    let mut shift: u64 = 64
+    while shift > 0 {
+        shift -= 8
+        out.push(crypto::low_byte_u64(value >> shift))
+    }
+}
+
+// ----- PBKDF2 -----
+
+// PBKDF2-HMAC-SHA-256 (RFC 8018 §5.2) : `length` octets dérivés de
+// `password` et `salt` après `iterations` tours de HMAC par bloc. Erreurs :
+// `InvalidParameter` si `iterations` est nul, `OutputTooLong` au-delà de
+// 1 Mio. Vecteurs : RFC 7914 §11 et les cas usuels de PBKDF2-HMAC-SHA-256.
+fn pbkdf2_hmac_sha256(password: &Vec<u8>, salt: &Vec<u8>, iterations: u32, length: usize) -> Result<Vec<u8>, CryptoError> {
+    if iterations == 0 {
+        return Err(CryptoError::InvalidParameter)
+    }
+    if length > pbkdf2_max_length() {
+        return Err(CryptoError::OutputTooLong)
+    }
+    let key = key_block(password, 64, false)
+    let mut ipad: [u32; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let mut opad: [u32; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let mut t: usize = 0
+    while t < 16 {
+        let word = be32(&key, t * 4)
+        ipad[t] = word ^ 0x36363636
+        opad[t] = word ^ 0x5c5c5c5c
+        t += 1
+    }
+    let istate = crypto::sha256_compress(crypto::sha256_iv(), ipad)
+    let ostate = crypto::sha256_compress(crypto::sha256_iv(), opad)
+    let mut out: Vec<u8> = Vec::with_capacity(length)
+    let mut index: u32 = 1
+    while out.len() < length {
+        // U1 = HMAC(P, S || INT(i)), puis Uj = HMAC(P, Uj-1) sur un bloc
+        let mut first: Vec<u8> = Vec::with_capacity(salt.len() + 4)
+        extend(&mut first, salt)
+        push_be32(&mut first, index)
+        let u1 = hmac_sha256_bytes(password, &first)
+        let mut u: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+        t = 0
+        while t < 8 {
+            u[t] = be32(&u1, t * 4)
+            t += 1
+        }
+        let mut acc: [u32; 8] = u
+        // bloc de remplissage : message de 32 octets après le bloc de la clé
+        // (64 + 32 octets = 768 bits)
+        let mut block: [u32; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0x80000000, 0, 0, 0, 0, 0, 0, 768]
+        let mut j: u32 = 1
+        while j < iterations {
+            t = 0
+            while t < 8 {
+                block[t] = u[t]
+                t += 1
+            }
+            let inner = crypto::sha256_compress(istate, block)
+            t = 0
+            while t < 8 {
+                block[t] = inner[t]
+                t += 1
+            }
+            u = crypto::sha256_compress(ostate, block)
+            t = 0
+            while t < 8 {
+                acc[t] = acc[t] ^ u[t]
+                t += 1
+            }
+            j += 1
+        }
+        t = 0
+        while t < 8 {
+            push_be32(&mut out, acc[t])
+            t += 1
+        }
+        index += 1
+    }
+    while out.len() > length {
+        out.pop()
+    }
+    return Ok(out)
+}
+
+// PBKDF2-HMAC-SHA-512 (voir `pbkdf2_hmac_sha256`) : blocs de 64 octets.
+fn pbkdf2_hmac_sha512(password: &Vec<u8>, salt: &Vec<u8>, iterations: u32, length: usize) -> Result<Vec<u8>, CryptoError> {
+    if iterations == 0 {
+        return Err(CryptoError::InvalidParameter)
+    }
+    if length > pbkdf2_max_length() {
+        return Err(CryptoError::OutputTooLong)
+    }
+    let key = key_block(password, 128, true)
+    let mut ipad: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let mut opad: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let mut t: usize = 0
+    while t < 16 {
+        let word = be64(&key, t * 8)
+        ipad[t] = word ^ 0x3636363636363636
+        opad[t] = word ^ 0x5c5c5c5c5c5c5c5c
+        t += 1
+    }
+    let istate = crypto::sha512_compress(crypto::sha512_iv(), ipad)
+    let ostate = crypto::sha512_compress(crypto::sha512_iv(), opad)
+    let mut out: Vec<u8> = Vec::with_capacity(length)
+    let mut index: u32 = 1
+    while out.len() < length {
+        let mut first: Vec<u8> = Vec::with_capacity(salt.len() + 4)
+        extend(&mut first, salt)
+        push_be32(&mut first, index)
+        let u1 = hmac_sha512_bytes(password, &first)
+        let mut u: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+        t = 0
+        while t < 8 {
+            u[t] = be64(&u1, t * 8)
+            t += 1
+        }
+        let mut acc: [u64; 8] = u
+        // message de 64 octets après le bloc de la clé de 128 : 192 octets
+        // = 1536 bits (mot 15 ; le mot 14 est la moitié haute de la longueur)
+        let mut block: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0x8000000000000000, 0, 0, 0, 0, 0, 0, 1536]
+        let mut j: u32 = 1
+        while j < iterations {
+            t = 0
+            while t < 8 {
+                block[t] = u[t]
+                t += 1
+            }
+            let inner = crypto::sha512_compress(istate, block)
+            t = 0
+            while t < 8 {
+                block[t] = inner[t]
+                t += 1
+            }
+            u = crypto::sha512_compress(ostate, block)
+            t = 0
+            while t < 8 {
+                acc[t] = acc[t] ^ u[t]
+                t += 1
+            }
+            j += 1
+        }
+        t = 0
+        while t < 8 {
+            push_be64(&mut out, acc[t])
+            t += 1
+        }
+        index += 1
+    }
+    while out.len() > length {
+        out.pop()
+    }
+    return Ok(out)
+}
+
+// ----- HKDF (RFC 5869) -----
+
+// Extraction : PRK = HMAC-SHA-256(salt, ikm). Un sel vide vaut 32 octets
+// nuls (§2.2) ; 32 octets en sortie.
+fn hkdf_extract_sha256(salt: &Vec<u8>, ikm: &Vec<u8>) -> Vec<u8> {
+    if salt.len() == 0 {
+        let zeros: Vec<u8> = zero_bytes(32)
+        return hmac_sha256_bytes(&zeros, ikm)
+    }
+    return hmac_sha256_bytes(salt, ikm)
+}
+
+// Extraction avec HMAC-SHA-512 ; 64 octets en sortie.
+fn hkdf_extract_sha512(salt: &Vec<u8>, ikm: &Vec<u8>) -> Vec<u8> {
+    if salt.len() == 0 {
+        let zeros: Vec<u8> = zero_bytes(64)
+        return hmac_sha512_bytes(&zeros, ikm)
+    }
+    return hmac_sha512_bytes(salt, ikm)
+}
+
+fn zero_bytes(count: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(count)
+    while out.len() < count {
+        out.push(0)
+    }
+    return out
+}
+
+// Boucle d'expansion (§2.3) commune : T(i) = HMAC(prk, T(i-1) || info || i).
+fn hkdf_expand(wide: bool, prk: &Vec<u8>, info: &Vec<u8>, length: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(length + 64)
+    let mut previous: Vec<u8> = Vec::new()
+    let mut counter: u8 = 1
+    while out.len() < length {
+        let mut input: Vec<u8> = Vec::with_capacity(previous.len() + info.len() + 1)
+        extend(&mut input, &previous)
+        extend(&mut input, info)
+        input.push(counter)
+        previous = hmac_bytes(wide, prk, &input)
+        extend(&mut out, &previous)
+        counter += 1
+    }
+    while out.len() > length {
+        out.pop()
+    }
+    return out
+}
+
+// Expansion (§2.3) : `length` octets tirés de `prk` (au moins 32 octets) et
+// de `info`. Erreurs : `InvalidKeyLength` si `prk` fait moins de 32 octets,
+// `OutputTooLong` au-delà de 255 × 32 octets.
+fn hkdf_expand_sha256(prk: &Vec<u8>, info: &Vec<u8>, length: usize) -> Result<Vec<u8>, CryptoError> {
+    if prk.len() < 32 {
+        return Err(CryptoError::InvalidKeyLength)
+    }
+    if length > 8160 {
+        return Err(CryptoError::OutputTooLong)
+    }
+    return Ok(hkdf_expand(false, prk, info, length))
+}
+
+// Expansion avec HMAC-SHA-512 : `prk` d'au moins 64 octets, sortie d'au plus
+// 255 × 64 octets.
+fn hkdf_expand_sha512(prk: &Vec<u8>, info: &Vec<u8>, length: usize) -> Result<Vec<u8>, CryptoError> {
+    if prk.len() < 64 {
+        return Err(CryptoError::InvalidKeyLength)
+    }
+    if length > 16320 {
+        return Err(CryptoError::OutputTooLong)
+    }
+    return Ok(hkdf_expand(true, prk, info, length))
+}
+
+// HKDF-SHA-256 complet : extraction puis expansion.
+fn hkdf_sha256(salt: &Vec<u8>, ikm: &Vec<u8>, info: &Vec<u8>, length: usize) -> Result<Vec<u8>, CryptoError> {
+    let prk = hkdf_extract_sha256(salt, ikm)
+    return hkdf_expand_sha256(&prk, info, length)
+}
+
+// HKDF-SHA-512 complet.
+fn hkdf_sha512(salt: &Vec<u8>, ikm: &Vec<u8>, info: &Vec<u8>, length: usize) -> Result<Vec<u8>, CryptoError> {
+    let prk = hkdf_extract_sha512(salt, ikm)
+    return hkdf_expand_sha512(&prk, info, length)
+}

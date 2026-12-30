@@ -1,11 +1,24 @@
-// Cryptographie : SHA-2 (FIPS 180-4 : SHA-224, SHA-256, SHA-384, SHA-512)
-// et HMAC (RFC 2104), en NOVA pur (nova.md §23.21).
+// Cryptographie en NOVA pur (nova.md §23.21 et « Cryptographie étendue ») : SHA-2 (FIPS 180-4 :
+// SHA-224, SHA-256, SHA-384, SHA-512), SHA-1 (RFC 3174, hérité : voir `Sha1`),
+// HMAC (RFC 2104), puis, dans les sous-modules :
+//   `crypto::kdf`      PBKDF2-HMAC-SHA-256/512 (RFC 8018), HKDF (RFC 5869)
+//   `crypto::poly1305` Poly1305 (RFC 8439 §2.5)
+//   `crypto::chacha`   ChaCha20, HChaCha20, ChaCha20-Poly1305 et
+//                      XChaCha20-Poly1305 (RFC 8439, draft-irtf-cfrg-xchacha)
+//   `crypto::aes`      AES-128/192/256 (FIPS 197), CTR, GCM (SP 800-38D)
+//   `crypto::x25519`   X25519 (RFC 7748)
+//   `crypto::ed25519`  Ed25519 (RFC 8032)
 //
-// Ce ne sont que des primitives de hachage et d'authentification de
-// message : pas de chiffrement, pas de gestion de clés ni de secrets, et le
-// code n'a pas été audité contre les canaux auxiliaires (seule la
-// comparaison `equal` est à temps constant). Les textes sont des octets
-// quelconques (non validés en UTF-8).
+// Ce sont des primitives, pas un protocole : aucune génération de clés ni
+// d'aléa, et le code n'a pas été audité. Seules la comparaison `equal` et
+// les échelles de Curve25519 (échange conditionnel sans branche) visent le
+// temps constant ; AES lit des tables (sensible aux canaux auxiliaires de
+// cache) et le reste du code n'offre aucune garantie. Les textes des
+// fonctions de hachage sont des octets quelconques (non validés en UTF-8) ;
+// les nouvelles fonctions prennent des `&Vec<u8>` (`std::text::to_bytes`,
+// `std::encoding::hex_decode`) et rendent `Result<_, CryptoError>` : une
+// taille de clé, de nonce ou de message incorrecte est une erreur, jamais
+// une panique.
 //
 // Usage :
 //   use std::crypto;
@@ -15,10 +28,57 @@
 //   h.update("ab")
 //   h.update("c")
 //   let fin = h.finish()
+//
+//   use std::crypto::chacha;
+//   let scelle = chacha::seal(&cle, &nonce, &donnees_associees, &clair)?
+
+mod kdf;
+mod poly1305;
+mod chacha;
+mod aes;
+mod field25519;
+mod x25519;
+mod ed25519;
 
 use std::collections::vec::Vec;
 use std::text;
 use std::text::StringBuilder;
+
+// Erreur des fonctions de ce module et de ses sous-modules.
+enum CryptoError {
+    // clé de taille incorrecte (32 octets pour ChaCha20/X25519/Ed25519,
+    // 16/24/32 pour AES, au moins la taille du hachage pour la clé de HKDF)
+    InvalidKeyLength,
+    // nonce ou IV de taille incorrecte (12 ou 24 octets, IV de GCM non vide)
+    InvalidNonceLength,
+    // autre entrée de taille incorrecte (bloc, clé publique, signature…)
+    InvalidInputLength,
+    // paramètre hors domaine (nombre d'itérations nul…)
+    InvalidParameter,
+    // sortie demandée plus longue que ce que l'algorithme permet (ou que la
+    // borne de ce module)
+    OutputTooLong,
+    // étiquette (tag) d'authentification fausse, ou message trop court pour
+    // en contenir une : rien n'est déchiffré
+    AuthenticationFailed,
+    // clé publique de X25519 d'ordre faible : le secret partagé vaudrait 0
+    WeakPublicKey,
+}
+
+impl CryptoError {
+    // Description courte, en français.
+    fn message(&self) -> &str {
+        match self {
+            CryptoError::InvalidKeyLength => { return "taille de clé incorrecte" },
+            CryptoError::InvalidNonceLength => { return "taille de nonce incorrecte" },
+            CryptoError::InvalidInputLength => { return "taille d'entrée incorrecte" },
+            CryptoError::InvalidParameter => { return "paramètre invalide" },
+            CryptoError::OutputTooLong => { return "sortie demandée trop longue" },
+            CryptoError::AuthenticationFailed => { return "authentification échouée" },
+            CryptoError::WeakPublicKey => { return "clé publique d'ordre faible" },
+        }
+    }
+}
 
 // Octet de poids faible.
 fn low_byte_u64(value: u64) -> u8 {
@@ -50,8 +110,68 @@ fn sha256_k() -> [u32; 64] {
     ]
 }
 
+// État initial de SHA-256 (FIPS 180-4 §5.3.3), pour les fonctions qui
+// enchaînent `sha256_compress` sans passer par `Sha256`.
+fn sha256_iv() -> [u32; 8] {
+    return [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ]
+}
+
 fn rotr_u32(x: u32, n: u32) -> u32 {
     return (x >> n) | (x << (32 - n))
+}
+
+// Compression de SHA-256 (FIPS 180-4 §6.2.2) d'un bloc de 16 mots déjà
+// décodés (gros-boutistes) : rend le nouvel état. Les tableaux restent des
+// locaux : indexer un tableau par une référence ou un champ le recopierait.
+fn sha256_compress(state: [u32; 8], words: [u32; 16]) -> [u32; 8] {
+    let k = sha256_k()
+    let mut w = sha256_k()
+    let mut t: usize = 0
+    while t < 16 {
+        w[t] = words[t]
+        t += 1
+    }
+    while t < 64 {
+        let x = w[t - 15]
+        let y = w[t - 2]
+        let low0 = rotr_u32(x, 7) ^ rotr_u32(x, 18) ^ (x >> 3)
+        let low1 = rotr_u32(y, 17) ^ rotr_u32(y, 19) ^ (y >> 10)
+        w[t] = w[t - 16] + low0 + w[t - 7] + low1
+        t += 1
+    }
+    let mut a = state[0]
+    let mut b = state[1]
+    let mut c = state[2]
+    let mut d = state[3]
+    let mut e = state[4]
+    let mut f = state[5]
+    let mut g = state[6]
+    let mut h = state[7]
+    t = 0
+    while t < 64 {
+        let big1 = rotr_u32(e, 6) ^ rotr_u32(e, 11) ^ rotr_u32(e, 25)
+        let choice = (e & f) ^ (~e & g)
+        let temp1 = h + big1 + choice + k[t] + w[t]
+        let big0 = rotr_u32(a, 2) ^ rotr_u32(a, 13) ^ rotr_u32(a, 22)
+        let majority = (a & b) ^ (a & c) ^ (b & c)
+        let temp2 = big0 + majority
+        h = g
+        g = f
+        f = e
+        e = d + temp1
+        d = c
+        c = b
+        b = a
+        a = temp1 + temp2
+        t += 1
+    }
+    return [
+        state[0] + a, state[1] + b, state[2] + c, state[3] + d,
+        state[4] + e, state[5] + f, state[6] + g, state[7] + h,
+    ]
 }
 
 // État d'un calcul Sha256 incrémental : `update` autant de fois que voulu,
@@ -126,62 +246,18 @@ impl Sha256 {
         }
     }
 
-    // Traite le bloc plein (FIPS 180-4 §6).
+    // Traite le bloc plein (FIPS 180-4 §6). Le bloc est d'abord copié dans un
+    // local : lire `self.block[i]` recopierait le tableau entier à chaque accès.
     fn compress(&mut self) {
-        let mut w: [u32; 64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let block = self.block
+        let mut words: [u32; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         let mut t: usize = 0
         while t < 16 {
-            let mut value: u32 = 0
-            let mut j: usize = 0
-            while j < 4 {
-                value = (value << 8) | (self.block[t * 4 + j] as u32)
-                j += 1
-            }
-            w[t] = value
+            words[t] = ((block[t * 4] as u32) << 24) | ((block[t * 4 + 1] as u32) << 16) | ((block[t * 4 + 2] as u32) << 8) | (block[t * 4 + 3] as u32)
             t += 1
         }
-        while t < 64 {
-            let x = w[t - 15]
-            let y = w[t - 2]
-            let low0 = rotr_u32(x, 7) ^ rotr_u32(x, 18) ^ (x >> 3)
-            let low1 = rotr_u32(y, 17) ^ rotr_u32(y, 19) ^ (y >> 10)
-            w[t] = w[t - 16] + low0 + w[t - 7] + low1
-            t += 1
-        }
-        let mut a = self.state[0]
-        let mut b = self.state[1]
-        let mut c = self.state[2]
-        let mut d = self.state[3]
-        let mut e = self.state[4]
-        let mut f = self.state[5]
-        let mut g = self.state[6]
-        let mut h = self.state[7]
-        t = 0
-        while t < 64 {
-            let big1 = rotr_u32(e, 6) ^ rotr_u32(e, 11) ^ rotr_u32(e, 25)
-            let choice = (e & f) ^ (~e & g)
-            let temp1 = h + big1 + choice + self.k[t] + w[t]
-            let big0 = rotr_u32(a, 2) ^ rotr_u32(a, 13) ^ rotr_u32(a, 22)
-            let majority = (a & b) ^ (a & c) ^ (b & c)
-            let temp2 = big0 + majority
-            h = g
-            g = f
-            f = e
-            e = d + temp1
-            d = c
-            c = b
-            b = a
-            a = temp1 + temp2
-            t += 1
-        }
-        self.state[0] = self.state[0] + a
-        self.state[1] = self.state[1] + b
-        self.state[2] = self.state[2] + c
-        self.state[3] = self.state[3] + d
-        self.state[4] = self.state[4] + e
-        self.state[5] = self.state[5] + f
-        self.state[6] = self.state[6] + g
-        self.state[7] = self.state[7] + h
+        let state = self.state
+        self.state = sha256_compress(state, words)
     }
 
     // Termine le calcul : remplissage (un octet 0x80, des zéros, la longueur
@@ -244,8 +320,66 @@ fn sha512_k() -> [u64; 80] {
     ]
 }
 
+// État initial de SHA-512 (FIPS 180-4 §5.3.5).
+fn sha512_iv() -> [u64; 8] {
+    return [
+        0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+        0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+    ]
+}
+
 fn rotr_u64(x: u64, n: u64) -> u64 {
     return (x >> n) | (x << (64 - n))
+}
+
+// Compression de SHA-512 (FIPS 180-4 §6.4.2) d'un bloc de 16 mots déjà
+// décodés (gros-boutistes) : rend le nouvel état (voir `sha256_compress`).
+fn sha512_compress(state: [u64; 8], words: [u64; 16]) -> [u64; 8] {
+    let k = sha512_k()
+    let mut w = sha512_k()
+    let mut t: usize = 0
+    while t < 16 {
+        w[t] = words[t]
+        t += 1
+    }
+    while t < 80 {
+        let x = w[t - 15]
+        let y = w[t - 2]
+        let low0 = rotr_u64(x, 1) ^ rotr_u64(x, 8) ^ (x >> 7)
+        let low1 = rotr_u64(y, 19) ^ rotr_u64(y, 61) ^ (y >> 6)
+        w[t] = w[t - 16] + low0 + w[t - 7] + low1
+        t += 1
+    }
+    let mut a = state[0]
+    let mut b = state[1]
+    let mut c = state[2]
+    let mut d = state[3]
+    let mut e = state[4]
+    let mut f = state[5]
+    let mut g = state[6]
+    let mut h = state[7]
+    t = 0
+    while t < 80 {
+        let big1 = rotr_u64(e, 14) ^ rotr_u64(e, 18) ^ rotr_u64(e, 41)
+        let choice = (e & f) ^ (~e & g)
+        let temp1 = h + big1 + choice + k[t] + w[t]
+        let big0 = rotr_u64(a, 28) ^ rotr_u64(a, 34) ^ rotr_u64(a, 39)
+        let majority = (a & b) ^ (a & c) ^ (b & c)
+        let temp2 = big0 + majority
+        h = g
+        g = f
+        f = e
+        e = d + temp1
+        d = c
+        c = b
+        b = a
+        a = temp1 + temp2
+        t += 1
+    }
+    return [
+        state[0] + a, state[1] + b, state[2] + c, state[3] + d,
+        state[4] + e, state[5] + f, state[6] + g, state[7] + h,
+    ]
 }
 
 // État d'un calcul Sha512 incrémental : `update` autant de fois que voulu,
@@ -320,62 +454,24 @@ impl Sha512 {
         }
     }
 
-    // Traite le bloc plein (FIPS 180-4 §6).
+    // Traite le bloc plein (FIPS 180-4 §6), après l'avoir copié dans un local
+    // (voir `Sha256::compress`).
     fn compress(&mut self) {
-        let mut w: [u64; 80] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let block = self.block
+        let mut words: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         let mut t: usize = 0
         while t < 16 {
             let mut value: u64 = 0
             let mut j: usize = 0
             while j < 8 {
-                value = (value << 8) | (self.block[t * 8 + j] as u64)
+                value = (value << 8) | (block[t * 8 + j] as u64)
                 j += 1
             }
-            w[t] = value
+            words[t] = value
             t += 1
         }
-        while t < 80 {
-            let x = w[t - 15]
-            let y = w[t - 2]
-            let low0 = rotr_u64(x, 1) ^ rotr_u64(x, 8) ^ (x >> 7)
-            let low1 = rotr_u64(y, 19) ^ rotr_u64(y, 61) ^ (y >> 6)
-            w[t] = w[t - 16] + low0 + w[t - 7] + low1
-            t += 1
-        }
-        let mut a = self.state[0]
-        let mut b = self.state[1]
-        let mut c = self.state[2]
-        let mut d = self.state[3]
-        let mut e = self.state[4]
-        let mut f = self.state[5]
-        let mut g = self.state[6]
-        let mut h = self.state[7]
-        t = 0
-        while t < 80 {
-            let big1 = rotr_u64(e, 14) ^ rotr_u64(e, 18) ^ rotr_u64(e, 41)
-            let choice = (e & f) ^ (~e & g)
-            let temp1 = h + big1 + choice + self.k[t] + w[t]
-            let big0 = rotr_u64(a, 28) ^ rotr_u64(a, 34) ^ rotr_u64(a, 39)
-            let majority = (a & b) ^ (a & c) ^ (b & c)
-            let temp2 = big0 + majority
-            h = g
-            g = f
-            f = e
-            e = d + temp1
-            d = c
-            c = b
-            b = a
-            a = temp1 + temp2
-            t += 1
-        }
-        self.state[0] = self.state[0] + a
-        self.state[1] = self.state[1] + b
-        self.state[2] = self.state[2] + c
-        self.state[3] = self.state[3] + d
-        self.state[4] = self.state[4] + e
-        self.state[5] = self.state[5] + f
-        self.state[6] = self.state[6] + g
-        self.state[7] = self.state[7] + h
+        let state = self.state
+        self.state = sha512_compress(state, words)
     }
 
     // Termine le calcul : remplissage (un octet 0x80, des zéros, la longueur
@@ -409,7 +505,144 @@ impl Sha512 {
     }
 }
 
+// ----- Sha1 -----
+
+fn rotl_u32(x: u32, n: u32) -> u32 {
+    return (x << n) | (x >> (32 - n))
+}
+
+// État d'un calcul Sha1 incrémental (RFC 3174) : `update` autant de fois que
+// voulu, puis `finish` une seule fois. SHA-1 n'est plus résistant aux collisions :
+// à ne garder que pour les protocoles qui l'imposent (poignée de main WebSocket).
+struct Sha1 {
+    state: [u32; 5],
+    block: Vec<u8>,
+    filled: usize,
+    length: u64,
+}
+
+impl Sha1 {
+    fn new() -> Sha1 {
+        let mut block: Vec<u8> = Vec::with_capacity(64)
+        let mut i: usize = 0
+        while i < 64 {
+            block.push(0)
+            i += 1
+        }
+        return Sha1 {
+            state: [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0],
+            block: block,
+            filled: 0,
+            length: 0,
+        }
+    }
+
+    fn update(&mut self, data: &str) {
+        let count = mem.str_len(data)
+        let mut i: usize = 0
+        while i < count {
+            self.update_byte(text::byte_at(data, i))
+            i += 1
+        }
+    }
+
+    fn update_byte(&mut self, byte: u8) {
+        self.block.set(self.filled, byte)
+        self.filled += 1
+        self.length += 1
+        if self.filled == 64 {
+            self.compress()
+            self.filled = 0
+        }
+    }
+
+    fn compress(&mut self) {
+        let mut w: Vec<u32> = Vec::with_capacity(80)
+        let mut t: usize = 0
+        while t < 16 {
+            let mut value: u32 = 0
+            let mut j: usize = 0
+            while j < 4 {
+                let byte: u8 = *self.block.get(t * 4 + j)
+                value = (value << 8) | (byte as u32)
+                j += 1
+            }
+            w.push(value)
+            t += 1
+        }
+        while t < 80 {
+            let mixed: u32 = *w.get(t - 3) ^ *w.get(t - 8) ^ *w.get(t - 14) ^ *w.get(t - 16)
+            w.push(rotl_u32(mixed, 1))
+            t += 1
+        }
+        let mut a: u32 = self.state[0]
+        let mut b: u32 = self.state[1]
+        let mut c: u32 = self.state[2]
+        let mut d: u32 = self.state[3]
+        let mut e: u32 = self.state[4]
+        let mut r: usize = 0
+        while r < 80 {
+            let mut f: u32 = 0
+            let mut k: u32 = 0
+            if r < 20 {
+                f = (b & c) | ((b ^ 0xffffffff) & d)
+                k = 0x5a827999
+            } else if r < 40 {
+                f = b ^ c ^ d
+                k = 0x6ed9eba1
+            } else if r < 60 {
+                f = (b & c) | (b & d) | (c & d)
+                k = 0x8f1bbcdc
+            } else {
+                f = b ^ c ^ d
+                k = 0xca62c1d6
+            }
+            let temp: u32 = rotl_u32(a, 5) + f + e + k + *w.get(r)
+            e = d
+            d = c
+            c = rotl_u32(b, 30)
+            b = a
+            a = temp
+            r += 1
+        }
+        self.state[0] = self.state[0] + a
+        self.state[1] = self.state[1] + b
+        self.state[2] = self.state[2] + c
+        self.state[3] = self.state[3] + d
+        self.state[4] = self.state[4] + e
+    }
+
+    fn finish(&mut self) -> Vec<u8> {
+        let bits: u64 = self.length * 8
+        self.update_byte(0x80)
+        while self.filled != 56 {
+            self.update_byte(0)
+        }
+        let mut shift: u64 = 64
+        while shift > 0 {
+            shift -= 8
+            self.update_byte(low_byte_u64(bits >> shift))
+        }
+        let mut out: Vec<u8> = Vec::with_capacity(20)
+        let mut i: usize = 0
+        while i < 20 {
+            let word: u32 = self.state[i / 4]
+            let offset: u32 = try_as<u32>(i % 4).unwrap()
+            out.push(low_byte_u64((word >> (24 - offset * 8)) as u64))
+            i += 1
+        }
+        return out
+    }
+}
+
 // ----- fonctions d'une traite -----
+
+// SHA-1 : 20 octets. Hérité, sans résistance aux collisions.
+fn sha1(data: &str) -> Vec<u8> {
+    let mut h = Sha1::new()
+    h.update(data)
+    return h.finish()
+}
 
 fn sha224(data: &str) -> Vec<u8> {
     let mut h = Sha256::new_224()

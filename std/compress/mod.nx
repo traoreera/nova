@@ -1,0 +1,434 @@
+// Compression : zlib (RFC 1950), gzip (RFC 1952) et deflate brut (RFC 1951),
+// au-dessus de la bibliothèque système zlib (`-lz`, nova.md, section « Compression (zlib) »).
+//
+//   use std::compress;
+//   use std::text;
+//   let donnees = text::to_bytes("bonjour bonjour bonjour")
+//   let petit = compress::deflate(&donnees, 6)?               // zlib
+//   let relu = compress::inflate(&petit, 1048576)?            // au plus 1 Mio
+//   let gz = compress::gzip_text("bonjour", 9)?               // octets d'un .gz
+//   let texte = compress::gunzip_text(&gz, 1048576)?
+//
+// Toutes les décompressions prennent un `max_output` : la sortie ne dépasse
+// jamais cette borne (octets), au-delà de quoi l'appel échoue avec
+// `CompressError::TooLarge` sans avoir alloué plus de `max_output + 1` octets.
+// C'est ce qui protège d'une bombe de décompression (1 Go de zéros tient dans
+// 1 Mio compressé). Rien ne panique sur une entrée corrompue : le résultat est
+// une `CompressError`.
+//
+// Niveaux : 0 (stocké, sans compression) à 9 (le plus fort) ; -1 prend le
+// niveau par défaut de zlib (6).
+//
+// Les flux (`Deflater`, `Inflater`) traitent les données par morceaux sans
+// rien garder d'autre que l'état de zlib ; ils se libèrent à leur destruction.
+
+use std::collections::vec::Vec;
+use std::text;
+use std::text::StringBuilder;
+
+// ----- fonctions C de l'unité compagnon `mod.c` (nova.md §23.20) -----
+
+@extern("C")
+@link("z")
+fn nova_rt_z_new(inflating: i32, format: i32, level: i32, max_out: i64) -> *mut u8
+
+@extern("C")
+@link("z")
+fn nova_rt_z_free(z: *mut u8)
+
+@extern("C")
+@link("z")
+fn nova_rt_z_feed(z: *mut u8, data: *mut u8, len: i64, mode: i32) -> i32
+
+@extern("C")
+@link("z")
+fn nova_rt_z_out_len(z: *mut u8) -> i64
+
+@extern("C")
+@link("z")
+fn nova_rt_z_out_take(z: *mut u8, dst: *mut u8)
+
+@extern("C")
+@link("z")
+fn nova_rt_z_ended(z: *mut u8) -> i32
+
+@extern("C")
+@link("z")
+fn nova_rt_z_total(z: *mut u8) -> i64
+
+@extern("C")
+@link("z")
+fn nova_rt_z_message(z: *mut u8, dst: *mut u8, capacity: i64) -> i64
+
+@extern("C")
+@link("z")
+fn nova_rt_crc32(start: i64, data: *mut u8, len: i64) -> i64
+
+@extern("C")
+@link("z")
+fn nova_rt_adler32(start: i64, data: *mut u8, len: i64) -> i64
+
+// Format d'un flux compressé.
+enum Format {
+    // RFC 1950 : en-tête de 2 octets, Adler-32 en fin (le « deflate » de HTTP)
+    Zlib,
+    // RFC 1952 : en-tête gzip, CRC-32 et taille (ISIZE) en fin, vérifiés
+    Gzip,
+    // RFC 1951 : blocs deflate seuls, sans en-tête ni somme de contrôle
+    Raw,
+    // décompression seulement : gzip si le premier octet est 0x1f, sinon zlib
+    Auto,
+}
+
+impl Format {
+    fn code(&self) -> i32 {
+        match self {
+            Zlib => { return 0 },
+            Gzip => { return 1 },
+            Raw => { return 2 },
+            Auto => { return 3 },
+        }
+    }
+}
+
+// Cause d'un échec de compression ou de décompression.
+enum CompressError {
+    // flux corrompu ; le texte est le diagnostic de zlib (en anglais)
+    BadData(string),
+    // somme de contrôle fausse (Adler-32 de zlib, CRC-32 de gzip)
+    BadChecksum,
+    // taille décompressée différente de celle du trailer gzip (ISIZE)
+    BadLength,
+    // les données s'arrêtent avant la fin du flux
+    Truncated,
+    // octets après la fin du flux (un autre membre gzip est accepté)
+    TrailingData,
+    // la sortie dépasserait `max_output` octets
+    TooLarge,
+    // mémoire épuisée
+    Memory,
+    // niveau hors de -1..=9
+    InvalidLevel(i32),
+    // format `Auto` demandé pour compresser
+    Unsupported,
+    // flux déjà terminé par `finish`
+    Finished,
+    // erreur inattendue de zlib
+    Internal,
+}
+
+impl CompressError {
+    // Description courte, en français.
+    fn message(&self) -> string {
+        match self {
+            BadData(detail) => {
+                let mut out = StringBuilder::from("données compressées invalides : ")
+                out.push_str(detail)
+                return out.to_string()
+            },
+            BadChecksum => { return String.from("somme de contrôle fausse (données corrompues)") },
+            BadLength => { return String.from("taille décompressée différente de celle annoncée") },
+            Truncated => { return String.from("données compressées tronquées") },
+            TrailingData => { return String.from("octets après la fin du flux compressé") },
+            TooLarge => { return String.from("sortie plus grande que la borne max_output") },
+            Memory => { return String.from("mémoire épuisée") },
+            InvalidLevel(level) => {
+                let mut out = StringBuilder::from("niveau de compression invalide : ")
+                let shown: i32 = *level
+                let digits: string = text::from_i64(shown as i64)
+                out.push_str(&digits)
+                return out.to_string()
+            },
+            Unsupported => { return String.from("format non disponible pour la compression") },
+            Finished => { return String.from("flux déjà terminé") },
+            Internal => { return String.from("erreur interne de zlib") },
+        }
+    }
+}
+
+// Nombre d'octets en `i64` (saturé : la borne d'une sortie n'a pas de sens
+// au-delà).
+fn wide(count: usize) -> i64 {
+    match try_as<i64>(count) {
+        Ok(value) => { return value },
+        Err(_) => { return 9223372036854775807 },
+    }
+    return 0
+}
+
+fn narrow(count: i64) -> usize {
+    match try_as<usize>(count) {
+        Ok(value) => { return value },
+        Err(_) => { return 0 },
+    }
+    return 0
+}
+
+// Contexte du runtime (NULL si zlib refuse ou si la mémoire manque).
+fn new_context(inflating: i32, format: i32, level: i32, max_out: i64) -> *mut u8 {
+    unsafe {
+        return nova_rt_z_new(inflating, format, level, max_out)
+    }
+}
+
+// Diagnostic de zlib sur la dernière donnée invalide.
+fn detail(ctx: *mut u8) -> string {
+    let mut buffer: Vec<u8> = Vec::with_capacity(160)
+    let mut text: string = String.from("")
+    unsafe {
+        let len: i64 = nova_rt_z_message(ctx, buffer.ptr, 160)
+        if len > 0 {
+            text = mem.string_from_raw(buffer.ptr, len)
+        }
+    }
+    return text
+}
+
+// Erreur d'un code d'échec du runtime.
+fn failure(ctx: *mut u8, code: i32) -> CompressError {
+    match code {
+        -1 => { return CompressError::BadData(detail(ctx)) },
+        -2 => { return CompressError::Truncated },
+        -3 => { return CompressError::TooLarge },
+        -4 => { return CompressError::Memory },
+        -5 => { return CompressError::TrailingData },
+        -7 => { return CompressError::BadChecksum },
+        -8 => { return CompressError::BadLength },
+        _ => { return CompressError::Internal },
+    }
+}
+
+// Sortie accumulée par le contexte, retirée de lui.
+fn take_output(ctx: *mut u8) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new()
+    unsafe {
+        let count = narrow(nova_rt_z_out_len(ctx))
+        out.reserve(count)
+        nova_rt_z_out_take(ctx, out.ptr)
+        out.len = count
+    }
+    return out
+}
+
+// Fournit `data` au contexte dans le `mode` du runtime (0 sans vidage, 1 fin
+// de l'entrée, 2 vidage synchronisé) et rend la sortie produite.
+fn run(ctx: *mut u8, data: &Vec<u8>, mode: i32) -> Result<Vec<u8>, CompressError> {
+    let mut code: i32 = 0
+    unsafe { code = nova_rt_z_feed(ctx, data.ptr, wide(data.len()), mode) }
+    if code < 0 {
+        return Err(failure(ctx, code))
+    }
+    return Ok(take_output(ctx))
+}
+
+// ----- flux de compression -----
+
+// Compresseur par morceaux : `feed` autant de fois que voulu, puis `finish`
+// une seule fois ; chaque appel rend les octets compressés prêts (éventuellement
+// aucun, zlib en garde pour mieux compresser). La concaténation de toutes les
+// sorties est le flux compressé.
+struct Deflater {
+    ctx: *mut u8,
+    finished: bool,
+}
+
+impl Deflater {
+    // `level` de -1 à 9 ; `Format::Auto` est refusé (`Unsupported`).
+    fn new(format: Format, level: i32) -> Result<Deflater, CompressError> {
+        if level < -1 || level > 9 {
+            return Err(CompressError::InvalidLevel(level))
+        }
+        let code = format.code()
+        if code == 3 {
+            return Err(CompressError::Unsupported)
+        }
+        let ctx = new_context(0, code, level, 0)
+        if mem.is_null(ctx) {
+            return Err(CompressError::Memory)
+        }
+        return Ok(Deflater { ctx: ctx, finished: false })
+    }
+
+    // Compresse `data` ; rend ce que zlib a produit jusqu'ici.
+    fn feed(&mut self, data: &Vec<u8>) -> Result<Vec<u8>, CompressError> {
+        if self.finished {
+            return Err(CompressError::Finished)
+        }
+        return run(self.ctx, data, 0)
+    }
+
+    // Comme `feed`, puis force la sortie de tout ce qui est en attente : le
+    // décompresseur peut décoder tout ce qui a été fourni (pour un protocole
+    // en messages ; coûte un peu de compression).
+    fn flush(&mut self, data: &Vec<u8>) -> Result<Vec<u8>, CompressError> {
+        if self.finished {
+            return Err(CompressError::Finished)
+        }
+        return run(self.ctx, data, 2)
+    }
+
+    // Termine le flux (en-tête de fin, somme de contrôle) ; rend le reste.
+    fn finish(&mut self) -> Result<Vec<u8>, CompressError> {
+        let none: Vec<u8> = Vec::new()
+        return self.finish_with(&none)
+    }
+
+    // `feed(data)` puis `finish()` en un seul appel.
+    fn finish_with(&mut self, data: &Vec<u8>) -> Result<Vec<u8>, CompressError> {
+        if self.finished {
+            return Err(CompressError::Finished)
+        }
+        self.finished = true
+        return run(self.ctx, data, 1)
+    }
+
+    fn drop(&mut self) {
+        unsafe { nova_rt_z_free(self.ctx) }
+    }
+}
+
+// ----- flux de décompression -----
+
+// Décompresseur par morceaux, à sortie bornée : `feed` autant de fois que
+// voulu, puis `finish`, qui vérifie que le flux est complet. `max_output`
+// borne la sortie TOTALE depuis la création (`TooLarge` au-delà).
+struct Inflater {
+    ctx: *mut u8,
+}
+
+impl Inflater {
+    fn new(format: Format, max_output: usize) -> Result<Inflater, CompressError> {
+        let ctx = new_context(1, format.code(), 0, wide(max_output))
+        if mem.is_null(ctx) {
+            return Err(CompressError::Memory)
+        }
+        return Ok(Inflater { ctx: ctx })
+    }
+
+    // Décompresse `data` (la suite du flux) ; rend les octets obtenus. Des
+    // octets après la fin du flux donnent `TrailingData` (sauf un membre gzip
+    // de plus).
+    fn feed(&mut self, data: &Vec<u8>) -> Result<Vec<u8>, CompressError> {
+        return run(self.ctx, data, 0)
+    }
+
+    // Fin des données : `Truncated` si le flux n'est pas complet (les octets
+    // restants éventuels sont rendus).
+    fn finish(&mut self) -> Result<Vec<u8>, CompressError> {
+        let none: Vec<u8> = Vec::new()
+        return run(self.ctx, &none, 1)
+    }
+
+    // Vrai si la fin du flux a été lue.
+    fn is_finished(&self) -> bool {
+        let mut ended: i32 = 0
+        unsafe { ended = nova_rt_z_ended(self.ctx) }
+        return ended != 0
+    }
+
+    // Octets décompressés depuis la création.
+    fn total_out(&self) -> u64 {
+        let mut total: i64 = 0
+        unsafe { total = nova_rt_z_total(self.ctx) }
+        return try_as<u64>(total).unwrap_or(0)
+    }
+
+    fn drop(&mut self) {
+        unsafe { nova_rt_z_free(self.ctx) }
+    }
+}
+
+// ----- en une passe -----
+
+// Compresse `data` dans le `format` donné (`level` de -1 à 9).
+fn compress(data: &Vec<u8>, format: Format, level: i32) -> Result<Vec<u8>, CompressError> {
+    let mut z = Deflater::new(format, level)?
+    return z.finish_with(data)
+}
+
+// Décompresse `data` (`format` : voir `Format`) ; la sortie ne dépasse pas
+// `max_output` octets (`TooLarge` sinon). Le flux doit être complet
+// (`Truncated`) et seul (`TrailingData`), les membres gzip concaténés étant
+// permis.
+fn decompress(data: &Vec<u8>, format: Format, max_output: usize) -> Result<Vec<u8>, CompressError> {
+    let mut z = Inflater::new(format, max_output)?
+    return run(z.ctx, data, 1)
+}
+
+// zlib (RFC 1950).
+fn deflate(data: &Vec<u8>, level: i32) -> Result<Vec<u8>, CompressError> {
+    return compress(data, Format::Zlib, level)
+}
+
+fn inflate(data: &Vec<u8>, max_output: usize) -> Result<Vec<u8>, CompressError> {
+    return decompress(data, Format::Zlib, max_output)
+}
+
+// gzip (RFC 1952) : le contenu d'un fichier `.gz` ; en-tête sans nom ni date.
+fn gzip(data: &Vec<u8>, level: i32) -> Result<Vec<u8>, CompressError> {
+    return compress(data, Format::Gzip, level)
+}
+
+fn gunzip(data: &Vec<u8>, max_output: usize) -> Result<Vec<u8>, CompressError> {
+    return decompress(data, Format::Gzip, max_output)
+}
+
+// deflate brut (RFC 1951), sans en-tête ni somme de contrôle.
+fn deflate_raw(data: &Vec<u8>, level: i32) -> Result<Vec<u8>, CompressError> {
+    return compress(data, Format::Raw, level)
+}
+
+fn inflate_raw(data: &Vec<u8>, max_output: usize) -> Result<Vec<u8>, CompressError> {
+    return decompress(data, Format::Raw, max_output)
+}
+
+// Variantes sur du texte (octets quelconques, non validés en UTF-8).
+fn deflate_text(data: &str, level: i32) -> Result<Vec<u8>, CompressError> {
+    let bytes = text::to_bytes(data)
+    return deflate(&bytes, level)
+}
+
+fn inflate_text(data: &Vec<u8>, max_output: usize) -> Result<string, CompressError> {
+    let bytes = inflate(data, max_output)?
+    return Ok(text::from_bytes(&bytes))
+}
+
+fn gzip_text(data: &str, level: i32) -> Result<Vec<u8>, CompressError> {
+    let bytes = text::to_bytes(data)
+    return gzip(&bytes, level)
+}
+
+fn gunzip_text(data: &Vec<u8>, max_output: usize) -> Result<string, CompressError> {
+    let bytes = gunzip(data, max_output)?
+    return Ok(text::from_bytes(&bytes))
+}
+
+// ----- sommes de contrôle -----
+
+fn low_u32(value: i64) -> u32 {
+    return try_as<u32>(value).unwrap_or(0)
+}
+
+// CRC-32 (IEEE 802.3, celui de gzip, PNG, zip) des octets de `data`.
+fn crc32(data: &Vec<u8>) -> u32 {
+    return crc32_update(0, data)
+}
+
+// Poursuit un CRC-32 : `crc32_update(crc32(a), b)` = `crc32(a ++ b)`.
+fn crc32_update(crc: u32, data: &Vec<u8>) -> u32 {
+    let mut out: i64 = 0
+    unsafe { out = nova_rt_crc32(crc as i64, data.ptr, wide(data.len())) }
+    return low_u32(out)
+}
+
+// Adler-32 (RFC 1950) des octets de `data`.
+fn adler32(data: &Vec<u8>) -> u32 {
+    return adler32_update(1, data)
+}
+
+// Poursuit un Adler-32 (départ : 1).
+fn adler32_update(sum: u32, data: &Vec<u8>) -> u32 {
+    let mut out: i64 = 0
+    unsafe { out = nova_rt_adler32(sum as i64, data.ptr, wide(data.len())) }
+    return low_u32(out)
+}

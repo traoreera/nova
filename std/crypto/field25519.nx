@@ -1,0 +1,229 @@
+// Arithmétique du corps F_p, p = 2^255 - 19 (nova.md §23.44) : brique interne
+// de `crypto::x25519` et `crypto::ed25519`.
+//
+// Un élément est un `[i64; 16]` de 16 limbes de 16 bits (petit-boutiennes),
+// dans l'esprit de TweetNaCl : les limbes peuvent déborder légèrement après
+// une addition ou une soustraction (jusqu'à ±2^17) ; `fe_mul` renormalise
+// (deux passes de retenues). Aucune fonction ne branche sur la valeur d'un
+// élément ; le test d'égalité et la parité passent par `fe_pack`, qui réduit
+// complètement. Les tableaux sont toujours des locaux ou des paramètres par
+// valeur (indexer un champ par une référence recopierait le tableau entier).
+//
+// Code non audité.
+
+use std::collections::vec::Vec;
+
+fn fe_zero() -> [i64; 16] {
+    return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+fn fe_one() -> [i64; 16] {
+    return [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+// 121665 = (A - 2) / 4 pour la courbe de Montgomery d'équation y^2 = x^3 +
+// 486662 x^2 + x (RFC 7748 §4.1).
+fn fe_a24() -> [i64; 16] {
+    return [0xdb41, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+// d = -121665 / 121666 (RFC 8032 §5.1) de la courbe d'Edwards.
+fn fe_d() -> [i64; 16] {
+    return [0x78a3, 0x1359, 0x4dca, 0x75eb, 0xd8ab, 0x4141, 0x0a4d, 0x0070, 0xe898, 0x7779, 0x4079, 0x8cc7, 0xfe73, 0x2b6f, 0x6cee, 0x5203]
+}
+
+// 2d.
+fn fe_d2() -> [i64; 16] {
+    return [0xf159, 0x26b2, 0x9b94, 0xebd6, 0xb156, 0x8283, 0x149a, 0x00e0, 0xd130, 0xeef3, 0x80f2, 0x198e, 0xfce7, 0x56df, 0xd9dc, 0x2406]
+}
+
+// sqrt(-1) = 2^((p - 1) / 4).
+fn fe_sqrt_m1() -> [i64; 16] {
+    return [0xa0b0, 0x4a0e, 0x1b27, 0xc4ee, 0xe478, 0xad2f, 0x1806, 0x2f43, 0xd7a7, 0x3dfb, 0x0099, 0x2b4d, 0xdf0b, 0x4fc1, 0x2480, 0x2b83]
+}
+
+fn zero_bytes32() -> [u8; 32] {
+    return [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+}
+
+fn fe_add(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
+    let mut o = a
+    let mut i: usize = 0
+    while i < 16 {
+        o[i] = a[i] + b[i]
+        i += 1
+    }
+    return o
+}
+
+fn fe_sub(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
+    let mut o = a
+    let mut i: usize = 0
+    while i < 16 {
+        o[i] = a[i] - b[i]
+        i += 1
+    }
+    return o
+}
+
+// Propage les retenues : chaque limbe revient dans [0, 2^16) sauf le
+// premier, qui absorbe 38 fois la retenue sortante (2^256 = 38 modulo p).
+fn fe_carry(a: [i64; 16]) -> [i64; 16] {
+    let mut o = a
+    let mut i: usize = 0
+    while i < 15 {
+        o[i] = o[i] + 65536
+        let c = o[i] >> 16
+        o[i + 1] = o[i + 1] + (c - 1)
+        o[i] = o[i] - (c << 16)
+        i += 1
+    }
+    o[15] = o[15] + 65536
+    let c = o[15] >> 16
+    o[0] = o[0] + (c - 1) * 38
+    o[15] = o[15] - (c << 16)
+    return o
+}
+
+// Produit : 31 produits partiels, repli des limbes 16..30 (2^256 = 38), puis
+// deux passes de retenues.
+fn fe_mul(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
+    let mut t: [i64; 31] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    let mut i: usize = 0
+    while i < 16 {
+        let ai = a[i]
+        let mut j: usize = 0
+        while j < 16 {
+            t[i + j] = t[i + j] + ai * b[j]
+            j += 1
+        }
+        i += 1
+    }
+    i = 0
+    while i < 15 {
+        t[i] = t[i] + t[i + 16] * 38
+        i += 1
+    }
+    let mut o = a
+    i = 0
+    while i < 16 {
+        o[i] = t[i]
+        i += 1
+    }
+    return fe_carry(fe_carry(o))
+}
+
+fn fe_square(a: [i64; 16]) -> [i64; 16] {
+    return fe_mul(a, a)
+}
+
+// `p` si `bit` vaut 0, `q` si `bit` vaut 1 (sans branche).
+fn fe_select(p: [i64; 16], q: [i64; 16], bit: i64) -> [i64; 16] {
+    let mask: i64 = -bit
+    let mut o = p
+    let mut i: usize = 0
+    while i < 16 {
+        o[i] = p[i] ^ (mask & (p[i] ^ q[i]))
+        i += 1
+    }
+    return o
+}
+
+// a^(p-2) = 1/a (petit théorème de Fermat) ; 0 pour 0.
+fn fe_invert(a: [i64; 16]) -> [i64; 16] {
+    let mut c = a
+    let mut e: i64 = 253
+    while e >= 0 {
+        c = fe_square(c)
+        if e != 2 && e != 4 {
+            c = fe_mul(c, a)
+        }
+        e -= 1
+    }
+    return c
+}
+
+// a^((p-5)/8) = a^(2^252 - 3), pour la racine carrée de la décompression.
+fn fe_pow2523(a: [i64; 16]) -> [i64; 16] {
+    let mut c = a
+    let mut e: i64 = 250
+    while e >= 0 {
+        c = fe_square(c)
+        if e != 1 {
+            c = fe_mul(c, a)
+        }
+        e -= 1
+    }
+    return c
+}
+
+// 32 octets petit-boutiens (le bit 255 est ignoré) -> élément.
+fn fe_unpack(data: &Vec<u8>, at: usize) -> [i64; 16] {
+    let mut o = fe_zero()
+    let mut i: usize = 0
+    while i < 16 {
+        let low: u8 = *data.get(at + i * 2)
+        let high: u8 = *data.get(at + i * 2 + 1)
+        o[i] = (low as i64) + ((high as i64) << 8)
+        i += 1
+    }
+    o[15] = o[15] & 0x7fff
+    return o
+}
+
+// Élément -> 32 octets petit-boutiens, réduit complètement modulo p (trois
+// passes de retenues, puis deux soustractions conditionnelles de p).
+fn fe_pack(n: [i64; 16]) -> [u8; 32] {
+    let mut t = fe_carry(fe_carry(fe_carry(n)))
+    let mut round: usize = 0
+    while round < 2 {
+        let mut m = fe_zero()
+        m[0] = t[0] - 0xffed
+        let mut i: usize = 1
+        while i < 15 {
+            m[i] = t[i] - 0xffff - ((m[i - 1] >> 16) & 1)
+            m[i - 1] = m[i - 1] & 0xffff
+            i += 1
+        }
+        m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1)
+        let borrow = (m[15] >> 16) & 1
+        m[14] = m[14] & 0xffff
+        // sans retenue sortante, t >= p : on garde t - p
+        t = fe_select(m, t, borrow)
+        round += 1
+    }
+    let mut out = zero_bytes32()
+    let mut i: usize = 0
+    while i < 16 {
+        let limb = t[i]
+        out[i * 2] = try_as<u8>(limb & 0xff).unwrap()
+        out[i * 2 + 1] = try_as<u8>((limb >> 8) & 0xff).unwrap()
+        i += 1
+    }
+    return out
+}
+
+// Parité du représentant canonique (bit de poids faible).
+fn fe_parity(a: [i64; 16]) -> u8 {
+    let bytes = fe_pack(a)
+    return bytes[0] & 1
+}
+
+// Égalité modulo p (comparaison des représentants canoniques).
+fn fe_equal(a: [i64; 16], b: [i64; 16]) -> bool {
+    let x = fe_pack(a)
+    let y = fe_pack(b)
+    let mut diff: u8 = 0
+    let mut i: usize = 0
+    while i < 32 {
+        diff = diff | (x[i] ^ y[i])
+        i += 1
+    }
+    return diff == 0
+}

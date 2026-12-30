@@ -1,0 +1,583 @@
+// CSV (RFC 4180) : lecture, écriture et table à en-têtes (nova.md §23.40).
+//
+//   use std::csv;
+//   use std::csv::Table;
+//   match csv::parse("nom,age\nAwa,31\n\"Kofi, Jr\",\"12\"\"5\"\n") {
+//       Ok(rows) => { print(rows.len()) },                  // 3 lignes
+//       Err(e) => { print(e.describe()) },
+//   }
+//
+//   let rows: Vec<Vec<string>> = ...
+//   print(csv::write(&rows))                                 // guillemets seulement si nécessaire
+//
+//   match Table::parse("nom,age\nAwa,31\n") {
+//       Ok(table) => { print(table.get(0, "age").unwrap()) },    // 31
+//       Err(e) => { print(e.describe()) },
+//   }
+//
+// Les textes sont des octets : le délimiteur et le guillemet sont des octets
+// ASCII (`u8`), les champs ne sont pas validés en UTF-8, et les colonnes des
+// erreurs comptent des caractères UTF-8 (les octets de continuation ne comptent
+// pas). Un champ entre guillemets peut contenir le délimiteur, des sauts de
+// ligne (conservés tels quels, `\r\n` compris) et des guillemets doublés. Hors
+// guillemets, `\n`, `\r\n` et un `\r` isolé terminent la ligne. Un BOM UTF-8 de
+// tête est ignoré ; la ligne vide après le dernier saut de ligne n'est pas une
+// ligne. Un guillemet au milieu d'un champ non quoté, un guillemet jamais
+// refermé et du texte entre un guillemet fermant et le délimiteur sont des
+// erreurs. Toute lecture est bornée par `Options` (champ, champs par ligne,
+// lignes, cellules) : une entrée hostile donne une erreur, pas une saturation
+// de la mémoire.
+
+use std::collections::vec::Vec;
+use std::text;
+use std::text::StringBuilder;
+
+// Erreur de lecture : ce qui ne va pas, et où (ligne et colonne, à partir de 1 ;
+// 0 et 0 pour des options invalides).
+struct CsvError {
+    message: string,
+    line: usize,
+    column: usize,
+}
+
+impl CsvError {
+    // `message (ligne L, colonne C)`
+    fn describe(&self) -> string {
+        let mut out = StringBuilder::new()
+        out.push_str(&self.message)
+        if self.line > 0 {
+            out.push_str(" (ligne ")
+            let line: string = number(self.line)
+            out.push_str(&line)
+            out.push_str(", colonne ")
+            let column: string = number(self.column)
+            out.push_str(&column)
+            out.push_byte(41)
+        }
+        return out.to_string()
+    }
+}
+
+// Réglages de lecture et d'écriture.
+//   delimiter / quote     octets ASCII distincts, ni `\n` ni `\r` ;
+//   trim                  lecture : ignore les espaces et tabulations autour d'un champ ;
+//                         écriture : met entre guillemets un champ qui en commence ou finit par ;
+//   strict                lecture : toutes les lignes ont autant de champs que la première ;
+//   skip_empty_lines      lecture : une ligne vide (hors guillemets) n'est pas une ligne ;
+//   crlf                  écriture : `\r\n` (RFC 4180) plutôt que `\n` ;
+//   max_*                 bornes de lecture (champ en octets, champs par ligne, lignes, cellules).
+struct Options {
+    delimiter: u8,
+    quote: u8,
+    trim: bool,
+    strict: bool,
+    skip_empty_lines: bool,
+    crlf: bool,
+    max_field_bytes: usize,
+    max_fields: usize,
+    max_rows: usize,
+    max_cells: usize,
+}
+
+impl Options {
+    // `,` et `"`, ni `trim` ni `strict`, fins de ligne `\n` ; champ de 1 Mio au plus,
+    // 16 384 champs par ligne, 1 000 000 de lignes, 5 000 000 de cellules.
+    fn new() -> Options {
+        return Options {
+            delimiter: 44,
+            quote: 34,
+            trim: false,
+            strict: false,
+            skip_empty_lines: false,
+            crlf: false,
+            max_field_bytes: 1048576,
+            max_fields: 16384,
+            max_rows: 1000000,
+            max_cells: 5000000,
+        }
+    }
+
+    // Réglages par défaut avec un autre délimiteur (`;` = 59, tabulation = 9).
+    fn with_delimiter(delimiter: u8) -> Options {
+        let mut options = Options::new()
+        options.delimiter = delimiter
+        return options
+    }
+}
+
+fn number(value: usize) -> string {
+    return text::from_i64(try_as<i64>(value).unwrap())
+}
+
+fn bad_options(message: &str) -> CsvError {
+    return CsvError { message: String.from(message), line: 0, column: 0 }
+}
+
+fn check_options(options: &Options) -> Result<bool, CsvError> {
+    let d: u8 = options.delimiter
+    let q: u8 = options.quote
+    if d == 10 || d == 13 || q == 10 || q == 13 {
+        return Err(bad_options("options invalides : le délimiteur et le guillemet ne peuvent pas être un saut de ligne"))
+    }
+    if d == q {
+        return Err(bad_options("options invalides : le délimiteur et le guillemet sont le même octet"))
+    }
+    if d >= 128 || q >= 128 {
+        return Err(bad_options("options invalides : le délimiteur et le guillemet doivent être des octets ASCII"))
+    }
+    return Ok(true)
+}
+
+// ----- lecture -----
+
+// Le texte lu directement par son pointeur (pas de copie) : le `Parser` ne
+// survit pas à `input`.
+struct Parser {
+    data: *const u8,
+    len: usize,
+    pos: usize,
+    origin: usize,
+}
+
+fn byte_in(data: *const u8, index: usize) -> u8 {
+    unsafe {
+        return mem.read<u8>(data, index)
+    }
+}
+
+// Erreur à l'octet `at` : ligne et colonne recalculées depuis le début du texte
+// (seulement quand une erreur survient).
+fn fail_at(parser: &mut Parser, at: usize, message: &str) -> CsvError {
+    let mut line: usize = 1
+    let mut column: usize = 1
+    let total: usize = parser.len
+    let mut i: usize = parser.origin
+    while i < at && i < total {
+        let byte: u8 = byte_in(parser.data, i)
+        if byte == 10 {
+            line += 1
+            column = 1
+        } else if byte == 13 {
+            if !(i + 1 < total && byte_in(parser.data, i + 1) == 10) {
+                line += 1
+                column = 1
+            }
+        } else if (byte & 192) != 128 {
+            column += 1
+        }
+        i += 1
+    }
+    return CsvError { message: String.from(message), line: line, column: column }
+}
+
+fn at_end(parser: &mut Parser) -> bool {
+    return parser.pos >= parser.len
+}
+
+fn current(parser: &mut Parser) -> u8 {
+    return byte_in(parser.data, parser.pos)
+}
+
+// Passe la fin de ligne courante (`\n`, `\r\n` ou `\r` isolé).
+fn skip_eol(parser: &mut Parser) {
+    let byte: u8 = current(parser)
+    parser.pos += 1
+    if byte == 13 && !at_end(parser) && current(parser) == 10 {
+        parser.pos += 1
+    }
+}
+
+fn is_blank(byte: u8, options: &Options) -> bool {
+    return (byte == 32 || byte == 9) && byte != options.delimiter && byte != options.quote
+}
+
+fn skip_blanks(parser: &mut Parser, options: &Options) {
+    while !at_end(parser) && is_blank(current(parser), options) {
+        parser.pos += 1
+    }
+}
+
+fn too_long(parser: &mut Parser, at: usize, options: &Options) -> CsvError {
+    let mut message = StringBuilder::from("champ trop long (plus de ")
+    let limit: string = number(options.max_field_bytes)
+    message.push_str(&limit)
+    message.push_str(" octets)")
+    let text: string = message.to_string()
+    return fail_at(parser, at, &text)
+}
+
+// Lit un champ (le curseur est sur son premier octet, ou sur la fin) ; le
+// curseur s'arrête sur le délimiteur, la fin de ligne ou la fin du texte.
+fn parse_field(parser: &mut Parser, options: &Options, field: &mut StringBuilder) -> Result<string, CsvError> {
+    field.clear()
+    if options.trim {
+        skip_blanks(parser, options)
+    }
+    if !at_end(parser) && current(parser) == options.quote {
+        let open: usize = parser.pos
+        parser.pos += 1
+        while true {
+            if at_end(parser) {
+                return Err(fail_at(parser, open, "guillemet non fermé"))
+            }
+            let byte: u8 = current(parser)
+            parser.pos += 1
+            if byte == options.quote {
+                if !at_end(parser) && current(parser) == options.quote {
+                    field.push_byte(byte)
+                    parser.pos += 1
+                } else {
+                    break
+                }
+            } else {
+                field.push_byte(byte)
+            }
+            if field.len() > options.max_field_bytes {
+                return Err(too_long(parser, open, options))
+            }
+        }
+        if options.trim {
+            skip_blanks(parser, options)
+        }
+        if !at_end(parser) {
+            let byte: u8 = current(parser)
+            if byte != options.delimiter && byte != 10 && byte != 13 {
+                return Err(fail_at(parser, parser.pos, "caractère inattendu après un champ entre guillemets"))
+            }
+        }
+        return Ok(field.to_string())
+    }
+    let start: usize = parser.pos
+    // longueur du champ jusqu'au dernier octet qui n'est pas un blanc (pour `trim`)
+    let mut kept: usize = 0
+    while !at_end(parser) {
+        let byte: u8 = current(parser)
+        if byte == options.delimiter || byte == 10 || byte == 13 {
+            break
+        }
+        if byte == options.quote {
+            return Err(fail_at(parser, parser.pos, "guillemet au milieu d'un champ non quoté"))
+        }
+        field.push_byte(byte)
+        if !is_blank(byte, options) {
+            kept = field.len()
+        }
+        parser.pos += 1
+        if field.len() > options.max_field_bytes {
+            return Err(too_long(parser, start, options))
+        }
+    }
+    if options.trim && kept < field.len() {
+        return Ok(text::substring(field.as_str(), 0, kept))
+    }
+    return Ok(field.to_string())
+}
+
+// Lit une ligne ; le curseur sur son premier octet, puis après sa fin de ligne.
+fn parse_row(parser: &mut Parser, options: &Options, field: &mut StringBuilder, cells: &mut usize) -> Result<Vec<string>, CsvError> {
+    let mut row: Vec<string> = Vec::new()
+    while true {
+        let start: usize = parser.pos
+        let value: string = parse_field(parser, options, field)?
+        row.push(value)
+        *cells += 1
+        if row.len() > options.max_fields {
+            let mut message = StringBuilder::from("trop de champs dans une ligne (plus de ")
+            let limit: string = number(options.max_fields)
+            message.push_str(&limit)
+            message.push_byte(41)
+            let text: string = message.to_string()
+            return Err(fail_at(parser, start, &text))
+        }
+        if *cells > options.max_cells {
+            let mut message = StringBuilder::from("trop de cellules (plus de ")
+            let limit: string = number(options.max_cells)
+            message.push_str(&limit)
+            message.push_byte(41)
+            let text: string = message.to_string()
+            return Err(fail_at(parser, start, &text))
+        }
+        if at_end(parser) {
+            return Ok(row)
+        }
+        if current(parser) == options.delimiter {
+            parser.pos += 1
+        } else {
+            skip_eol(parser)
+            return Ok(row)
+        }
+    }
+    return Ok(row)
+}
+
+fn input_pointer(input: &str) -> *const u8 {
+    unsafe {
+        return mem.str_ptr(input)
+    }
+}
+
+// Lit un texte CSV avec les réglages `options`.
+fn parse_with(input: &str, options: &Options) -> Result<Vec<Vec<string>>, CsvError> {
+    check_options(options)?
+    let mut parser = Parser { data: input_pointer(input), len: mem.str_len(input), pos: 0, origin: 0 }
+    if parser.len >= 3 && byte_in(parser.data, 0) == 239 && byte_in(parser.data, 1) == 187 && byte_in(parser.data, 2) == 191 {
+        parser.pos = 3
+        parser.origin = 3
+    }
+    let mut rows: Vec<Vec<string>> = Vec::new()
+    let mut field = StringBuilder::new()
+    let mut cells: usize = 0
+    let mut expected: usize = 0
+    while !at_end(&mut parser) {
+        let start: usize = parser.pos
+        let byte: u8 = current(&mut parser)
+        if (byte == 10 || byte == 13) && options.skip_empty_lines {
+            skip_eol(&mut parser)
+            continue
+        }
+        if rows.len() >= options.max_rows {
+            let mut message = StringBuilder::from("trop de lignes (plus de ")
+            let limit: string = number(options.max_rows)
+            message.push_str(&limit)
+            message.push_byte(41)
+            let text: string = message.to_string()
+            return Err(fail_at(&mut parser, start, &text))
+        }
+        let row: Vec<string> = parse_row(&mut parser, options, &mut field, &mut cells)?
+        if options.strict {
+            if rows.len() == 0 {
+                expected = row.len()
+            } else if row.len() != expected {
+                let mut message = StringBuilder::from("nombre de champs incohérent : ")
+                let found: string = number(row.len())
+                message.push_str(&found)
+                message.push_str(" au lieu de ")
+                let wanted: string = number(expected)
+                message.push_str(&wanted)
+                let text: string = message.to_string()
+                return Err(fail_at(&mut parser, start, &text))
+            }
+        }
+        rows.push(row)
+    }
+    return Ok(rows)
+}
+
+// Lit un texte CSV : `,` et `"`, sans borne de cohérence entre les lignes.
+fn parse(input: &str) -> Result<Vec<Vec<string>>, CsvError> {
+    let options = Options::new()
+    return parse_with(input, &options)
+}
+
+// ----- écriture -----
+
+// Vrai si `value` doit être entouré de guillemets pour être relu à l'identique.
+fn needs_quote(value: &str, options: &Options, alone: bool, first: bool) -> bool {
+    let count: usize = mem.str_len(value)
+    if count == 0 {
+        // une ligne réduite à un champ vide serait une ligne vide
+        return alone
+    }
+    let mut i: usize = 0
+    while i < count {
+        let byte: u8 = text::byte_at(value, i)
+        if byte == options.delimiter || byte == options.quote || byte == 10 || byte == 13 {
+            return true
+        }
+        i += 1
+    }
+    if options.trim {
+        if is_blank(text::byte_at(value, 0), options) || is_blank(text::byte_at(value, count - 1), options) {
+            return true
+        }
+    }
+    if first && count >= 3 && text::byte_at(value, 0) == 239 && text::byte_at(value, 1) == 187 && text::byte_at(value, 2) == 191 {
+        // sinon le BOM de tête serait ignoré à la relecture
+        return true
+    }
+    return false
+}
+
+// `push_str` réalloue au plus juste à chaque appel : on garantit d'abord une
+// croissance géométrique, pour que l'écriture d'un gros fichier reste linéaire.
+fn put(out: &mut StringBuilder, value: &str) {
+    let need: usize = out.bytes.len + mem.str_len(value)
+    if need > out.bytes.cap {
+        let mut grown: usize = out.bytes.cap * 2
+        if grown < need {
+            grown = need
+        }
+        out.bytes.reserve(grown)
+    }
+    out.push_str(value)
+}
+
+fn write_field(out: &mut StringBuilder, value: &str, options: &Options, quoted: bool) {
+    if !quoted {
+        put(out, value)
+        return
+    }
+    out.push_byte(options.quote)
+    let count: usize = mem.str_len(value)
+    let mut i: usize = 0
+    while i < count {
+        let byte: u8 = text::byte_at(value, i)
+        if byte == options.quote {
+            out.push_byte(byte)
+        }
+        out.push_byte(byte)
+        i += 1
+    }
+    out.push_byte(options.quote)
+}
+
+// Écrit `rows` avec les réglages `options` (délimiteur, guillemet, `trim`,
+// `crlf`) : chaque ligne finit par une fin de ligne ; une ligne sans aucun champ
+// s'écrit comme une ligne vide et se relit comme une ligne d'un champ vide.
+fn write_with(rows: &Vec<Vec<string>>, options: &Options) -> Result<string, CsvError> {
+    check_options(options)?
+    let mut out = StringBuilder::new()
+    let mut r: usize = 0
+    while r < rows.len() {
+        let row: &Vec<string> = rows.get(r)
+        let mut c: usize = 0
+        while c < row.len() {
+            if c > 0 {
+                out.push_byte(options.delimiter)
+            }
+            let value: &string = row.get(c)
+            let quoted: bool = needs_quote(value, options, row.len() == 1, r == 0 && c == 0)
+            write_field(&mut out, value, options, quoted)
+            c += 1
+        }
+        if options.crlf {
+            out.push_byte(13)
+        }
+        out.push_byte(10)
+        r += 1
+    }
+    return Ok(out.to_string())
+}
+
+// Écrit `rows` en CSV : `,`, guillemets seulement quand un champ contient une
+// virgule, un guillemet ou un saut de ligne (ou est l'unique champ vide d'une
+// ligne), fins de ligne `\n`.
+fn write(rows: &Vec<Vec<string>>) -> string {
+    let options = Options::new()
+    match write_with(rows, &options) {
+        Ok(text) => { return text },
+        Err(e) => { return String.from("") },
+    }
+    return String.from("")
+}
+
+// ----- table à en-têtes -----
+
+// Table : la première ligne donne les noms des colonnes.
+struct Table {
+    headers: Vec<string>,
+    rows: Vec<Vec<string>>,
+}
+
+impl Table {
+    // Lit un CSV dont la première ligne est l'en-tête ; toutes les lignes doivent
+    // avoir autant de champs que l'en-tête (réglages par défaut, `strict`).
+    fn parse(input: &str) -> Result<Table, CsvError> {
+        let mut options = Options::new()
+        options.strict = true
+        return Table::parse_with(input, &options)
+    }
+
+    // Comme `parse`, avec des réglages choisis (sans `strict`, une ligne trop
+    // courte ou trop longue est acceptée : `get` rend `None` pour une cellule absente).
+    fn parse_with(input: &str, options: &Options) -> Result<Table, CsvError> {
+        let mut all: Vec<Vec<string>> = parse_with(input, options)?
+        if all.len() == 0 {
+            return Err(CsvError { message: String.from("aucune ligne d'en-têtes"), line: 1, column: 1 })
+        }
+        let empty: Vec<string> = Vec::new()
+        let headers: Vec<string> = all.replace(0, empty)
+        let mut rows: Vec<Vec<string>> = Vec::with_capacity(all.len() - 1)
+        let mut i: usize = 1
+        while i < all.len() {
+            let blank: Vec<string> = Vec::new()
+            rows.push(all.replace(i, blank))
+            i += 1
+        }
+        return Ok(Table { headers: headers, rows: rows })
+    }
+
+    // Noms des colonnes.
+    fn headers(&self) -> &Vec<string> {
+        return &self.headers
+    }
+
+    // Lignes de données (sans l'en-tête).
+    fn rows(&self) -> &Vec<Vec<string>> {
+        return &self.rows
+    }
+
+    // Nombre de lignes de données.
+    fn len(&self) -> usize {
+        return self.rows.len()
+    }
+
+    // Indice de la première colonne nommée `name`.
+    fn column_index(&self, name: &str) -> Option<usize> {
+        let mut i: usize = 0
+        while i < self.headers.len() {
+            if self.headers.get(i) == name {
+                return Some(i)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    // Cellule (`row`, `column`), en indices à partir de 0 ; `None` hors de la table.
+    fn cell(&self, row: usize, column: usize) -> Option<string> {
+        if row >= self.rows.len() {
+            return None
+        }
+        let line: &Vec<string> = self.rows.get(row)
+        if column >= line.len() {
+            return None
+        }
+        return Some(String.from(line.get(column)))
+    }
+
+    // Cellule de la ligne `row` dans la colonne nommée `column` ; `None` si la
+    // colonne n'existe pas, si la ligne est absente ou trop courte.
+    fn get(&self, row: usize, column: &str) -> Option<string> {
+        match self.column_index(column) {
+            Some(index) => { return self.cell(row, index) },
+            None => { return None },
+        }
+        return None
+    }
+
+    // Écrit la table (en-tête puis lignes) comme `write`.
+    fn to_string(&self) -> string {
+        let mut all: Vec<Vec<string>> = Vec::new()
+        let mut head: Vec<string> = Vec::new()
+        let mut i: usize = 0
+        while i < self.headers.len() {
+            head.push(String.from(self.headers.get(i)))
+            i += 1
+        }
+        all.push(head)
+        let mut r: usize = 0
+        while r < self.rows.len() {
+            let line: &Vec<string> = self.rows.get(r)
+            let mut copy: Vec<string> = Vec::new()
+            let mut c: usize = 0
+            while c < line.len() {
+                copy.push(String.from(line.get(c)))
+                c += 1
+            }
+            all.push(copy)
+            r += 1
+        }
+        return write(&all)
+    }
+}

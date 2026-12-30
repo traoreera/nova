@@ -173,3 +173,76 @@ fn main() -> i32 {
     let attendu = "0 1901da1c9f699b48f6b2636e65cbf73abf99d0441ef67f5c540a42f7051dec6f";
     assert_eq!(lignes, [attendu]);
 }
+
+/// SHA-1 (RFC 3174, utilisé par la poignée de main WebSocket) : vecteurs
+/// officiels, le million de `a`, et un calcul coupé en deux à chaque position
+/// d'un message de 200 octets.
+#[test]
+fn sha1_suit_les_vecteurs_officiels() {
+    let lignes = executer(
+        r#"
+use std::collections::vec::Vec;
+use std::crypto;
+use std::text::StringBuilder;
+
+fn show(label: &str, digest: Vec<u8>) {
+    print(label, crypto::to_hex(&digest))
+}
+
+fn message(count: usize) -> string {
+    let mut out = StringBuilder::new()
+    let mut i: usize = 0
+    while i < count {
+        let offset: u8 = try_as<u8>(i % 26).unwrap()
+        out.push_byte(97 + offset)
+        i += 1
+    }
+    return out.to_string()
+}
+
+fn main() -> i32 {
+    show("vide", crypto::sha1(""))
+    show("abc", crypto::sha1("abc"))
+    show("deux-blocs", crypto::sha1("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))
+    let mut million = crypto::Sha1::new()
+    let mut i: usize = 0
+    while i < 1000000 {
+        million.update_byte(97)
+        i += 1
+    }
+    show("million", million.finish())
+    let whole: string = message(200)
+    let reference: Vec<u8> = crypto::sha1(&whole)
+    let expected: string = crypto::to_hex(&reference)
+    let mut same: bool = true
+    let mut cut: usize = 0
+    while cut <= 200 {
+        let mut h = crypto::Sha1::new()
+        let first: string = text_slice(&whole, 0, cut)
+        let second: string = text_slice(&whole, cut, 200)
+        h.update(&first)
+        h.update(&second)
+        let digest: Vec<u8> = h.finish()
+        if crypto::to_hex(&digest) != expected {
+            same = false
+        }
+        cut += 1
+    }
+    print("coupures", same)
+    return 0
+}
+
+fn text_slice(value: &str, start: usize, end: usize) -> string {
+    return std::text::substring(value, start, end)
+}
+"#,
+    );
+    let attendu = [
+        "vide da39a3ee5e6b4b0d3255bfef95601890afd80709",
+        "abc a9993e364706816aba3e25717850c26c9cd0d89d",
+        "deux-blocs 84983e441c3bd26ebaae4aa1f95129e5e54670f1",
+        "million 34aa973cd4c4daa4f61eeb2bdbad27316534016f",
+        "coupures true",
+    ];
+    assert_eq!(lignes, attendu);
+}
