@@ -1,0 +1,189 @@
+// Server-Sent Events (`text/event-stream`, nova.md §23.37).
+//
+//   fn flux(etat: &i64, requete: &Request, mut connexion: TcpStream) {   // Server::stream (ou `Conn`, Server::stream_conn)
+//       sse::send(&mut connexion, "tick", "1")
+//       sse::send(&mut connexion, "", "ligne 1\nligne 2")                // deux `data:`
+//       sse::keepalive(&mut connexion)
+//   }
+//
+// `Server::stream` envoie lui-même l'en-tête ; `start` sert aux gestionnaires
+// qui prennent la connexion autrement (`Server::upgrade`). La réponse n'a ni
+// `Content-Length` ni découpage `chunked` : elle dure jusqu'à la fermeture de
+// la connexion (le gestionnaire qui rend la main la ferme). Les fonctions
+// rendent `BrokenPipe`/`ConnectionReset` quand le client est parti : le
+// gestionnaire doit alors s'arrêter.
+
+use std::collections::vec::Vec;
+use std::http;
+use std::http::Header;
+use std::http::Response;
+use std::io::Done;
+use std::io::IoError;
+use std::http::conn::Stream;
+use std::text;
+use std::text::StringBuilder;
+
+// Pose les en-têtes d'un flux sur une réponse 200 : `Content-Type:
+// text/event-stream`, `Cache-Control: no-cache` et `X-Accel-Buffering: no`
+// (pas de tampon dans un proxy nginx).
+fn fill_head(head: &mut Response) {
+    head.set_header("Content-Type", "text/event-stream")
+    head.set_header("Cache-Control", "no-cache")
+    head.set_header("X-Accel-Buffering", "no")
+}
+
+// Texte de l'en-tête d'un flux : ligne d'état et en-têtes de `head`, `Date`,
+// `Server`, `Connection: keep-alive`, jamais de longueur.
+fn head_wire(head: &Response) -> string {
+    let mut out = StringBuilder::new()
+    let code: string = text::from_i64(head.status as i64)
+    let phrase: string = http::reason(head.status)
+    out.push_str("HTTP/1.1 ")
+    out.push_str(&code)
+    out.push_byte(32)
+    out.push_str(&phrase)
+    out.push_str("\r\n")
+    http::push_headers(&mut out, &head.headers, true)
+    if head.header("Date").is_none() {
+        let date: string = http::http_date()
+        out.push_str("Date: ")
+        out.push_str(&date)
+        out.push_str("\r\n")
+    }
+    if head.header("Server").is_none() {
+        out.push_str("Server: nova\r\n")
+    }
+    out.push_str("Connection: keep-alive\r\n\r\n")
+    return out.to_string()
+}
+
+// Envoie l'en-tête d'un flux sur `stream`.
+fn start<S: Stream>(stream: &mut S) -> Result<Done, IoError> {
+    let none: Vec<Header> = Vec::new()
+    return start_with(stream, &none)
+}
+
+// Comme `start`, avec des en-têtes en plus (CORS, `Set-Cookie`, …).
+fn start_with<S: Stream>(stream: &mut S, extra: &Vec<Header>) -> Result<Done, IoError> {
+    let mut head = Response::new(200)
+    fill_head(&mut head)
+    let mut i: usize = 0
+    while i < extra.len() {
+        let header: &Header = extra.get(i)
+        head.add_header(&header.name, &header.value)
+        i += 1
+    }
+    let wire: string = head_wire(&head)
+    return stream.write(&wire)
+}
+
+// Ajoute `prefix` + chaque ligne de `data` + `\n` ; les fins de ligne `\r\n`,
+// `\n` et `\r` coupent (un `data:` par ligne ; une donnée vide donne une
+// ligne vide).
+fn push_lines(out: &mut StringBuilder, prefix: &str, data: &str) {
+    let count: usize = mem.str_len(data)
+    let mut line_start: usize = 0
+    let mut finished = false
+    while !finished {
+        let mut end: usize = count
+        let mut next: usize = count
+        let mut found = false
+        let mut j: usize = line_start
+        while j < count && !found {
+            let byte: u8 = text::byte_at(data, j)
+            if byte == 10 {
+                end = j
+                next = j + 1
+                found = true
+            } else if byte == 13 {
+                end = j
+                next = j + 1
+                if next < count && text::byte_at(data, next) == 10 {
+                    next += 1
+                }
+                found = true
+            }
+            j += 1
+        }
+        let line: string = http::slice(data, line_start, end)
+        out.push_str(prefix)
+        out.push_str(&line)
+        out.push_byte(10)
+        if found {
+            line_start = next
+        } else {
+            finished = true
+        }
+    }
+}
+
+// Valeur sur une ligne : NUL, CR et LF remplacés par des espaces.
+fn one_line(value: &str) -> string {
+    return http::clean_value(value)
+}
+
+// Un événement : `id:` et `event:` s'ils ne sont pas vides, un `data:` par
+// ligne de `data`, puis la ligne vide qui le termine. Un `id` ou un nom
+// d'événement avec CR/LF/NUL voit ces octets remplacés par des espaces (aucun
+// autre champ ne peut s'y glisser).
+fn format_event(id: &str, event: &str, data: &str) -> string {
+    let mut out = StringBuilder::new()
+    if mem.str_len(id) > 0 {
+        let clean: string = one_line(id)
+        out.push_str("id: ")
+        out.push_str(&clean)
+        out.push_byte(10)
+    }
+    if mem.str_len(event) > 0 {
+        let clean: string = one_line(event)
+        out.push_str("event: ")
+        out.push_str(&clean)
+        out.push_byte(10)
+    }
+    push_lines(&mut out, "data: ", data)
+    out.push_byte(10)
+    return out.to_string()
+}
+
+// Commentaire (ignoré par `EventSource`, utile contre les coupures
+// d'inactivité) : une ligne `: …` par ligne de `comment`, puis une ligne vide.
+fn format_comment(note: &str) -> string {
+    let mut out = StringBuilder::new()
+    push_lines(&mut out, ": ", note)
+    out.push_byte(10)
+    return out.to_string()
+}
+
+// Envoie un événement ; `event` vide : événement `message` par défaut.
+fn send<S: Stream>(stream: &mut S, event: &str, data: &str) -> Result<Done, IoError> {
+    let wire: string = format_event("", event, data)
+    return stream.write(&wire)
+}
+
+// Comme `send`, avec un `id:` (le navigateur le renvoie dans `Last-Event-ID`
+// à la reconnexion).
+fn send_with_id<S: Stream>(stream: &mut S, id: &str, event: &str, data: &str) -> Result<Done, IoError> {
+    let wire: string = format_event(id, event, data)
+    return stream.write(&wire)
+}
+
+// Délai de reconnexion conseillé au navigateur, en ms (`retry:`).
+fn retry<S: Stream>(stream: &mut S, milliseconds: i64) -> Result<Done, IoError> {
+    let digits: string = text::from_i64(milliseconds)
+    let mut out = StringBuilder::new()
+    out.push_str("retry: ")
+    out.push_str(&digits)
+    out.push_str("\n\n")
+    let wire: string = out.to_string()
+    return stream.write(&wire)
+}
+
+fn comment<S: Stream>(stream: &mut S, text_line: &str) -> Result<Done, IoError> {
+    let wire: string = format_comment(text_line)
+    return stream.write(&wire)
+}
+
+// Commentaire `: keepalive`, à envoyer à intervalles réguliers.
+fn keepalive<S: Stream>(stream: &mut S) -> Result<Done, IoError> {
+    return comment(stream, "keepalive")
+}

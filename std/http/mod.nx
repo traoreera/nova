@@ -1,0 +1,3551 @@
+// HTTP/1.1 : messages, client et serveur (nova.md §23.29, §23.33).
+//
+//   use std::http;
+//   use std::http::Server;
+//   use std::http::Request;
+//   use std::http::Response;
+//
+//   fn bonjour(state: &i64, request: &Request) -> Response {
+//       match request.param("nom") {
+//           Some(nom) => { return Response::text(200, &nom) },
+//           None => { return Response::text(404, "?") },
+//       }
+//   }
+//   let mut serveur: Server<i64> = Server::new(0)
+//   serveur.get("/bonjour/:nom", bonjour)
+//   serveur.serve_dir("/static", "public")          // fichiers statiques
+//   serveur.cors("*", "GET, POST", "Content-Type")  // intergiciels prêts à l'emploi
+//   let en_marche = serveur.listen("127.0.0.1", 8080, 4)?
+//   en_marche.wait()                      // bloque ; `stop()` pour l'arrêter
+//
+//   let reponse = http::get("http://127.0.0.1:8080/bonjour/Awa")?
+//   print(reponse.status, reponse.body)
+//
+// Un gestionnaire est un pointeur de fonction `fn(&S, &Request) -> Response` :
+// pas de captures, l'état partagé passe par `S` (`Server::new(etat)`), que les
+// gestionnaires reçoivent par `&S` ; une valeur modifiable y est un
+// `std::threading::Mutex` ou un `AtomicI64`. `S` doit être `Send`.
+//
+// Le serveur est un pool de threads qui acceptent chacun sur le même socket ;
+// une connexion occupe son thread tant qu'elle reste ouverte (`Connection:
+// keep-alive`, au plus `idle_ms` d'inactivité). Un `panic` dans un gestionnaire
+// termine le programme, comme partout dans NOVA.
+//
+// Sous-modules : `files` (fichiers statiques), `guard` (CORS, en-têtes de
+// sécurité, limitation de débit, journal), `multipart` (`multipart/form-data`),
+// `sse` (Server-Sent Events). Le client persistant est `Client`.
+//
+// HTTPS (section « HTTPS et WSS » de nova.md) : `https://` est géré par le
+// client (`get`, `post`, `request`, `Client`) et le serveur
+// (`Server::listen_tls`), avec `std::tls` (OpenSSL) ; le transport est une
+// interface `conn::Stream` (TCP en clair ou TLS), voir `conn`. Le client
+// décompresse `gzip` et `deflate` à la demande (`Client::accept_encoding`).
+//
+// Limites : HTTP/1.1 seulement (pas de HTTP/2 : l'ALPN annonce `http/1.1`),
+// pas de requêtes `Upgrade` hors `Server::upgrade`, pas de compression côté
+// serveur.
+
+mod conn;
+mod files;
+mod guard;
+mod multipart;
+mod sse;
+
+use std::collections::vec::Vec;
+use std::compress;
+use std::compress::CompressError;
+use std::io;
+use std::io::Done;
+use std::io::IoError;
+use std::networking::SocketAddr;
+use std::networking::TcpListener;
+use std::networking::TcpStream;
+use std::text;
+use std::text::StringBuilder;
+use std::threading;
+use std::threading::AtomicI64;
+use std::threading::Send;
+use std::threading::Shared;
+use std::threading::Thread;
+use std::tls;
+use std::tls::TlsAcceptor;
+use std::tls::TlsConfig;
+use std::tls::TlsConnector;
+use std::tls::TlsError;
+use std::tls::TlsStream;
+use std::encoding;
+use std::url;
+use std::url::Param;
+use std::url::Url;
+use std::url::UrlError;
+use std::time;
+use std::time::DateTime;
+use std::http::conn::Conn;
+use std::http::conn::IntoConn;
+use std::http::conn::Stream;
+use std::http::files::StaticMount;
+use std::http::files::StaticOptions;
+use std::http::files::FileSend;
+use std::http::guard::Cors;
+use std::http::guard::RateLimit;
+use std::http::guard::Security;
+use std::http::multipart::Part;
+
+// ----- fonctions C de l'unité compagnon `mod.c` (nova.md §23.20) -----
+
+@extern("C")
+fn nova_rt_http_open(path: *mut u8) -> i32
+
+@extern("C")
+fn nova_rt_http_kind(fd: i32) -> i32
+
+@extern("C")
+fn nova_rt_http_size(fd: i32) -> i64
+
+@extern("C")
+fn nova_rt_http_mtime_ns(fd: i32) -> i64
+
+@extern("C")
+fn nova_rt_http_read(fd: i32, buffer: *mut u8, offset: i64, length: i64) -> i64
+
+@extern("C")
+fn nova_rt_http_close(fd: i32)
+
+@extern("C")
+fn nova_rt_http_log(line: *mut u8, length: i64)
+
+// ----- erreurs -----
+
+enum HttpError {
+    // erreur de socket
+    Network(IoError),
+    // le pair a fermé la connexion au milieu d'un message
+    Closed,
+    // message mal formé
+    Malformed,
+    // ligne ou nombre d'en-têtes au-delà des limites (431)
+    HeaderTooLarge,
+    // corps au-delà de la limite (413)
+    TooLarge,
+    // fonctionnalité absente (schéma autre que `http`/`https`, version HTTP
+    // autre que 1.0/1.1)
+    Unsupported,
+    // URL invalide
+    BadUrl(UrlError),
+}
+
+impl HttpError {
+    fn message(&self) -> string {
+        match self {
+            Network(e) => { return network_message(e) },
+            Closed => { return String.from("connexion fermée par le pair") },
+            Malformed => { return String.from("message HTTP mal formé") },
+            HeaderTooLarge => { return String.from("en-têtes HTTP trop grands") },
+            TooLarge => { return String.from("corps HTTP trop grand") },
+            Unsupported => { return String.from("fonctionnalité HTTP non supportée (schéma, version)") },
+            BadUrl(e) => { return e.message() },
+        }
+    }
+}
+
+fn net_error(e: IoError) -> HttpError {
+    return HttpError::Network(e)
+}
+
+// Échec TLS (poignée de main, certificat…) : rangé dans `HttpError::Network`
+// avec un code `IoError::Other` réservé (voir `conn::tls_kind`), pour que les
+// `match` sur `HttpError` écrits avant HTTPS restent complets.
+fn tls_failure(e: TlsError) -> HttpError {
+    return HttpError::Network(conn::tls_io(e))
+}
+
+// Code de l'erreur « redirection de https vers http refusée » (10).
+fn downgrade_error() -> HttpError {
+    return HttpError::Network(IoError::Other(conn::tls_base() + 10))
+}
+
+// Variante TLS de l'échec : 0 si `e` ne vient pas de TLS, sinon 1 `Io`,
+// 2 poignée de main, 3 certificat refusé (chaîne non fiable, nom non couvert,
+// expiré…), 4 configuration, 5 erreur de protocole, 6 coupure sans
+// `close_notify`, 10 redirection de https vers http refusée.
+fn tls_error_kind(e: &HttpError) -> i32 {
+    match e {
+        Network(io) => { return conn::tls_kind(io) },
+        _ => { return 0 },
+    }
+}
+
+// Le serveur a-t-il présenté un certificat refusé ?
+fn is_certificate_error(e: &HttpError) -> bool {
+    return tls_error_kind(e) == 3
+}
+
+fn network_message(e: &IoError) -> string {
+    let kind: i32 = conn::tls_kind(e)
+    if kind == 0 {
+        return String.from(e.message())
+    }
+    if kind == 2 { return String.from("échec de la poignée de main TLS") }
+    if kind == 3 { return String.from("certificat TLS refusé (chaîne non fiable, nom non couvert ou expiré)") }
+    if kind == 4 { return String.from("configuration TLS invalide") }
+    if kind == 5 { return String.from("erreur de protocole TLS") }
+    if kind == 6 { return String.from("connexion TLS coupée sans close_notify") }
+    if kind == 10 { return String.from("redirection de https vers http refusée") }
+    return String.from("erreur TLS")
+}
+
+fn url_error(e: UrlError) -> HttpError {
+    return HttpError::BadUrl(e)
+}
+
+// ----- en-têtes -----
+
+struct Header {
+    name: string,
+    value: string,
+}
+
+// Valeur du premier en-tête `name` (casse ignorée).
+fn find_header(headers: &Vec<Header>, name: &str) -> Option<string> {
+    let mut i: usize = 0
+    while i < headers.len() {
+        let header: &Header = headers.get(i)
+        if text::equals_ignore_case(&header.name, name) {
+            return Some(String.from(&header.value))
+        }
+        i += 1
+    }
+    return None
+}
+
+// Remplace la valeur de l'en-tête `name` (casse ignorée), ou l'ajoute.
+fn set_header_in(headers: &mut Vec<Header>, name: &str, value: &str) {
+    let mut i: usize = 0
+    while i < headers.len() {
+        let header: &Header = headers.get(i)
+        let same: bool = text::equals_ignore_case(&header.name, name)
+        if same {
+            headers.set(i, Header { name: String.from(name), value: String.from(value) })
+            return
+        }
+        i += 1
+    }
+    headers.push(Header { name: String.from(name), value: String.from(value) })
+}
+
+// Valeurs de tous les en-têtes `name` (casse ignorée), dans l'ordre.
+fn find_headers(headers: &Vec<Header>, name: &str) -> Vec<string> {
+    let mut found: Vec<string> = Vec::new()
+    let mut i: usize = 0
+    while i < headers.len() {
+        let header: &Header = headers.get(i)
+        if text::equals_ignore_case(&header.name, name) {
+            found.push(String.from(&header.value))
+        }
+        i += 1
+    }
+    return found
+}
+
+// Ajoute un en-tête sans toucher aux précédents de même nom (`Set-Cookie`,
+// `Vary`, … peuvent se répéter) ; `set_header_in` remplace.
+fn add_header_in(headers: &mut Vec<Header>, name: &str, value: &str) {
+    headers.push(Header { name: String.from(name), value: String.from(value) })
+}
+
+// L'en-tête `name` (éventuellement répété, chaque valeur étant une liste
+// séparée par des virgules) contient-il `token` ?
+fn has_token(headers: &Vec<Header>, name: &str, token: &str) -> bool {
+    let values: Vec<string> = find_headers(headers, name)
+    let mut k: usize = 0
+    while k < values.len() {
+        let parts: Vec<string> = text::split(values.get(k), ",")
+        let mut i: usize = 0
+        while i < parts.len() {
+            let part: string = text::trim(parts.get(i))
+            if text::equals_ignore_case(&part, token) {
+                return true
+            }
+            i += 1
+        }
+        k += 1
+    }
+    return false
+}
+
+// Octet permis dans un nom d'en-tête ou de méthode (`token`, RFC 9110 §5.6.2).
+fn is_token_byte(byte: u8) -> bool {
+    if (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) {
+        return true
+    }
+    return byte == 33 || byte == 35 || byte == 36 || byte == 37 || byte == 38 || byte == 39 || byte == 42 || byte == 43 || byte == 45 || byte == 46 || byte == 94 || byte == 95 || byte == 96 || byte == 124 || byte == 126
+}
+
+// `text` est un `token` non vide.
+fn is_token(text: &str) -> bool {
+    let count: usize = mem.str_len(text)
+    if count == 0 {
+        return false
+    }
+    let mut i: usize = 0
+    while i < count {
+        if !is_token_byte(text::byte_at(text, i)) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// Aucun NUL, retour chariot ni saut de ligne : sûr à écrire dans un en-tête.
+fn is_clean_value(value: &str) -> bool {
+    let count: usize = mem.str_len(value)
+    let mut i: usize = 0
+    while i < count {
+        let byte: u8 = text::byte_at(value, i)
+        if byte == 0 || byte == 10 || byte == 13 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// `value` avec chaque NUL, CR et LF remplacé par une espace : une valeur
+// d'en-tête venue de l'extérieur ne peut pas ouvrir une nouvelle ligne
+// (« response splitting »).
+fn clean_value(value: &str) -> string {
+    if is_clean_value(value) {
+        return String.from(value)
+    }
+    let count: usize = mem.str_len(value)
+    let mut out = StringBuilder::with_capacity(count)
+    let mut i: usize = 0
+    while i < count {
+        let byte: u8 = text::byte_at(value, i)
+        if byte == 0 || byte == 10 || byte == 13 {
+            out.push_byte(32)
+        } else {
+            out.push_byte(byte)
+        }
+        i += 1
+    }
+    return out.to_string()
+}
+
+// Copie des octets `start..end` de `text` (plus rapide que `text::substring`).
+fn slice(text: &str, start: usize, end: usize) -> string {
+    if start >= end {
+        return String.from("")
+    }
+    if end > mem.str_len(text) {
+        panic("std::http::slice : intervalle hors du texte")
+    }
+    let mut out: string = String.from("")
+    unsafe {
+        let base: *mut u8 = mem.cast<u8>(mem.str_ptr(text))
+        out = mem.string_from_raw(mem.addr<u8>(base, start), end - start)
+    }
+    return out
+}
+
+// Entier décimal sans signe ni espace (`Content-Length`, `Range`) : `None` si
+// vide, non numérique ou au-delà de 18 chiffres.
+fn parse_length(value: &str) -> Option<i64> {
+    let count: usize = mem.str_len(value)
+    if count == 0 || count > 18 {
+        return None
+    }
+    let mut total: i64 = 0
+    let mut i: usize = 0
+    while i < count {
+        let byte: u8 = text::byte_at(value, i)
+        if byte < 48 || byte > 57 {
+            return None
+        }
+        total = total * 10 + ((byte as i64) - 48)
+        i += 1
+    }
+    return Some(total)
+}
+
+// ----- requête -----
+
+struct Request {
+    // `GET`, `POST`, … tel que reçu
+    method: string,
+    // cible telle que reçue : `/chemin?requête`
+    target: string,
+    // partie chemin de la cible (pourcent-encodée)
+    path: string,
+    // partie requête de la cible, sans `?`
+    query: string,
+    // `HTTP/1.0` ou `HTTP/1.1`
+    version: string,
+    headers: Vec<Header>,
+    body: string,
+    // captures de la route (`/utilisateurs/:id`), décodées
+    params: Vec<Param>,
+    // reçue sur une connexion TLS (voir `is_secure`)
+    secure: bool,
+}
+
+impl Request {
+    // Requête sans en-têtes ni corps (client, tests).
+    fn new(method: &str, target: &str) -> Request {
+        let parts = url::parse_target(target)
+        return Request {
+            method: String.from(method),
+            target: String.from(target),
+            path: String.from(&parts.path),
+            query: String.from(&parts.query),
+            version: String.from("HTTP/1.1"),
+            headers: Vec::new(),
+            body: String.from(""),
+            params: Vec::new(),
+            secure: false,
+        }
+    }
+
+    // La requête est-elle arrivée par TLS (serveur `https`) ? Toujours faux
+    // pour une requête fabriquée (`Request::new`).
+    fn is_secure(&self) -> bool {
+        return self.secure
+    }
+
+    // Valeur de l'en-tête `name` (casse ignorée).
+    fn header(&self, name: &str) -> Option<string> {
+        return find_header(&self.headers, name)
+    }
+
+    fn set_header(&mut self, name: &str, value: &str) {
+        set_header_in(&mut self.headers, name, value)
+    }
+
+    // Valeur décodée du paramètre de requête `name` (`?nom=valeur`).
+    fn query_get(&self, name: &str) -> Option<string> {
+        return url::query_value(&self.query, name)
+    }
+
+    // Valeur capturée par la route (`:nom`, ou `*` pour la fin du chemin).
+    fn param(&self, name: &str) -> Option<string> {
+        let mut i: usize = 0
+        while i < self.params.len() {
+            let param: &Param = self.params.get(i)
+            if param.name == name {
+                return Some(String.from(&param.value))
+            }
+            i += 1
+        }
+        return None
+    }
+
+    // Valeur de tous les en-têtes `name`, dans l'ordre (`Cookie` répété, …).
+    fn header_all(&self, name: &str) -> Vec<string> {
+        return find_headers(&self.headers, name)
+    }
+
+    // Type de média de `Content-Type`, en minuscules et sans paramètres
+    // (`application/json` pour `Application/JSON; charset=utf-8`) ; vide s'il
+    // manque.
+    fn content_type(&self) -> string {
+        match find_header(&self.headers, "content-type") {
+            Some(value) => { return media_type(&value) },
+            None => { return String.from("") },
+        }
+        return String.from("")
+    }
+
+    // Tous les cookies reçus (`Cookie: a=1; b=2`, plusieurs en-têtes
+    // possibles), dans l'ordre, valeurs décodées (voir `cookie_decode`). Les
+    // paires sans `=` ou au nom invalide sont ignorées ; 200 cookies au plus.
+    fn cookies(&self) -> Vec<Param> {
+        let mut out: Vec<Param> = Vec::new()
+        let values: Vec<string> = find_headers(&self.headers, "cookie")
+        let mut i: usize = 0
+        while i < values.len() {
+            parse_cookie_header(values.get(i), &mut out)
+            i += 1
+        }
+        return out
+    }
+
+    // Valeur décodée du premier cookie `name`.
+    fn cookie(&self, name: &str) -> Option<string> {
+        let all: Vec<Param> = self.cookies()
+        let mut i: usize = 0
+        while i < all.len() {
+            let pair: &Param = all.get(i)
+            if pair.name == name {
+                return Some(String.from(&pair.value))
+            }
+            i += 1
+        }
+        return None
+    }
+
+    // Champs d'un formulaire `application/x-www-form-urlencoded` (corps de la
+    // requête), décodés ; vide pour tout autre `Content-Type`.
+    fn form(&self) -> Vec<Param> {
+        if self.content_type() != "application/x-www-form-urlencoded" {
+            return Vec::new()
+        }
+        return url::parse_query(&self.body)
+    }
+
+    // Valeur du premier champ `name` du formulaire.
+    fn form_get(&self, name: &str) -> Option<string> {
+        let fields: Vec<Param> = self.form()
+        let mut i: usize = 0
+        while i < fields.len() {
+            let field: &Param = fields.get(i)
+            if field.name == name {
+                return Some(String.from(&field.value))
+            }
+            i += 1
+        }
+        return None
+    }
+
+    // Parties d'un corps `multipart/form-data` (voir `multipart::parse`).
+    fn multipart(&self) -> Result<Vec<Part>, HttpError> {
+        match find_header(&self.headers, "content-type") {
+            Some(value) => { return multipart::parse(&value, &self.body) },
+            None => { return Err(HttpError::Malformed) },
+        }
+        return Err(HttpError::Malformed)
+    }
+
+    // Identifiants d'un `Authorization: Basic …` (RFC 7617) ; `None` si
+    // l'en-tête manque, n'est pas `Basic`, ou est mal formé.
+    fn basic_auth(&self) -> Option<Credentials> {
+        match find_header(&self.headers, "authorization") {
+            Some(value) => { return parse_basic_auth(&value) },
+            None => { return None },
+        }
+        return None
+    }
+
+    // La connexion reste-t-elle ouverte après cette requête ?
+    fn keep_alive(&self) -> bool {
+        if has_token(&self.headers, "connection", "close") {
+            return false
+        }
+        if self.version == "HTTP/1.0" {
+            return has_token(&self.headers, "connection", "keep-alive")
+        }
+        return true
+    }
+}
+
+// ----- réponse -----
+
+struct Response {
+    status: u16,
+    headers: Vec<Header>,
+    body: string,
+}
+
+// Phrase d'état usuelle d'un code.
+fn reason(status: u16) -> string {
+    if status == 100 { return String.from("Continue") }
+    if status == 101 { return String.from("Switching Protocols") }
+    if status == 200 { return String.from("OK") }
+    if status == 201 { return String.from("Created") }
+    if status == 202 { return String.from("Accepted") }
+    if status == 204 { return String.from("No Content") }
+    if status == 206 { return String.from("Partial Content") }
+    if status == 301 { return String.from("Moved Permanently") }
+    if status == 302 { return String.from("Found") }
+    if status == 303 { return String.from("See Other") }
+    if status == 304 { return String.from("Not Modified") }
+    if status == 307 { return String.from("Temporary Redirect") }
+    if status == 308 { return String.from("Permanent Redirect") }
+    if status == 400 { return String.from("Bad Request") }
+    if status == 401 { return String.from("Unauthorized") }
+    if status == 403 { return String.from("Forbidden") }
+    if status == 404 { return String.from("Not Found") }
+    if status == 405 { return String.from("Method Not Allowed") }
+    if status == 408 { return String.from("Request Timeout") }
+    if status == 409 { return String.from("Conflict") }
+    if status == 410 { return String.from("Gone") }
+    if status == 412 { return String.from("Precondition Failed") }
+    if status == 413 { return String.from("Payload Too Large") }
+    if status == 414 { return String.from("URI Too Long") }
+    if status == 415 { return String.from("Unsupported Media Type") }
+    if status == 416 { return String.from("Range Not Satisfiable") }
+    if status == 422 { return String.from("Unprocessable Content") }
+    if status == 429 { return String.from("Too Many Requests") }
+    if status == 431 { return String.from("Request Header Fields Too Large") }
+    if status == 500 { return String.from("Internal Server Error") }
+    if status == 501 { return String.from("Not Implemented") }
+    if status == 502 { return String.from("Bad Gateway") }
+    if status == 503 { return String.from("Service Unavailable") }
+    if status == 505 { return String.from("HTTP Version Not Supported") }
+    return String.from("Unknown")
+}
+
+impl Response {
+    // Réponse vide.
+    fn new(status: u16) -> Response {
+        return Response { status: status, headers: Vec::new(), body: String.from("") }
+    }
+
+    fn with_body(status: u16, content_type: &str, body: &str) -> Response {
+        let mut response = Response::new(status)
+        response.set_header("Content-Type", content_type)
+        response.body = String.from(body)
+        return response
+    }
+
+    // `text/plain; charset=utf-8`
+    fn text(status: u16, body: &str) -> Response {
+        return Response::with_body(status, "text/plain; charset=utf-8", body)
+    }
+
+    // `text/html; charset=utf-8`
+    fn html(status: u16, body: &str) -> Response {
+        return Response::with_body(status, "text/html; charset=utf-8", body)
+    }
+
+    // `application/json` (le corps est déjà du JSON).
+    fn json(status: u16, body: &str) -> Response {
+        return Response::with_body(status, "application/json", body)
+    }
+
+    // Redirection `status` (301, 302, 303, 307 ou 308) vers `location`.
+    fn redirect(status: u16, location: &str) -> Response {
+        let mut response = Response::new(status)
+        response.set_header("Location", location)
+        return response
+    }
+
+    fn header(&self, name: &str) -> Option<string> {
+        return find_header(&self.headers, name)
+    }
+
+    fn set_header(&mut self, name: &str, value: &str) {
+        set_header_in(&mut self.headers, name, value)
+    }
+
+    // Ajoute un en-tête sans remplacer un en-tête de même nom (plusieurs
+    // `Vary`, `Link`, …).
+    fn add_header(&mut self, name: &str, value: &str) {
+        add_header_in(&mut self.headers, name, value)
+    }
+
+    // Valeur de tous les en-têtes `name`, dans l'ordre.
+    fn header_all(&self, name: &str) -> Vec<string> {
+        return find_headers(&self.headers, name)
+    }
+
+    // Ajoute un `Set-Cookie` indépendant (les précédents restent). Le nom doit
+    // être un `token` (`InvalidName`), la valeur est pourcent-encodée au besoin
+    // (CR, LF, `;`, espace, `"`, `,`, `\\`, `%` et tout octet hors ASCII
+    // imprimable) ; `path` et `domain` ne doivent contenir ni `;` ni caractère
+    // de contrôle (`InvalidAttribute`). Voir `CookieOptions` pour les refus de
+    // cohérence (`Inconsistent`). En cas d'erreur, rien n'est ajouté.
+    fn set_cookie(&mut self, name: &str, value: &str, options: &CookieOptions) -> Result<Done, CookieError> {
+        let line: string = cookie_line(name, value, options)?
+        self.headers.push(Header { name: String.from("Set-Cookie"), value: line })
+        return Ok(Done { })
+    }
+
+    // Demande au navigateur d'effacer le cookie `name` (chemin `/`) :
+    // `Max-Age=0` et une date d'expiration passée. Un nom préfixé `__Host-` ou
+    // `__Secure-` reçoit `Secure`.
+    fn delete_cookie(&mut self, name: &str) -> Result<Done, CookieError> {
+        let mut options = CookieOptions::new()
+        options.secure = text::starts_with(name, "__Host-") || text::starts_with(name, "__Secure-")
+        return self.delete_cookie_with(name, &options)
+    }
+
+    // Comme `delete_cookie`, avec le `path`/`domain` du cookie à effacer (ils
+    // doivent être ceux de `set_cookie`).
+    fn delete_cookie_with(&mut self, name: &str, options: &CookieOptions) -> Result<Done, CookieError> {
+        let mut gone = CookieOptions::new()
+        gone.path = String.from(&options.path)
+        gone.domain = String.from(&options.domain)
+        gone.secure = options.secure
+        gone.http_only = options.http_only
+        gone.max_age = Some(0)
+        return self.set_cookie(name, "", &gone)
+    }
+
+    // Vrai pour un code 2xx.
+    fn is_success(&self) -> bool {
+        return self.status >= 200 && self.status < 300
+    }
+}
+
+// ----- cookies (RFC 6265) -----
+
+// Attribut `SameSite` d'un cookie. `CrossSite` s'écrit `SameSite=None` (le
+// navigateur exige alors `Secure`) ; `Unset` n'écrit rien.
+enum SameSite {
+    Strict,
+    Lax,
+    CrossSite,
+    Unset,
+}
+
+enum CookieError {
+    // nom vide ou qui n'est pas un `token` (espace, `;`, `=`, CR, LF, …)
+    InvalidName,
+    // `path` ou `domain` avec un `;` ou un caractère de contrôle
+    InvalidAttribute,
+    // combinaison que les navigateurs rejetteraient : `SameSite=None` ou un
+    // préfixe `__Secure-`/`__Host-` sans `Secure`, `__Host-` avec `Domain` ou
+    // sans `Path=/`
+    Inconsistent,
+}
+
+impl CookieError {
+    fn message(&self) -> string {
+        match self {
+            InvalidName => { return String.from("nom de cookie invalide") },
+            InvalidAttribute => { return String.from("attribut de cookie invalide") },
+            Inconsistent => { return String.from("attributs de cookie incohérents") },
+        }
+    }
+}
+
+// Attributs d'un `Set-Cookie`. `path` ou `domain` vides : attribut omis.
+struct CookieOptions {
+    path: string,
+    domain: string,
+    // secondes ; `Some(0)` (ou négatif) efface le cookie
+    max_age: Option<i64>,
+    http_only: bool,
+    secure: bool,
+    same_site: SameSite,
+}
+
+impl CookieOptions {
+    // `Path=/`, `HttpOnly`, `SameSite=Lax`, ni `Secure` (HTTP en clair), ni
+    // `Domain`, ni `Max-Age` (cookie de session).
+    fn new() -> CookieOptions {
+        return CookieOptions {
+            path: String.from("/"),
+            domain: String.from(""),
+            max_age: None,
+            http_only: true,
+            secure: false,
+            same_site: SameSite::Lax,
+        }
+    }
+}
+
+// Octet qui peut figurer tel quel dans une valeur de cookie (RFC 6265 §4.1.1,
+// `%` exclu : il sert à l'encodage).
+fn is_cookie_octet(byte: u8) -> bool {
+    return byte == 33 || (byte >= 35 && byte <= 36) || (byte >= 38 && byte <= 43) || (byte >= 45 && byte <= 58) || (byte >= 60 && byte <= 91) || (byte >= 93 && byte <= 126)
+}
+
+fn upper_hex_digit(value: u8) -> u8 {
+    if value < 10 {
+        return 48 + value
+    }
+    return 55 + value
+}
+
+// Valeur écrite sur le fil : les octets hors `is_cookie_octet` (CR, LF, `;`,
+// espace, `"`, `,`, `\`, `%`, contrôles, non ASCII) deviennent `%XX`.
+fn cookie_encode(value: &str) -> string {
+    let count: usize = mem.str_len(value)
+    let mut out = StringBuilder::with_capacity(count)
+    let mut i: usize = 0
+    while i < count {
+        let byte: u8 = text::byte_at(value, i)
+        if is_cookie_octet(byte) {
+            out.push_byte(byte)
+        } else {
+            out.push_byte(37)
+            out.push_byte(upper_hex_digit(byte / 16))
+            out.push_byte(upper_hex_digit(byte % 16))
+        }
+        i += 1
+    }
+    return out.to_string()
+}
+
+// Valeur lue : guillemets extérieurs retirés, puis `%XX` décodés ; si un `%`
+// est mal formé, la valeur reste telle quelle.
+fn cookie_decode(raw: &str) -> string {
+    let count: usize = mem.str_len(raw)
+    let mut inner: string = String.from(raw)
+    if count >= 2 && text::byte_at(raw, 0) == 34 && text::byte_at(raw, count - 1) == 34 {
+        inner = slice(raw, 1, count - 1)
+    }
+    match encoding::percent_decode(&inner) {
+        Some(decoded) => { return decoded },
+        None => {},
+    }
+    return inner
+}
+
+// Pas de `;`, de caractère de contrôle (ni, si `no_space`, d'espace) dans un
+// attribut.
+fn attribute_ok(value: &str, no_space: bool) -> bool {
+    let count: usize = mem.str_len(value)
+    let mut i: usize = 0
+    while i < count {
+        let byte: u8 = text::byte_at(value, i)
+        if byte < 32 || byte == 127 || byte == 59 || (no_space && byte == 32) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn same_site_text(site: &SameSite) -> string {
+    match site {
+        Strict => { return String.from("Strict") },
+        Lax => { return String.from("Lax") },
+        CrossSite => { return String.from("None") },
+        Unset => { return String.from("") },
+    }
+}
+
+// Ligne `Set-Cookie` de `name=value` avec ces options, ou le refus.
+fn cookie_line(name: &str, value: &str, options: &CookieOptions) -> Result<string, CookieError> {
+    if !is_token(name) {
+        return Err(CookieError::InvalidName)
+    }
+    if !attribute_ok(&options.path, false) || !attribute_ok(&options.domain, true) {
+        return Err(CookieError::InvalidAttribute)
+    }
+    if mem.str_len(&options.path) > 0 && !text::starts_with(&options.path, "/") {
+        return Err(CookieError::InvalidAttribute)
+    }
+    let host_prefix: bool = text::starts_with(name, "__Host-")
+    let secure_prefix: bool = text::starts_with(name, "__Secure-")
+    if (host_prefix || secure_prefix) && !options.secure {
+        return Err(CookieError::Inconsistent)
+    }
+    if host_prefix && (options.path != "/" || mem.str_len(&options.domain) > 0) {
+        return Err(CookieError::Inconsistent)
+    }
+    let site: string = same_site_text(&options.same_site)
+    if site == "None" && !options.secure {
+        return Err(CookieError::Inconsistent)
+    }
+    let encoded: string = cookie_encode(value)
+    let mut out = StringBuilder::new()
+    out.push_str(name)
+    out.push_byte(61)
+    out.push_str(&encoded)
+    if mem.str_len(&options.path) > 0 {
+        out.push_str("; Path=")
+        out.push_str(&options.path)
+    }
+    if mem.str_len(&options.domain) > 0 {
+        out.push_str("; Domain=")
+        out.push_str(&options.domain)
+    }
+    match &options.max_age {
+        Some(seconds) => {
+            let age: i64 = *seconds
+            let digits: string = text::from_i64(age)
+            out.push_str("; Max-Age=")
+            out.push_str(&digits)
+            if age <= 0 {
+                out.push_str("; Expires=Thu, 01 Jan 1970 00:00:00 GMT")
+            }
+        },
+        None => {},
+    }
+    if options.http_only {
+        out.push_str("; HttpOnly")
+    }
+    if options.secure {
+        out.push_str("; Secure")
+    }
+    if mem.str_len(&site) > 0 {
+        out.push_str("; SameSite=")
+        out.push_str(&site)
+    }
+    return Ok(out.to_string())
+}
+
+// Type de média d'un `Content-Type` : sans paramètres, en minuscules.
+fn media_type(value: &str) -> string {
+    let mut head: string = String.from(value)
+    match text::find(value, ";") {
+        Some(at) => { head = slice(value, 0, at) },
+        None => {},
+    }
+    let trimmed: string = text::trim(&head)
+    return text::to_lowercase(&trimmed)
+}
+
+// Ajoute à `out` les paires d'un en-tête `Cookie` (200 au plus en tout).
+fn parse_cookie_header(value: &str, out: &mut Vec<Param>) {
+    let pieces: Vec<string> = text::split(value, ";")
+    let mut i: usize = 0
+    while i < pieces.len() && out.len() < 200 {
+        let piece: string = text::trim(pieces.get(i))
+        match text::find(&piece, "=") {
+            Some(equal) => {
+                let raw_name: string = slice(&piece, 0, equal)
+                let name: string = text::trim(&raw_name)
+                if is_token(&name) {
+                    let raw_value: string = slice(&piece, equal + 1, mem.str_len(&piece))
+                    let trimmed: string = text::trim(&raw_value)
+                    out.push(Param { name: name, value: cookie_decode(&trimmed) })
+                }
+            },
+            None => {},
+        }
+        i += 1
+    }
+}
+
+// ----- authentification Basic (RFC 7617) -----
+
+struct Credentials {
+    user: string,
+    password: string,
+}
+
+// `Basic <base64(utilisateur:mot de passe)>`.
+fn basic_auth_value(user: &str, password: &str) -> string {
+    let mut pair = StringBuilder::new()
+    pair.push_str(user)
+    pair.push_byte(58)
+    pair.push_str(password)
+    let joined: string = pair.to_string()
+    let bytes: Vec<u8> = text::to_bytes(&joined)
+    let encoded: string = encoding::base64_encode(&bytes)
+    let mut out = StringBuilder::new()
+    out.push_str("Basic ")
+    out.push_str(&encoded)
+    return out.to_string()
+}
+
+fn parse_basic_auth(value: &str) -> Option<Credentials> {
+    let trimmed: string = text::trim(value)
+    let count: usize = mem.str_len(&trimmed)
+    if count < 7 || text::byte_at(&trimmed, 5) != 32 {
+        return None
+    }
+    let scheme: string = slice(&trimmed, 0, 5)
+    if !text::equals_ignore_case(&scheme, "basic") {
+        return None
+    }
+    let rest: string = slice(&trimmed, 6, count)
+    let token: string = text::trim(&rest)
+    let bytes: Vec<u8> = encoding::base64_decode(&token)?
+    let decoded: string = text::from_bytes(&bytes)
+    let colon: usize = text::find(&decoded, ":")?
+    let user: string = slice(&decoded, 0, colon)
+    let password: string = slice(&decoded, colon + 1, mem.str_len(&decoded))
+    return Some(Credentials { user: user, password: password })
+}
+
+// ----- sérialisation -----
+
+// Écrit les en-têtes sur le fil. Un nom qui n'est pas un `token` fait sauter
+// l'en-tête ; une valeur voit ses NUL/CR/LF remplacés par des espaces (aucune
+// injection d'en-tête possible depuis une valeur extérieure). `Content-Length`
+// et `Transfer-Encoding` sont toujours omis (posés par la sérialisation), et
+// `Connection` aussi si `skip_connection`.
+fn push_headers(out: &mut StringBuilder, headers: &Vec<Header>, skip_connection: bool) {
+    let mut i: usize = 0
+    while i < headers.len() {
+        let header: &Header = headers.get(i)
+        let framing: bool = text::equals_ignore_case(&header.name, "content-length") || text::equals_ignore_case(&header.name, "transfer-encoding")
+        let connection: bool = skip_connection && text::equals_ignore_case(&header.name, "connection")
+        if is_token(&header.name) && !framing && !connection {
+            let value: string = clean_value(&header.value)
+            out.push_str(&header.name)
+            out.push_str(": ")
+            out.push_str(&value)
+            out.push_str("\r\n")
+        }
+        i += 1
+    }
+}
+
+// Date courante au format des en-têtes HTTP.
+fn http_date() -> string {
+    let now = DateTime::from_unix(time::unix_seconds())
+    return now.to_http_date()
+}
+
+// Réponse sans corps : 1xx, 204 et 304 (ni `Content-Length`, ni corps).
+fn bodiless_status(status: u16) -> bool {
+    return status < 200 || status == 204 || status == 304
+}
+
+// Texte d'une réponse sur le fil. `Content-Length`, `Date` et `Connection`
+// sont posés ici ; `length` (si positif ou nul) remplace la longueur du corps
+// (fichier envoyé ensuite par blocs) ; `with_body` écrit le corps (faux pour
+// une réponse à `HEAD`, qui garde la longueur qu'il aurait eue). Un statut sans
+// corps (1xx, 204, 304) n'a ni longueur ni corps.
+fn response_wire(response: &Response, keep_alive: bool, length: i64, with_body: bool) -> string {
+    let mut out = StringBuilder::new()
+    let code: string = text::from_i64(response.status as i64)
+    let phrase: string = reason(response.status)
+    out.push_str("HTTP/1.1 ")
+    out.push_str(&code)
+    out.push_byte(32)
+    out.push_str(&phrase)
+    out.push_str("\r\n")
+    push_headers(&mut out, &response.headers, true)
+    if response.header("Date").is_none() {
+        let date: string = http_date()
+        out.push_str("Date: ")
+        out.push_str(&date)
+        out.push_str("\r\n")
+    }
+    if response.header("Server").is_none() {
+        out.push_str("Server: nova\r\n")
+    }
+    let bodiless: bool = bodiless_status(response.status)
+    if !bodiless {
+        let mut size: i64 = try_as<i64>(mem.str_len(&response.body)).unwrap()
+        if length >= 0 {
+            size = length
+        }
+        let digits: string = text::from_i64(size)
+        out.push_str("Content-Length: ")
+        out.push_str(&digits)
+        out.push_str("\r\n")
+    }
+    if keep_alive {
+        out.push_str("Connection: keep-alive\r\n")
+    } else {
+        out.push_str("Connection: close\r\n")
+    }
+    out.push_str("\r\n")
+    if with_body && !bodiless && length < 0 {
+        out.push_str(&response.body)
+    }
+    return out.to_string()
+}
+
+// Texte d'une réponse ordinaire (voir `response_wire`) ; `head_only` omet le
+// corps.
+fn response_text(response: &Response, keep_alive: bool, head_only: bool) -> string {
+    return response_wire(response, keep_alive, -1, !head_only)
+}
+
+// ----- lecture sur un socket -----
+
+fn max_line() -> usize {
+    return 8192
+}
+
+fn max_headers() -> usize {
+    return 100
+}
+
+// Ligne suivante (sans `\r\n`), au plus `max` octets ; `None` en fin de flux
+// propre. Une ligne plus longue donne `HeaderTooLarge`.
+fn read_line_max<S: Stream>(stream: &mut S, max: usize) -> Result<Option<string>, HttpError> {
+    let mut scanned: usize = 0
+    let mut ended = false
+    while !ended {
+        while scanned < stream.buffered() {
+            if stream.byte_at(scanned) == 10 {
+                let mut count: usize = scanned
+                if count > 0 && stream.byte_at(scanned - 1) == 13 {
+                    count -= 1
+                }
+                let line = stream.take(count)
+                let rest: usize = scanned + 1 - count
+                let separator = stream.take(rest)
+                return Ok(Some(line))
+            }
+            scanned += 1
+            if scanned > max {
+                return Err(HttpError::HeaderTooLarge)
+            }
+        }
+        let got = stream.fill(4096).map_err(net_error)?
+        if got == 0 {
+            ended = true
+        }
+    }
+    if stream.buffered() == 0 {
+        return Ok(None)
+    }
+    return Err(HttpError::Closed)
+}
+
+// En-tête d'une ligne `Nom: valeur` (non vide) : le nom est un `token`, la
+// valeur est rognée et sans NUL ni CR ; une ligne qui commence par une espace
+// (en-tête replié, obsolète) est refusée.
+fn parse_header_line(line: &str) -> Result<Header, HttpError> {
+    let first: u8 = text::byte_at(line, 0)
+    if first == 32 || first == 9 {
+        return Err(HttpError::Malformed)
+    }
+    match text::find(line, ":") {
+        Some(colon) => {
+            let name: string = slice(line, 0, colon)
+            if !is_token(&name) {
+                return Err(HttpError::Malformed)
+            }
+            let raw: string = slice(line, colon + 1, mem.str_len(line))
+            let value: string = text::trim(&raw)
+            if !is_clean_value(&value) {
+                return Err(HttpError::Malformed)
+            }
+            return Ok(Header { name: name, value: value })
+        },
+        None => { return Err(HttpError::Malformed) },
+    }
+    return Err(HttpError::Malformed)
+}
+
+// Lit les en-têtes jusqu'à la ligne vide.
+fn read_headers<S: Stream>(stream: &mut S) -> Result<Vec<Header>, HttpError> {
+    let mut headers: Vec<Header> = Vec::new()
+    let mut done = false
+    while !done {
+        match read_line_max(stream, max_line())? {
+            Some(line) => {
+                if mem.str_len(&line) == 0 {
+                    done = true
+                } else {
+                    if headers.len() >= max_headers() {
+                        return Err(HttpError::HeaderTooLarge)
+                    }
+                    headers.push(parse_header_line(&line)?)
+                }
+            },
+            None => { return Err(HttpError::Closed) },
+        }
+    }
+    return Ok(headers)
+}
+
+// Comment le corps d'un message est délimité : 0 aucun, 1 `Content-Length`,
+// 2 `chunked`, 3 jusqu'à la fermeture de la connexion.
+struct BodyPlan {
+    kind: i32,
+    length: usize,
+}
+
+// Délimitation du corps d'après les en-têtes (RFC 9112 §6.3). Tout ce qui
+// permettrait un « request smuggling » est refusé (`Malformed`) :
+// `Transfer-Encoding` avec `Content-Length`, `Transfer-Encoding` autre que
+// `chunked` seul, `Content-Length` répété avec des valeurs différentes, signe,
+// espace ou liste de valeurs dans `Content-Length`.
+fn body_plan(headers: &Vec<Header>, max_body: usize) -> Result<BodyPlan, HttpError> {
+    let encodings: Vec<string> = find_headers(headers, "transfer-encoding")
+    let lengths: Vec<string> = find_headers(headers, "content-length")
+    if encodings.len() > 0 {
+        if lengths.len() > 0 {
+            return Err(HttpError::Malformed)
+        }
+        let mut only_chunked = encodings.len() == 1
+        if only_chunked {
+            let single: string = text::trim(encodings.get(0))
+            only_chunked = text::equals_ignore_case(&single, "chunked")
+        }
+        if !only_chunked {
+            return Err(HttpError::Malformed)
+        }
+        return Ok(BodyPlan { kind: 2, length: 0 })
+    }
+    if lengths.len() > 0 {
+        let first: string = text::trim(lengths.get(0))
+        let mut i: usize = 1
+        while i < lengths.len() {
+            let other: string = text::trim(lengths.get(i))
+            if other != first {
+                return Err(HttpError::Malformed)
+            }
+            i += 1
+        }
+        match parse_length(&first) {
+            Some(count) => {
+                if count > try_as<i64>(max_body).unwrap() {
+                    return Err(HttpError::TooLarge)
+                }
+                return Ok(BodyPlan { kind: 1, length: try_as<usize>(count).unwrap() })
+            },
+            None => { return Err(HttpError::Malformed) },
+        }
+    }
+    return Ok(BodyPlan { kind: 0, length: 0 })
+}
+
+// Exactement `count` octets.
+fn read_exact<S: Stream>(stream: &mut S, count: usize) -> Result<string, HttpError> {
+    let mut out = StringBuilder::with_capacity(count)
+    let mut remaining: usize = count
+    while remaining > 0 {
+        let mut ask: usize = remaining
+        if ask > 8192 {
+            ask = 8192
+        }
+        let piece: string = stream.read(ask).map_err(net_error)?
+        let got: usize = mem.str_len(&piece)
+        if got == 0 {
+            return Err(HttpError::Closed)
+        }
+        out.push_str(&piece)
+        remaining -= got
+    }
+    return Ok(out.to_string())
+}
+
+fn hex_size(text: &str) -> Option<usize> {
+    let count: usize = mem.str_len(text)
+    if count == 0 || count > 8 {
+        return None
+    }
+    let mut value: usize = 0
+    let mut i: usize = 0
+    while i < count {
+        let byte: u8 = text::byte_at(text, i)
+        let mut digit: usize = 0
+        if byte >= 48 && byte <= 57 {
+            digit = (byte as usize) - 48
+        } else if byte >= 97 && byte <= 102 {
+            digit = (byte as usize) - 87
+        } else if byte >= 65 && byte <= 70 {
+            digit = (byte as usize) - 55
+        } else {
+            return None
+        }
+        value = value * 16 + digit
+        i += 1
+    }
+    return Some(value)
+}
+
+// Corps `Transfer-Encoding: chunked`, au plus `max_body` octets.
+fn read_chunked<S: Stream>(stream: &mut S, max_body: usize) -> Result<string, HttpError> {
+    let mut out = StringBuilder::new()
+    let mut total: usize = 0
+    let mut done = false
+    while !done {
+        let line: string = match_line(stream)?
+        let mut size_text: string = String.from(&line)
+        match text::find(&line, ";") {
+            Some(at) => { size_text = text::substring(&line, 0, at) },
+            None => {},
+        }
+        let trimmed: string = text::trim(&size_text)
+        let size: usize = hex_size(&trimmed).ok_or(HttpError::Malformed)?
+        if size == 0 {
+            // en-têtes de fin : ignorés jusqu'à la ligne vide (100 au plus)
+            let mut trailing = true
+            let mut trailers: usize = 0
+            while trailing {
+                let extra: string = match_line(stream)?
+                if mem.str_len(&extra) == 0 {
+                    trailing = false
+                } else {
+                    trailers += 1
+                    if trailers > max_headers() {
+                        return Err(HttpError::HeaderTooLarge)
+                    }
+                }
+            }
+            done = true
+        } else {
+            total += size
+            if total > max_body {
+                return Err(HttpError::TooLarge)
+            }
+            let chunk: string = read_exact(stream, size)?
+            out.push_str(&chunk)
+            let end: string = match_line(stream)?
+            if mem.str_len(&end) != 0 {
+                return Err(HttpError::Malformed)
+            }
+        }
+    }
+    return Ok(out.to_string())
+}
+
+// Ligne obligatoire (la fin de flux est une erreur).
+fn match_line<S: Stream>(stream: &mut S) -> Result<string, HttpError> {
+    match read_line_max(stream, max_line())? {
+        Some(line) => { return Ok(line) },
+        None => { return Err(HttpError::Closed) },
+    }
+    return Err(HttpError::Closed)
+}
+
+fn read_until_close<S: Stream>(stream: &mut S, max_body: usize) -> Result<string, HttpError> {
+    let mut out = StringBuilder::new()
+    let mut done = false
+    while !done {
+        let piece: string = stream.read(8192).map_err(net_error)?
+        if mem.str_len(&piece) == 0 {
+            done = true
+        } else {
+            out.push_str(&piece)
+            if out.len() > max_body {
+                return Err(HttpError::TooLarge)
+            }
+        }
+    }
+    return Ok(out.to_string())
+}
+
+fn read_body<S: Stream>(stream: &mut S, plan: &BodyPlan, max_body: usize) -> Result<string, HttpError> {
+    if plan.kind == 1 {
+        return read_exact(stream, plan.length)
+    }
+    if plan.kind == 2 {
+        return read_chunked(stream, max_body)
+    }
+    if plan.kind == 3 {
+        return read_until_close(stream, max_body)
+    }
+    return Ok(String.from(""))
+}
+
+fn all_upper(word: &str) -> bool {
+    let count: usize = mem.str_len(word)
+    let mut i: usize = 0
+    while i < count {
+        let byte: u8 = text::byte_at(word, i)
+        if byte < 65 || byte > 90 {
+            return false
+        }
+        i += 1
+    }
+    return count > 0
+}
+
+// Lit une requête ; `None` si le pair ferme avant d'en envoyer une.
+fn read_request<S: Stream>(stream: &mut S, max_body: usize) -> Result<Option<Request>, HttpError> {
+    let mut line: string = String.from("")
+    let mut reading = true
+    let mut blanks: usize = 0
+    while reading {
+        match read_line_max(stream, max_line())? {
+            Some(candidate) => {
+                if mem.str_len(&candidate) > 0 {
+                    line = candidate
+                    reading = false
+                } else {
+                    // quelques lignes vides avant la requête sont tolérées (RFC 9112 §2.2)
+                    blanks += 1
+                    if blanks > 10 {
+                        return Err(HttpError::Malformed)
+                    }
+                }
+            },
+            None => { return Ok(None) },
+        }
+    }
+    let parts: Vec<string> = text::split(&line, " ")
+    if parts.len() != 3 {
+        return Err(HttpError::Malformed)
+    }
+    let method: &string = parts.get(0)
+    let target: &string = parts.get(1)
+    let version: &string = parts.get(2)
+    if !all_upper(method) {
+        return Err(HttpError::Malformed)
+    }
+    if *version != "HTTP/1.1" && *version != "HTTP/1.0" {
+        if text::starts_with(version, "HTTP/") {
+            return Err(HttpError::Unsupported)
+        }
+        return Err(HttpError::Malformed)
+    }
+    if !text::starts_with(target, "/") && *target != "*" {
+        return Err(HttpError::Malformed)
+    }
+    let headers: Vec<Header> = read_headers(stream)?
+    // deux `Host` : message ambigu (RFC 9112 §3.2)
+    if find_headers(&headers, "host").len() > 1 {
+        return Err(HttpError::Malformed)
+    }
+    let plan: BodyPlan = body_plan(&headers, max_body)?
+    if plan.kind != 0 && *version == "HTTP/1.1" && has_token(&headers, "expect", "100-continue") {
+        let interim = stream.write("HTTP/1.1 100 Continue\r\n\r\n")
+    }
+    let body: string = read_body(stream, &plan, max_body)?
+    let split = url::parse_target(target)
+    return Ok(Some(Request {
+        method: String.from(method),
+        target: String.from(target),
+        path: String.from(&split.path),
+        query: String.from(&split.query),
+        version: String.from(version),
+        headers: headers,
+        body: body,
+        params: Vec::new(),
+        secure: stream.is_secure(),
+    }))
+}
+
+// Ligne d'état `HTTP/1.x CODE raison` : version et code.
+struct StatusLine {
+    version: string,
+    status: u16,
+}
+
+fn parse_status_line(line: &str) -> Result<StatusLine, HttpError> {
+    let first: usize = text::find(line, " ").ok_or(HttpError::Malformed)?
+    let version: string = slice(line, 0, first)
+    // `HTTP/<chiffre>.<chiffre>` ; bien formée mais autre que 1.0/1.1 : non gérée
+    let shaped: bool = mem.str_len(&version) == 8 && text::starts_with(&version, "HTTP/") && text::byte_at(&version, 6) == 46 && text::byte_at(&version, 5) >= 48 && text::byte_at(&version, 5) <= 57 && text::byte_at(&version, 7) >= 48 && text::byte_at(&version, 7) <= 57
+    if !shaped {
+        return Err(HttpError::Malformed)
+    }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return Err(HttpError::Unsupported)
+    }
+    let after: string = slice(line, first + 1, mem.str_len(line))
+    let mut code_text: string = String.from(&after)
+    match text::find(&after, " ") {
+        Some(at) => { code_text = slice(&after, 0, at) },
+        None => {},
+    }
+    let code: i64 = text::parse_i64(&code_text).ok_or(HttpError::Malformed)?
+    if code < 100 || code > 599 || mem.str_len(&code_text) != 3 {
+        return Err(HttpError::Malformed)
+    }
+    return Ok(StatusLine { version: version, status: try_as<u16>(code).unwrap() })
+}
+
+// Une réponse lue, et si sa connexion peut servir à une autre requête (corps
+// délimité, ni `Connection: close` ni HTTP/1.0 sans `keep-alive`).
+struct Exchange {
+    response: Response,
+    reusable: bool,
+}
+
+fn connection_reusable(version: &str, headers: &Vec<Header>, framed: bool) -> bool {
+    if !framed || has_token(headers, "connection", "close") {
+        return false
+    }
+    if version == "HTTP/1.0" {
+        return has_token(headers, "connection", "keep-alive")
+    }
+    return true
+}
+
+// Lit une réponse (les réponses intermédiaires 1xx sont passées, sauf 101).
+// `head_only` : réponse à `HEAD` (jamais de corps).
+fn read_response_full<S: Stream>(stream: &mut S, head_only: bool, max_body: usize) -> Result<Exchange, HttpError> {
+    let mut status_line: StatusLine = StatusLine { version: String.from(""), status: 0 }
+    let mut headers: Vec<Header> = Vec::new()
+    let mut interim: i32 = 0
+    let mut reading = true
+    while reading {
+        let line: string = match_line(stream)?
+        status_line = parse_status_line(&line)?
+        headers = read_headers(stream)?
+        if status_line.status >= 100 && status_line.status < 200 && status_line.status != 101 {
+            interim += 1
+            if interim > 5 {
+                return Err(HttpError::Malformed)
+            }
+        } else {
+            reading = false
+        }
+    }
+    let status: u16 = status_line.status
+    let mut plan = BodyPlan { kind: 0, length: 0 }
+    let bodiless: bool = head_only || status < 200 || status == 204 || status == 304
+    if !bodiless {
+        plan = body_plan(&headers, max_body)?
+        if plan.kind == 0 {
+            plan = BodyPlan { kind: 3, length: 0 }
+        }
+    }
+    let framed: bool = plan.kind != 3
+    let reusable: bool = connection_reusable(&status_line.version, &headers, framed)
+    let body: string = read_body(stream, &plan, max_body)?
+    return Ok(Exchange { response: Response { status: status, headers: headers, body: body }, reusable: reusable })
+}
+
+// Lit une réponse. `head_only` : réponse à `HEAD` (jamais de corps).
+fn read_response<S: Stream>(stream: &mut S, head_only: bool, max_body: usize) -> Result<Response, HttpError> {
+    let exchange: Exchange = read_response_full(stream, head_only, max_body)?
+    match exchange {
+        Exchange { response: response, reusable: reusable } => { return Ok(response) },
+    }
+    return Err(HttpError::Malformed)
+}
+
+// ----- lecture d'une réponse déjà en mémoire -----
+
+// Curseur sur un texte complet : lignes et blocs d'octets.
+struct Cursor {
+    data: string,
+    pos: usize,
+}
+
+impl Cursor {
+    fn remaining(&self) -> usize {
+        return mem.str_len(&self.data) - self.pos
+    }
+
+    // Ligne suivante sans `\r\n` ; `None` s'il ne reste rien ; `Closed` si le
+    // texte finit au milieu d'une ligne, `HeaderTooLarge` si elle dépasse `max`.
+    fn line(&mut self, max: usize) -> Result<Option<string>, HttpError> {
+        if self.remaining() == 0 {
+            return Ok(None)
+        }
+        match text::find_from(&self.data, "\n", self.pos) {
+            Some(at) => {
+                let mut end: usize = at
+                if end > self.pos && text::byte_at(&self.data, end - 1) == 13 {
+                    end -= 1
+                }
+                if end - self.pos > max {
+                    return Err(HttpError::HeaderTooLarge)
+                }
+                let line: string = slice(&self.data, self.pos, end)
+                self.pos = at + 1
+                return Ok(Some(line))
+            },
+            None => {
+                if self.remaining() > max {
+                    return Err(HttpError::HeaderTooLarge)
+                }
+                return Err(HttpError::Closed)
+            },
+        }
+        return Err(HttpError::Closed)
+    }
+
+    fn need_line(&mut self) -> Result<string, HttpError> {
+        match self.line(max_line())? {
+            Some(line) => { return Ok(line) },
+            None => { return Err(HttpError::Closed) },
+        }
+        return Err(HttpError::Closed)
+    }
+
+    // Exactement `count` octets (`Closed` s'il en manque).
+    fn take(&mut self, count: usize) -> Result<string, HttpError> {
+        if count > self.remaining() {
+            return Err(HttpError::Closed)
+        }
+        let piece: string = slice(&self.data, self.pos, self.pos + count)
+        self.pos += count
+        return Ok(piece)
+    }
+
+    fn headers(&mut self) -> Result<Vec<Header>, HttpError> {
+        let mut headers: Vec<Header> = Vec::new()
+        let mut done = false
+        while !done {
+            let line: string = self.need_line()?
+            if mem.str_len(&line) == 0 {
+                done = true
+            } else {
+                if headers.len() >= max_headers() {
+                    return Err(HttpError::HeaderTooLarge)
+                }
+                headers.push(parse_header_line(&line)?)
+            }
+        }
+        return Ok(headers)
+    }
+
+    fn chunked(&mut self, max_body: usize) -> Result<string, HttpError> {
+        let mut out = StringBuilder::new()
+        let mut total: usize = 0
+        let mut done = false
+        while !done {
+            let line: string = self.need_line()?
+            let mut size_text: string = String.from(&line)
+            match text::find(&line, ";") {
+                Some(at) => { size_text = slice(&line, 0, at) },
+                None => {},
+            }
+            let trimmed: string = text::trim(&size_text)
+            let size: usize = hex_size(&trimmed).ok_or(HttpError::Malformed)?
+            if size == 0 {
+                let mut trailing = true
+                let mut trailers: usize = 0
+                while trailing {
+                    let extra: string = self.need_line()?
+                    if mem.str_len(&extra) == 0 {
+                        trailing = false
+                    } else {
+                        trailers += 1
+                        if trailers > max_headers() {
+                            return Err(HttpError::HeaderTooLarge)
+                        }
+                    }
+                }
+                done = true
+            } else {
+                total += size
+                if total > max_body {
+                    return Err(HttpError::TooLarge)
+                }
+                let chunk: string = self.take(size)?
+                out.push_str(&chunk)
+                let end: string = self.need_line()?
+                if mem.str_len(&end) != 0 {
+                    return Err(HttpError::Malformed)
+                }
+            }
+        }
+        return Ok(out.to_string())
+    }
+}
+
+// Lit une réponse HTTP complète déjà reçue en mémoire (`input` : ligne d'état,
+// en-têtes, corps) : utile à un client qui lit sa connexion autrement (TLS).
+// Mêmes règles et mêmes limites que la lecture sur socket : `Content-Length`
+// (les octets en trop, une éventuelle réponse suivante, sont ignorés ; ceux qui
+// manquent donnent `Closed`), `chunked`, sinon tout le reste du texte (réponse
+// délimitée par la fermeture). 1xx (hors 101), 204 et 304 n'ont pas de corps.
+// Pas de réponse à `HEAD` ici : un corps absent est lu comme vide seulement
+// pour ces statuts.
+fn parse_response_text(input: &str) -> Result<Response, HttpError> {
+    let mut cursor = Cursor { data: String.from(input), pos: 0 }
+    let mut status_line: StatusLine = StatusLine { version: String.from(""), status: 0 }
+    let mut headers: Vec<Header> = Vec::new()
+    let mut interim: i32 = 0
+    let mut reading = true
+    while reading {
+        let line: string = cursor.need_line()?
+        status_line = parse_status_line(&line)?
+        headers = cursor.headers()?
+        if status_line.status >= 100 && status_line.status < 200 && status_line.status != 101 {
+            interim += 1
+            if interim > 5 {
+                return Err(HttpError::Malformed)
+            }
+        } else {
+            reading = false
+        }
+    }
+    let status: u16 = status_line.status
+    let mut body: string = String.from("")
+    let bodiless: bool = status < 200 || status == 204 || status == 304
+    if !bodiless {
+        let plan: BodyPlan = body_plan(&headers, max_client_body())?
+        if plan.kind == 1 {
+            body = cursor.take(plan.length)?
+        } else if plan.kind == 2 {
+            body = cursor.chunked(max_client_body())?
+        } else {
+            let rest: usize = cursor.remaining()
+            if rest > max_client_body() {
+                return Err(HttpError::TooLarge)
+            }
+            body = cursor.take(rest)?
+        }
+    }
+    return Ok(Response { status: status, headers: headers, body: body })
+}
+
+// ----- client -----
+
+// Texte d'une requête sur le fil (`Content-Length` posé si le corps n'est pas
+// vide ou si la méthode en attend un).
+fn request_text(request: &Request) -> string {
+    let mut out = StringBuilder::new()
+    out.push_str(&request.method)
+    out.push_byte(32)
+    out.push_str(&request.target)
+    out.push_str(" HTTP/1.1\r\n")
+    push_headers(&mut out, &request.headers, false)
+    let has_body: bool = mem.str_len(&request.body) > 0 || request.method == "POST" || request.method == "PUT" || request.method == "PATCH"
+    if has_body {
+        let length: string = text::from_i64(try_as<i64>(mem.str_len(&request.body)).unwrap())
+        out.push_str("Content-Length: ")
+        out.push_str(&length)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out.push_str(&request.body)
+    return out.to_string()
+}
+
+fn max_client_body() -> usize {
+    return 16777216
+}
+
+// Une requête qu'on peut écrire sans fabriquer d'autres lignes : méthode et
+// noms d'en-têtes en `token`, valeurs sans NUL/CR/LF, cible sans espace ni
+// caractère de contrôle (`Url::parse` laisse passer ces caractères dans le
+// chemin et la requête).
+fn request_valid(request: &Request) -> bool {
+    if !is_token(&request.method) {
+        return false
+    }
+    let count: usize = mem.str_len(&request.target)
+    let mut i: usize = 0
+    while i < count {
+        let byte: u8 = text::byte_at(&request.target, i)
+        if byte <= 32 || byte == 127 {
+            return false
+        }
+        i += 1
+    }
+    let mut k: usize = 0
+    while k < request.headers.len() {
+        let header: &Header = request.headers.get(k)
+        if !is_token(&header.name) || !is_clean_value(&header.value) {
+            return false
+        }
+        k += 1
+    }
+    return true
+}
+
+// La requête du client : `defaults` puis `headers` (les seconds l'emportent),
+// `Host`, `Connection` et `User-Agent`.
+fn build_request(method: &str, parsed: &Url, defaults: &Vec<Header>, headers: &Vec<Header>, body: &str, keep_alive: bool) -> Result<Request, HttpError> {
+    let target: string = parsed.target()
+    let mut message = Request::new(method, &target)
+    let mut i: usize = 0
+    while i < defaults.len() {
+        let header: &Header = defaults.get(i)
+        message.set_header(&header.name, &header.value)
+        i += 1
+    }
+    i = 0
+    while i < headers.len() {
+        let header: &Header = headers.get(i)
+        message.set_header(&header.name, &header.value)
+        i += 1
+    }
+    let authority: string = parsed.authority()
+    message.set_header("Host", &authority)
+    if keep_alive {
+        message.set_header("Connection", "keep-alive")
+    } else {
+        message.set_header("Connection", "close")
+    }
+    if message.header("User-Agent").is_none() {
+        message.set_header("User-Agent", "nova")
+    }
+    message.body = String.from(body)
+    if !request_valid(&message) {
+        return Err(HttpError::Malformed)
+    }
+    return Ok(message)
+}
+
+// Réglages TLS par défaut du client : vérification de la chaîne (autorités du
+// système) et du nom, TLS 1.2 à 1.3, ALPN `http/1.1`, poignée de main bornée
+// à `timeout_ms`.
+fn default_tls_config(timeout_ms: i64) -> TlsConfig {
+    let mut config = TlsConfig::new()
+    config.alpn.push(String.from("http/1.1"))
+    config.handshake_timeout_ms = timeout_ms
+    return config
+}
+
+// Se connecte à l'hôte de `parsed` : TCP, puis TLS avec `config` si `secure`
+// (SNI et vérification sur le nom de l'URL ; schéma `https` ou `wss`).
+fn connect_to(parsed: &Url, secure: bool, config: &TlsConfig) -> Result<Conn, HttpError> {
+    let stream: TcpStream = TcpStream::connect(&parsed.host, parsed.port).map_err(net_error)?
+    if !secure {
+        return Ok(Conn::Plain(stream))
+    }
+    let connector: TlsConnector = TlsConnector::new(config).map_err(tls_failure)?
+    let secured: TlsStream = connector.connect_stream(stream, &parsed.host).map_err(tls_failure)?
+    return Ok(Conn::Secure(secured))
+}
+
+// Envoie `method` à `url_text` (`http://` ou `https://`) avec ces en-têtes et
+// ce corps, puis lit la réponse (fermeture de la connexion à la fin). Ne suit
+// pas les redirections : voir `get`. Une méthode, un en-tête ou une cible
+// qui permettrait d'injecter des lignes dans la requête (CR, LF, NUL, espace
+// dans la cible) est refusé (`Malformed`). En `https`, le certificat est vérifié
+// contre les autorités du système et contre le nom de l'URL (autre
+// configuration : `request_tls`, ou `Client`) ; un échec est une
+// `HttpError::Network` dont `tls_error_kind` donne la cause. Pour réutiliser
+// les connexions, voir `Client`.
+fn request(method: &str, url_text: &str, headers: &Vec<Header>, body: &str) -> Result<Response, HttpError> {
+    let config: TlsConfig = default_tls_config(30000)
+    return request_tls(method, url_text, headers, body, &config)
+}
+
+// Comme `request`, avec la configuration TLS `config` pour une URL `https`
+// (autorité de test, version minimale…) ; `config` est sans effet pour `http`.
+fn request_tls(method: &str, url_text: &str, headers: &Vec<Header>, body: &str, config: &TlsConfig) -> Result<Response, HttpError> {
+    let parsed: Url = Url::parse(url_text).map_err(url_error)?
+    if parsed.scheme != "http" && parsed.scheme != "https" {
+        return Err(HttpError::Unsupported)
+    }
+    let none: Vec<Header> = Vec::new()
+    let message: Request = build_request(method, &parsed, &none, headers, body, false)?
+    let mut conn: Conn = connect_to(&parsed, parsed.scheme == "https", config)?
+    conn.set_read_timeout(30000).map_err(net_error)?
+    conn.set_write_timeout(30000).map_err(net_error)?
+    let wire: string = request_text(&message)
+    conn.write(&wire).map_err(net_error)?
+    return read_response(&mut conn, method == "HEAD", max_client_body())
+}
+
+// ----- Content-Encoding -----
+
+// `headers` sans l'en-tête `name` (casse ignorée).
+fn without_header(headers: &Vec<Header>, name: &str) -> Vec<Header> {
+    let mut out: Vec<Header> = Vec::new()
+    let mut i: usize = 0
+    while i < headers.len() {
+        let header: &Header = headers.get(i)
+        if !text::equals_ignore_case(&header.name, name) {
+            out.push(Header { name: String.from(&header.name), value: String.from(&header.value) })
+        }
+        i += 1
+    }
+    return out
+}
+
+// Une cause de refus de la décompression : la borne dépassée est `TooLarge`,
+// tout autre défaut du flux est `Malformed`.
+fn decode_failure(e: CompressError) -> HttpError {
+    match e {
+        TooLarge => { return HttpError::TooLarge },
+        _ => { return HttpError::Malformed },
+    }
+}
+
+// `deflate` : le format zlib (RFC 1950, ce que la norme demande), à défaut le
+// flux brut (RFC 1951) que certains serveurs envoient.
+fn inflate_deflate(bytes: &Vec<u8>, max_body: usize) -> Result<Vec<u8>, HttpError> {
+    match compress::inflate(bytes, max_body) {
+        Ok(data) => { return Ok(data) },
+        Err(e) => {
+            match e {
+                TooLarge => { return Err(HttpError::TooLarge) },
+                _ => {},
+            }
+        },
+    }
+    return compress::inflate_raw(bytes, max_body).map_err(decode_failure)
+}
+
+// Décompresse le corps de `response` d'après `Content-Encoding` : `gzip`
+// (`x-gzip`) et `deflate`. La sortie ne dépasse jamais `max_body` octets
+// (`HttpError::TooLarge` sinon, sans avoir tout alloué : une bombe de
+// décompression est refusée) ; un flux corrompu ou tronqué est `Malformed`.
+// Le résultat n'a plus de `Content-Encoding` et son `Content-Length` est la
+// taille décompressée. Une réponse sans `Content-Encoding` (ou `identity`),
+// sans corps, ou dont le codage est inconnu (`br`, `zstd`, plusieurs codages)
+// est rendue telle quelle.
+fn decode_content(response: Response, max_body: usize) -> Result<Response, HttpError> {
+    let mut coding: string = String.from("")
+    match response.header("Content-Encoding") {
+        Some(value) => {
+            let trimmed: string = text::trim(&value)
+            coding = text::to_lowercase(&trimmed)
+        },
+        None => { return Ok(response) },
+    }
+    if mem.str_len(&response.body) == 0 {
+        return Ok(response)
+    }
+    let gzip: bool = coding == "gzip" || coding == "x-gzip"
+    if !gzip && coding != "deflate" {
+        return Ok(response)
+    }
+    let bytes: Vec<u8> = text::to_bytes(&response.body)
+    let mut plain: Vec<u8> = Vec::new()
+    if gzip {
+        plain = compress::gunzip(&bytes, max_body).map_err(decode_failure)?
+    } else {
+        plain = inflate_deflate(&bytes, max_body)?
+    }
+    let mut out: Response = response
+    out.body = text::from_bytes(&plain)
+    let kept: Vec<Header> = without_header(&out.headers, "content-encoding")
+    out.headers = without_header(&kept, "content-length")
+    let size: string = text::from_i64(try_as<i64>(plain.len()).unwrap())
+    out.set_header("Content-Length", &size)
+    return Ok(out)
+}
+
+fn redirect_status(status: u16) -> bool {
+    return status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+// URL absolue désignée par `location` (absolue, ou relative à `current`).
+fn resolve_location(current: &str, location: &str) -> Result<string, HttpError> {
+    if text::starts_with(location, "http://") || text::starts_with(location, "https://") {
+        return Ok(String.from(location))
+    }
+    let base: Url = Url::parse(current).map_err(url_error)?
+    let authority: string = base.authority()
+    let mut next = StringBuilder::new()
+    next.push_str(&base.scheme)
+    next.push_str("://")
+    next.push_str(&authority)
+    if text::starts_with(location, "//") {
+        // « relatif au schéma » : on repart de l'autorité donnée
+        let mut again = StringBuilder::new()
+        again.push_str(&base.scheme)
+        again.push_str(":")
+        again.push_str(location)
+        return Ok(again.to_string())
+    }
+    if !text::starts_with(location, "/") {
+        next.push_byte(47)
+    }
+    next.push_str(location)
+    return Ok(next.to_string())
+}
+
+// Refuse une redirection de `https` vers `http` (la suite voyagerait en clair)
+// sauf si `allow_downgrade`. `from` et `to` sont des URL absolues.
+fn check_redirect_scheme(from: &str, to: &str, allow_downgrade: bool) -> Result<Done, HttpError> {
+    if allow_downgrade {
+        return Ok(Done { })
+    }
+    let before: Url = Url::parse(from).map_err(url_error)?
+    let after: Url = Url::parse(to).map_err(url_error)?
+    if before.scheme == "https" && after.scheme == "http" {
+        return Err(downgrade_error())
+    }
+    return Ok(Done { })
+}
+
+// `GET url_text`, en suivant jusqu'à 5 redirections. Une redirection de
+// `https` vers `http` est refusée (`tls_error_kind` rend 10) ; de `http` vers
+// `https`, elle est suivie.
+fn get(url_text: &str) -> Result<Response, HttpError> {
+    let none: Vec<Header> = Vec::new()
+    let mut current: string = String.from(url_text)
+    let mut hops: i32 = 0
+    while true {
+        let response: Response = request("GET", &current, &none, "")?
+        if !redirect_status(response.status) || hops >= 5 {
+            return Ok(response)
+        }
+        match response.header("Location") {
+            Some(location) => {
+                let next: string = resolve_location(&current, &location)?
+                check_redirect_scheme(&current, &next, false)?
+                current = next
+            },
+            None => { return Ok(response) },
+        }
+        hops += 1
+    }
+    return Err(HttpError::Malformed)
+}
+
+// `POST url_text` avec ce corps.
+fn post(url_text: &str, content_type: &str, body: &str) -> Result<Response, HttpError> {
+    let mut headers: Vec<Header> = Vec::new()
+    headers.push(Header { name: String.from("Content-Type"), value: String.from(content_type) })
+    return request("POST", url_text, &headers, body)
+}
+
+// ----- client persistant -----
+
+// Connexion inactive gardée pour `host:port` (`secure` : en TLS).
+struct Idle {
+    host: string,
+    port: u16,
+    secure: bool,
+    stream: Conn,
+}
+
+// Cookie mémorisé par le client : valeur telle qu'elle est sur le fil.
+// `secure` : posé avec l'attribut `Secure`, jamais renvoyé en clair.
+struct StoredCookie {
+    host: string,
+    path: string,
+    name: string,
+    value: string,
+    secure: bool,
+}
+
+// Client HTTP qui réutilise ses connexions (`Connection: keep-alive`), peut
+// mémoriser les cookies, porter des en-têtes par défaut (`Authorization`) et
+// suit les redirections (5 au plus).
+//
+//   let mut client = Client::new()
+//   client.basic_auth("awa", "secret")
+//   client.enable_cookies()
+//   let r = client.get("http://127.0.0.1:8080/profil")?
+//
+// Une connexion est rangée pour `hôte:port` quand la réponse est délimitée
+// (`Content-Length` ou `chunked`) et sans `Connection: close` ; au plus 8
+// connexions inactives. Avant de la réutiliser, le client vérifie par une
+// lecture d'1 ms qu'elle n'a pas été fermée par le serveur ; si la requête
+// échoue quand même sur une connexion réutilisée (coupée entre-temps), elle est
+// rejouée une fois sur une connexion neuve — mais seulement pour les méthodes
+// idempotentes (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`) : un `POST` n'est
+// jamais rejoué. `Authorization` (par défaut ou par requête) n'est pas renvoyé
+// à une autre origine (schéma, hôte ou port différents) après une redirection.
+//
+// HTTPS (section « HTTPS et WSS » de nova.md) : une URL `https://` ouvre une
+// connexion TLS (SNI, certificat vérifié contre les autorités du système et le nom de l'hôte,
+// ALPN `http/1.1`) ; réglages par `set_tls_ca_file`, `set_tls_config` ou, pour
+// des essais seulement, `insecure_skip_verify`. Les connexions TLS inactives
+// se réutilisent comme les autres. Une redirection de `https` vers `http` est
+// refusée (`HttpError::Network`, `tls_error_kind` = 10) sauf
+// `allow_https_downgrade(true)` ; un cookie `Secure` n'est ni accepté d'une
+// réponse en clair ni renvoyé en clair.
+struct Client {
+    timeout_ms: i64,
+    headers: Vec<Header>,
+    redirects: bool,
+    max_body: usize,
+    idle: Vec<Idle>,
+    use_jar: bool,
+    jar: Vec<StoredCookie>,
+    opened: i64,
+    reused: i64,
+    // réglages TLS, connecteur construit au premier `https`
+    tls: TlsConfig,
+    connector: Option<TlsConnector>,
+    // redirection https -> http permise
+    downgrade: bool,
+    // annonce et décode `Accept-Encoding: gzip, deflate`
+    decode: bool,
+    // message du dernier échec TLS (vide : aucun)
+    tls_detail: string,
+}
+
+// Les en-têtes qui décrivent un corps (`Content-*`, `Transfer-Encoding`) :
+// retirés quand une redirection change un `POST` en `GET`.
+fn without_body_headers(headers: &Vec<Header>) -> Vec<Header> {
+    let mut out: Vec<Header> = Vec::new()
+    let mut i: usize = 0
+    while i < headers.len() {
+        let header: &Header = headers.get(i)
+        let lower: string = text::to_lowercase(&header.name)
+        if !text::starts_with(&lower, "content-") && lower != "transfer-encoding" {
+            out.push(Header { name: String.from(&header.name), value: String.from(&header.value) })
+        }
+        i += 1
+    }
+    return out
+}
+
+// L'envoi d'une requête rejouée est sans danger pour cette méthode.
+fn idempotent_method(method: &str) -> bool {
+    return method == "GET" || method == "HEAD" || method == "PUT" || method == "DELETE" || method == "OPTIONS" || method == "TRACE"
+}
+
+// La connexion inactive est-elle encore ouverte ? Une lecture de 1 ms : une
+// connexion fermée par le pair rend 0 aussitôt, une connexion vivante expire.
+fn idle_alive<S: Stream>(stream: &mut S) -> bool {
+    let short = stream.set_read_timeout(1)
+    match stream.fill(1) {
+        Ok(got) => { return false },
+        Err(e) => {
+            match e {
+                TimedOut => { return true },
+                _ => { return false },
+            }
+        },
+    }
+    return false
+}
+
+// Répertoire par défaut d'un chemin de requête (RFC 6265 §5.1.4).
+fn default_cookie_path(request_path: &str) -> string {
+    let count: usize = mem.str_len(request_path)
+    if count == 0 || text::byte_at(request_path, 0) != 47 {
+        return String.from("/")
+    }
+    let mut last: usize = 0
+    let mut i: usize = 0
+    while i < count {
+        if text::byte_at(request_path, i) == 47 {
+            last = i
+        }
+        i += 1
+    }
+    if last == 0 {
+        return String.from("/")
+    }
+    return slice(request_path, 0, last)
+}
+
+// Le chemin `path` est-il couvert par le chemin de cookie `cookie_path` ?
+fn cookie_path_matches(cookie_path: &str, path: &str) -> bool {
+    if cookie_path == path {
+        return true
+    }
+    if !text::starts_with(path, cookie_path) {
+        return false
+    }
+    if text::ends_with(cookie_path, "/") {
+        return true
+    }
+    return text::byte_at(path, mem.str_len(cookie_path)) == 47
+}
+
+impl Client {
+    // Client sans en-têtes ni cookies, délai de 30 s, redirections suivies.
+    fn new() -> Client {
+        return Client {
+            timeout_ms: 30000,
+            headers: Vec::new(),
+            redirects: true,
+            max_body: 16777216,
+            idle: Vec::new(),
+            use_jar: false,
+            jar: Vec::new(),
+            opened: 0,
+            reused: 0,
+            tls: default_tls_config(0),
+            connector: None,
+            downgrade: false,
+            decode: false,
+            tls_detail: String.from(""),
+        }
+    }
+
+    // Délai de lecture et d'écriture, en ms (30 000 par défaut ; 0 : illimité),
+    // aussi celui de la poignée de main TLS.
+    fn set_timeout(&mut self, ms: i64) {
+        self.timeout_ms = ms
+        self.reset_tls()
+    }
+
+    // Oublie le connecteur TLS et les connexions inactives : un réglage TLS
+    // change, rien de ce qui a été ouvert avec l'ancien ne doit servir.
+    fn reset_tls(&mut self) {
+        self.connector = None
+        self.idle.clear()
+    }
+
+    // Remplace toute la configuration TLS (voir `std::tls::TlsConfig`). Si
+    // `alpn` est vide, `http/1.1` est annoncé ; la poignée de main est bornée
+    // par le délai du client sauf si `handshake_timeout_ms` est positif.
+    fn set_tls_config(&mut self, config: TlsConfig) {
+        self.tls = config
+        if self.tls.alpn.len() == 0 {
+            self.tls.alpn.push(String.from("http/1.1"))
+        }
+        self.reset_tls()
+    }
+
+    // Croit les autorités du fichier PEM `path` à la place de celles du système
+    // (autorité de test, entreprise). La vérification du nom reste active.
+    fn set_tls_ca_file(&mut self, path: &str) {
+        self.tls.ca_file = Some(String.from(path))
+        self.reset_tls()
+    }
+
+    // DANGEREUX : `skip = true` coupe TOUTE vérification TLS (chaîne de
+    // certificats ET nom d'hôte) : n'importe qui peut alors se faire passer pour
+    // le serveur et lire ou modifier les échanges. Réservé aux essais sur une
+    // machine de développement ; ne jamais l'activer en production. Pas
+    // d'effet sur les URL `http`.
+    fn insecure_skip_verify(&mut self, skip: bool) {
+        self.tls.verify = !skip
+        self.reset_tls()
+    }
+
+    // Nom présenté (SNI) et vérifié à la place de l'hôte de l'URL (connexion à
+    // une adresse pour un autre nom). Tous les hôtes du client sont alors
+    // vérifiés contre ce nom : à n'utiliser qu'avec un seul serveur.
+    fn set_tls_server_name(&mut self, name: &str) {
+        self.tls.server_name = Some(String.from(name))
+        self.reset_tls()
+    }
+
+    // Suivre (`true`) ou refuser (défaut) une redirection de `https` vers
+    // `http` : la suite de l'échange, cookies compris, voyagerait en clair.
+    fn allow_https_downgrade(&mut self, allow: bool) {
+        self.downgrade = allow
+    }
+
+    // Annonce `Accept-Encoding: gzip, deflate` (sauf si la requête en pose un)
+    // et décompresse la réponse (voir `decode_content`). La sortie est bornée
+    // par `max_body` : une bombe de décompression est refusée (`TooLarge`).
+    // `Content-Encoding` est retiré de la réponse et `Content-Length` donne la
+    // taille décompressée. Sans cette option, le corps est rendu tel que reçu.
+    fn accept_encoding(&mut self, enabled: bool) {
+        self.decode = enabled
+    }
+
+    // Détail (message d'OpenSSL) du dernier échec TLS d'une requête, vide s'il
+    // n'y en a pas eu.
+    fn last_tls_error(&self) -> string {
+        return String.from(&self.tls_detail)
+    }
+
+    // En-tête envoyé avec chaque requête (remplace le précédent de même nom ;
+    // un en-tête de la requête l'emporte).
+    fn set_header(&mut self, name: &str, value: &str) {
+        set_header_in(&mut self.headers, name, value)
+    }
+
+    // `Authorization: Basic …` par défaut. Le nom d'utilisateur ne doit pas
+    // contenir `:` (le protocole ne sait pas l'échapper).
+    fn basic_auth(&mut self, user: &str, password: &str) {
+        let value: string = basic_auth_value(user, password)
+        self.set_header("Authorization", &value)
+    }
+
+    // `Authorization: Bearer <jeton>` par défaut.
+    fn bearer_auth(&mut self, token: &str) {
+        let mut value = StringBuilder::new()
+        value.push_str("Bearer ")
+        value.push_str(token)
+        let text: string = value.to_string()
+        self.set_header("Authorization", &text)
+    }
+
+    // Suivre (par défaut) ou non les redirections.
+    fn set_follow_redirects(&mut self, follow: bool) {
+        self.redirects = follow
+    }
+
+    // Borne du corps d'une réponse, en octets (16 Mio par défaut).
+    fn set_max_body(&mut self, bytes: usize) {
+        self.max_body = bytes
+    }
+
+    // Active le pot à cookies : les `Set-Cookie` des réponses sont mémorisés
+    // (par hôte et chemin ; `Domain` est ignoré, les cookies sont propres à
+    // l'hôte qui les a posés) et
+    // renvoyés dans `Cookie`. `Max-Age` ≤ 0 ou `Expires` passé effacent ; les
+    // expirations futures ne sont pas suivies. 200 cookies au plus. Un cookie
+    // `Secure` n'est accepté que d'une réponse `https` (une réponse en clair
+    // ne peut ni en poser ni en effacer ni en remplacer un) et n'est renvoyé
+    // qu'à `https` ; un nom préfixé `__Secure-` ou `__Host-` doit porter
+    // `Secure` (`__Host-` : sans `Domain`, avec `Path=/`).
+    fn enable_cookies(&mut self) {
+        self.use_jar = true
+    }
+
+    fn clear_cookies(&mut self) {
+        self.jar.clear()
+    }
+
+    fn cookie_count(&self) -> usize {
+        return self.jar.len()
+    }
+
+    // Valeur décodée du premier cookie mémorisé nommé `name`.
+    fn cookie(&self, name: &str) -> Option<string> {
+        let mut i: usize = 0
+        while i < self.jar.len() {
+            let stored: &StoredCookie = self.jar.get(i)
+            if stored.name == name {
+                return Some(cookie_decode(&stored.value))
+            }
+            i += 1
+        }
+        return None
+    }
+
+    // Connexions TCP ouvertes depuis la création du client.
+    fn connections_opened(&self) -> i64 {
+        return self.opened
+    }
+
+    // Requêtes envoyées sur une connexion déjà ouverte.
+    fn connections_reused(&self) -> i64 {
+        return self.reused
+    }
+
+    // Ferme les connexions inactives.
+    fn close_idle(&mut self) {
+        self.idle.clear()
+    }
+
+    fn get(&mut self, url_text: &str) -> Result<Response, HttpError> {
+        let none: Vec<Header> = Vec::new()
+        return self.request("GET", url_text, &none, "")
+    }
+
+    fn head(&mut self, url_text: &str) -> Result<Response, HttpError> {
+        let none: Vec<Header> = Vec::new()
+        return self.request("HEAD", url_text, &none, "")
+    }
+
+    fn delete(&mut self, url_text: &str) -> Result<Response, HttpError> {
+        let none: Vec<Header> = Vec::new()
+        return self.request("DELETE", url_text, &none, "")
+    }
+
+    fn post(&mut self, url_text: &str, content_type: &str, body: &str) -> Result<Response, HttpError> {
+        let mut headers: Vec<Header> = Vec::new()
+        headers.push(Header { name: String.from("Content-Type"), value: String.from(content_type) })
+        return self.request("POST", url_text, &headers, body)
+    }
+
+    fn put(&mut self, url_text: &str, content_type: &str, body: &str) -> Result<Response, HttpError> {
+        let mut headers: Vec<Header> = Vec::new()
+        headers.push(Header { name: String.from("Content-Type"), value: String.from(content_type) })
+        return self.request("PUT", url_text, &headers, body)
+    }
+
+    fn patch(&mut self, url_text: &str, content_type: &str, body: &str) -> Result<Response, HttpError> {
+        let mut headers: Vec<Header> = Vec::new()
+        headers.push(Header { name: String.from("Content-Type"), value: String.from(content_type) })
+        return self.request("PATCH", url_text, &headers, body)
+    }
+
+    // Envoie `method` à `url_text` avec ces en-têtes et ce corps. Après 301,
+    // 302 ou 303 sur un `POST`, ou 303 sur toute autre méthode, la requête
+    // suivante est un `GET` sans corps ; 307 et 308 gardent méthode et corps.
+    fn request(&mut self, method: &str, url_text: &str, headers: &Vec<Header>, body: &str) -> Result<Response, HttpError> {
+        let first: Url = Url::parse(url_text).map_err(url_error)?
+        let origin_scheme: string = String.from(&first.scheme)
+        let origin_host: string = String.from(&first.host)
+        let origin_port: u16 = first.port
+        let mut current: string = String.from(url_text)
+        let mut verb: string = String.from(method)
+        let mut payload: string = String.from(body)
+        let mut sent: Vec<Header> = Vec::new()
+        let mut h: usize = 0
+        while h < headers.len() {
+            let header: &Header = headers.get(h)
+            sent.push(Header { name: String.from(&header.name), value: String.from(&header.value) })
+            h += 1
+        }
+        let mut same_origin = true
+        let mut hops: i32 = 0
+        while true {
+            let response: Response = self.once(&verb, &current, &sent, &payload, same_origin)?
+            if !self.redirects || !redirect_status(response.status) || hops >= 5 {
+                return Ok(response)
+            }
+            match response.header("Location") {
+                Some(location) => {
+                    let next: string = resolve_location(&current, &location)?
+                    check_redirect_scheme(&current, &next, self.downgrade)?
+                    let parsed: Url = Url::parse(&next).map_err(url_error)?
+                    if parsed.scheme != origin_scheme || parsed.host != origin_host || parsed.port != origin_port {
+                        same_origin = false
+                    }
+                    current = next
+                },
+                None => { return Ok(response) },
+            }
+            let to_get: bool = response.status == 303 || ((response.status == 301 || response.status == 302) && verb == "POST")
+            if to_get {
+                if verb != "HEAD" {
+                    verb = String.from("GET")
+                }
+                payload = String.from("")
+                // la requête n'a plus de corps : ses en-têtes non plus
+                sent = without_body_headers(&sent)
+            }
+            hops += 1
+        }
+        return Err(HttpError::Malformed)
+    }
+
+    // Une requête, sans suivre de redirection.
+    fn once(&mut self, method: &str, url_text: &str, headers: &Vec<Header>, body: &str, same_origin: bool) -> Result<Response, HttpError> {
+        let parsed: Url = Url::parse(url_text).map_err(url_error)?
+        if parsed.scheme != "http" && parsed.scheme != "https" {
+            return Err(HttpError::Unsupported)
+        }
+        let mut defaults: Vec<Header> = Vec::new()
+        let mut i: usize = 0
+        while i < self.headers.len() {
+            let header: &Header = self.headers.get(i)
+            if same_origin || !text::equals_ignore_case(&header.name, "authorization") {
+                defaults.push(Header { name: String.from(&header.name), value: String.from(&header.value) })
+            }
+            i += 1
+        }
+        let mut extra: Vec<Header> = Vec::new()
+        i = 0
+        while i < headers.len() {
+            let header: &Header = headers.get(i)
+            if same_origin || !text::equals_ignore_case(&header.name, "authorization") {
+                extra.push(Header { name: String.from(&header.name), value: String.from(&header.value) })
+            }
+            i += 1
+        }
+        if self.use_jar {
+            // un `Cookie` explicite (de la requête ou du client) passe avant le pot
+            let line: string = self.cookie_line_for(&parsed)
+            let explicit: usize = find_headers(&extra, "cookie").len() + find_headers(&defaults, "cookie").len()
+            if mem.str_len(&line) > 0 && explicit == 0 {
+                set_header_in(&mut extra, "Cookie", &line)
+            }
+        }
+        if self.decode && find_headers(&extra, "accept-encoding").len() + find_headers(&defaults, "accept-encoding").len() == 0 {
+            set_header_in(&mut extra, "Accept-Encoding", "gzip, deflate")
+        }
+        let message: Request = build_request(method, &parsed, &defaults, &extra, body, true)?
+        let wire: string = request_text(&message)
+        let mut response: Response = self.exchange(&parsed, &wire, method == "HEAD", idempotent_method(method))?
+        if self.use_jar {
+            self.store_cookies(&parsed, &response)
+        }
+        if self.decode {
+            response = decode_content(response, self.max_body)?
+        }
+        return Ok(response)
+    }
+
+    // Écrit `wire` sur une connexion réutilisée si possible, sinon sur une
+    // neuve.
+    fn exchange(&mut self, parsed: &Url, wire: &str, head_only: bool, retry: bool) -> Result<Response, HttpError> {
+        let secure: bool = parsed.scheme == "https"
+        match self.take_idle(&parsed.host, parsed.port, secure) {
+            Some(stream) => {
+                let mut conn: Conn = stream
+                if idle_alive(&mut conn) {
+                    match self.talk(&mut conn, wire, head_only) {
+                        Ok(exchange) => {
+                            self.reused += 1
+                            return self.finish(conn, exchange, &parsed.host, parsed.port, secure)
+                        },
+                        Err(e) => {
+                            if !retry {
+                                return Err(e)
+                            }
+                        },
+                    }
+                }
+            },
+            None => {},
+        }
+        let stream: Conn = self.open(parsed)?
+        self.opened += 1
+        let mut conn: Conn = stream
+        let exchange: Exchange = self.talk(&mut conn, wire, head_only)?
+        return self.finish(conn, exchange, &parsed.host, parsed.port, secure)
+    }
+
+    // Ouvre une connexion vers l'hôte de `parsed` : TCP, puis TLS si `https`.
+    fn open(&mut self, parsed: &Url) -> Result<Conn, HttpError> {
+        if parsed.scheme != "https" {
+            let stream: TcpStream = TcpStream::connect(&parsed.host, parsed.port).map_err(net_error)?
+            return Ok(Conn::Plain(stream))
+        }
+        if self.connector.is_none() {
+            let saved: i64 = self.tls.handshake_timeout_ms
+            if saved == 0 {
+                self.tls.handshake_timeout_ms = self.timeout_ms
+            }
+            let built = TlsConnector::new(&self.tls)
+            self.tls.handshake_timeout_ms = saved
+            match built {
+                Ok(connector) => { self.connector = Some(connector) },
+                Err(e) => {
+                    self.tls_detail = e.message()
+                    return Err(tls_failure(e))
+                },
+            }
+        }
+        let stream: TcpStream = TcpStream::connect(&parsed.host, parsed.port).map_err(net_error)?
+        let outcome: Result<TlsStream, TlsError> = self.handshake(stream, &parsed.host)
+        match outcome {
+            Ok(secured) => { return Ok(Conn::Secure(secured)) },
+            Err(e) => {
+                self.tls_detail = e.message()
+                return Err(tls_failure(e))
+            },
+        }
+        return Err(HttpError::Malformed)
+    }
+
+    // Poignée de main TLS sur `stream` avec le connecteur du client.
+    fn handshake(&self, stream: TcpStream, host: &str) -> Result<TlsStream, TlsError> {
+        match &self.connector {
+            Some(connector) => { return connector.connect_stream(stream, host) },
+            None => { return Err(TlsError::Config(String.from("connecteur TLS absent"))) },
+        }
+        return Err(TlsError::Closed)
+    }
+
+    fn talk(&self, conn: &mut Conn, wire: &str, head_only: bool) -> Result<Exchange, HttpError> {
+        conn.set_read_timeout(self.timeout_ms).map_err(net_error)?
+        conn.set_write_timeout(self.timeout_ms).map_err(net_error)?
+        conn.write(wire).map_err(net_error)?
+        return read_response_full(conn, head_only, self.max_body)
+    }
+
+    // Range la connexion si elle peut resservir ; rend la réponse.
+    fn finish(&mut self, conn: Conn, exchange: Exchange, host: &str, port: u16, secure: bool) -> Result<Response, HttpError> {
+        match exchange {
+            Exchange { response: response, reusable: reusable } => {
+                if reusable {
+                    self.keep(conn, host, port, secure)
+                }
+                return Ok(response)
+            },
+        }
+        return Err(HttpError::Malformed)
+    }
+
+    fn keep(&mut self, conn: Conn, host: &str, port: u16, secure: bool) {
+        if self.idle.len() >= 8 {
+            // la plus ancienne est remplacée (et fermée)
+            match self.idle.pop() {
+                Some(last) => {
+                    let oldest: Idle = self.idle.replace(0, last)
+                },
+                None => {},
+            }
+        }
+        self.idle.push(Idle { host: String.from(host), port: port, secure: secure, stream: conn })
+    }
+
+    fn take_idle(&mut self, host: &str, port: u16, secure: bool) -> Option<Conn> {
+        let mut found: usize = self.idle.len()
+        let mut i: usize = 0
+        while i < self.idle.len() {
+            let candidate: &Idle = self.idle.get(i)
+            if candidate.port == port && candidate.secure == secure && candidate.host == host {
+                found = i
+            }
+            i += 1
+        }
+        if found == self.idle.len() {
+            return None
+        }
+        let last: Idle = self.idle.pop().unwrap()
+        let mut taken: Idle = last
+        if found < self.idle.len() {
+            taken = self.idle.replace(found, taken)
+        }
+        match taken {
+            Idle { host: h, port: p, secure: c, stream: stream } => { return Some(stream) },
+        }
+        return None
+    }
+
+    // Valeur de l'en-tête `Cookie` pour cette URL (vide : aucun cookie).
+    fn cookie_line_for(&self, parsed: &Url) -> string {
+        let mut out = StringBuilder::new()
+        let mut i: usize = 0
+        while i < self.jar.len() {
+            let stored: &StoredCookie = self.jar.get(i)
+            let allowed: bool = !stored.secure || parsed.scheme == "https"
+            if allowed && stored.host == parsed.host && cookie_path_matches(&stored.path, &parsed.path) {
+                if out.len() > 0 {
+                    out.push_str("; ")
+                }
+                out.push_str(&stored.name)
+                out.push_byte(61)
+                out.push_str(&stored.value)
+            }
+            i += 1
+        }
+        return out.to_string()
+    }
+
+    fn store_cookies(&mut self, parsed: &Url, response: &Response) {
+        let lines: Vec<string> = find_headers(&response.headers, "set-cookie")
+        let mut i: usize = 0
+        while i < lines.len() {
+            self.store_cookie(&parsed.host, &parsed.path, lines.get(i), parsed.scheme == "https")
+            i += 1
+        }
+    }
+
+    // Mémorise (ou efface) un `Set-Cookie` reçu d'une réponse `https`
+    // (`secure_origin`) ou en clair.
+    fn store_cookie(&mut self, host: &str, request_path: &str, line: &str, secure_origin: bool) {
+        let pieces: Vec<string> = text::split(line, ";")
+        let first: string = text::trim(pieces.get(0))
+        let equal: usize = match_equal(&first)
+        if equal == 0 || equal >= mem.str_len(&first) {
+            return
+        }
+        let raw_name: string = slice(&first, 0, equal)
+        let name: string = text::trim(&raw_name)
+        if !is_token(&name) {
+            return
+        }
+        let raw_value: string = slice(&first, equal + 1, mem.str_len(&first))
+        let value: string = text::trim(&raw_value)
+        let mut path: string = default_cookie_path(request_path)
+        let mut gone = false
+        let mut secure = false
+        let mut has_domain = false
+        let mut k: usize = 1
+        while k < pieces.len() {
+            let attribute: string = text::trim(pieces.get(k))
+            let mut key: string = text::to_lowercase(&attribute)
+            let mut argument: string = String.from("")
+            match text::find(&attribute, "=") {
+                Some(at) => {
+                    let raw_key: string = slice(&attribute, 0, at)
+                    let trimmed_key: string = text::trim(&raw_key)
+                    key = text::to_lowercase(&trimmed_key)
+                    let raw_argument: string = slice(&attribute, at + 1, mem.str_len(&attribute))
+                    argument = text::trim(&raw_argument)
+                },
+                None => {},
+            }
+            if key == "path" && text::starts_with(&argument, "/") {
+                path = argument
+            } else if key == "max-age" {
+                match text::parse_i64(&argument) {
+                    Some(seconds) => {
+                        if seconds <= 0 {
+                            gone = true
+                        }
+                    },
+                    None => {},
+                }
+            } else if key == "expires" {
+                match files::parse_http_date(&argument) {
+                    Some(moment) => {
+                        if moment <= time::unix_seconds() {
+                            gone = true
+                        }
+                    },
+                    None => {},
+                }
+            } else if key == "secure" {
+                secure = true
+            } else if key == "domain" {
+                has_domain = true
+            }
+            k += 1
+        }
+        // une réponse en clair ne pose pas de cookie `Secure`
+        if secure && !secure_origin && !gone {
+            return
+        }
+        // préfixes `__Secure-` et `__Host-` (RFC 6265bis §4.1.3)
+        let host_prefix: bool = text::starts_with(&name, "__Host-")
+        if (host_prefix || text::starts_with(&name, "__Secure-")) && !gone && (!secure || !secure_origin) {
+            return
+        }
+        if host_prefix && !gone && (has_domain || path != "/") {
+            return
+        }
+        // remplace le cookie de même (hôte, chemin, nom) ou l'efface
+        let mut at: usize = self.jar.len()
+        let mut j: usize = 0
+        while j < self.jar.len() {
+            let stored: &StoredCookie = self.jar.get(j)
+            if stored.host == host && stored.path == path && stored.name == name {
+                at = j
+            }
+            j += 1
+        }
+        // une réponse en clair ne remplace ni n'efface un cookie `Secure`
+        if at < self.jar.len() && !secure_origin {
+            let existing: &StoredCookie = self.jar.get(at)
+            if existing.secure {
+                return
+            }
+        }
+        if gone {
+            if at < self.jar.len() {
+                match self.jar.pop() {
+                    Some(last) => {
+                        if at < self.jar.len() {
+                            let old: StoredCookie = self.jar.replace(at, last)
+                        }
+                    },
+                    None => {},
+                }
+            }
+            return
+        }
+        let entry = StoredCookie { host: String.from(host), path: path, name: name, value: value, secure: secure }
+        if at < self.jar.len() {
+            self.jar.set(at, entry)
+        } else if self.jar.len() < 200 {
+            self.jar.push(entry)
+        }
+    }
+}
+
+// Position du premier `=` (0 s'il manque : un nom vide est refusé de toute
+// façon).
+fn match_equal(pair: &str) -> usize {
+    match text::find(pair, "=") {
+        Some(at) => { return at },
+        None => { return 0 },
+    }
+    return 0
+}
+
+// ----- routes -----
+
+// Capture les `:nom` d'un `pattern` (`/utilisateurs/:id/notes`) dans `path` ;
+// un `*` final prend tout le reste (`/fichiers/*`, capturé sous le nom `*`).
+// `None` si le chemin ne correspond pas. Les captures sont décodées.
+fn match_pattern(pattern: &str, path: &str) -> Option<Vec<Param>> {
+    let wanted: Vec<string> = text::split(pattern, "/")
+    let found: Vec<string> = text::split(path, "/")
+    let mut params: Vec<Param> = Vec::new()
+    let mut i: usize = 0
+    while i < wanted.len() {
+        let segment: &string = wanted.get(i)
+        if *segment == "*" && i + 1 == wanted.len() {
+            if i > found.len() {
+                return None
+            }
+            let mut rest = StringBuilder::new()
+            let mut j: usize = i
+            while j < found.len() {
+                if j > i {
+                    rest.push_byte(47)
+                }
+                rest.push_str(found.get(j))
+                j += 1
+            }
+            let raw: string = rest.to_string()
+            let mut value: string = String.from(&raw)
+            match encoding::percent_decode(&raw) {
+                Some(decoded) => { value = decoded },
+                None => {},
+            }
+            params.push(Param { name: String.from("*"), value: value })
+            return Some(params)
+        }
+        if i >= found.len() {
+            return None
+        }
+        let piece: &string = found.get(i)
+        if text::starts_with(segment, ":") && mem.str_len(segment) > 1 {
+            match encoding::percent_decode(piece) {
+                Some(value) => {
+                    let name: string = text::substring(segment, 1, mem.str_len(segment))
+                    params.push(Param { name: name, value: value })
+                },
+                None => { return None },
+            }
+        } else if *segment != *piece {
+            return None
+        }
+        i += 1
+    }
+    if found.len() != wanted.len() {
+        return None
+    }
+    return Some(params)
+}
+
+struct Route<S> {
+    method: string,
+    pattern: string,
+    handler: fn(&S, &Request) -> Response,
+}
+
+// Route d'une montée de protocole (`Upgrade`, WebSocket) : le gestionnaire
+// reçoit la connexion elle-même.
+struct Upgrade<S> {
+    pattern: string,
+    handler: fn(&S, &Request, TcpStream),
+}
+
+// Comme `Upgrade`, pour un gestionnaire qui reçoit une `Conn` (en clair ou TLS :
+// `Server::upgrade_conn`, `Server::stream_conn`).
+struct ConnRoute<S> {
+    pattern: string,
+    handler: fn(&S, &Request, Conn),
+}
+
+fn join_strings(items: &Vec<string>, separator: &str) -> string {
+    let mut out = StringBuilder::new()
+    let mut i: usize = 0
+    while i < items.len() {
+        if i > 0 {
+            out.push_str(separator)
+        }
+        out.push_str(items.get(i))
+        i += 1
+    }
+    return out.to_string()
+}
+
+// ----- serveur -----
+
+// Intergiciel exécuté avant l'aiguillage (voir `Server::before`).
+struct Before<S> {
+    handler: fn(&S, &mut Request) -> Option<Response>,
+}
+
+// Intergiciel exécuté sur la réponse (voir `Server::after`).
+struct After<S> {
+    handler: fn(&S, &Request, &mut Response),
+}
+
+// Réponse d'un aiguillage : l'en-tête et, pour un fichier statique, le fichier
+// à envoyer ensuite par blocs (`file.length` négatif : pas de fichier ; la
+// réponse a alors son propre corps).
+struct Reply {
+    response: Response,
+    file: FileSend,
+}
+
+impl Reply {
+    fn of(response: Response) -> Reply {
+        return Reply { response: response, file: FileSend::none() }
+    }
+}
+
+struct Server<S> {
+    routes: Vec<Route<S>>,
+    upgrades: Vec<Upgrade<S>>,
+    streams: Vec<Upgrade<S>>,
+    conn_upgrades: Vec<ConnRoute<S>>,
+    conn_streams: Vec<ConnRoute<S>>,
+    // certificat du serveur : toutes les connexions sont alors en TLS
+    tls: Option<TlsAcceptor>,
+    statics: Vec<StaticMount>,
+    befores: Vec<Before<S>>,
+    afters: Vec<After<S>>,
+    cors_cfg: Cors,
+    security_cfg: Security,
+    limiter: RateLimit,
+    log_on: bool,
+    state: S,
+    // taille maximale d'un corps de requête, en octets (1 Mio par défaut)
+    max_body: usize,
+    // inactivité tolérée sur une connexion ouverte, en ms (5000 par défaut)
+    idle_ms: i64,
+}
+
+// Ce que partagent les threads du serveur.
+struct Core<S> {
+    listener: TcpListener,
+    routes: Vec<Route<S>>,
+    upgrades: Vec<Upgrade<S>>,
+    streams: Vec<Upgrade<S>>,
+    conn_upgrades: Vec<ConnRoute<S>>,
+    conn_streams: Vec<ConnRoute<S>>,
+    tls: Option<TlsAcceptor>,
+    statics: Vec<StaticMount>,
+    befores: Vec<Before<S>>,
+    afters: Vec<After<S>>,
+    cors_cfg: Cors,
+    security_cfg: Security,
+    limiter: RateLimit,
+    log_on: bool,
+    state: S,
+    stop: Shared<AtomicI64>,
+    max_body: usize,
+    idle_ms: i64,
+}
+
+struct Job<S> {
+    core: Shared<Core<S>>,
+}
+
+// Serveur lancé : ses threads tournent jusqu'à `stop`.
+struct Running {
+    host: string,
+    port: u16,
+    // les connexions sont en TLS (`https`)
+    secure: bool,
+    workers: usize,
+    stop: Shared<AtomicI64>,
+    threads: Vec<Thread<i64>>,
+}
+
+impl<S> Server<S> {
+    // Serveur sans route ; `state` est rendu aux gestionnaires par `&S`.
+    fn new(state: S) -> Server<S> {
+        let cors_cfg: Cors = Cors::disabled()
+        let security_cfg: Security = Security::disabled()
+        let limiter: RateLimit = RateLimit::new(0, 1000)
+        return Server {
+            routes: Vec::new(),
+            upgrades: Vec::new(),
+            streams: Vec::new(),
+            conn_upgrades: Vec::new(),
+            conn_streams: Vec::new(),
+            tls: None,
+            statics: Vec::new(),
+            befores: Vec::new(),
+            afters: Vec::new(),
+            cors_cfg: cors_cfg,
+            security_cfg: security_cfg,
+            limiter: limiter,
+            log_on: false,
+            state: state,
+            max_body: 1048576,
+            idle_ms: 5000,
+        }
+    }
+
+    // Enregistre `handler` pour `method` et `pattern`. Les routes sont
+    // essayées dans l'ordre ; un `GET` répond aussi à `HEAD`.
+    fn route(&mut self, method: &str, pattern: &str, handler: fn(&S, &Request) -> Response) {
+        self.routes.push(Route { method: String.from(method), pattern: String.from(pattern), handler: handler })
+    }
+
+    fn get(&mut self, pattern: &str, handler: fn(&S, &Request) -> Response) {
+        self.route("GET", pattern, handler)
+    }
+
+    fn post(&mut self, pattern: &str, handler: fn(&S, &Request) -> Response) {
+        self.route("POST", pattern, handler)
+    }
+
+    fn put(&mut self, pattern: &str, handler: fn(&S, &Request) -> Response) {
+        self.route("PUT", pattern, handler)
+    }
+
+    fn delete(&mut self, pattern: &str, handler: fn(&S, &Request) -> Response) {
+        self.route("DELETE", pattern, handler)
+    }
+
+    fn patch(&mut self, pattern: &str, handler: fn(&S, &Request) -> Response) {
+        self.route("PATCH", pattern, handler)
+    }
+
+    // Enregistre `handler` pour les requêtes `GET` `pattern` qui demandent une
+    // montée de protocole (`Connection: Upgrade`). Le gestionnaire reçoit la
+    // connexion, déjà lue jusqu'à la fin des en-têtes, et en répond lui-même
+    // (voir `std::websocket::accept`) ; le thread du serveur le sert jusqu'à son
+    // retour. Une requête sans `Upgrade`, ou sur une autre route, suit les
+    // routes ordinaires.
+    fn upgrade(&mut self, pattern: &str, handler: fn(&S, &Request, TcpStream)) {
+        self.upgrades.push(Upgrade { pattern: String.from(pattern), handler: handler })
+    }
+
+    // Comme `upgrade`, pour un gestionnaire qui reçoit une `Conn` : il sert aussi
+    // bien une connexion en clair qu'une connexion TLS (`websocket::accept`
+    // prend une `Conn`, et `wss` en découle). Sur un serveur TLS, seuls les
+    // gestionnaires `upgrade_conn` sont appelés : un gestionnaire `upgrade`
+    // (reçoit un `TcpStream`) est ignoré et la requête suit les routes
+    // ordinaires, car un `TcpStream` ne sait pas chiffrer.
+    fn upgrade_conn(&mut self, pattern: &str, handler: fn(&S, &Request, Conn)) {
+        self.conn_upgrades.push(ConnRoute { pattern: String.from(pattern), handler: handler })
+    }
+
+    // Comme `stream`, pour un gestionnaire qui reçoit une `Conn` (en clair ou
+    // TLS ; `sse::send` accepte une `Conn`). Un gestionnaire `stream` n'est
+    // appelé que sur une connexion en clair.
+    fn stream_conn(&mut self, pattern: &str, handler: fn(&S, &Request, Conn)) {
+        self.conn_streams.push(ConnRoute { pattern: String.from(pattern), handler: handler })
+    }
+
+    // Sert en HTTPS : chaque connexion acceptée fait la poignée de main TLS avec
+    // `acceptor` (voir `std::tls::TlsAcceptor`, partagé entre les threads) avant
+    // la première requête ; une poignée de main qui échoue ferme la connexion.
+    // Le délai de la poignée de main est celui de l'`acceptor` (`TlsConfig::
+    // handshake_timeout_ms`) ; à 0 (illimité), 10 000 ms le remplacent : un
+    // client silencieux ne doit pas occuper un thread indéfiniment. Les
+    // `Request` reçues ont `is_secure()` vrai.
+    fn use_tls(&mut self, acceptor: TlsAcceptor) {
+        let mut ready: TlsAcceptor = acceptor
+        if ready.timeout_ms <= 0 {
+            ready.timeout_ms = 10000
+        }
+        self.tls = Some(ready)
+    }
+
+    // `use_tls` avec le certificat (chaîne PEM) et la clé privée PEM non
+    // chiffrée des fichiers donnés ; ALPN `http/1.1`, TLS 1.2 à 1.3, poignée de
+    // main bornée à 10 s. `Config` si un fichier est illisible ou si la clé n'est
+    // pas celle du certificat.
+    fn use_tls_files(&mut self, cert_pem_path: &str, key_pem_path: &str) -> Result<Done, TlsError> {
+        let mut config = TlsConfig::new()
+        config.alpn.push(String.from("http/1.1"))
+        config.handshake_timeout_ms = 10000
+        let acceptor: TlsAcceptor = TlsAcceptor::with_config(cert_pem_path, key_pem_path, &config)?
+        self.tls = Some(acceptor)
+        return Ok(Done { })
+    }
+
+    // Enregistre un flux d'événements (Server-Sent Events, voir `sse`) pour les
+    // requêtes `GET` `pattern`. Les intergiciels (`before`, `after`, CORS,
+    // limitation de débit…) s'appliquent comme aux autres routes ; si aucun ne
+    // répond à la place, le serveur envoie lui-même l'en-tête du flux
+    // (`Content-Type: text/event-stream`, `Cache-Control: no-cache`,
+    // `Connection: keep-alive`, sans longueur ; les `after` voient une réponse
+    // 200 vide et peuvent y ajouter des en-têtes) puis donne la connexion au
+    // gestionnaire, qui n'a plus qu'à appeler `sse::send`. `Last-Event-ID` est
+    // dans `request.header(..)`. Le gestionnaire occupe un fil du serveur
+    // jusqu'à son retour (la connexion se ferme alors) : il doit s'arrêter
+    // quand `sse::send` échoue, et `Running::stop` l'attend.
+    fn stream(&mut self, pattern: &str, handler: fn(&S, &Request, TcpStream)) {
+        self.streams.push(Upgrade { pattern: String.from(pattern), handler: handler })
+    }
+
+    // Sert les fichiers du répertoire `dir` sous `prefix` (`/static` : le
+    // fichier `dir/a/b.css` est à `/static/a/b.css` ; `/` : toute l'arborescence).
+    // Les routes enregistrées avec `route`/`get`… passent d'abord. Options par
+    // défaut : fichier d'index `index.html`, fichiers cachés (`.xxx`) refusés,
+    // pas de `Cache-Control`. Voir `files` pour le détail (chemins sûrs, types,
+    // `ETag`, `Range`).
+    fn serve_dir(&mut self, prefix: &str, dir: &str) {
+        let options = StaticOptions::new()
+        self.serve_dir_with(prefix, dir, &options)
+    }
+
+    fn serve_dir_with(&mut self, prefix: &str, dir: &str, options: &StaticOptions) {
+        self.statics.push(files::new_mount(prefix, dir, options))
+    }
+
+    // Ajoute un intergiciel exécuté avant l'aiguillage, dans l'ordre
+    // d'enregistrement (après la limitation de débit et le préflight CORS) :
+    // `Some(réponse)` répond à la place des routes et court-circuite les
+    // suivants (les `after` s'appliquent quand même) ; `None` laisse passer.
+    // Il peut modifier la requête (en-têtes, chemin).
+    fn before(&mut self, hook: fn(&S, &mut Request) -> Option<Response>) {
+        self.befores.push(Before { handler: hook })
+    }
+
+    // Ajoute un intergiciel exécuté sur la réponse finale (routes, fichiers,
+    // 404/405, réponses d'un `before`), dans l'ordre d'enregistrement, après
+    // CORS et en-têtes de sécurité (il peut donc les modifier).
+    fn after(&mut self, hook: fn(&S, &Request, &mut Response)) {
+        self.afters.push(After { handler: hook })
+    }
+
+    // Active CORS : `allow_origin` est `*` ou la liste des origines permises
+    // séparées par des virgules (`https://a.example, https://b.example`) ;
+    // `allow_methods` et `allow_headers` sont écrits tels quels dans la réponse
+    // au préflight (`OPTIONS` avec `Origin` et `Access-Control-Request-Method`,
+    // traité avant les routes : 204). Les réponses aux requêtes à `Origin`
+    // permise reçoivent `Access-Control-Allow-Origin` (et `Vary: Origin` si
+    // l'origine n'est pas `*`).
+    fn cors(&mut self, allow_origin: &str, allow_methods: &str, allow_headers: &str) {
+        self.cors_cfg = Cors::new(allow_origin, allow_methods, allow_headers)
+    }
+
+    // `Access-Control-Allow-Credentials: true` (avec `*`, l'origine de la
+    // requête est renvoyée à la place) et `Access-Control-Max-Age` du préflight
+    // (secondes ; 600 par défaut).
+    fn cors_options(&mut self, credentials: bool, max_age: i64) {
+        self.cors_cfg.credentials = credentials
+        self.cors_cfg.max_age = max_age
+    }
+
+    // Journal d'accès sur stderr, une ligne par requête :
+    // `ip MÉTHODE chemin statut duréems`.
+    fn request_log(&mut self, enabled: bool) {
+        self.log_on = enabled
+    }
+
+    // En-têtes de sécurité sur toute réponse qui ne les a pas : `X-Content-Type-Options:
+    // nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`.
+    fn security_headers(&mut self, enabled: bool) {
+        self.security_cfg.enabled = enabled
+    }
+
+    // `Content-Security-Policy` ajouté avec les en-têtes de sécurité (vide :
+    // aucun).
+    fn content_security_policy(&mut self, policy: &str) {
+        self.security_cfg.csp = String.from(policy)
+    }
+
+    // Limitation de débit par adresse IP du pair : au plus `max_requests`
+    // requêtes par fenêtre fixe de `window_ms` ; au-delà, 429 avec
+    // `Retry-After` (secondes). `max_requests` à 0 la désactive. L'adresse est
+    // celle de la connexion (pas `X-Forwarded-For`).
+    fn rate_limit(&mut self, max_requests: i64, window_ms: i64) {
+        self.limiter = RateLimit::new(max_requests, window_ms)
+    }
+}
+
+// Gestionnaire de montée de protocole de `request`, avec les captures de sa
+// route dans `request.params`.
+fn find_upgrade<S>(core: &Core<S>, request: &mut Request) -> Option<fn(&S, &Request, TcpStream)> {
+    if request.method != "GET" || !has_token(&request.headers, "Connection", "upgrade") {
+        return None
+    }
+    let mut i: usize = 0
+    while i < core.upgrades.len() {
+        let route: &Upgrade<S> = core.upgrades.get(i)
+        match match_pattern(&route.pattern, &request.path) {
+            Some(params) => {
+                request.params = params
+                let handler: fn(&S, &Request, TcpStream) = route.handler
+                return Some(handler)
+            },
+            None => {},
+        }
+        i += 1
+    }
+    return None
+}
+
+// Gestionnaire `upgrade_conn` de `request` (même règle que `find_upgrade`).
+fn find_conn_upgrade<S>(core: &Core<S>, request: &mut Request) -> Option<fn(&S, &Request, Conn)> {
+    if request.method != "GET" || !has_token(&request.headers, "Connection", "upgrade") {
+        return None
+    }
+    let mut i: usize = 0
+    while i < core.conn_upgrades.len() {
+        let route: &ConnRoute<S> = core.conn_upgrades.get(i)
+        match match_pattern(&route.pattern, &request.path) {
+            Some(params) => {
+                request.params = params
+                let handler: fn(&S, &Request, Conn) = route.handler
+                return Some(handler)
+            },
+            None => {},
+        }
+        i += 1
+    }
+    return None
+}
+
+// Gestionnaire `stream_conn` d'une requête `GET`.
+fn find_conn_stream<S>(core: &Core<S>, request: &mut Request) -> Option<fn(&S, &Request, Conn)> {
+    if request.method != "GET" {
+        return None
+    }
+    let mut i: usize = 0
+    while i < core.conn_streams.len() {
+        let route: &ConnRoute<S> = core.conn_streams.get(i)
+        match match_pattern(&route.pattern, &request.path) {
+            Some(params) => {
+                request.params = params
+                let handler: fn(&S, &Request, Conn) = route.handler
+                return Some(handler)
+            },
+            None => {},
+        }
+        i += 1
+    }
+    return None
+}
+
+// Gestionnaire de flux (`Server::stream`) d'une requête `GET`.
+fn find_stream<S>(core: &Core<S>, request: &mut Request) -> Option<fn(&S, &Request, TcpStream)> {
+    if request.method != "GET" {
+        return None
+    }
+    let mut i: usize = 0
+    while i < core.streams.len() {
+        let route: &Upgrade<S> = core.streams.get(i)
+        match match_pattern(&route.pattern, &request.path) {
+            Some(params) => {
+                request.params = params
+                let handler: fn(&S, &Request, TcpStream) = route.handler
+                return Some(handler)
+            },
+            None => {},
+        }
+        i += 1
+    }
+    return None
+}
+
+// Intergiciels d'avant l'aiguillage : limitation de débit, préflight CORS,
+// puis les `before` dans l'ordre. `Some` : la réponse à envoyer.
+fn run_before<S>(core: &Core<S>, request: &mut Request, peer: &str) -> Option<Response> {
+    if core.limiter.max > 0 {
+        let wait: i64 = core.limiter.check(peer, time::monotonic_nanos() / 1000000)
+        if wait > 0 {
+            let mut response = Response::text(429, "trop de requêtes")
+            let seconds: string = text::from_i64(wait)
+            response.set_header("Retry-After", &seconds)
+            return Some(response)
+        }
+    }
+    match guard::cors_preflight(&core.cors_cfg, &*request) {
+        Some(response) => { return Some(response) },
+        None => {},
+    }
+    let mut i: usize = 0
+    while i < core.befores.len() {
+        let hook: &Before<S> = core.befores.get(i)
+        let handler: fn(&S, &mut Request) -> Option<Response> = hook.handler
+        match handler(&core.state, request) {
+            Some(response) => { return Some(response) },
+            None => {},
+        }
+        i += 1
+    }
+    return None
+}
+
+// Intergiciels d'après l'aiguillage : CORS, en-têtes de sécurité, puis les
+// `after` dans l'ordre.
+fn run_after<S>(core: &Core<S>, request: &Request, response: &mut Response) {
+    guard::cors_apply(&core.cors_cfg, request, response)
+    guard::security_apply(&core.security_cfg, response)
+    let mut i: usize = 0
+    while i < core.afters.len() {
+        let hook: &After<S> = core.afters.get(i)
+        let handler: fn(&S, &Request, &mut Response) = hook.handler
+        handler(&core.state, request, response)
+        i += 1
+    }
+}
+
+fn dispatch<S>(core: &Core<S>, request: &mut Request) -> Reply {
+    let mut allowed: Vec<string> = Vec::new()
+    let mut i: usize = 0
+    while i < core.routes.len() {
+        let route: &Route<S> = core.routes.get(i)
+        match match_pattern(&route.pattern, &request.path) {
+            Some(params) => {
+                let same: bool = route.method == request.method
+                let head: bool = request.method == "HEAD" && route.method == "GET"
+                if same || head {
+                    request.params = params
+                    let handler: fn(&S, &Request) -> Response = route.handler
+                    return Reply::of(handler(&core.state, &*request))
+                }
+                allowed.push(String.from(&route.method))
+            },
+            None => {},
+        }
+        i += 1
+    }
+    let mut k: usize = 0
+    while k < core.statics.len() {
+        let mount: &StaticMount = core.statics.get(k)
+        if files::under_prefix(mount, &request.path) {
+            return files::serve(mount, &*request)
+        }
+        k += 1
+    }
+    if allowed.len() > 0 {
+        let mut response = Response::text(405, "méthode non permise")
+        let list: string = join_strings(&allowed, ", ")
+        response.set_header("Allow", &list)
+        return Reply::of(response)
+    }
+    return Reply::of(Response::text(404, "introuvable"))
+}
+
+// Réponse d'erreur, puis fermeture « lingering » : on ferme l'écriture et on
+// vide un peu l'entrée, sinon le noyau répond par un RST à un client qui
+// envoie encore (corps refusé) et lui fait perdre la réponse.
+fn send_error<S: Stream>(conn: &mut S, status: u16, message: &str) {
+    let response = Response::text(status, message)
+    let wire: string = response_text(&response, false, false)
+    let sent = conn.write(&wire)
+    let closed = conn.shutdown_write()
+    let timeout = conn.set_read_timeout(500)
+    let mut drained: usize = 0
+    let mut more = true
+    while more && drained < 65536 {
+        // le résultat est typé avant le `match` : sur un `S: Stream` générique,
+        // MIR ne connaît pas le type d'un appel de méthode d'interface et ne
+        // libérerait pas la chaîne liée par `Ok(piece)`
+        let chunk: Result<string, IoError> = conn.read(8192)
+        match chunk {
+            Ok(piece) => {
+                let got: usize = mem.str_len(&piece)
+                if got == 0 {
+                    more = false
+                } else {
+                    drained += got
+                }
+            },
+            Err(e) => { more = false },
+        }
+    }
+}
+
+// Écrit la réponse et, pour un fichier statique, son contenu par blocs. Faux si
+// la connexion est perdue (ou si le fichier a changé en route : la longueur
+// annoncée n'est plus tenable).
+fn write_reply<S: Stream>(conn: &mut S, reply: &Reply, head_only: bool, keep: bool) -> bool {
+    let wire: string = response_wire(&reply.response, keep, reply.file.length, !head_only)
+    match conn.write(&wire) {
+        Ok(done) => {},
+        Err(e) => { return false },
+    }
+    if !head_only && reply.file.length > 0 {
+        return files::send_file(conn, &reply.file)
+    }
+    return true
+}
+
+// Adresse IP du pair (vide si inconnue).
+fn peer_ip<S: Stream>(conn: &S) -> string {
+    let found: Result<SocketAddr, IoError> = conn.peer_addr()
+    match found {
+        Ok(addr) => { return String.from(&addr.ip) },
+        Err(e) => { return String.from("") },
+    }
+    return String.from("")
+}
+
+// Passe `conn` à un gestionnaire `upgrade`/`stream` qui attend un `TcpStream`
+// (une connexion TLS n'arrive jamais ici : voir `serve_connection`).
+fn give_tcp<S>(core: &Core<S>, handler: fn(&S, &Request, TcpStream), request: &Request, conn: Conn) {
+    match conn {
+        Conn::Plain(tcp) => { handler(&core.state, request, tcp) },
+        Conn::Secure(tls) => {},
+    }
+}
+
+fn serve_connection<S>(core: &Core<S>, stream: Conn) {
+    let mut conn: Conn = stream
+    let t1 = conn.set_read_timeout(core.idle_ms)
+    let t2 = conn.set_write_timeout(10000)
+    let peer: string = peer_ip(&conn)
+    let secure: bool = conn.is_secure()
+    let stop: &AtomicI64 = core.stop.get()
+    let mut handled: i32 = 0
+    let mut open = true
+    while open {
+        match read_request(&mut conn, core.max_body) {
+            Ok(Some(received)) => {
+                let mut request: Request = received
+                let started: i64 = time::monotonic_nanos()
+                let mut upgrade: Option<fn(&S, &Request, TcpStream)> = None
+                let mut streaming: Option<fn(&S, &Request, TcpStream)> = None
+                if !secure {
+                    upgrade = find_upgrade(core, &mut request)
+                }
+                let mut conn_upgrade: Option<fn(&S, &Request, Conn)> = None
+                if upgrade.is_none() {
+                    conn_upgrade = find_conn_upgrade(core, &mut request)
+                }
+                let mut conn_streaming: Option<fn(&S, &Request, Conn)> = None
+                if upgrade.is_none() && conn_upgrade.is_none() {
+                    if !secure {
+                        streaming = find_stream(core, &mut request)
+                    }
+                    if streaming.is_none() {
+                        conn_streaming = find_conn_stream(core, &mut request)
+                    }
+                }
+                let early: Option<Response> = run_before(core, &mut request, &peer)
+                let mut reply: Reply = Reply::of(Response::new(500))
+                match early {
+                    Some(response) => { reply = Reply::of(response) },
+                    None => {
+                        match upgrade {
+                            Some(handler) => {
+                                give_tcp(core, handler, &request, conn)
+                                return
+                            },
+                            None => {},
+                        }
+                        match conn_upgrade {
+                            Some(handler) => {
+                                handler(&core.state, &request, conn)
+                                return
+                            },
+                            None => {},
+                        }
+                        let streamed: bool = streaming.is_some() || conn_streaming.is_some()
+                        if streamed {
+                            let mut head = Response::new(200)
+                            sse::fill_head(&mut head)
+                            run_after(core, &request, &mut head)
+                            let wire: string = sse::head_wire(&head)
+                            match conn.write(&wire) {
+                                Ok(done) => {
+                                    match streaming {
+                                        Some(handler) => { give_tcp(core, handler, &request, conn) },
+                                        None => {
+                                            match conn_streaming {
+                                                Some(handler) => { handler(&core.state, &request, conn) },
+                                                None => {},
+                                            }
+                                        },
+                                    }
+                                    log_access(core, &peer, &request, 200, started)
+                                },
+                                Err(e) => {},
+                            }
+                            return
+                        }
+                        reply = dispatch(core, &mut request)
+                    },
+                }
+                run_after(core, &request, &mut reply.response)
+                let mut keep: bool = request.keep_alive() && stop.load() == 0 && handled < 1000
+                if has_token(&reply.response.headers, "connection", "close") {
+                    keep = false
+                }
+                let sent: bool = write_reply(&mut conn, &reply, request.method == "HEAD", keep)
+                log_access(core, &peer, &request, reply.response.status, started)
+                handled += 1
+                if !sent || !keep {
+                    open = false
+                }
+            },
+            Ok(None) => { open = false },
+            Err(e) => {
+                match e {
+                    TooLarge => { send_error(&mut conn, 413, "corps trop grand") },
+                    HeaderTooLarge => { send_error(&mut conn, 431, "en-têtes trop grands") },
+                    Malformed => { send_error(&mut conn, 400, "requête mal formée") },
+                    Unsupported => { send_error(&mut conn, 505, "version HTTP non supportée") },
+                    Network(io) => {},
+                    Closed => {},
+                    BadUrl(u) => {},
+                }
+                open = false
+            },
+        }
+    }
+}
+
+// Ligne du journal d'accès (si le journal est actif).
+fn log_access<S>(core: &Core<S>, peer: &str, request: &Request, status: u16, started: i64) {
+    if core.log_on {
+        let elapsed: i64 = (time::monotonic_nanos() - started) / 1000000
+        guard::log_request(peer, &request.method, &request.path, status, elapsed)
+    }
+}
+
+// Sert la connexion acceptée `stream` : en TLS, après la poignée de main (un
+// échec ferme la connexion sans rien répondre) ; sinon en clair.
+fn accept_connection<S>(core: &Core<S>, stream: TcpStream) {
+    match &core.tls {
+        Some(acceptor) => {
+            let outcome: Result<TlsStream, TlsError> = acceptor.accept(stream)
+            match outcome {
+                Ok(secured) => { serve_connection(core, Conn::Secure(secured)) },
+                Err(e) => {},
+            }
+        },
+        None => { serve_connection(core, Conn::Plain(stream)) },
+    }
+}
+
+// Un thread du serveur : accepte et sert, jusqu'à l'arrêt. Rend le nombre
+// de connexions servies.
+fn worker<S>(job: Job<S>) -> i64 {
+    let core: &Core<S> = job.core.get()
+    let stop: &AtomicI64 = core.stop.get()
+    let mut served: i64 = 0
+    while stop.load() == 0 {
+        match core.listener.accept() {
+            Ok(stream) => {
+                if stop.load() == 0 {
+                    accept_connection(core, stream)
+                    served += 1
+                }
+            },
+            Err(e) => {
+                if stop.load() == 0 {
+                    threading::sleep_ms(10)
+                }
+            },
+        }
+    }
+    return served
+}
+
+impl<S: Send> Server<S> {
+    // Écoute sur `host:port` (port 0 : port libre, voir `Running::port`) avec
+    // `workers` threads (au moins 1) et rend la main aussitôt.
+    fn listen(self, host: &str, port: u16, workers: usize) -> Result<Running, IoError> {
+        let listener: TcpListener = TcpListener::bind(host, port)?
+        let bound: u16 = listener.local_addr()?.port
+        let stop: Shared<AtomicI64> = Shared::new(AtomicI64::new(0))
+        let count: usize = if_zero(workers)
+        let secure: bool = self.tls.is_some()
+        match self {
+            Server {
+                routes: routes,
+                upgrades: upgrades,
+                streams: streams,
+                conn_upgrades: conn_upgrades,
+                conn_streams: conn_streams,
+                tls: tls,
+                statics: statics,
+                befores: befores,
+                afters: afters,
+                cors_cfg: cors_cfg,
+                security_cfg: security_cfg,
+                limiter: limiter,
+                log_on: log_on,
+                state: state,
+                max_body: max_body,
+                idle_ms: idle_ms,
+            } => {
+                let shared: Shared<Core<S>> = Shared::new(Core {
+                    listener: listener,
+                    routes: routes,
+                    upgrades: upgrades,
+                    streams: streams,
+                    conn_upgrades: conn_upgrades,
+                    conn_streams: conn_streams,
+                    tls: tls,
+                    statics: statics,
+                    befores: befores,
+                    afters: afters,
+                    cors_cfg: cors_cfg,
+                    security_cfg: security_cfg,
+                    limiter: limiter,
+                    log_on: log_on,
+                    state: state,
+                    stop: stop.clone(),
+                    max_body: max_body,
+                    idle_ms: idle_ms,
+                })
+                let mut threads: Vec<Thread<i64>> = Vec::new()
+                let mut i: usize = 0
+                while i < count {
+                    let entry: fn(Job<S>) -> i64 = worker
+                    threads.push(threading::spawn(entry, Job { core: shared.clone() }))
+                    i += 1
+                }
+                return Ok(Running { host: String.from(host), port: bound, secure: secure, workers: count, stop: stop, threads: threads })
+            },
+        }
+        return Err(IoError::Other(0))
+    }
+}
+
+impl<S: Send> Server<S> {
+    // `listen` en HTTPS : certificat (chaîne PEM) et clé privée PEM non chiffrée
+    // lus dans ces fichiers (voir `use_tls_files`). Une erreur de bind est
+    // `TlsError::Io`.
+    fn listen_tls(self, host: &str, port: u16, workers: usize, cert_pem_path: &str, key_pem_path: &str) -> Result<Running, TlsError> {
+        let mut server: Server<S> = self
+        server.use_tls_files(cert_pem_path, key_pem_path)?
+        match server.listen(host, port, workers) {
+            Ok(running) => { return Ok(running) },
+            Err(e) => { return Err(TlsError::Io(e)) },
+        }
+        return Err(TlsError::Closed)
+    }
+}
+
+fn if_zero(workers: usize) -> usize {
+    if workers == 0 {
+        return 1
+    }
+    return workers
+}
+
+impl Running {
+    // Port d'écoute (utile avec le port 0).
+    fn port(&self) -> u16 {
+        return self.port
+    }
+
+    // Le serveur sert-il en HTTPS ?
+    fn is_secure(&self) -> bool {
+        return self.secure
+    }
+
+    // Attend la fin des threads (c'est-à-dire un `stop` venu d'ailleurs, sinon
+    // pour toujours) ; rend le nombre de connexions servies.
+    fn wait(self) -> i64 {
+        let mut me: Running = self
+        let mut total: i64 = 0
+        let mut joining = true
+        while joining {
+            match me.threads.pop() {
+                Some(thread) => { total += thread.join() },
+                None => { joining = false },
+            }
+        }
+        return total
+    }
+
+    // Arrête le serveur : les connexions en cours finissent leur requête.
+    fn stop(self) -> i64 {
+        self.stop.get().store(1)
+        let mut target: string = String.from(&self.host)
+        if target == "0.0.0.0" {
+            target = String.from("127.0.0.1")
+        } else if target == "::" {
+            target = String.from("::1")
+        }
+        // une connexion par thread le sort de `accept`
+        let mut i: usize = 0
+        while i < self.workers {
+            let wake = TcpStream::connect(&target, self.port)
+            i += 1
+        }
+        return self.wait()
+    }
+}

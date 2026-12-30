@@ -1,0 +1,702 @@
+// WebSocket (RFC 6455) : poignée de main, trames, serveur et client.
+//
+// Une `WebSocket` enveloppe une connexion déjà établie, en clair ou TLS
+// (`std::http::conn::Conn`) : `accept` (côté serveur, à partir d'une requête
+// HTTP `Upgrade`) ou `connect` (côté client, schéma `ws://` ou `wss://`).
+// `receive` rend le message suivant, texte ou binaire, en recollant les
+// fragments ; les `ping` reçoivent leur `pong` automatiquement.
+//
+// WSS (section « HTTPS et WSS » de nova.md) : `connect("wss://hôte/chemin")`
+// vérifie le certificat (autorités du système, nom de l'hôte) ; `connect_with`
+// donne la configuration TLS (`TlsConfig::ca_file`…). Côté serveur, `accept`
+// prend un `TcpStream`, un `TlsStream` ou une `Conn` ; un serveur HTTPS
+// (`Server::listen_tls`) enregistre son gestionnaire avec `Server::upgrade_conn`
+// et le même gestionnaire sert `ws` et `wss`.
+//
+// Limites : un seul message à la fois par connexion (pas de partage entre
+// threads), messages bornés par `max_message` (1 Mio par défaut), pas
+// d'extensions (compression) ni de sous-protocoles.
+
+use std::collections::vec::Vec;
+use std::crypto;
+use std::encoding;
+use std::http;
+use std::http::HttpError;
+use std::http::Request;
+use std::http::conn::Conn;
+use std::http::conn::IntoConn;
+use std::http::conn::Stream;
+use std::io::Done;
+use std::io::IoError;
+use std::random;
+use std::text;
+use std::text::StringBuilder;
+use std::time;
+use std::tls::TlsConfig;
+use std::url::Url;
+use std::url::UrlError;
+
+// Octet de poids faible.
+fn low_byte(value: u64) -> u8 {
+    return try_as<u8>(value & 0xff).unwrap()
+}
+
+// ----- erreurs -----
+
+enum WsError {
+    Network(IoError),
+    // connexion fermée (par le pair, ou par un `close` déjà fait)
+    Closed,
+    // le pair ne respecte pas le protocole
+    Protocol(string),
+    // message au-delà de `max_message`
+    TooLarge,
+    // poignée de main refusée ou invalide
+    Handshake(string),
+    BadUrl(UrlError),
+    Http(HttpError),
+}
+
+impl WsError {
+    fn message(&self) -> string {
+        match self {
+            Network(e) => { return http::network_message(e) },
+            Closed => { return String.from("connexion WebSocket fermée") },
+            Protocol(why) => { return prefixed("violation du protocole WebSocket : ", why) },
+            TooLarge => { return String.from("message WebSocket trop grand") },
+            Handshake(why) => { return prefixed("poignée de main WebSocket refusée : ", why) },
+            BadUrl(e) => { return e.message() },
+            Http(e) => { return e.message() },
+        }
+    }
+}
+
+fn prefixed(prefix: &str, rest: &str) -> string {
+    let mut out = StringBuilder::new()
+    out.push_str(prefix)
+    out.push_str(rest)
+    return out.to_string()
+}
+
+fn net_error(e: IoError) -> WsError {
+    return WsError::Network(e)
+}
+
+// ----- messages et trames -----
+
+enum Message {
+    Text(string),
+    Binary(Vec<u8>),
+    // code (1005 si le pair n'en a pas donné) et raison
+    Close(u16, string),
+}
+
+struct Frame {
+    fin: bool,
+    opcode: u8,
+    payload: Vec<u8>,
+}
+
+// Trame prête à être écrite. `mask` : la clé de masquage (clients, RFC 6455
+// §5.3), `None` côté serveur.
+fn encode_frame(fin: bool, opcode: u8, payload: &Vec<u8>, mask: Option<u32>) -> Vec<u8> {
+    let count: usize = payload.len()
+    let mut out: Vec<u8> = Vec::with_capacity(count + 14)
+    let mut first: u8 = opcode & 0x0f
+    if fin {
+        first = first | 0x80
+    }
+    out.push(first)
+    let mut mask_bit: u8 = 0
+    if mask.is_some() {
+        mask_bit = 0x80
+    }
+    let wide: u64 = count as u64
+    if count < 126 {
+        out.push(mask_bit | low_byte(wide))
+    } else if count < 65536 {
+        out.push(mask_bit | 126)
+        out.push(low_byte(wide >> 8))
+        out.push(low_byte(wide))
+    } else {
+        out.push(mask_bit | 127)
+        let mut shift: u64 = 64
+        while shift > 0 {
+            shift -= 8
+            out.push(low_byte(wide >> shift))
+        }
+    }
+    match mask {
+        Some(key) => {
+            let key_wide: u64 = key as u64
+            let mut keys: Vec<u8> = Vec::with_capacity(4)
+            keys.push(low_byte(key_wide >> 24))
+            keys.push(low_byte(key_wide >> 16))
+            keys.push(low_byte(key_wide >> 8))
+            keys.push(low_byte(key_wide))
+            let mut i: usize = 0
+            while i < 4 {
+                out.push(*keys.get(i))
+                i += 1
+            }
+            i = 0
+            while i < count {
+                out.push(*payload.get(i) ^ *keys.get(i % 4))
+                i += 1
+            }
+        },
+        None => {
+            let mut i: usize = 0
+            while i < count {
+                out.push(*payload.get(i))
+                i += 1
+            }
+        },
+    }
+    return out
+}
+
+// `count` octets exactement, lus sur `stream`.
+fn read_bytes<S: Stream>(stream: &mut S, count: usize) -> Result<Vec<u8>, WsError> {
+    let mut out: Vec<u8> = Vec::with_capacity(count)
+    let mut remaining: usize = count
+    while remaining > 0 {
+        let mut ask: usize = remaining
+        if ask > 8192 {
+            ask = 8192
+        }
+        let piece: string = stream.read(ask).map_err(net_error)?
+        let got: usize = mem.str_len(&piece)
+        if got == 0 {
+            return Err(WsError::Closed)
+        }
+        let mut i: usize = 0
+        while i < got {
+            out.push(text::byte_at(&piece, i))
+            i += 1
+        }
+        remaining -= got
+    }
+    return Ok(out)
+}
+
+fn big_endian(bytes: &Vec<u8>) -> u64 {
+    let mut value: u64 = 0
+    let mut i: usize = 0
+    while i < bytes.len() {
+        let byte: u8 = *bytes.get(i)
+        value = (value << 8) | (byte as u64)
+        i += 1
+    }
+    return value
+}
+
+// Lit une trame. `masked` : les trames de ce sens doivent être masquées
+// (vrai quand on est le serveur).
+fn read_frame<S: Stream>(stream: &mut S, max_payload: usize, masked: bool) -> Result<Frame, WsError> {
+    let head: Vec<u8> = read_bytes(stream, 2)?
+    let b0: u8 = *head.get(0)
+    let b1: u8 = *head.get(1)
+    if (b0 & 0x70) != 0 {
+        return Err(WsError::Protocol(String.from("bits réservés non nuls")))
+    }
+    let fin: bool = (b0 & 0x80) != 0
+    let opcode: u8 = b0 & 0x0f
+    let known: bool = opcode == 0 || opcode == 1 || opcode == 2 || opcode == 8 || opcode == 9 || opcode == 10
+    if !known {
+        return Err(WsError::Protocol(String.from("code d'opération inconnu")))
+    }
+    let wire_masked: bool = (b1 & 0x80) != 0
+    if wire_masked != masked {
+        if masked {
+            return Err(WsError::Protocol(String.from("trame du client non masquée")))
+        }
+        return Err(WsError::Protocol(String.from("trame du serveur masquée")))
+    }
+    let mut length: u64 = (b1 & 0x7f) as u64
+    if length == 126 {
+        let extra: Vec<u8> = read_bytes(stream, 2)?
+        length = big_endian(&extra)
+    } else if length == 127 {
+        let extra: Vec<u8> = read_bytes(stream, 8)?
+        length = big_endian(&extra)
+        if (length >> 63) != 0 {
+            return Err(WsError::Protocol(String.from("longueur de trame invalide")))
+        }
+    }
+    if opcode >= 8 {
+        if length > 125 {
+            return Err(WsError::Protocol(String.from("trame de contrôle trop longue")))
+        }
+        if !fin {
+            return Err(WsError::Protocol(String.from("trame de contrôle fragmentée")))
+        }
+    }
+    if length > (max_payload as u64) {
+        return Err(WsError::TooLarge)
+    }
+    let mut keys: Vec<u8> = Vec::new()
+    if wire_masked {
+        keys = read_bytes(stream, 4)?
+    }
+    let count: usize = try_as<usize>(length).unwrap()
+    let mut payload: Vec<u8> = read_bytes(stream, count)?
+    if wire_masked {
+        let mut i: usize = 0
+        while i < count {
+            let plain: u8 = *payload.get(i) ^ *keys.get(i % 4)
+            payload.set(i, plain)
+            i += 1
+        }
+    }
+    return Ok(Frame { fin: fin, opcode: opcode, payload: payload })
+}
+
+// `bytes` est-il de l'UTF-8 valide (RFC 3629 : pas de forme trop longue, pas
+// de demi-codet de substitution, pas au-delà de U+10FFFF) ?
+fn valid_utf8(bytes: &Vec<u8>) -> bool {
+    let mut i: usize = 0
+    let count: usize = bytes.len()
+    while i < count {
+        let lead: u8 = *bytes.get(i)
+        if lead < 0x80 {
+            i += 1
+        } else {
+            let mut extra: usize = 0
+            let mut minimum: u32 = 0
+            let mut code: u32 = 0
+            if lead >= 0xc2 && lead <= 0xdf {
+                extra = 1
+                minimum = 0x80
+                code = (lead & 0x1f) as u32
+            } else if lead >= 0xe0 && lead <= 0xef {
+                extra = 2
+                minimum = 0x800
+                code = (lead & 0x0f) as u32
+            } else if lead >= 0xf0 && lead <= 0xf4 {
+                extra = 3
+                minimum = 0x10000
+                code = (lead & 0x07) as u32
+            } else {
+                return false
+            }
+            if i + extra >= count {
+                return false
+            }
+            let mut j: usize = 1
+            while j <= extra {
+                let next: u8 = *bytes.get(i + j)
+                if (next & 0xc0) != 0x80 {
+                    return false
+                }
+                code = (code << 6) | ((next & 0x3f) as u32)
+                j += 1
+            }
+            if code < minimum || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) {
+                return false
+            }
+            i += extra + 1
+        }
+    }
+    return true
+}
+
+// ----- clé d'acceptation -----
+
+fn guid() -> string {
+    return String.from("258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+}
+
+// `Sec-WebSocket-Accept` pour la clé `Sec-WebSocket-Key` (RFC 6455 §4.2.2).
+fn accept_key(key: &str) -> string {
+    let mut joined = StringBuilder::new()
+    joined.push_str(key)
+    let suffix: string = guid()
+    joined.push_str(&suffix)
+    let joined_text: string = joined.to_string()
+    let digest: Vec<u8> = crypto::sha1(&joined_text)
+    return encoding::base64_encode(&digest)
+}
+
+// ----- connexion -----
+
+struct WebSocket {
+    stream: Conn,
+    // vrai côté client : ses trames sont masquées
+    is_client: bool,
+    // taille maximale d'un message, en octets (1 Mio par défaut)
+    max_message: usize,
+    sent_close: bool,
+    closed: bool,
+    seed: u64,
+}
+
+fn next_random(state: &mut u64) -> u64 {
+    *state = *state + 0x9e3779b97f4a7c15
+    let mut z: u64 = *state
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    return z ^ (z >> 31)
+}
+
+// `count` octets aléatoires du système (RFC 6455 §5.3 : les clés de masquage
+// doivent être imprévisibles) ; si le système n'en donne pas, repli sur le
+// générateur de la connexion, moins sûr.
+fn random_bytes(count: usize, seed: &mut u64) -> Vec<u8> {
+    match random::bytes(count) {
+        Ok(bytes) => {
+            if bytes.len() == count {
+                return bytes
+            }
+        },
+        Err(e) => {},
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(count)
+    let mut i: usize = 0
+    while i < count {
+        out.push(low_byte(next_random(seed)))
+        i += 1
+    }
+    return out
+}
+
+fn fresh_seed() -> u64 {
+    let now: i64 = time::unix_nanos() ^ time::monotonic_nanos()
+    return try_as<u64>(now & 0x7fffffffffffffff).unwrap()
+}
+
+fn wrap(stream: Conn, is_client: bool) -> WebSocket {
+    return WebSocket {
+        stream: stream,
+        is_client: is_client,
+        max_message: 1048576,
+        sent_close: false,
+        closed: false,
+        seed: fresh_seed(),
+    }
+}
+
+fn close_payload(code: u16, reason: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new()
+    let wide: u64 = code as u64
+    out.push(low_byte(wide >> 8))
+    out.push(low_byte(wide))
+    let bytes: Vec<u8> = text::to_bytes(reason)
+    let mut i: usize = 0
+    while i < bytes.len() && i < 123 {
+        out.push(*bytes.get(i))
+        i += 1
+    }
+    return out
+}
+
+impl WebSocket {
+    // La connexion est-elle chiffrée (`wss`) ?
+    fn is_secure(&self) -> bool {
+        return self.stream.is_secure()
+    }
+
+    // Écrit une trame complète.
+    fn send_frame(&mut self, opcode: u8, payload: &Vec<u8>) -> Result<Done, WsError> {
+        if self.closed {
+            return Err(WsError::Closed)
+        }
+        if self.sent_close && opcode != 8 {
+            return Err(WsError::Closed)
+        }
+        let mut mask: Option<u32> = None
+        if self.is_client {
+            let key_bytes: Vec<u8> = random_bytes(4, &mut self.seed)
+            mask = Some(try_as<u32>(big_endian(&key_bytes)).unwrap())
+        }
+        let frame: Vec<u8> = encode_frame(true, opcode, payload, mask)
+        let wire: string = text::from_bytes(&frame)
+        self.stream.write(&wire).map_err(net_error)?
+        return Ok(Done { })
+    }
+
+    fn send_text(&mut self, message: &str) -> Result<Done, WsError> {
+        let bytes: Vec<u8> = text::to_bytes(message)
+        return self.send_frame(1, &bytes)
+    }
+
+    fn send_binary(&mut self, data: &Vec<u8>) -> Result<Done, WsError> {
+        return self.send_frame(2, data)
+    }
+
+    // `ping` : le pair doit répondre par un `pong` (reçu et ignoré par `receive`).
+    fn ping(&mut self, data: &str) -> Result<Done, WsError> {
+        let bytes: Vec<u8> = text::to_bytes(data)
+        if bytes.len() > 125 {
+            return Err(WsError::TooLarge)
+        }
+        return self.send_frame(9, &bytes)
+    }
+
+    // Annonce la fermeture (`code` 1000 : normale). On peut continuer à
+    // appeler `receive` jusqu'à la réponse du pair.
+    fn close(&mut self, code: u16, reason: &str) -> Result<Done, WsError> {
+        if self.sent_close {
+            return Ok(Done { })
+        }
+        let payload: Vec<u8> = close_payload(code, reason)
+        let sent = self.send_frame(8, &payload)
+        self.sent_close = true
+        let _checked: Done = sent?
+        return Ok(Done { })
+    }
+
+    // Délai d'inactivité toléré en lecture, en ms (0 : aucun).
+    fn set_idle_timeout(&self, ms: i64) -> Result<Done, WsError> {
+        return self.stream.set_read_timeout(ms).map_err(net_error)
+    }
+
+    // Échec de protocole : ferme avec le code `code`, puis rend l'erreur.
+    fn fail(&mut self, code: u16, error: WsError) -> WsError {
+        let ignored = self.close(code, "")
+        self.closed = true
+        return error
+    }
+
+    // Message suivant. Les fragments sont recollés ; `ping` reçoit son `pong` ;
+    // `pong` est ignoré. Après un `Close` (que l'on a déjà acquitté), toute
+    // lecture ou écriture rend `Closed`.
+    fn receive(&mut self) -> Result<Message, WsError> {
+        if self.closed {
+            return Err(WsError::Closed)
+        }
+        let mut data: Vec<u8> = Vec::new()
+        let mut kind: u8 = 0
+        let mut done = false
+        while !done {
+            let masked: bool = !self.is_client
+            let max: usize = self.max_message
+            let read: Result<Frame, WsError> = read_frame(&mut self.stream, max, masked)
+            match read {
+                Err(e) => {
+                    match e {
+                        Protocol(why) => { return Err(self.fail(1002, WsError::Protocol(why))) },
+                        TooLarge => { return Err(self.fail(1009, WsError::TooLarge)) },
+                        Network(io) => {
+                            self.closed = true
+                            return Err(WsError::Network(io))
+                        },
+                        Closed => {
+                            self.closed = true
+                            return Err(WsError::Closed)
+                        },
+                        Handshake(w) => { return Err(WsError::Handshake(w)) },
+                        BadUrl(u) => { return Err(WsError::BadUrl(u)) },
+                        Http(h) => { return Err(WsError::Http(h)) },
+                    }
+                },
+                Ok(frame) => {
+                    if frame.opcode == 8 {
+                        return self.on_close(&frame.payload)
+                    } else if frame.opcode == 9 {
+                        let sent = self.send_frame(10, &frame.payload)
+                    } else if frame.opcode == 10 {
+                    } else if frame.opcode == 0 {
+                        if kind == 0 {
+                            return Err(self.fail(1002, WsError::Protocol(String.from("fragment sans début de message"))))
+                        }
+                        append(&mut data, &frame.payload)
+                        if data.len() > self.max_message {
+                            return Err(self.fail(1009, WsError::TooLarge))
+                        }
+                        done = frame.fin
+                    } else {
+                        if kind != 0 {
+                            return Err(self.fail(1002, WsError::Protocol(String.from("nouveau message dans un message fragmenté"))))
+                        }
+                        kind = frame.opcode
+                        append(&mut data, &frame.payload)
+                        done = frame.fin
+                    }
+                },
+            }
+        }
+        if kind == 1 {
+            if !valid_utf8(&data) {
+                return Err(self.fail(1007, WsError::Protocol(String.from("texte UTF-8 invalide"))))
+            }
+            return Ok(Message::Text(text::from_bytes(&data)))
+        }
+        return Ok(Message::Binary(data))
+    }
+
+    // Trame `Close` reçue : on acquitte (une fois), puis la connexion est finie.
+    fn on_close(&mut self, payload: &Vec<u8>) -> Result<Message, WsError> {
+        let mut code: u16 = 1005
+        let mut reason: string = String.from("")
+        if payload.len() == 1 {
+            return Err(self.fail(1002, WsError::Protocol(String.from("corps de `close` invalide"))))
+        }
+        if payload.len() >= 2 {
+            let high: u8 = *payload.get(0)
+            let low: u8 = *payload.get(1)
+            let head: u64 = (high as u64) * 256 + (low as u64)
+            code = try_as<u16>(head).unwrap()
+            let valid: bool = (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1011) || (code >= 3000 && code <= 4999)
+            if !valid {
+                return Err(self.fail(1002, WsError::Protocol(String.from("code de fermeture invalide"))))
+            }
+            let mut rest: Vec<u8> = Vec::new()
+            let mut i: usize = 2
+            while i < payload.len() {
+                rest.push(*payload.get(i))
+                i += 1
+            }
+            if !valid_utf8(&rest) {
+                return Err(self.fail(1007, WsError::Protocol(String.from("raison de fermeture invalide"))))
+            }
+            reason = text::from_bytes(&rest)
+        }
+        if !self.sent_close {
+            let echo: Vec<u8> = close_payload(1000, "")
+            let ignored = self.send_frame(8, &echo)
+            self.sent_close = true
+        }
+        self.closed = true
+        return Ok(Message::Close(code, reason))
+    }
+}
+
+fn append(into: &mut Vec<u8>, more: &Vec<u8>) {
+    let mut i: usize = 0
+    while i < more.len() {
+        into.push(*more.get(i))
+        i += 1
+    }
+}
+
+// ----- poignée de main -----
+
+// Serveur : `request` est la requête `GET` d'`Upgrade` déjà lue sur `stream`
+// (voir `http::Server::upgrade` ; un `TcpStream`, un `TlsStream` ou la `Conn`
+// de `Server::upgrade_conn`). Répond `101` et rend la connexion, ou répond
+// `400`/`426` et rend `Handshake`.
+fn accept<C: IntoConn>(stream: C, request: &Request) -> Result<WebSocket, WsError> {
+    let mut conn: Conn = stream.into_conn()
+    let mut problem: string = String.from("")
+    if request.method != "GET" {
+        problem = String.from("méthode GET attendue")
+    } else if !http::has_token(&request.headers, "Connection", "upgrade") {
+        problem = String.from("en-tête `Connection: Upgrade` manquant")
+    } else if !http::has_token(&request.headers, "Upgrade", "websocket") {
+        problem = String.from("en-tête `Upgrade: websocket` manquant")
+    }
+    let mut key: string = String.from("")
+    if mem.str_len(&problem) == 0 {
+        match request.header("Sec-WebSocket-Key") {
+            Some(value) => { key = text::trim(&value) },
+            None => { problem = String.from("en-tête `Sec-WebSocket-Key` manquant") },
+        }
+    }
+    if mem.str_len(&problem) == 0 {
+        match encoding::base64_decode(&key) {
+            Some(raw) => {
+                if raw.len() != 16 {
+                    problem = String.from("`Sec-WebSocket-Key` doit coder 16 octets")
+                }
+            },
+            None => { problem = String.from("`Sec-WebSocket-Key` n'est pas du base64") },
+        }
+    }
+    let mut version_ok = false
+    if mem.str_len(&problem) == 0 {
+        match request.header("Sec-WebSocket-Version") {
+            Some(value) => { version_ok = text::trim(&value) == "13" },
+            None => {},
+        }
+        if !version_ok {
+            let refusal: string = String.from("HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            let sent = conn.write(&refusal)
+            return Err(WsError::Handshake(String.from("version 13 requise")))
+        }
+    }
+    if mem.str_len(&problem) > 0 {
+        let refusal: string = String.from("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        let sent = conn.write(&refusal)
+        return Err(WsError::Handshake(problem))
+    }
+    let mut reply = StringBuilder::new()
+    reply.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    let accepted: string = accept_key(&key)
+    reply.push_str(&accepted)
+    reply.push_str("\r\n\r\n")
+    let wire: string = reply.to_string()
+    conn.write(&wire).map_err(net_error)?
+    let idle = conn.set_read_timeout(60000)
+    return Ok(wrap(conn, false))
+}
+
+// Client : se connecte à `ws://hôte[:port]/chemin` ou `wss://…` (TLS, certificat
+// vérifié contre les autorités du système et le nom de l'hôte) et fait la
+// poignée de main. Un échec TLS est une `WsError::Http(HttpError::Network)`
+// (`http::tls_error_kind` en donne la cause).
+fn connect(url_text: &str) -> Result<WebSocket, WsError> {
+    let config: TlsConfig = http::default_tls_config(30000)
+    return connect_with(url_text, &config)
+}
+
+// Une erreur de connexion : les incidents du socket restent `Network`, les
+// échecs TLS sont rendus par `Http` (leur message est celui de `std::http`).
+fn connect_failure(e: HttpError) -> WsError {
+    if http::tls_error_kind(&e) != 0 {
+        return WsError::Http(e)
+    }
+    match e {
+        Network(io) => { return WsError::Network(io) },
+        other => { return WsError::Http(other) },
+    }
+}
+
+// Comme `connect`, avec la configuration TLS `config` pour `wss://` (autorité
+// de test, version minimale…) ; sans effet pour `ws://`.
+fn connect_with(url_text: &str, config: &TlsConfig) -> Result<WebSocket, WsError> {
+    let url: Url = Url::parse(url_text).map_err(url_failure)?
+    if url.scheme != "ws" && url.scheme != "wss" {
+        return Err(WsError::Handshake(String.from("schéma `ws://` ou `wss://` attendu")))
+    }
+    let mut stream: Conn = http::connect_to(&url, url.scheme == "wss", config).map_err(connect_failure)?
+    let mut seed: u64 = fresh_seed()
+    let raw: Vec<u8> = random_bytes(16, &mut seed)
+    let key: string = encoding::base64_encode(&raw)
+    let mut head = StringBuilder::new()
+    head.push_str("GET ")
+    let target: string = url.target()
+    let authority: string = url.authority()
+    head.push_str(&target)
+    head.push_str(" HTTP/1.1\r\nHost: ")
+    head.push_str(&authority)
+    head.push_str("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ")
+    head.push_str(&key)
+    head.push_str("\r\n\r\n")
+    let request_text: string = head.to_string()
+    stream.write(&request_text).map_err(net_error)?
+    let response = http::read_response(&mut stream, true, 0).map_err(http_failure)?
+    if response.status != 101 {
+        return Err(WsError::Handshake(String.from("le serveur n'a pas répondu 101")))
+    }
+    match response.header("Sec-WebSocket-Accept") {
+        Some(value) => {
+            let expected: string = accept_key(&key)
+            if text::trim(&value) != expected {
+                return Err(WsError::Handshake(String.from("`Sec-WebSocket-Accept` incorrect")))
+            }
+        },
+        None => { return Err(WsError::Handshake(String.from("`Sec-WebSocket-Accept` manquant"))) },
+    }
+    let mut socket = wrap(stream, true)
+    socket.seed = seed
+    return Ok(socket)
+}
+
+fn url_failure(e: UrlError) -> WsError {
+    return WsError::BadUrl(e)
+}
+
+fn http_failure(e: HttpError) -> WsError {
+    return WsError::Http(e)
+}

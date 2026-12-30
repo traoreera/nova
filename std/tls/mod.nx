@@ -1,0 +1,727 @@
+// TLS 1.2 / 1.3 (client et serveur) au-dessus d'un `TcpStream`, avec OpenSSL
+// (`-lssl -lcrypto`, nova.md, section « TLS (OpenSSL) »). À ne pas confondre avec `std::crypto`
+// (SHA-2, HMAC en NOVA pur) : ici la cryptographie vient de libcrypto.
+//
+//   use std::tls;
+//   use std::tls::TlsConfig;
+//   let config = TlsConfig::new()               // vérifie chaîne ET nom d'hôte
+//   let mut flux = tls::connect("exemple.org", 443, &config)?
+//   let envoi = flux.write("GET / HTTP/1.1\r\nHost: exemple.org\r\nConnection: close\r\n\r\n")?
+//   match flux.read_line()? {
+//       Some(ligne) => { print(ligne) },
+//       None => { print("fin de flux") },
+//   }
+//
+//   // serveur
+//   let acceptor = tls::TlsAcceptor::new("cert.pem", "cle.pem")?
+//   let serveur = TcpListener::bind("0.0.0.0", 8443)?
+//   let mut client = acceptor.accept(serveur.accept()?)?
+//
+// Vérification (client) : par défaut la chaîne de certificats est validée
+// contre les autorités du système (`ca_file` les remplace par un fichier PEM)
+// ET le certificat doit couvrir le nom visé (SAN DNS, ou SAN IP quand on se
+// connecte à une adresse) ; `verify: false` coupe tout contrôle. Un nom DNS
+// part aussi dans l'extension SNI. `server_name` remplace le nom visé (SNI et
+// vérification) quand on se connecte à une adresse pour un autre nom.
+//
+// Les données sont des `string` (octets non validés en UTF-8), comme pour
+// `TcpStream`. Un `TlsStream` est `Send` mais ne se partage pas entre fils
+// (un seul fil lit ou écrit à la fois) ; un `TlsConnector` et un `TlsAcceptor`
+// se partagent (`Shared`) : les connexions qu'ils créent sont indépendantes.
+//
+// Délais : `set_read_timeout` / `set_write_timeout` du flux (ou
+// `handshake_timeout_ms` de `TlsConfig` pour la poignée de main) font échouer
+// l'opération avec `TlsError::Io(IoError::TimedOut)`. Après un délai de
+// lecture le flux reste utilisable ; après un délai d'écriture, il faut le
+// considérer comme perdu.
+//
+// Un `TlsStream` possède son `TcpStream` : à sa destruction il envoie
+// `close_notify`, libère OpenSSL puis ferme le socket.
+
+use std::collections::vec::Vec;
+use std::io;
+use std::io::Done;
+use std::io::IoError;
+use std::networking::SocketAddr;
+use std::networking::TcpStream;
+use std::text;
+use std::text::StringBuilder;
+
+// ----- fonctions C de l'unité compagnon `mod.c` (nova.md §23.20) -----
+
+@extern("C")
+@link("ssl")
+fn nova_rt_tls_error(dst: *mut u8, capacity: i64) -> i64
+
+@extern("C")
+fn nova_rt_tls_client_ctx(ca_file: *mut u8, verify: i32, min_version: i32, max_version: i32, alpn: *mut u8, alpn_len: i64) -> *mut u8
+
+@extern("C")
+fn nova_rt_tls_server_ctx(cert_file: *mut u8, key_file: *mut u8, min_version: i32, max_version: i32, alpn: *mut u8, alpn_len: i64) -> *mut u8
+
+@extern("C")
+@link("crypto")
+fn nova_rt_tls_ctx_free(ctx: *mut u8)
+
+@extern("C")
+fn nova_rt_tls_new(ctx: *mut u8, fd: i32, server: i32) -> *mut u8
+
+@extern("C")
+fn nova_rt_tls_set_peer(conn: *mut u8, name: *mut u8, verify: i32) -> i32
+
+@extern("C")
+fn nova_rt_tls_handshake(conn: *mut u8) -> i32
+
+@extern("C")
+fn nova_rt_tls_read(conn: *mut u8, data: *mut u8, max: i64) -> i64
+
+@extern("C")
+fn nova_rt_tls_write_all(conn: *mut u8, data: *mut u8, len: i64) -> i32
+
+@extern("C")
+fn nova_rt_tls_shutdown(conn: *mut u8) -> i32
+
+@extern("C")
+fn nova_rt_tls_free(conn: *mut u8)
+
+@extern("C")
+fn nova_rt_tls_peer_subject(conn: *mut u8, dst: *mut u8, capacity: i64) -> i64
+
+@extern("C")
+fn nova_rt_tls_alpn(conn: *mut u8, dst: *mut u8, capacity: i64) -> i64
+
+@extern("C")
+fn nova_rt_tls_version(conn: *mut u8, dst: *mut u8, capacity: i64) -> i64
+
+@extern("C")
+fn nova_rt_tls_cipher(conn: *mut u8, dst: *mut u8, capacity: i64) -> i64
+
+// Ligne la plus longue que `read_line` accepte (1 Mio).
+fn default_line_max() -> usize {
+    return 1048576
+}
+
+// Version du protocole TLS.
+enum TlsVersion {
+    Tls12,
+    Tls13,
+}
+
+impl TlsVersion {
+    fn code(&self) -> i32 {
+        match self {
+            Tls12 => { return 12 },
+            Tls13 => { return 13 },
+        }
+    }
+}
+
+// Réglages d'un client (et, pour les versions et ALPN, d'un serveur).
+struct TlsConfig {
+    // fichier PEM des autorités à croire, à la place de celles du système
+    ca_file: Option<string>,
+    // vérifier la chaîne de certificats et le nom (défaut : vrai)
+    verify: bool,
+    // nom visé (SNI et vérification) s'il diffère de l'hôte de la connexion
+    server_name: Option<string>,
+    // plus ancienne et plus récente versions acceptées (défaut : 1.2 à 1.3)
+    min_version: TlsVersion,
+    max_version: TlsVersion,
+    // protocoles ALPN, par ordre de préférence (`h2`, `http/1.1`…)
+    alpn: Vec<string>,
+    // délai de la poignée de main en ms (0 : illimité)
+    handshake_timeout_ms: i64,
+}
+
+impl TlsConfig {
+    // Vérification complète, TLS 1.2 à 1.3, sans ALPN ni délai.
+    fn new() -> TlsConfig {
+        return TlsConfig {
+            ca_file: None,
+            verify: true,
+            server_name: None,
+            min_version: TlsVersion::Tls12,
+            max_version: TlsVersion::Tls13,
+            alpn: Vec::new(),
+            handshake_timeout_ms: 0,
+        }
+    }
+}
+
+// Cause d'un échec TLS.
+enum TlsError {
+    // erreur du socket (`ConnectionReset`, `TimedOut`, `BrokenPipe`…)
+    Io(IoError),
+    // échec de la poignée de main ; le texte est le message d'OpenSSL
+    Handshake(string),
+    // certificat refusé : chaîne non fiable, nom ou IP non couvert, expiré…
+    // (le texte est le diagnostic de vérification d'OpenSSL)
+    Certificate(string),
+    // configuration refusée : fichier PEM illisible, clé qui ne correspond
+    // pas au certificat, version ou ALPN invalide
+    Config(string),
+    // erreur TLS après la poignée de main (enregistrement invalide, alerte)
+    Protocol(string),
+    // le pair a coupé la connexion sans `close_notify` : pendant la poignée de
+    // main, ou flux tronqué (une fermeture propre est une lecture vide)
+    Closed,
+    // le `TcpStream` avait des octets déjà lus : ils seraient perdus
+    PendingData,
+    // ligne plus longue que la borne de `read_line` / `read_line_max`
+    LineTooLong,
+    // données plus grandes que la borne donnée
+    TooLarge,
+}
+
+impl TlsError {
+    // Description courte, en français.
+    fn message(&self) -> string {
+        match self {
+            Io(e) => {
+                let mut out = StringBuilder::from("erreur d'entrée/sortie : ")
+                out.push_str(e.message())
+                return out.to_string()
+            },
+            Handshake(detail) => {
+                let mut out = StringBuilder::from("échec de la poignée de main TLS : ")
+                out.push_str(detail)
+                return out.to_string()
+            },
+            Certificate(detail) => {
+                let mut out = StringBuilder::from("certificat refusé : ")
+                out.push_str(detail)
+                return out.to_string()
+            },
+            Config(detail) => {
+                let mut out = StringBuilder::from("configuration TLS invalide : ")
+                out.push_str(detail)
+                return out.to_string()
+            },
+            Protocol(detail) => {
+                let mut out = StringBuilder::from("erreur TLS : ")
+                out.push_str(detail)
+                return out.to_string()
+            },
+            Closed => { return String.from("connexion coupée par le pair sans close_notify") },
+            PendingData => { return String.from("le TcpStream a des octets déjà lus, perdus par la montée en TLS") },
+            LineTooLong => { return String.from("ligne plus longue que la borne") },
+            TooLarge => { return String.from("données plus grandes que la borne") },
+        }
+    }
+}
+
+fn wide(count: usize) -> i64 {
+    match try_as<i64>(count) {
+        Ok(value) => { return value },
+        Err(_) => { panic("taille de tampon hors limites") },
+    }
+    return 0
+}
+
+fn io_error(e: IoError) -> TlsError {
+    return TlsError::Io(e)
+}
+
+// Message d'OpenSSL du dernier échec de ce fil.
+fn last_message() -> string {
+    let mut buffer: Vec<u8> = Vec::with_capacity(512)
+    let mut out: string = String.from("")
+    unsafe {
+        let len: i64 = nova_rt_tls_error(buffer.ptr, 512)
+        if len > 0 {
+            out = mem.string_from_raw(buffer.ptr, len)
+        }
+    }
+    return out
+}
+
+// Erreur d'un code négatif du runtime.
+fn failure(code: i32) -> TlsError {
+    match code {
+        -1 => { return TlsError::Io(io::last_error()) },
+        -2 => { return TlsError::Io(IoError::TimedOut) },
+        -3 => { return TlsError::Closed },
+        -4 => { return TlsError::Certificate(last_message()) },
+        -5 => { return TlsError::Handshake(last_message()) },
+        -7 => { return TlsError::Config(last_message()) },
+        _ => { return TlsError::Protocol(last_message()) },
+    }
+}
+
+// Texte rendu par une fonction C qui remplit un tampon ; `None` si elle rend -1.
+fn text_from(conn: *mut u8, which: i32) -> Option<string> {
+    let mut buffer: Vec<u8> = Vec::with_capacity(1024)
+    let mut len: i64 = -1
+    unsafe {
+        if which == 0 {
+            len = nova_rt_tls_peer_subject(conn, buffer.ptr, 1024)
+        }
+        if which == 1 {
+            len = nova_rt_tls_alpn(conn, buffer.ptr, 1024)
+        }
+        if which == 2 {
+            len = nova_rt_tls_version(conn, buffer.ptr, 1024)
+        }
+        if which == 3 {
+            len = nova_rt_tls_cipher(conn, buffer.ptr, 1024)
+        }
+        if len < 0 {
+            return None
+        }
+        return Some(mem.string_from_raw(buffer.ptr, len))
+    }
+}
+
+// Protocoles ALPN au format du protocole : longueur d'un octet puis le nom.
+fn alpn_wire(protocols: &Vec<string>) -> Result<Vec<u8>, TlsError> {
+    let mut out: Vec<u8> = Vec::new()
+    let mut i: usize = 0
+    while i < protocols.len() {
+        let name: &string = protocols.get(i)
+        let count: usize = mem.str_len(name)
+        if count == 0 || count > 255 {
+            return Err(TlsError::Config(String.from("nom de protocole ALPN vide ou de plus de 255 octets")))
+        }
+        out.push(try_as<u8>(count).unwrap())
+        let mut j: usize = 0
+        while j < count {
+            out.push(text::byte_at(name, j))
+            j += 1
+        }
+        i += 1
+    }
+    return Ok(out)
+}
+
+// ----- appels C qui rendent un pointeur (hors d'un `unsafe` côté appelant) -----
+
+fn new_client_ctx(ca_file: &Vec<u8>, verify: bool, min_version: i32, max_version: i32, alpn: &Vec<u8>) -> *mut u8 {
+    let mut flag: i32 = 0
+    if verify {
+        flag = 1
+    }
+    unsafe {
+        return nova_rt_tls_client_ctx(ca_file.ptr, flag, min_version, max_version, alpn.ptr, wide(alpn.len()))
+    }
+}
+
+fn new_server_ctx(cert_file: &Vec<u8>, key_file: &Vec<u8>, min_version: i32, max_version: i32, alpn: &Vec<u8>) -> *mut u8 {
+    unsafe {
+        return nova_rt_tls_server_ctx(cert_file.ptr, key_file.ptr, min_version, max_version, alpn.ptr, wide(alpn.len()))
+    }
+}
+
+fn new_connection(ctx: *mut u8, fd: i32, server: i32) -> *mut u8 {
+    unsafe {
+        return nova_rt_tls_new(ctx, fd, server)
+    }
+}
+
+// ----- connexion -----
+
+// Connexion TLS établie. Les lectures passent par un tampon interne
+// (`read_line`, `read_exact`) ; les octets déjà lus ne sont plus sur le socket.
+struct TlsStream {
+    stream: TcpStream,
+    conn: *mut u8,
+    pending: Vec<u8>,
+    start: usize,
+}
+
+// Monte TLS sur `stream` avec la configuration `ctx` : `server` non nul pour
+// le rôle serveur, `peer` est le nom visé (client). Le `TcpStream` doit avoir
+// son tampon vide : un octet lu d'avance ne passerait plus par TLS.
+fn establish(ctx: *mut u8, stream: TcpStream, server: i32, peer: &str, verify: bool, timeout_ms: i64) -> Result<TlsStream, TlsError> {
+    if stream.pending.len() != stream.start {
+        return Err(TlsError::PendingData)
+    }
+    let conn = new_connection(ctx, stream.fd, server)
+    if mem.is_null(conn) {
+        return Err(TlsError::Protocol(last_message()))
+    }
+    // à partir d'ici `tls` possède `conn` : une sortie anticipée le libère
+    let mut tls = TlsStream { stream: stream, conn: conn, pending: Vec::new(), start: 0 }
+    if server == 0 {
+        let name = io::c_string(peer)
+        let mut flag: i32 = 0
+        if verify {
+            flag = 1
+        }
+        let mut code: i32 = 0
+        unsafe { code = nova_rt_tls_set_peer(conn, name.ptr, flag) }
+        if code != 0 {
+            return Err(failure(code))
+        }
+    }
+    if timeout_ms > 0 {
+        let a = tls.stream.set_read_timeout(timeout_ms)
+        let b = tls.stream.set_write_timeout(timeout_ms)
+    }
+    let mut code: i32 = 0
+    unsafe { code = nova_rt_tls_handshake(conn) }
+    if code != 0 {
+        return Err(failure(code))
+    }
+    if timeout_ms > 0 {
+        let a = tls.stream.set_read_timeout(0)
+        let b = tls.stream.set_write_timeout(0)
+    }
+    return Ok(tls)
+}
+
+impl TlsStream {
+    // Reçoit au plus `max` octets de plus dans le tampon ; 0 si le pair a
+    // fermé proprement.
+    fn fill(&mut self, max: usize) -> Result<usize, TlsError> {
+        let used: usize = self.pending.len()
+        self.pending.reserve(used + max)
+        let mut got: i64 = 0
+        unsafe {
+            let target: *mut u8 = mem.addr<u8>(self.pending.ptr, used)
+            got = nova_rt_tls_read(self.conn, target, wide(max))
+        }
+        if got < 0 {
+            let code: i32 = try_as<i32>(got).unwrap_or(-6)
+            return Err(failure(code))
+        }
+        let count: usize = try_as<usize>(got).unwrap_or(0)
+        self.pending.len = used + count
+        return Ok(count)
+    }
+
+    // Rend (copie) les `count` prochains octets du tampon.
+    fn take(&mut self, count: usize) -> string {
+        let mut out: string = String.from("")
+        if count > 0 {
+            unsafe {
+                out = mem.string_from_raw(mem.addr<u8>(self.pending.ptr, self.start), wide(count))
+            }
+        }
+        self.start += count
+        if self.start == self.pending.len() {
+            self.pending.clear()
+            self.start = 0
+        }
+        return out
+    }
+
+    // Octets disponibles, au plus `max` et au plus 64 Kio (attend s'il n'y en a
+    // aucun) ; chaîne vide quand le pair a fermé proprement (`close_notify`).
+    fn read(&mut self, max: usize) -> Result<string, TlsError> {
+        if max == 0 {
+            return Ok(String.from(""))
+        }
+        if self.pending.len() == self.start {
+            let mut step: usize = max
+            if step > 65536 {
+                step = 65536
+            }
+            let got = self.fill(step)?
+        }
+        let mut count: usize = self.pending.len() - self.start
+        if count > max {
+            count = max
+        }
+        return Ok(self.take(count))
+    }
+
+    // Exactement `count` octets (une longueur de corps HTTP, par exemple) ;
+    // `TlsError::Closed` si le flux s'arrête avant. La mémoire croît avec ce
+    // qui arrive, pas avec `count` : borner `count` avant d'appeler si le pair
+    // n'est pas de confiance.
+    fn read_exact(&mut self, count: usize) -> Result<string, TlsError> {
+        while self.pending.len() - self.start < count {
+            let missing: usize = count - (self.pending.len() - self.start)
+            let mut step: usize = missing
+            if step > 65536 {
+                step = 65536
+            }
+            let got = self.fill(step)?
+            if got == 0 {
+                return Err(TlsError::Closed)
+            }
+        }
+        return Ok(self.take(count))
+    }
+
+    // Ligne suivante sans `\n` (ni `\r\n`), d'au plus 1 Mio ; `None` en fin
+    // de flux. Une dernière ligne sans `\n` est rendue telle quelle.
+    fn read_line(&mut self) -> Result<Option<string>, TlsError> {
+        return self.read_line_max(default_line_max())
+    }
+
+    // Comme `read_line`, avec une borne de `max` octets de contenu
+    // (`TlsError::LineTooLong` au-delà : rien n'est alloué au-delà de la borne).
+    fn read_line_max(&mut self, max: usize) -> Result<Option<string>, TlsError> {
+        let mut bound: usize = max
+        if bound > 1099511627776 {
+            bound = 1099511627776
+        }
+        let mut scanned: usize = self.start
+        let mut ended = false
+        while !ended {
+            while scanned < self.pending.len() {
+                if *self.pending.get(scanned) == 10 {
+                    let mut count: usize = scanned - self.start
+                    if count > 0 && *self.pending.get(scanned - 1) == 13 {
+                        count -= 1
+                    }
+                    if count > bound {
+                        return Err(TlsError::LineTooLong)
+                    }
+                    let line = self.take(count)
+                    let rest: usize = scanned + 1 - self.start
+                    let separator = self.take(rest)
+                    return Ok(Some(line))
+                }
+                scanned += 1
+                if scanned - self.start > bound + 1 {
+                    return Err(TlsError::LineTooLong)
+                }
+            }
+            let got = self.fill(4096)?
+            if got == 0 {
+                ended = true
+            }
+        }
+        let count: usize = self.pending.len() - self.start
+        if count == 0 {
+            return Ok(None)
+        }
+        if count > bound {
+            return Err(TlsError::LineTooLong)
+        }
+        return Ok(Some(self.take(count)))
+    }
+
+    // Tout le flux jusqu'à la fermeture propre du pair, au plus `max` octets
+    // (`TlsError::TooLarge` au-delà).
+    fn read_to_string(&mut self, max: usize) -> Result<string, TlsError> {
+        let mut ended = false
+        while !ended {
+            let held: usize = self.pending.len() - self.start
+            if held > max {
+                return Err(TlsError::TooLarge)
+            }
+            // un octet de plus que la borne suffit à la franchir
+            let room: usize = max - held
+            let mut step: usize = 65536
+            if room < 65535 {
+                step = room + 1
+            }
+            let got = self.fill(step)?
+            if got == 0 {
+                ended = true
+            }
+        }
+        let count: usize = self.pending.len() - self.start
+        return Ok(self.take(count))
+    }
+
+    // Écrit tout `data`.
+    fn write(&mut self, data: &str) -> Result<Done, TlsError> {
+        let mut code: i32 = 0
+        unsafe {
+            let source: *mut u8 = mem.cast<u8>(mem.str_ptr(data))
+            code = nova_rt_tls_write_all(self.conn, source, wide(mem.str_len(data)))
+        }
+        if code != 0 {
+            return Err(failure(code))
+        }
+        return Ok(Done { })
+    }
+
+    // Envoie `close_notify` puis ferme l'écriture du socket : le pair lit la
+    // fin de flux propre. La lecture reste possible (le pair peut encore finir
+    // d'envoyer).
+    fn shutdown(&mut self) -> Result<Done, TlsError> {
+        let mut code: i32 = 0
+        unsafe { code = nova_rt_tls_shutdown(self.conn) }
+        if code != 0 {
+            return Err(failure(code))
+        }
+        let closed = self.stream.shutdown_write()
+        return Ok(Done { })
+    }
+
+    // Sujet du certificat présenté par le pair (`CN=localhost`, RFC 2253) ;
+    // `None` s'il n'en a pas présenté (un client, en général).
+    fn peer_certificate_subject(&self) -> Option<string> {
+        return text_from(self.conn, 0)
+    }
+
+    // Protocole ALPN négocié, s'il y en a un.
+    fn negotiated_alpn(&self) -> Option<string> {
+        return text_from(self.conn, 1)
+    }
+
+    // `TLSv1.2` ou `TLSv1.3`.
+    fn version(&self) -> string {
+        match text_from(self.conn, 2) {
+            Some(name) => { return name },
+            None => { return String.from("") },
+        }
+        return String.from("")
+    }
+
+    // Suite de chiffrement négociée (`TLS_AES_256_GCM_SHA384`…).
+    fn cipher(&self) -> string {
+        match text_from(self.conn, 3) {
+            Some(name) => { return name },
+            None => { return String.from("") },
+        }
+        return String.from("")
+    }
+
+    // Délai maximal d'une lecture en ms (0 : illimité).
+    fn set_read_timeout(&self, ms: i64) -> Result<Done, TlsError> {
+        match self.stream.set_read_timeout(ms) {
+            Ok(done) => { return Ok(done) },
+            Err(e) => { return Err(io_error(e)) },
+        }
+        return Ok(Done { })
+    }
+
+    // Délai maximal d'une écriture en ms (0 : illimité).
+    fn set_write_timeout(&self, ms: i64) -> Result<Done, TlsError> {
+        match self.stream.set_write_timeout(ms) {
+            Ok(done) => { return Ok(done) },
+            Err(e) => { return Err(io_error(e)) },
+        }
+        return Ok(Done { })
+    }
+
+    fn local_addr(&self) -> Result<SocketAddr, TlsError> {
+        match self.stream.local_addr() {
+            Ok(addr) => { return Ok(addr) },
+            Err(e) => { return Err(io_error(e)) },
+        }
+        return Err(TlsError::Closed)
+    }
+
+    fn peer_addr(&self) -> Result<SocketAddr, TlsError> {
+        match self.stream.peer_addr() {
+            Ok(addr) => { return Ok(addr) },
+            Err(e) => { return Err(io_error(e)) },
+        }
+        return Err(TlsError::Closed)
+    }
+
+    // `close_notify`, libération d'OpenSSL ; le socket se ferme ensuite avec
+    // le `TcpStream`.
+    fn drop(&mut self) {
+        unsafe { nova_rt_tls_free(self.conn) }
+    }
+}
+
+// ----- client -----
+
+// Configuration client réutilisable (autorités chargées une seule fois) : à
+// préférer à `connect` quand on ouvre beaucoup de connexions.
+struct TlsConnector {
+    ctx: *mut u8,
+    verify: bool,
+    server_name: Option<string>,
+    timeout_ms: i64,
+}
+
+impl TlsConnector {
+    fn new(config: &TlsConfig) -> Result<TlsConnector, TlsError> {
+        let alpn = alpn_wire(&config.alpn)?
+        let mut ca: Vec<u8> = io::c_string("")
+        match &config.ca_file {
+            Some(path) => { ca = io::c_string(path) },
+            None => {},
+        }
+        let ctx = new_client_ctx(&ca, config.verify, config.min_version.code(), config.max_version.code(), &alpn)
+        if mem.is_null(ctx) {
+            return Err(TlsError::Config(last_message()))
+        }
+        let mut name: Option<string> = None
+        match &config.server_name {
+            Some(n) => { name = Some(String.from(n)) },
+            None => {},
+        }
+        return Ok(TlsConnector { ctx: ctx, verify: config.verify, server_name: name, timeout_ms: config.handshake_timeout_ms })
+    }
+
+    // Nom visé : `server_name` de la config, sinon `host`.
+    fn peer_name(&self, host: &str) -> string {
+        match &self.server_name {
+            Some(name) => { return String.from(name) },
+            None => { return String.from(host) },
+        }
+        return String.from(host)
+    }
+
+    // Se connecte à `host:port` puis monte TLS.
+    fn connect(&self, host: &str, port: u16) -> Result<TlsStream, TlsError> {
+        match TcpStream::connect(host, port) {
+            Ok(stream) => { return self.connect_stream(stream, host) },
+            Err(e) => { return Err(io_error(e)) },
+        }
+        return Err(TlsError::Closed)
+    }
+
+    // Monte TLS sur un `TcpStream` déjà connecté (le tampon du flux doit être
+    // vide : `PendingData` sinon) ; `host` est le nom visé sauf `server_name`.
+    // Le flux est consommé, fermé en cas d'échec.
+    fn connect_stream(&self, stream: TcpStream, host: &str) -> Result<TlsStream, TlsError> {
+        let name = self.peer_name(host)
+        return establish(self.ctx, stream, 0, &name, self.verify, self.timeout_ms)
+    }
+
+    fn drop(&mut self) {
+        unsafe { nova_rt_tls_ctx_free(self.ctx) }
+    }
+}
+
+// Se connecte à `host:port` et monte TLS avec `config`.
+fn connect(host: &str, port: u16, config: &TlsConfig) -> Result<TlsStream, TlsError> {
+    let connector = TlsConnector::new(config)?
+    return connector.connect(host, port)
+}
+
+// ----- serveur -----
+
+// Configuration serveur : certificat et clé privée PEM chargés une fois,
+// partageables entre fils.
+struct TlsAcceptor {
+    ctx: *mut u8,
+    timeout_ms: i64,
+}
+
+impl TlsAcceptor {
+    // Certificat (chaîne PEM, certificat final en tête) et clé privée PEM non
+    // chiffrée ; TLS 1.2 à 1.3. `Config` si un fichier est illisible ou si la
+    // clé n'est pas celle du certificat.
+    fn new(cert_pem_path: &str, key_pem_path: &str) -> Result<TlsAcceptor, TlsError> {
+        let config = TlsConfig::new()
+        return TlsAcceptor::with_config(cert_pem_path, key_pem_path, &config)
+    }
+
+    // Comme `new`, avec les `min_version`, `max_version`, `alpn` (protocoles
+    // acceptés par ordre de préférence ; sans protocole commun, la connexion se
+    // fait sans ALPN) et `handshake_timeout_ms` de `config`.
+    fn with_config(cert_pem_path: &str, key_pem_path: &str, config: &TlsConfig) -> Result<TlsAcceptor, TlsError> {
+        let alpn = alpn_wire(&config.alpn)?
+        let cert = io::c_string(cert_pem_path)
+        let key = io::c_string(key_pem_path)
+        let ctx = new_server_ctx(&cert, &key, config.min_version.code(), config.max_version.code(), &alpn)
+        if mem.is_null(ctx) {
+            return Err(TlsError::Config(last_message()))
+        }
+        return Ok(TlsAcceptor { ctx: ctx, timeout_ms: config.handshake_timeout_ms })
+    }
+
+    // Fait la poignée de main serveur sur `stream` (rendu par
+    // `TcpListener::accept`, tampon vide). Le flux est consommé, fermé en cas
+    // d'échec.
+    fn accept(&self, stream: TcpStream) -> Result<TlsStream, TlsError> {
+        return establish(self.ctx, stream, 1, "", false, self.timeout_ms)
+    }
+
+    fn drop(&mut self) {
+        unsafe { nova_rt_tls_ctx_free(self.ctx) }
+    }
+}

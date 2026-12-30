@@ -1,0 +1,327 @@
+// Intergiciels prêts à l'emploi de `std::http::Server` (nova.md §23.37) : CORS,
+// en-têtes de sécurité, limitation de débit par IP et journal d'accès. Ils se
+// règlent par `Server::cors`, `security_headers`, `rate_limit`, `request_log` ;
+// les fonctions de ce module sont celles que le serveur appelle (et que les
+// tests peuvent appeler seules).
+
+use std::collections::hash_map::HashMap;
+use std::collections::vec::Vec;
+use std::http;
+use std::http::Request;
+use std::http::Response;
+use std::text;
+use std::text::StringBuilder;
+use std::threading::Mutex;
+
+// ----- CORS -----
+
+struct Cors {
+    enabled: bool,
+    // `*` ou origines exactes séparées par des virgules
+    origins: string,
+    methods: string,
+    headers: string,
+    credentials: bool,
+    max_age: i64,
+}
+
+impl Cors {
+    fn disabled() -> Cors {
+        return Cors {
+            enabled: false,
+            origins: String.from(""),
+            methods: String.from(""),
+            headers: String.from(""),
+            credentials: false,
+            max_age: 600,
+        }
+    }
+
+    fn new(origins: &str, methods: &str, headers: &str) -> Cors {
+        return Cors {
+            enabled: true,
+            origins: String.from(origins),
+            methods: String.from(methods),
+            headers: String.from(headers),
+            credentials: false,
+            max_age: 600,
+        }
+    }
+}
+
+// Valeur d'`Access-Control-Allow-Origin` à donner à `origin` ; `None` si cette
+// origine n'est pas permise. Avec `*` et des identifiants, l'origine de la
+// requête est renvoyée (`*` serait refusé par les navigateurs).
+fn allowed_origin(cors: &Cors, origin: &str) -> Option<string> {
+    let list: string = text::trim(&cors.origins)
+    if list == "*" {
+        if cors.credentials {
+            return Some(String.from(origin))
+        }
+        return Some(String.from("*"))
+    }
+    let items: Vec<string> = text::split(&list, ",")
+    let mut i: usize = 0
+    while i < items.len() {
+        let item: string = text::trim(items.get(i))
+        if item == origin && mem.str_len(&item) > 0 {
+            return Some(String.from(origin))
+        }
+        i += 1
+    }
+    return None
+}
+
+fn varies_by_origin(cors: &Cors) -> bool {
+    let list: string = text::trim(&cors.origins)
+    return list != "*" || cors.credentials
+}
+
+// Réponse au préflight (`OPTIONS` avec `Origin` et
+// `Access-Control-Request-Method`) : 204. Si l'origine n'est pas permise, la
+// réponse ne porte aucun en-tête `Access-Control-*` (le navigateur refuse).
+// `None` pour toute autre requête, ou CORS inactif.
+fn cors_preflight(cors: &Cors, request: &Request) -> Option<Response> {
+    if !cors.enabled || request.method != "OPTIONS" {
+        return None
+    }
+    let origin: string = request.header("Origin")?
+    if request.header("Access-Control-Request-Method").is_none() {
+        return None
+    }
+    let mut response = Response::new(204)
+    match allowed_origin(cors, &origin) {
+        Some(value) => {
+            response.set_header("Access-Control-Allow-Origin", &value)
+            if mem.str_len(&cors.methods) > 0 {
+                response.set_header("Access-Control-Allow-Methods", &cors.methods)
+            }
+            if mem.str_len(&cors.headers) > 0 {
+                response.set_header("Access-Control-Allow-Headers", &cors.headers)
+            }
+            if cors.max_age > 0 {
+                let seconds: string = text::from_i64(cors.max_age)
+                response.set_header("Access-Control-Max-Age", &seconds)
+            }
+            if cors.credentials {
+                response.set_header("Access-Control-Allow-Credentials", "true")
+            }
+        },
+        None => {},
+    }
+    if varies_by_origin(cors) {
+        response.add_header("Vary", "Origin")
+    }
+    return Some(response)
+}
+
+// Ajoute à `response` les en-têtes CORS d'une requête ordinaire portant un
+// `Origin` permis.
+fn cors_apply(cors: &Cors, request: &Request, response: &mut Response) {
+    if !cors.enabled {
+        return
+    }
+    if varies_by_origin(cors) {
+        response.add_header("Vary", "Origin")
+    }
+    if response.header("Access-Control-Allow-Origin").is_some() {
+        return
+    }
+    match request.header("Origin") {
+        Some(origin) => {
+            match allowed_origin(cors, &origin) {
+                Some(value) => {
+                    response.set_header("Access-Control-Allow-Origin", &value)
+                    if cors.credentials {
+                        response.set_header("Access-Control-Allow-Credentials", "true")
+                    }
+                },
+                None => {},
+            }
+        },
+        None => {},
+    }
+}
+
+// ----- en-têtes de sécurité -----
+
+struct Security {
+    enabled: bool,
+    // `Content-Security-Policy` ; vide : aucun
+    csp: string,
+}
+
+impl Security {
+    fn disabled() -> Security {
+        return Security { enabled: false, csp: String.from("") }
+    }
+}
+
+fn set_if_absent(response: &mut Response, name: &str, value: &str) {
+    if response.header(name).is_none() {
+        response.set_header(name, value)
+    }
+}
+
+// Pose `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+// `Referrer-Policy: no-referrer` (si activé) et la `Content-Security-Policy`
+// configurée, sur tout en-tête absent.
+fn security_apply(security: &Security, response: &mut Response) {
+    if security.enabled {
+        set_if_absent(response, "X-Content-Type-Options", "nosniff")
+        set_if_absent(response, "X-Frame-Options", "DENY")
+        set_if_absent(response, "Referrer-Policy", "no-referrer")
+    }
+    if mem.str_len(&security.csp) > 0 {
+        set_if_absent(response, "Content-Security-Policy", &security.csp)
+    }
+}
+
+// ----- limitation de débit -----
+
+// Compteur d'un client dans sa fenêtre courante.
+struct Window {
+    start_ms: i64,
+    count: i64,
+}
+
+// Fenêtre fixe de `window_ms` par clé (l'IP du pair) : au plus `max`
+// requêtes, les suivantes sont refusées jusqu'à la fin de la fenêtre. La table
+// est sous un `Mutex` ; elle ne dépasse pas 10 000 clients (les fenêtres
+// échues sont purgées, puis la table est vidée si cela ne suffit pas).
+// `max` à 0 : désactivée.
+struct RateLimit {
+    max: i64,
+    window_ms: i64,
+    table: Mutex<HashMap<string, Window>>,
+}
+
+fn table_limit() -> usize {
+    return 10000
+}
+
+// Secondes (au moins 1) à attendre pour `left_ms` restantes.
+fn retry_seconds(left_ms: i64) -> i64 {
+    let seconds: i64 = (left_ms + 999) / 1000
+    if seconds < 1 {
+        return 1
+    }
+    return seconds
+}
+
+// Retire de `table` les fenêtres échues, puis tout si elle est encore pleine.
+fn purge(table: &mut HashMap<string, Window>, now_ms: i64, window_ms: i64) {
+    let mut stale: Vec<string> = Vec::new()
+    let mut i: usize = 0
+    while i < table.slots() {
+        if table.occupied(i) {
+            let window: &Window = table.value_at(i)
+            if now_ms - window.start_ms >= window_ms {
+                stale.push(String.from(table.key_at(i)))
+            }
+        }
+        i += 1
+    }
+    let mut k: usize = 0
+    while k < stale.len() {
+        let gone = table.remove(stale.get(k))
+        k += 1
+    }
+    if table.len() >= table_limit() {
+        table.clear()
+    }
+}
+
+impl RateLimit {
+    fn new(max: i64, window_ms: i64) -> RateLimit {
+        let mut width: i64 = window_ms
+        if width < 1 {
+            width = 1000
+        }
+        let empty: HashMap<string, Window> = HashMap::new()
+        return RateLimit { max: max, window_ms: width, table: Mutex::new(empty) }
+    }
+
+    // 0 : la requête de `key` à l'instant `now_ms` (ms, horloge croissante)
+    // passe ; sinon le nombre de secondes à attendre (`Retry-After`).
+    fn check(&self, key: &str, now_ms: i64) -> i64 {
+        let mut guard = self.table.lock()
+        let table: &mut HashMap<string, Window> = guard.get_mut()
+        let name: string = String.from(key)
+        match table.get_mut(&name) {
+            Some(window) => {
+                let elapsed: i64 = now_ms - window.start_ms
+                if elapsed >= self.window_ms {
+                    window.start_ms = now_ms
+                    window.count = 1
+                    return 0
+                }
+                if window.count >= self.max {
+                    return retry_seconds(self.window_ms - elapsed)
+                }
+                window.count += 1
+                return 0
+            },
+            None => {},
+        }
+        if table.len() >= table_limit() {
+            purge(table, now_ms, self.window_ms)
+        }
+        table.insert(name, Window { start_ms: now_ms, count: 1 })
+        return 0
+    }
+}
+
+// ----- journal d'accès -----
+
+// Texte sans octet de contrôle (remplacés par `?`) : une ligne de journal ne
+// peut pas être falsifiée par un chemin hostile.
+fn printable(value: &str) -> string {
+    let count: usize = mem.str_len(value)
+    let mut out = StringBuilder::with_capacity(count)
+    let mut i: usize = 0
+    while i < count {
+        let byte: u8 = text::byte_at(value, i)
+        if byte < 32 || byte == 127 {
+            out.push_byte(63)
+        } else {
+            out.push_byte(byte)
+        }
+        i += 1
+    }
+    return out.to_string()
+}
+
+// Ligne `ip MÉTHODE chemin statut duréems` (sans le saut de ligne final).
+fn log_line(peer: &str, method: &str, path: &str, status: u16, ms: i64) -> string {
+    let mut line = StringBuilder::new()
+    let who: string = printable(peer)
+    let verb: string = printable(method)
+    let target: string = printable(path)
+    let code: string = text::from_i64(status as i64)
+    let duration: string = text::from_i64(ms)
+    line.push_str(&who)
+    line.push_byte(32)
+    line.push_str(&verb)
+    line.push_byte(32)
+    line.push_str(&target)
+    line.push_byte(32)
+    line.push_str(&code)
+    line.push_byte(32)
+    line.push_str(&duration)
+    line.push_str("ms")
+    return line.to_string()
+}
+
+// Écrit la ligne d'accès sur stderr (un seul `write`).
+fn log_request(peer: &str, method: &str, path: &str, status: u16, ms: i64) {
+    let line: string = log_line(peer, method, path, status, ms)
+    let mut full = StringBuilder::new()
+    full.push_str(&line)
+    full.push_byte(10)
+    let wire: string = full.to_string()
+    unsafe {
+        let source: *mut u8 = mem.cast<u8>(mem.str_ptr(&wire))
+        http::nova_rt_http_log(source, try_as<i64>(mem.str_len(&wire)).unwrap())
+    }
+}
