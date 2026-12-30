@@ -1,0 +1,97 @@
+// FFI libpq (bas niveau) : déclarations de `libpq`, liée par `@link`. Tout
+// appel exige `unsafe` ; passer par `std::postgres`. Les pointeurs C sont tous
+// des `*mut u8` (NOVA n'a pas de conversion `*mut` → `*const`).
+
+// --- libc
+@extern("C")
+fn strlen(text: *mut u8) -> usize
+
+// --- connexion
+@link("pq")
+@extern("C")
+fn PQstatus(conn: *mut u8) -> i32
+
+@link("pq")
+@extern("C")
+fn PQfinish(conn: *mut u8)
+
+@link("pq")
+@extern("C")
+fn PQreset(conn: *mut u8)
+
+@link("pq")
+@extern("C")
+fn PQerrorMessage(conn: *mut u8) -> *mut u8
+
+@link("pq")
+@extern("C")
+fn PQtransactionStatus(conn: *mut u8) -> i32
+
+@link("pq")
+@extern("C")
+fn PQserverVersion(conn: *mut u8) -> i32
+
+@link("pq")
+@extern("C")
+fn PQlibVersion() -> i32
+
+@link("pq")
+@extern("C")
+fn PQescapeLiteral(conn: *mut u8, text: *mut u8, len: usize) -> *mut u8
+
+@link("pq")
+@extern("C")
+fn PQescapeIdentifier(conn: *mut u8, text: *mut u8, len: usize) -> *mut u8
+
+@link("pq")
+@extern("C")
+fn PQfreemem(ptr: *mut u8)
+
+// --- exécution et résultats
+@link("pq")
+@extern("C")
+fn PQexec(conn: *mut u8, sql: *mut u8) -> *mut u8
+
+@link("pq")
+@extern("C")
+fn PQclear(result: *mut u8)
+
+@link("pq")
+@extern("C")
+fn PQresultStatus(result: *mut u8) -> i32
+
+@link("pq")
+@extern("C")
+fn PQresultErrorField(result: *mut u8, field: i32) -> *mut u8
+
+@link("pq")
+@extern("C")
+fn PQcmdTuples(result: *mut u8) -> *mut u8
+
+@link("pq")
+@extern("C")
+fn PQntuples(result: *mut u8) -> i32
+
+@link("pq")
+@extern("C")
+fn PQnfields(result: *mut u8) -> i32
+
+@link("pq")
+@extern("C")
+fn PQfname(result: *mut u8, column: i32) -> *mut u8
+
+@link("pq")
+@extern("C")
+fn PQftype(result: *mut u8, column: i32) -> u32
+
+@link("pq")
+@extern("C")
+fn PQgetvalue(result: *mut u8, row: i32, column: i32) -> *mut u8
+
+@link("pq")
+@extern("C")
+fn PQgetisnull(result: *mut u8, row: i32, column: i32) -> i32
+
+@link("pq")
+@extern("C")
+fn PQgetlength(result: *mut u8, row: i32, column: i32) -> i32

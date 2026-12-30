@@ -1,0 +1,154 @@
+// SQLite : connecteur sûr au-dessus de `libsqlite3` (nova.md §23.45).
+//
+//   use std::sqlite;
+//   use std::sqlite::Connection;
+//   use std::sqlite::SqliteError;
+//   let mut db = sqlite::open("app.db")?            // ou sqlite::open_memory()?
+//   db.execute("CREATE TABLE IF NOT EXISTS u(id INTEGER PRIMARY KEY, nom TEXT)")?
+//   let mut insertion = db.prepare("INSERT INTO u(nom) VALUES(?1)")?
+//   insertion.bind_text(1, "Awa")?                  // paramètres à partir de 1
+//   insertion.run()?                                // exécute puis réarme
+//   let mut lecture = db.prepare("SELECT id, nom FROM u WHERE id > ?1")?
+//   lecture.bind_int(1, 0)?
+//   while lecture.next()? {
+//       print(lecture.column_int(0), lecture.column_text(1))   // colonnes à partir de 0
+//   }
+//
+// Les valeurs passent TOUJOURS par `bind_*`, jamais collées dans le texte SQL.
+// Chaque `Connection` et chaque `Statement` se ferme à sa destruction. Le code
+// est rangé à côté :
+//   err/         erreurs
+//   connection/  options, ouverture, exécution, transactions
+//   statement/   requêtes préparées : paramètres, lignes, colonnes
+//   sys.nx       déclarations de libsqlite3 (`@link("sqlite3")`)
+//   mod.c        compagnon C (pointeur nul, SQLITE_TRANSIENT, longueurs)
+
+mod sys;
+mod err;
+mod connection;
+mod statement;
+
+// ----- fonctions C de l'unité compagnon `mod.c` (nova.md §23.20) -----
+
+@link("sqlite3")
+@extern("C")
+fn nova_rt_sqlite_null() -> *mut u8
+
+@link("sqlite3")
+@extern("C")
+fn nova_rt_sqlite_open(path: *mut u8, len: i64, db: *mut *mut u8, flags: i32) -> i32
+
+@link("sqlite3")
+@extern("C")
+fn nova_rt_sqlite_exec(db: *mut u8, sql: *mut u8, len: i64) -> i32
+
+@link("sqlite3")
+@extern("C")
+fn nova_rt_sqlite_prepare(db: *mut u8, sql: *mut u8, len: i64, stmt: *mut *mut u8) -> i32
+
+@link("sqlite3")
+@extern("C")
+fn nova_rt_sqlite_bind_text(stmt: *mut u8, index: i32, text: *mut u8, len: i64) -> i32
+
+@link("sqlite3")
+@extern("C")
+fn nova_rt_sqlite_bind_blob(stmt: *mut u8, index: i32, data: *mut u8, len: i64) -> i32
+
+@link("sqlite3")
+@extern("C")
+fn nova_rt_sqlite_column_size(stmt: *mut u8, index: i32) -> i64
+
+@link("sqlite3")
+@extern("C")
+fn nova_rt_sqlite_copy(dst: *mut u8, src: *mut u8, len: i64)
+
+// Erreur SQLite : code de résultat (primaire ou étendu) et message en clair.
+struct SqliteError {
+    code: i32,
+    message: string,
+}
+
+// Famille d'une erreur (code primaire de SQLite). Les codes non listés
+// donnent `Unknown` ; `code()` garde la valeur exacte.
+enum ErrorKind {
+    Busy,
+    Locked,
+    ReadOnly,
+    Corrupt,
+    CantOpen,
+    Constraint,
+    Misuse,
+    Range,
+    Permission,
+    Sql,
+    NotADatabase,
+    Full,
+    Io,
+    Interrupted,
+    TooBig,
+    Mismatch,
+    Unknown,
+}
+
+struct Options {
+    path: string,
+    readonly: bool,
+    create_if_missing: bool,
+    timeout_ms: i32,      // attente quand la base est verrouillée
+    foreign_keys: bool,   // contraintes de clés étrangères
+    wal: bool,            // journal WAL + synchronous=NORMAL : écritures rapides
+}
+
+// Fermée automatiquement à sa destruction.
+struct Connection {
+    handle: *mut u8,
+}
+
+// Requête préparée. Paramètres à partir de 1, colonnes à partir de 0.
+// Finalisée à sa destruction.
+struct Statement {
+    handle: *mut u8,
+}
+
+enum Step {
+    Row,
+    Done,
+}
+
+// Type d'une valeur de la ligne courante (`Statement::column_type`).
+enum ColumnType {
+    Integer,
+    Real,
+    Text,
+    Blob,
+    Null,
+}
+
+fn open(path: &str) -> Result<Connection, SqliteError> {
+    return Connection::open(path)
+}
+
+fn open_memory() -> Result<Connection, SqliteError> {
+    return Connection::open(":memory:")
+}
+
+// Version de libsqlite3 (`3.46.0`).
+fn version() -> string {
+    unsafe { return c_text(sys::sqlite3_libversion()) }
+}
+
+fn failure(code: i32, message: &str) -> SqliteError {
+    return SqliteError { code: code, message: String.from(message) }
+}
+
+fn null_ptr() -> *mut u8 {
+    unsafe { return nova_rt_sqlite_null() }
+}
+
+// Copie une chaîne C (terminée par NUL) dans une string NOVA.
+fn c_text(ptr: *mut u8) -> string {
+    if mem.is_null(ptr) {
+        return String.from("")
+    }
+    unsafe { return mem.string_from_raw(ptr, sys::strlen(ptr)) }
+}

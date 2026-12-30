@@ -1,0 +1,5 @@
+// libc utilisée par `std::mysql` ; la bibliothèque cliente (`@link("mariadb")`)
+// n'est appelée que par le compagnon C `mod.c`.
+
+@extern("C")
+fn strlen(text: *mut u8) -> usize

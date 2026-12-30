@@ -1,0 +1,767 @@
+// PostgreSQL : client sûr au-dessus de `libpq` (nova.md §23.45).
+//
+//   use std::postgres;
+//   use std::postgres::Connection;
+//   use std::postgres::Params;
+//   let mut db = Connection::open("host=127.0.0.1 port=5432 dbname=app user=awa password=secret")?
+//   db.execute("CREATE TABLE IF NOT EXISTS u(id serial PRIMARY KEY, nom text, age int)")?
+//   let mut p = Params::new()
+//   p.text("Awa")                       // $1
+//   p.int(31)                           // $2
+//   let ajoutes = db.execute_params("INSERT INTO u(nom, age) VALUES($1, $2)", &p)?
+//   let mut q = Params::new()
+//   q.int(18)
+//   let lignes = db.query("SELECT id, nom FROM u WHERE age >= $1 ORDER BY id", &q)?
+//   let mut i: i64 = 0
+//   while i < lignes.row_count() {
+//       print(lignes.get_i64(i, 0).unwrap(), lignes.get_string(i, 1).unwrap())
+//       i += 1
+//   }
+//
+// Les valeurs passent TOUJOURS par `Params` (`PQexecParams` : le SQL et les
+// valeurs voyagent séparément), jamais collées dans le texte SQL. Une
+// `Connection` se ferme (`PQfinish`) et un `Rows` libère son résultat
+// (`PQclear`) à leur destruction. Le code est rangé à côté :
+//   sys.nx   déclarations de libpq (`@link("pq")`)
+//   mod.c    compagnon C (pointeur nul, tableaux de `char *`, sortie de COPY)
+
+mod sys;
+
+use std::collections::vec::Vec;
+use std::io;
+use std::io::Done;
+use std::text;
+use std::text::StringBuilder;
+
+// ----- fonctions C de l'unité compagnon `mod.c` (nova.md §23.20) -----
+
+@link("pq")
+@extern("C")
+fn nova_rt_pg_null() -> *mut u8
+
+@link("pq")
+@extern("C")
+fn nova_rt_pg_args_new() -> *mut u8
+
+@link("pq")
+@extern("C")
+fn nova_rt_pg_args_free(args: *mut u8)
+
+@link("pq")
+@extern("C")
+fn nova_rt_pg_args_push(args: *mut u8, text: *mut u8, len: i64, is_null: i32)
+
+@link("pq")
+@extern("C")
+fn nova_rt_pg_args_count(args: *mut u8) -> i64
+
+@link("pq")
+@extern("C")
+fn nova_rt_pg_args_bad(args: *mut u8) -> i32
+
+@link("pq")
+@extern("C")
+fn nova_rt_pg_has_nul(text: *mut u8, len: i64) -> i32
+
+@link("pq")
+@extern("C")
+fn nova_rt_pg_connect(conninfo: *mut u8) -> *mut u8
+
+@link("pq")
+@extern("C")
+fn nova_rt_pg_connect_params(keys: *mut u8, values: *mut u8) -> *mut u8
+
+@link("pq")
+@extern("C")
+fn nova_rt_pg_exec_params(conn: *mut u8, sql: *mut u8, args: *mut u8) -> *mut u8
+
+@link("pq")
+@extern("C")
+fn nova_rt_pg_end_copy(conn: *mut u8, result: *mut u8) -> i32
+
+// ----- erreurs -----
+
+// Erreur PostgreSQL : message du serveur (ou de libpq), SQLSTATE sur cinq
+// caractères (`23505`…, vide pour une erreur détectée côté client ou une
+// connexion qui échoue), détail et conseil éventuels.
+struct PgError {
+    message: string,
+    sqlstate: string,
+    detail: string,
+    hint: string,
+    client: bool,
+}
+
+// Famille d'une erreur, d'après son SQLSTATE. `Conflict` : échec de concurrence
+// qu'il suffit de rejouer (sérialisation 40001, deadlock 40P01, verrou refusé
+// 55P03).
+enum PgErrorKind {
+    Disconnected,
+    Misuse,
+    Auth,
+    Syntax,
+    UndefinedObject,
+    UniqueViolation,
+    ForeignKeyViolation,
+    NotNullViolation,
+    CheckViolation,
+    Conflict,
+    Unknown,
+}
+
+impl PgError {
+    fn message(&self) -> &str {
+        return &self.message
+    }
+
+    fn sqlstate(&self) -> &str {
+        return &self.sqlstate
+    }
+
+    fn detail(&self) -> &str {
+        return &self.detail
+    }
+
+    fn hint(&self) -> &str {
+        return &self.hint
+    }
+
+    fn kind(&self) -> PgErrorKind {
+        if self.client {
+            return PgErrorKind::Misuse
+        }
+        if mem.str_len(&self.sqlstate) == 0 || text::starts_with(&self.sqlstate, "08") {
+            return PgErrorKind::Disconnected
+        }
+        if text::starts_with(&self.sqlstate, "28") {
+            return PgErrorKind::Auth
+        }
+        if self.sqlstate == "23505" {
+            return PgErrorKind::UniqueViolation
+        }
+        if self.sqlstate == "23503" {
+            return PgErrorKind::ForeignKeyViolation
+        }
+        if self.sqlstate == "23502" {
+            return PgErrorKind::NotNullViolation
+        }
+        if self.sqlstate == "23514" {
+            return PgErrorKind::CheckViolation
+        }
+        if self.sqlstate == "40001" || self.sqlstate == "40P01" || self.sqlstate == "55P03" {
+            return PgErrorKind::Conflict
+        }
+        if self.sqlstate == "42601" {
+            return PgErrorKind::Syntax
+        }
+        if self.sqlstate == "42P01" || self.sqlstate == "42703" || self.sqlstate == "42883" || self.sqlstate == "3D000" {
+            return PgErrorKind::UndefinedObject
+        }
+        return PgErrorKind::Unknown
+    }
+}
+
+// Erreur détectée avant d'atteindre le serveur.
+fn client_error(message: &str) -> PgError {
+    return PgError {
+        message: String.from(message),
+        sqlstate: String.from(""),
+        detail: String.from(""),
+        hint: String.from(""),
+        client: true,
+    }
+}
+
+fn null_ptr() -> *mut u8 {
+    unsafe { return nova_rt_pg_null() }
+}
+
+// Copie une chaîne C (terminée par NUL) dans une string NOVA.
+fn c_text(ptr: *mut u8) -> string {
+    if mem.is_null(ptr) {
+        return String.from("")
+    }
+    unsafe { return mem.string_from_raw(ptr, sys::strlen(ptr)) }
+}
+
+// Dernière erreur de la connexion (libpq termine ses messages par un `\n`).
+fn connection_error(conn: *mut u8) -> PgError {
+    let mut message: string = String.from("connexion fermée")
+    if !mem.is_null(conn) {
+        unsafe { message = c_text(sys::PQerrorMessage(conn)) }
+    }
+    let trimmed: string = text::trim(&message)
+    return PgError {
+        message: trimmed,
+        sqlstate: String.from(""),
+        detail: String.from(""),
+        hint: String.from(""),
+        client: false,
+    }
+}
+
+// Erreur portée par un résultat ('M' message, 'C' SQLSTATE, 'D' détail, 'H' conseil).
+fn result_error(conn: *mut u8, result: *mut u8) -> PgError {
+    let mut message: string = String.from("")
+    let mut sqlstate: string = String.from("")
+    let mut detail: string = String.from("")
+    let mut hint: string = String.from("")
+    unsafe {
+        message = c_text(sys::PQresultErrorField(result, 77))
+        sqlstate = c_text(sys::PQresultErrorField(result, 67))
+        detail = c_text(sys::PQresultErrorField(result, 68))
+        hint = c_text(sys::PQresultErrorField(result, 72))
+    }
+    if mem.str_len(&message) == 0 {
+        return connection_error(conn)
+    }
+    return PgError { message: message, sqlstate: sqlstate, detail: detail, hint: hint, client: false }
+}
+
+// ----- paramètres -----
+
+// Valeurs des paramètres `$1`, `$2`… d'une requête, dans l'ordre où elles sont
+// ajoutées. Le serveur déduit le type de chaque paramètre du contexte
+// (`WHERE age >= $1`) ; `SELECT $1` seul exige une conversion : `SELECT $1::int`.
+// Un texte contenant un octet NUL fait échouer la requête (code client).
+struct Params {
+    handle: *mut u8,
+}
+
+impl Params {
+    fn new() -> Params {
+        unsafe { return Params { handle: nova_rt_pg_args_new() } }
+    }
+
+    // Nombre de valeurs ajoutées.
+    fn len(&self) -> i64 {
+        unsafe { return nova_rt_pg_args_count(self.handle) }
+    }
+
+    fn text(&mut self, value: &str) {
+        unsafe {
+            nova_rt_pg_args_push(self.handle, mem.cast<u8>(mem.str_ptr(value)), try_as<i64>(mem.str_len(value)).unwrap(), 0)
+        }
+    }
+
+    fn int(&mut self, value: i64) {
+        let digits: string = text::from_i64(value)
+        self.text(&digits)
+    }
+
+    // `nan` et l'infini s'écrivent comme PostgreSQL les lit.
+    fn float(&mut self, value: f64) {
+        if !text::is_finite_f64(value) {
+            if value > 0.0 {
+                self.text("Infinity")
+            } else if value < 0.0 {
+                self.text("-Infinity")
+            } else {
+                self.text("NaN")
+            }
+            return
+        }
+        let digits: string = text::from_f64(value)
+        self.text(&digits)
+    }
+
+    fn boolean(&mut self, value: bool) {
+        if value {
+            self.text("true")
+        } else {
+            self.text("false")
+        }
+    }
+
+    // Paramètre SQL NULL.
+    fn null(&mut self) {
+        unsafe { nova_rt_pg_args_push(self.handle, null_ptr(), 0, 1) }
+    }
+
+    // Octets d'une colonne `bytea` (forme hexadécimale `\x…`).
+    fn bytes(&mut self, value: &Vec<u8>) {
+        let mut out = StringBuilder::with_capacity(value.len() * 2 + 2)
+        out.push_byte(92)
+        out.push_byte(120)
+        let mut i: usize = 0
+        while i < value.len() {
+            let b: u8 = *value.get(i)
+            out.push_byte(hex_digit(b / 16))
+            out.push_byte(hex_digit(b % 16))
+            i += 1
+        }
+        let encoded: string = out.to_string()
+        self.text(&encoded)
+    }
+
+    fn drop(&mut self) {
+        unsafe { nova_rt_pg_args_free(self.handle) }
+    }
+}
+
+fn hex_digit(value: u8) -> u8 {
+    if value < 10 {
+        return 48 + value
+    }
+    return 87 + value
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    if byte >= 48 && byte <= 57 {
+        return Some(byte - 48)
+    }
+    if byte >= 97 && byte <= 102 {
+        return Some(byte - 87)
+    }
+    if byte >= 65 && byte <= 70 {
+        return Some(byte - 55)
+    }
+    return None
+}
+
+// ----- résultats -----
+
+// Résultat d'une requête : lignes et colonnes numérotées à partir de 0. Tout
+// est lu en texte puis converti (`get_i64`…) ; une cellule NULL, hors des
+// bornes ou inconvertible donne `None`.
+struct Rows {
+    handle: *mut u8,
+}
+
+impl Rows {
+    fn row_count(&self) -> i64 {
+        unsafe { return try_as<i64>(sys::PQntuples(self.handle)).unwrap() }
+    }
+
+    fn column_count(&self) -> i64 {
+        unsafe { return try_as<i64>(sys::PQnfields(self.handle)).unwrap() }
+    }
+
+    // Lignes touchées par un INSERT/UPDATE/DELETE (0 pour un SELECT).
+    fn affected(&self) -> i64 {
+        let mut count: string = String.from("")
+        unsafe { count = c_text(sys::PQcmdTuples(self.handle)) }
+        match text::parse_i64(&count) {
+            Some(n) => { return n }
+            None => { return 0 }
+        }
+    }
+
+    // Nom de la colonne `col`, "" hors des bornes.
+    fn column_name(&self, col: i64) -> string {
+        if col < 0 || col >= self.column_count() {
+            return String.from("")
+        }
+        unsafe { return c_text(sys::PQfname(self.handle, try_as<i32>(col).unwrap())) }
+    }
+
+    // Indice de la première colonne portant exactement ce nom, -1 sinon.
+    fn column_index(&self, name: &str) -> i64 {
+        let mut col: i64 = 0
+        while col < self.column_count() {
+            let found: string = self.column_name(col)
+            if found == name {
+                return col
+            }
+            col += 1
+        }
+        return -1
+    }
+
+    // OID du type de la colonne (23 = int4, 25 = text…), 0 hors des bornes.
+    fn column_type_oid(&self, col: i64) -> i64 {
+        if col < 0 || col >= self.column_count() {
+            return 0
+        }
+        unsafe { return try_as<i64>(sys::PQftype(self.handle, try_as<i32>(col).unwrap())).unwrap() }
+    }
+
+    // Vrai si la cellule est NULL (ou n'existe pas).
+    fn is_null(&self, row: i64, col: i64) -> bool {
+        if row < 0 || col < 0 || row >= self.row_count() || col >= self.column_count() {
+            return true
+        }
+        unsafe { return sys::PQgetisnull(self.handle, try_as<i32>(row).unwrap(), try_as<i32>(col).unwrap()) == 1 }
+    }
+
+    fn get_string(&self, row: i64, col: i64) -> Option<string> {
+        if self.is_null(row, col) {
+            return None
+        }
+        unsafe {
+            let r: i32 = try_as<i32>(row).unwrap()
+            let c: i32 = try_as<i32>(col).unwrap()
+            let length: i32 = sys::PQgetlength(self.handle, r, c)
+            return Some(mem.string_from_raw(sys::PQgetvalue(self.handle, r, c), try_as<usize>(length).unwrap()))
+        }
+    }
+
+    fn get_i64(&self, row: i64, col: i64) -> Option<i64> {
+        match self.get_string(row, col) {
+            Some(value) => { return text::parse_i64(&value) }
+            None => { return None }
+        }
+    }
+
+    // `NaN`, `Infinity` et `-Infinity` sont reconnus.
+    fn get_f64(&self, row: i64, col: i64) -> Option<f64> {
+        match self.get_string(row, col) {
+            Some(value) => {
+                let zero: f64 = 0.0
+                if value == "NaN" {
+                    return Some(zero / zero)
+                }
+                if value == "Infinity" {
+                    return Some(1.0 / zero)
+                }
+                if value == "-Infinity" {
+                    return Some(-1.0 / zero)
+                }
+                return text::parse_f64(&value)
+            }
+            None => { return None }
+        }
+    }
+
+    // `t`/`f` (type boolean) ou `true`/`false`/`1`/`0`.
+    fn get_bool(&self, row: i64, col: i64) -> Option<bool> {
+        match self.get_string(row, col) {
+            Some(value) => {
+                if value == "t" || value == "true" || value == "1" {
+                    return Some(true)
+                }
+                if value == "f" || value == "false" || value == "0" {
+                    return Some(false)
+                }
+                return None
+            }
+            None => { return None }
+        }
+    }
+
+    // Octets d'une colonne `bytea` (sortie hexadécimale, réglage par défaut).
+    fn get_bytes(&self, row: i64, col: i64) -> Option<Vec<u8>> {
+        match self.get_string(row, col) {
+            Some(value) => {
+                let count: usize = mem.str_len(&value)
+                if count < 2 || text::byte_at(&value, 0) != 92 || text::byte_at(&value, 1) != 120 || count % 2 != 0 {
+                    return None
+                }
+                let mut out: Vec<u8> = Vec::with_capacity((count - 2) / 2)
+                let mut i: usize = 2
+                while i < count {
+                    let high = hex_value(text::byte_at(&value, i))
+                    let low = hex_value(text::byte_at(&value, i + 1))
+                    if high.is_none() || low.is_none() {
+                        return None
+                    }
+                    out.push(high.unwrap() * 16 + low.unwrap())
+                    i += 2
+                }
+                return Some(out)
+            }
+            None => { return None }
+        }
+    }
+
+    fn drop(&mut self) {
+        if !mem.is_null(self.handle) {
+            unsafe { sys::PQclear(self.handle) }
+        }
+    }
+}
+
+// Convertit un résultat brut : un `Rows` (tout état de réussite) ou l'erreur.
+// Le résultat est libéré dans les deux cas (par le `drop` de `Rows`).
+fn finish_result(conn: *mut u8, result: *mut u8) -> Result<Rows, PgError> {
+    if mem.is_null(result) {
+        return Err(connection_error(conn))
+    }
+    let mut copying: i32 = 0
+    unsafe { copying = nova_rt_pg_end_copy(conn, result) }
+    if copying == 1 {
+        return Err(client_error("COPY n'est pas pris en charge par std::postgres"))
+    }
+    let rows = Rows { handle: result }
+    let mut status: i32 = 0
+    unsafe { status = sys::PQresultStatus(result) }
+    // 0 requête vide, 1 commande réussie, 2 lignes rendues
+    if status == 0 || status == 1 || status == 2 {
+        return Ok(rows)
+    }
+    return Err(result_error(conn, result))
+}
+
+// ----- connexion -----
+
+// Connexion à un serveur ; fermée à sa destruction. Un seul fil à la fois.
+struct Connection {
+    handle: *mut u8,
+}
+
+// Réglages d'une connexion sous forme de couples clé/valeur de libpq (`host`,
+// `port`, `dbname`, `user`, `password`, `connect_timeout`, `sslmode`,
+// `application_name`…). Aucune citation à faire : une valeur ne peut pas
+// ajouter d'autres options, contrairement à un texte `conninfo` assemblé à la
+// main avec un mot de passe quelconque.
+struct Config {
+    keys: Params,
+    values: Params,
+}
+
+impl Config {
+    fn new() -> Config {
+        return Config { keys: Params::new(), values: Params::new() }
+    }
+
+    fn set(&mut self, key: &str, value: &str) {
+        self.keys.text(key)
+        self.values.text(value)
+    }
+}
+
+// Version de libpq (`180007` pour 18.7).
+fn client_version() -> i64 {
+    unsafe { return try_as<i64>(sys::PQlibVersion()).unwrap() }
+}
+
+impl Connection {
+    // `conninfo` : `host=… port=… dbname=… user=… password=…` ou une URL
+    // `postgresql://utilisateur:motdepasse@hôte:port/base`. Ajouter
+    // `connect_timeout=5` pour borner l'attente d'un hôte injoignable.
+    fn open(conninfo: &str) -> Result<Connection, PgError> {
+        let info = io::c_string(conninfo)
+        let mut nul: i32 = 0
+        unsafe { nul = nova_rt_pg_has_nul(info.ptr, try_as<i64>(mem.str_len(conninfo)).unwrap()) }
+        if nul == 1 {
+            return Err(client_error("conninfo contenant un octet NUL"))
+        }
+        let mut handle: *mut u8 = null_ptr()
+        unsafe { handle = nova_rt_pg_connect(info.ptr) }
+        return Connection::checked(handle)
+    }
+
+    // Comme `open`, avec des couples clé/valeur (voir `Config`).
+    fn open_config(config: &Config) -> Result<Connection, PgError> {
+        if config.keys.len() == 0 {
+            return Connection::open("")
+        }
+        let mut bad: i32 = 0
+        unsafe { bad = nova_rt_pg_args_bad(config.keys.handle) + nova_rt_pg_args_bad(config.values.handle) }
+        if bad != 0 {
+            return Err(client_error("option de connexion contenant un octet NUL"))
+        }
+        let mut handle: *mut u8 = null_ptr()
+        unsafe { handle = nova_rt_pg_connect_params(config.keys.handle, config.values.handle) }
+        return Connection::checked(handle)
+    }
+
+    // Enveloppe le résultat de `PQconnectdb` : la connexion est fermée par
+    // `drop` si elle a échoué.
+    fn checked(handle: *mut u8) -> Result<Connection, PgError> {
+        if mem.is_null(handle) {
+            return Err(client_error("mémoire insuffisante pour ouvrir la connexion"))
+        }
+        let conn = Connection { handle: handle }
+        let mut status: i32 = 0
+        unsafe { status = sys::PQstatus(handle) }
+        if status != 0 {
+            return Err(connection_error(handle))
+        }
+        return Ok(conn)
+    }
+
+    // Vrai si la connexion n'est pas fermée et le lien avec le serveur est sain.
+    fn is_open(&self) -> bool {
+        if mem.is_null(self.handle) {
+            return false
+        }
+        unsafe { return sys::PQstatus(self.handle) == 0 }
+    }
+
+    fn check_open(&self) -> Result<Done, PgError> {
+        if mem.is_null(self.handle) {
+            return Err(client_error("connexion fermée"))
+        }
+        return Ok(Done { })
+    }
+
+    // Version du serveur (`180007` pour 18.7), 0 si la connexion est fermée.
+    fn server_version(&self) -> i64 {
+        if mem.is_null(self.handle) {
+            return 0
+        }
+        unsafe { return try_as<i64>(sys::PQserverVersion(self.handle)).unwrap() }
+    }
+
+    // Exécute une ou plusieurs instructions SQL SANS paramètres (protocole
+    // simple) : DDL, `BEGIN`… Ne jamais y coller des données : `query` et
+    // `execute_params` envoient les valeurs à part.
+    fn execute(&mut self, sql: &str) -> Result<Done, PgError> {
+        let _rows = self.query_simple(sql)?
+        return Ok(Done { })
+    }
+
+    // Comme `execute`, mais rend le résultat de la dernière instruction.
+    fn query_simple(&mut self, sql: &str) -> Result<Rows, PgError> {
+        self.check_open()?
+        let sql_c = io::c_string(sql)
+        let mut nul: i32 = 0
+        unsafe { nul = nova_rt_pg_has_nul(sql_c.ptr, try_as<i64>(mem.str_len(sql)).unwrap()) }
+        if nul == 1 {
+            return Err(client_error("SQL contenant un octet NUL"))
+        }
+        let mut result: *mut u8 = null_ptr()
+        unsafe { result = sys::PQexec(self.handle, sql_c.ptr) }
+        return finish_result(self.handle, result)
+    }
+
+    // Une instruction avec ses paramètres `$1`, `$2`… (protocole étendu,
+    // `PQexecParams`) ; rend les lignes lues.
+    fn query(&mut self, sql: &str, params: &Params) -> Result<Rows, PgError> {
+        self.check_open()?
+        let mut bad: i32 = 0
+        unsafe { bad = nova_rt_pg_args_bad(params.handle) }
+        if bad != 0 {
+            return Err(client_error("paramètre contenant un octet NUL"))
+        }
+        let sql_c = io::c_string(sql)
+        let mut nul: i32 = 0
+        unsafe { nul = nova_rt_pg_has_nul(sql_c.ptr, try_as<i64>(mem.str_len(sql)).unwrap()) }
+        if nul == 1 {
+            return Err(client_error("SQL contenant un octet NUL"))
+        }
+        let mut result: *mut u8 = null_ptr()
+        unsafe { result = nova_rt_pg_exec_params(self.handle, sql_c.ptr, params.handle) }
+        return finish_result(self.handle, result)
+    }
+
+    // Comme `query` pour une commande (INSERT, UPDATE, DELETE) : rend le
+    // nombre de lignes touchées.
+    fn execute_params(&mut self, sql: &str, params: &Params) -> Result<i64, PgError> {
+        let rows = self.query(sql, params)?
+        return Ok(rows.affected())
+    }
+
+    // `'…'` prêt à être collé dans du SQL (apostrophes et antislashs doublés).
+    // Préférer `Params` : ceci ne sert qu'aux rares endroits où un paramètre est
+    // impossible.
+    fn escape_literal(&self, value: &str) -> Result<string, PgError> {
+        return self.escape(value, false)
+    }
+
+    // `"…"` pour un nom de table ou de colonne.
+    fn escape_identifier(&self, value: &str) -> Result<string, PgError> {
+        return self.escape(value, true)
+    }
+
+    fn escape(&self, value: &str, identifier: bool) -> Result<string, PgError> {
+        self.check_open()?
+        let count: usize = mem.str_len(value)
+        unsafe {
+            // un NUL tronquerait le texte en silence : refusé
+            let mut i: usize = 0
+            while i < count {
+                if mem.read<u8>(mem.str_ptr(value), i) == 0 {
+                    return Err(client_error("texte contenant un octet NUL"))
+                }
+                i += 1
+            }
+            let source: *mut u8 = mem.cast<u8>(mem.str_ptr(value))
+            let mut escaped: *mut u8 = null_ptr()
+            if identifier {
+                escaped = sys::PQescapeIdentifier(self.handle, source, count)
+            } else {
+                escaped = sys::PQescapeLiteral(self.handle, source, count)
+            }
+            if mem.is_null(escaped) {
+                return Err(connection_error(self.handle))
+            }
+            let out: string = c_text(escaped)
+            sys::PQfreemem(escaped)
+            return Ok(out)
+        }
+    }
+
+    // État de la transaction : 0 hors transaction, 1 commande en cours, 2 dans
+    // une transaction, 3 dans une transaction en erreur, 4 inconnu.
+    fn transaction_state(&self) -> i32 {
+        if mem.is_null(self.handle) {
+            return 4
+        }
+        unsafe { return sys::PQtransactionStatus(self.handle) }
+    }
+
+    fn in_transaction(&self) -> bool {
+        let state: i32 = self.transaction_state()
+        return state == 2 || state == 3
+    }
+
+    fn begin(&mut self) -> Result<Done, PgError> {
+        return self.execute("BEGIN")
+    }
+
+    fn commit(&mut self) -> Result<Done, PgError> {
+        return self.execute("COMMIT")
+    }
+
+    fn rollback(&mut self) -> Result<Done, PgError> {
+        return self.execute("ROLLBACK")
+    }
+
+    // Annule la transaction en cours s'il y en a une, sans masquer l'erreur
+    // qui a provoqué l'annulation.
+    fn abort(&mut self) {
+        if self.in_transaction() {
+            match self.rollback() {
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+    }
+
+    // Tout ou rien : COMMIT si `work` réussit, ROLLBACK sinon. NOVA n'ayant
+    // pas de fermetures, les données passent par `context`.
+    fn transaction<T>(&mut self, context: &T, work: fn(&mut Connection, &T) -> Result<Done, PgError>) -> Result<Done, PgError> {
+        self.begin()?
+        match work(&mut *self, context) {
+            Ok(_) => {}
+            Err(e) => {
+                self.abort()
+                return Err(e)
+            }
+        }
+        match self.commit() {
+            Ok(_) => {}
+            Err(e) => {
+                self.abort()
+                return Err(e)
+            }
+        }
+        return Ok(Done { })
+    }
+
+    // Rétablit une connexion coupée.
+    fn reset(&mut self) -> Result<Done, PgError> {
+        self.check_open()?
+        unsafe { sys::PQreset(self.handle) }
+        if !self.is_open() {
+            return Err(connection_error(self.handle))
+        }
+        return Ok(Done { })
+    }
+
+    // Ferme la connexion ; sans effet si elle est déjà fermée.
+    fn close(&mut self) {
+        if !mem.is_null(self.handle) {
+            unsafe { sys::PQfinish(self.handle) }
+            self.handle = null_ptr()
+        }
+    }
+
+    fn drop(&mut self) {
+        if !mem.is_null(self.handle) {
+            unsafe { sys::PQfinish(self.handle) }
+        }
+    }
+}

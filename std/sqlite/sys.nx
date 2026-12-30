@@ -1,0 +1,114 @@
+// FFI SQLite (bas niveau) : déclarations de `libsqlite3`, liée par `@link`.
+// Tout appel exige `unsafe` ; passer par `std::sqlite`. Les pointeurs C sont
+// tous des `*mut u8` (NOVA n'a pas de conversion `*mut` → `*const`).
+
+// --- libc
+@extern("C")
+fn strlen(text: *mut u8) -> usize
+
+// --- bibliothèque
+@link("sqlite3")
+@extern("C")
+fn sqlite3_libversion() -> *mut u8
+
+// --- connexion
+@link("sqlite3")
+@extern("C")
+fn sqlite3_close_v2(db: *mut u8) -> i32
+
+@link("sqlite3")
+@extern("C")
+fn sqlite3_busy_timeout(db: *mut u8, ms: i32) -> i32
+
+@link("sqlite3")
+@extern("C")
+fn sqlite3_errmsg(db: *mut u8) -> *mut u8
+
+@link("sqlite3")
+@extern("C")
+fn sqlite3_changes(db: *mut u8) -> i32
+
+@link("sqlite3")
+@extern("C")
+fn sqlite3_total_changes(db: *mut u8) -> i32
+
+@link("sqlite3")
+@extern("C")
+fn sqlite3_last_insert_rowid(db: *mut u8) -> i64
+
+@link("sqlite3")
+@extern("C")
+fn sqlite3_get_autocommit(db: *mut u8) -> i32
+
+// --- instructions préparées
+@link("sqlite3")
+@extern("C")
+fn sqlite3_db_handle(stmt: *mut u8) -> *mut u8
+
+@link("sqlite3")
+@extern("C")
+fn sqlite3_step(stmt: *mut u8) -> i32
+
+@link("sqlite3")
+@extern("C")
+fn sqlite3_reset(stmt: *mut u8) -> i32
+
+@link("sqlite3")
+@extern("C")
+fn sqlite3_clear_bindings(stmt: *mut u8) -> i32
+
+@link("sqlite3")
+@extern("C")
+fn sqlite3_finalize(stmt: *mut u8) -> i32
+
+@link("sqlite3")
+@extern("C")
+fn sqlite3_bind_null(stmt: *mut u8, index: i32) -> i32
+
+@link("sqlite3")
+@extern("C")
+fn sqlite3_bind_int64(stmt: *mut u8, index: i32, value: i64) -> i32
+
+@link("sqlite3")
+@extern("C")
+fn sqlite3_bind_double(stmt: *mut u8, index: i32, value: f64) -> i32
+
+@link("sqlite3")
+@extern("C")
+fn sqlite3_bind_parameter_count(stmt: *mut u8) -> i32
+
+@link("sqlite3")
+@extern("C")
+fn sqlite3_bind_parameter_index(stmt: *mut u8, name: *mut u8) -> i32
+
+@link("sqlite3")
+@extern("C")
+fn sqlite3_column_count(stmt: *mut u8) -> i32
+
+@link("sqlite3")
+@extern("C")
+fn sqlite3_data_count(stmt: *mut u8) -> i32
+
+@link("sqlite3")
+@extern("C")
+fn sqlite3_column_name(stmt: *mut u8, index: i32) -> *mut u8
+
+@link("sqlite3")
+@extern("C")
+fn sqlite3_column_type(stmt: *mut u8, index: i32) -> i32
+
+@link("sqlite3")
+@extern("C")
+fn sqlite3_column_int64(stmt: *mut u8, index: i32) -> i64
+
+@link("sqlite3")
+@extern("C")
+fn sqlite3_column_double(stmt: *mut u8, index: i32) -> f64
+
+@link("sqlite3")
+@extern("C")
+fn sqlite3_column_text(stmt: *mut u8, index: i32) -> *mut u8
+
+@link("sqlite3")
+@extern("C")
+fn sqlite3_column_blob(stmt: *mut u8, index: i32) -> *mut u8
