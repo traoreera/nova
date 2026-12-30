@@ -47,3 +47,4 @@ mod threading;
 mod crypto;
 mod text;
 mod fmt;
+mod unicode;
