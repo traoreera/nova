@@ -37,9 +37,11 @@ lanceur le vérifie).
 | `v2_6_threading` | `spawn`/`join`, `Shared`, `Mutex`, `AtomicI64`, `Channel`, `Send` structurel |
 | `v2_7_interfaces` | interfaces, défauts, bornes, `where`, fonctions associées, ambiguïté, `dyn`, `Box<dyn>` |
 | `v2_8_math_crypto` | `std::math` (libm), SHA-256 et HMAC (vecteurs FIPS/RFC) |
+| `v2_13_iterateurs` | §23.47 `Iterator<T>`, adaptateurs, `for x in iterateur`, itérateur du programme, déduction depuis les bornes |
+| `v2_14_format` | §23.48 `format(…)` : `{}`, `{:?}`, largeur/précision/bases, `{nom}`, `Display` du programme |
 | `motifs` | §23.1 motifs empruntés, §23.8 imbriqués/structures/gardes, §23.18 plages |
-| `declarations` | §23.24 types inconnus, §23.25 position des erreurs du codegen |
-| `texte_litteraux` | §23.5 comparaisons de textes, §23.22 littéraux préfixés, §23.23 `print`, §22.5/§22.6 entiers |
+| `declarations` | §23.24 types inconnus, §23.25 position des erreurs du codegen, §23.53 littéral de structure générique attendu, méthodes sur `&&T` |
+| `texte_litteraux` | §23.5 comparaisons de textes, §23.22 littéraux préfixés, §23.23 `print`, §22.5/§22.6 entiers, §23.53 littéral à gauche d'un opérateur, conversions `char` ↔ entiers |
 
 ## Écarts relevés en écrivant le corpus
 
