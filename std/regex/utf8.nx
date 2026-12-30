@@ -1,0 +1,153 @@
+// Décodage UTF-8 strict de `std::regex` : un octet invalide ne correspond à
+// rien, n'est jamais lu hors borne et se consomme un par un.
+//
+// Un point de code est un `usize` ; deux valeurs réservées, hors de l'espace
+// Unicode, marquent les cas particuliers : `edge()` (avant le début ou après
+// la fin du texte) et `invalid()` (octet qui ne commence pas une séquence
+// UTF-8 bien formée). Aucune classe ne les contient, même niée par `^`.
+
+use std::collections::vec::Vec;
+
+// Hors du texte : ni lettre, ni chiffre, début et fin de texte pour les ancres.
+fn edge() -> usize {
+    return 2147483647
+}
+
+// Octet invalide (séquence mal formée, surlongue, substitut, au-delà de U+10FFFF).
+fn invalid() -> usize {
+    return 2147483646
+}
+
+// Résultat de `decode` : largeur en octets dans les bits hauts, point de code
+// dans les 32 bits bas.
+fn pack(cp: usize, width: usize) -> usize {
+    return (width << 32) | cp
+}
+
+fn packed_cp(packed: usize) -> usize {
+    return packed & 4294967295
+}
+
+fn packed_width(packed: usize) -> usize {
+    return packed >> 32
+}
+
+// Décode le point de code qui commence à `pos` (`pos < len`). Toute séquence
+// mal formée donne `invalid()` sur UN octet : l'automate la saute et
+// reprend à l'octet suivant.
+fn decode(src: *const u8, len: usize, pos: usize) -> usize {
+    unsafe {
+        let b0: usize = mem.read<u8>(src, pos) as usize
+        if b0 < 128 {
+            return pack(b0, 1)
+        }
+        if b0 < 194 {
+            return pack(invalid(), 1)
+        }
+        if b0 < 224 {
+            if pos + 1 >= len {
+                return pack(invalid(), 1)
+            }
+            let b1: usize = mem.read<u8>(src, pos + 1) as usize
+            if (b1 & 192) != 128 {
+                return pack(invalid(), 1)
+            }
+            return pack(((b0 & 31) << 6) | (b1 & 63), 2)
+        }
+        if b0 < 240 {
+            if pos + 2 >= len {
+                return pack(invalid(), 1)
+            }
+            let b1: usize = mem.read<u8>(src, pos + 1) as usize
+            let b2: usize = mem.read<u8>(src, pos + 2) as usize
+            if (b1 & 192) != 128 || (b2 & 192) != 128 {
+                return pack(invalid(), 1)
+            }
+            let cp: usize = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+            if cp < 2048 || (cp >= 55296 && cp <= 57343) {
+                return pack(invalid(), 1)
+            }
+            return pack(cp, 3)
+        }
+        if b0 < 245 {
+            if pos + 3 >= len {
+                return pack(invalid(), 1)
+            }
+            let b1: usize = mem.read<u8>(src, pos + 1) as usize
+            let b2: usize = mem.read<u8>(src, pos + 2) as usize
+            let b3: usize = mem.read<u8>(src, pos + 3) as usize
+            if (b1 & 192) != 128 || (b2 & 192) != 128 || (b3 & 192) != 128 {
+                return pack(invalid(), 1)
+            }
+            let cp: usize = ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63)
+            if cp < 65536 || cp > 1114111 {
+                return pack(invalid(), 1)
+            }
+            return pack(cp, 4)
+        }
+        return pack(invalid(), 1)
+    }
+}
+
+// Point de code qui finit juste avant `pos` : `edge()` en début de texte,
+// `invalid()` si les octets précédents ne forment pas une séquence complète.
+fn before(src: *const u8, pos: usize) -> usize {
+    if pos == 0 {
+        return edge()
+    }
+    unsafe {
+        let last: usize = mem.read<u8>(src, pos - 1) as usize
+        if last < 128 {
+            return last
+        }
+        let mut start: usize = pos - 1
+        let mut back: usize = 0
+        while back < 3 && start > 0 && (mem.read<u8>(src, start) as usize & 192) == 128 {
+            start -= 1
+            back += 1
+        }
+        let packed: usize = decode(src, pos, start)
+        if start + packed_width(packed) == pos {
+            return packed_cp(packed)
+        }
+        return invalid()
+    }
+}
+
+// Ajoute l'encodage UTF-8 de `cp` (scalaire Unicode) à `out`.
+fn encode_into(out: &mut Vec<u8>, cp: usize) {
+    if cp < 128 {
+        out.push(byte_of(cp))
+    } else if cp < 2048 {
+        out.push(byte_of(192 | (cp >> 6)))
+        out.push(byte_of(128 | (cp & 63)))
+    } else if cp < 65536 {
+        out.push(byte_of(224 | (cp >> 12)))
+        out.push(byte_of(128 | ((cp >> 6) & 63)))
+        out.push(byte_of(128 | (cp & 63)))
+    } else {
+        out.push(byte_of(240 | (cp >> 18)))
+        out.push(byte_of(128 | ((cp >> 12) & 63)))
+        out.push(byte_of(128 | ((cp >> 6) & 63)))
+        out.push(byte_of(128 | (cp & 63)))
+    }
+}
+
+// Premier octet de l'encodage UTF-8 de `cp`.
+fn lead_byte(cp: usize) -> usize {
+    if cp < 128 {
+        return cp
+    }
+    if cp < 2048 {
+        return 192 | (cp >> 6)
+    }
+    if cp < 65536 {
+        return 224 | (cp >> 12)
+    }
+    return 240 | (cp >> 18)
+}
+
+// Octet d'une valeur < 256 (les appelants le garantissent).
+fn byte_of(value: usize) -> u8 {
+    return try_as<u8>(value).unwrap()
+}

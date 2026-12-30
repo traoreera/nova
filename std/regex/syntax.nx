@@ -1,0 +1,1386 @@
+// Analyse syntaxique de `std::regex` : le motif devient un arbre rangé dans une
+// arène (`Vec<Node>`, indices décalés de 1, 0 = « aucun nœud »), plus un
+// réservoir de classes de caractères (`meta` + `ranges`).
+//
+// Aucune récursion non bornée : la profondeur des groupes est limitée par
+// `Options::max_nesting`, tout comme l'empilement de répétitions (`a*+?`…) ;
+// la taille du motif, le nombre de répétitions (`{n,m}`) et la taille du
+// réservoir de classes sont bornés eux aussi. Toute erreur porte l'indice de
+// l'octet fautif dans le motif.
+//
+// Les drapeaux (`(?i)`, `(?m)`, `(?s)`, `(?x)`, `(?u)`) sont résolus ICI : un
+// nœud porte les drapeaux en vigueur à l'endroit où il est écrit, le
+// compilateur n'en voit plus.
+
+use std::collections::vec::Vec;
+use std::collections::hash_map::HashMap;
+use std::regex::RegexError;
+use std::regex::Options;
+use std::regex::utf8;
+use std::regex::tables;
+
+// Genres de nœuds.
+//   1 vide      2 littéral (a = point de code, flag = casse ignorée)
+//   3 `.` (flag = `\n` inclus)   4 classe (a = identifiant dans le réservoir)
+//   5 concaténation   6 alternative   (enfants chaînés par `next`)
+//   7 répétition (a = min, b = max ou `infinite()`, flag = gloutonne)
+//   8 groupe capturant (a = numéro)
+//   9 assertion (a = genre : 1 `\A` 2 `\z` 3 `^` multiligne 4 `$` multiligne
+//     5 `\b` ASCII 6 `\B` ASCII 7 `\b` Unicode 8 `\B` Unicode ; b = classe `\w`
+//     du mode Unicode)
+struct Node {
+    kind: usize,
+    a: usize,
+    b: usize,
+    flag: usize,
+    first: usize,
+    last: usize,
+    next: usize,
+    pos: usize,
+    height: usize,
+}
+
+// Résultat de l'analyse, consommé par `program::compile`.
+struct Syntax {
+    nodes: Vec<Node>,
+    meta: Vec<usize>,
+    ranges: Vec<usize>,
+    names: Vec<string>,
+    ngroups: usize,
+    root: usize,
+}
+
+// Borne « infini » des répétitions `*`, `+`, `{n,}`.
+fn infinite() -> usize {
+    return 4294967295
+}
+
+// Valeur de retour des échappements qui ont ajouté un ensemble de plages
+// plutôt qu'un point de code.
+fn a_set() -> usize {
+    return 2147483645
+}
+
+struct Parser {
+    src: *const u8,
+    len: usize,
+    pos: usize,
+    depth: usize,
+    max_nesting: usize,
+    max_height: usize,
+    max_repeat: usize,
+    max_ranges: usize,
+    fold: bool,
+    multi: bool,
+    dotall: bool,
+    extended: bool,
+    unicode: bool,
+    nf: bool,
+    nm: bool,
+    nd: bool,
+    nx: bool,
+    nu: bool,
+    nodes: Vec<Node>,
+    meta: Vec<usize>,
+    ranges: Vec<usize>,
+    names: Vec<string>,
+    seen: HashMap<string, usize>,
+    std_cache: Vec<usize>,
+    ngroups: usize,
+    root: usize,
+}
+
+struct Quantifier {
+    min: usize,
+    max: usize,
+}
+
+// ----- accès au motif -----
+
+// Octet courant, 256 à la fin du motif.
+fn cur(p: &mut Parser) -> usize {
+    if p.pos >= p.len {
+        return 256
+    }
+    unsafe {
+        return mem.read<u8>(p.src, p.pos) as usize
+    }
+}
+
+// Octet à `p.pos + offset`, 256 au-delà de la fin.
+fn ahead(p: &mut Parser, offset: usize) -> usize {
+    let at: usize = p.pos + offset
+    if at >= p.len {
+        return 256
+    }
+    unsafe {
+        return mem.read<u8>(p.src, at) as usize
+    }
+}
+
+fn hex_value(c: usize) -> usize {
+    if c >= 48 && c <= 57 {
+        return c - 48
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55
+    }
+    return 255
+}
+
+fn is_name_byte(c: usize) -> bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+// Blancs et commentaires du mode étendu `(?x)`.
+fn skip_extended(p: &mut Parser) {
+    if !p.extended {
+        return
+    }
+    while p.pos < p.len {
+        let c: usize = cur(p)
+        if c == 32 || (c >= 9 && c <= 13) {
+            p.pos += 1
+        } else if c == 35 {
+            while p.pos < p.len && cur(p) != 10 {
+                p.pos += 1
+            }
+        } else {
+            return
+        }
+    }
+}
+
+// ----- nœuds -----
+
+fn add_node(p: &mut Parser, kind: usize, a: usize, b: usize, flag: usize, pos: usize) -> usize {
+    p.nodes.push(Node { kind: kind, a: a, b: b, flag: flag, first: 0, last: 0, next: 0, pos: pos, height: 1 })
+    return p.nodes.len() - 1
+}
+
+fn append_child(p: &mut Parser, parent: usize, child: usize) {
+    let tail: usize = p.nodes.get(parent).last
+    if tail == 0 {
+        let head: &mut Node = p.nodes.get_mut(parent)
+        head.first = child
+    } else {
+        let before: &mut Node = p.nodes.get_mut(tail)
+        before.next = child
+    }
+    let child_height: usize = p.nodes.get(child).height
+    let head: &mut Node = p.nodes.get_mut(parent)
+    head.last = child
+    if child_height + 1 > head.height {
+        head.height = child_height + 1
+    }
+}
+
+// Réunit `items` (nœuds déjà créés) sous un nœud `kind` ; zéro ou un élément
+// ne donnent pas de nœud de liste.
+fn join(p: &mut Parser, kind: usize, items: &Vec<usize>, pos: usize) -> usize {
+    if items.len() == 0 {
+        return add_node(p, 1, 0, 0, 0, pos)
+    }
+    if items.len() == 1 {
+        return *items.get(0)
+    }
+    let parent: usize = add_node(p, kind, 0, 0, 0, pos)
+    let mut i: usize = 0
+    while i < items.len() {
+        append_child(p, parent, *items.get(i))
+        i += 1
+    }
+    return parent
+}
+
+// ----- classes de caractères -----
+
+// Autre casse d'un point de code (`cp` lui-même s'il n'en a pas) : ASCII,
+// Latin-1, Latin étendu A, grec et cyrillique de base (pas de table Unicode).
+fn other_case(cp: usize) -> usize {
+    if cp >= 65 && cp <= 90 {
+        return cp + 32
+    }
+    if cp >= 97 && cp <= 122 {
+        return cp - 32
+    }
+    if cp < 192 {
+        return cp
+    }
+    if cp <= 222 {
+        if cp == 215 {
+            return cp
+        }
+        return cp + 32
+    }
+    if cp <= 254 {
+        if cp == 247 {
+            return cp
+        }
+        return cp - 32
+    }
+    if cp == 255 {
+        return 376
+    }
+    if cp == 376 {
+        return 255
+    }
+    if cp >= 256 && cp <= 311 {
+        if cp == 304 || cp == 305 {
+            return cp
+        }
+        return cp ^ 1
+    }
+    if cp >= 313 && cp <= 328 {
+        if (cp & 1) == 1 {
+            return cp + 1
+        }
+        return cp - 1
+    }
+    if cp >= 330 && cp <= 375 {
+        return cp ^ 1
+    }
+    if cp >= 377 && cp <= 382 {
+        if (cp & 1) == 1 {
+            return cp + 1
+        }
+        return cp - 1
+    }
+    if cp >= 913 && cp <= 937 {
+        if cp == 930 {
+            return cp
+        }
+        return cp + 32
+    }
+    if cp >= 945 && cp <= 969 {
+        if cp == 962 {
+            return cp
+        }
+        return cp - 32
+    }
+    if cp >= 1040 && cp <= 1071 {
+        return cp + 32
+    }
+    if cp >= 1072 && cp <= 1103 {
+        return cp - 32
+    }
+    if cp >= 1024 && cp <= 1039 {
+        return cp + 80
+    }
+    if cp >= 1104 && cp <= 1119 {
+        return cp - 80
+    }
+    return cp
+}
+
+// Ajoute à `set` (paires lo, hi à plat) l'autre casse des points de code
+// des plages déjà présentes qui tombent dans les zones repliées.
+fn add_case_variants(set: &mut Vec<usize>) {
+    let count: usize = set.len()
+    let mut i: usize = 0
+    while i < count {
+        let lo: usize = *set.get(i)
+        let hi: usize = *set.get(i + 1)
+        i += 2
+        // trois zones : A = 0x41..0x17F, B = 0x391..0x3C9, C = 0x400..0x45F
+        let mut zone: usize = 0
+        while zone < 3 {
+            let mut from: usize = 65
+            let mut to: usize = 383
+            if zone == 1 {
+                from = 913
+                to = 969
+            }
+            if zone == 2 {
+                from = 1024
+                to = 1119
+            }
+            let mut start: usize = lo
+            if start < from {
+                start = from
+            }
+            let mut stop: usize = hi
+            if stop > to {
+                stop = to
+            }
+            while start <= stop {
+                let other: usize = other_case(start)
+                if other != start {
+                    set.push(other)
+                    set.push(other)
+                }
+                start += 1
+            }
+            zone += 1
+        }
+    }
+}
+
+// Forme canonique d'une liste de plages : triée, sans chevauchement ni
+// plages adjacentes.
+fn normalize(set: &Vec<usize>) -> Vec<usize> {
+    let pairs: usize = set.len() / 2
+    let mut keys: Vec<usize> = Vec::with_capacity(pairs)
+    let mut i: usize = 0
+    while i < pairs {
+        keys.push((*set.get(2 * i) << 32) | *set.get(2 * i + 1))
+        i += 1
+    }
+    keys.sort()
+    let mut out: Vec<usize> = Vec::with_capacity(set.len())
+    let mut j: usize = 0
+    let mut have = false
+    let mut cur_lo: usize = 0
+    let mut cur_hi: usize = 0
+    while j < keys.len() {
+        let key: usize = *keys.get(j)
+        let lo: usize = key >> 32
+        let hi: usize = key & 4294967295
+        if !have {
+            cur_lo = lo
+            cur_hi = hi
+            have = true
+        } else if lo <= cur_hi + 1 {
+            if hi > cur_hi {
+                cur_hi = hi
+            }
+        } else {
+            out.push(cur_lo)
+            out.push(cur_hi)
+            cur_lo = lo
+            cur_hi = hi
+        }
+        j += 1
+    }
+    if have {
+        out.push(cur_lo)
+        out.push(cur_hi)
+    }
+    return out
+}
+
+// Complément (dans U+0000..U+10FFFF) d'une liste canonique.
+fn complement(canon: &Vec<usize>) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::with_capacity(canon.len() + 2)
+    let mut next: usize = 0
+    let mut i: usize = 0
+    while i < canon.len() {
+        let lo: usize = *canon.get(i)
+        let hi: usize = *canon.get(i + 1)
+        if lo > next {
+            out.push(next)
+            out.push(lo - 1)
+        }
+        next = hi + 1
+        i += 2
+    }
+    if next <= 1114111 {
+        out.push(next)
+        out.push(1114111)
+    }
+    return out
+}
+
+// Range la classe canonique `canon` dans le réservoir et rend son identifiant.
+fn register_class(p: &mut Parser, canon: &Vec<usize>, pos: usize) -> Result<usize, RegexError> {
+    let id: usize = p.meta.len() / 4
+    let start: usize = p.ranges.len() / 2
+    let pairs: usize = canon.len() / 2
+    if start + pairs > p.max_ranges {
+        return Err(RegexError::program_too_large("classes de caractères trop volumineuses", pos))
+    }
+    let mut low: usize = 0
+    let mut high: usize = 0
+    let mut i: usize = 0
+    while i < pairs {
+        let lo: usize = *canon.get(2 * i)
+        let hi: usize = *canon.get(2 * i + 1)
+        p.ranges.push(lo)
+        p.ranges.push(hi)
+        // bitmap des points de code ASCII (deux mots de 64 bits)
+        let mut c: usize = lo
+        while c <= hi && c < 128 {
+            if c < 64 {
+                low = low | (1 << c)
+            } else {
+                high = high | (1 << (c - 64))
+            }
+            c += 1
+        }
+        i += 1
+    }
+    p.meta.push(start)
+    p.meta.push(pairs)
+    p.meta.push(low)
+    p.meta.push(high)
+    return Ok(id)
+}
+
+// Plages d'une classe standard : genre 0 `\d`, 1 `\w`, 2 `\s` (liste canonique).
+fn standard_ranges(kind: usize, unicode_mode: bool) -> Vec<usize> {
+    if unicode_mode {
+        return tables::standard_ranges(kind)
+    }
+    let mut out: Vec<usize> = Vec::new()
+    if kind == 0 {
+        out.push(48)
+        out.push(57)
+    } else if kind == 1 {
+        out.push(48)
+        out.push(57)
+        out.push(65)
+        out.push(90)
+        out.push(95)
+        out.push(95)
+        out.push(97)
+        out.push(122)
+    } else {
+        out.push(9)
+        out.push(13)
+        out.push(32)
+        out.push(32)
+    }
+    return out
+}
+
+// Identifiant (mis en cache) de la classe standard `kind`, éventuellement niée.
+fn standard_class(p: &mut Parser, kind: usize, negated: bool, pos: usize) -> Result<usize, RegexError> {
+    let mut key: usize = kind * 2
+    if negated {
+        key += 1
+    }
+    if p.unicode {
+        key += 6
+    }
+    let cached: usize = *p.std_cache.get(key)
+    if cached != 0 {
+        return Ok(cached - 1)
+    }
+    let base: Vec<usize> = standard_ranges(kind, p.unicode)
+    let mut id: usize = 0
+    if negated {
+        let flipped: Vec<usize> = complement(&base)
+        id = register_class(p, &flipped, pos)?
+    } else {
+        id = register_class(p, &base, pos)?
+    }
+    p.std_cache.set(key, id + 1)
+    return Ok(id)
+}
+
+// Ajoute à `set` toutes les valeurs de `source`.
+fn append_all(set: &mut Vec<usize>, source: &Vec<usize>) {
+    let mut i: usize = 0
+    while i < source.len() {
+        let value: usize = *source.get(i)
+        set.push(value)
+        i += 1
+    }
+}
+
+// Ajoute à `set` les plages d'une classe standard.
+fn add_standard(set: &mut Vec<usize>, kind: usize, negated: bool, unicode_mode: bool) {
+    let base: Vec<usize> = standard_ranges(kind, unicode_mode)
+    if negated {
+        let flipped: Vec<usize> = complement(&base)
+        append_all(set, &flipped)
+    } else {
+        append_all(set, &base)
+    }
+}
+
+fn push_pair(set: &mut Vec<usize>, lo: usize, hi: usize) {
+    set.push(lo)
+    set.push(hi)
+}
+
+// Plages ASCII d'une classe POSIX (`[:alpha:]`), `None` si le nom est inconnu.
+fn posix_ranges(name: &str) -> Option<Vec<usize>> {
+    let mut out: Vec<usize> = Vec::new()
+    if name == "alpha" {
+        push_pair(&mut out, 65, 90)
+        push_pair(&mut out, 97, 122)
+    } else if name == "digit" {
+        push_pair(&mut out, 48, 57)
+    } else if name == "alnum" {
+        push_pair(&mut out, 48, 57)
+        push_pair(&mut out, 65, 90)
+        push_pair(&mut out, 97, 122)
+    } else if name == "upper" {
+        push_pair(&mut out, 65, 90)
+    } else if name == "lower" {
+        push_pair(&mut out, 97, 122)
+    } else if name == "space" {
+        push_pair(&mut out, 9, 13)
+        push_pair(&mut out, 32, 32)
+    } else if name == "blank" {
+        push_pair(&mut out, 9, 9)
+        push_pair(&mut out, 32, 32)
+    } else if name == "punct" {
+        push_pair(&mut out, 33, 47)
+        push_pair(&mut out, 58, 64)
+        push_pair(&mut out, 91, 96)
+        push_pair(&mut out, 123, 126)
+    } else if name == "print" {
+        push_pair(&mut out, 32, 126)
+    } else if name == "graph" {
+        push_pair(&mut out, 33, 126)
+    } else if name == "cntrl" {
+        push_pair(&mut out, 0, 31)
+        push_pair(&mut out, 127, 127)
+    } else if name == "xdigit" {
+        push_pair(&mut out, 48, 57)
+        push_pair(&mut out, 65, 70)
+        push_pair(&mut out, 97, 102)
+    } else if name == "word" {
+        push_pair(&mut out, 48, 57)
+        push_pair(&mut out, 65, 90)
+        push_pair(&mut out, 95, 95)
+        push_pair(&mut out, 97, 122)
+    } else if name == "ascii" {
+        push_pair(&mut out, 0, 127)
+    } else {
+        return None
+    }
+    return Some(out)
+}
+
+// ----- échappements -----
+
+// Lit `count` chiffres hexadécimaux (ou `{…}` si `braced`) à partir de `p.pos`.
+fn parse_hex_digits(p: &mut Parser, count: usize, start: usize) -> Result<usize, RegexError> {
+    let mut value: usize = 0
+    if cur(p) == 123 {
+        p.pos += 1
+        let mut digits: usize = 0
+        while cur(p) != 125 {
+            let h: usize = hex_value(cur(p))
+            if h == 255 {
+                return Err(RegexError::syntax("chiffre hexadécimal attendu", p.pos))
+            }
+            if digits >= 8 {
+                return Err(RegexError::syntax("point de code trop long", p.pos))
+            }
+            value = value * 16 + h
+            digits += 1
+            p.pos += 1
+        }
+        p.pos += 1
+        if digits == 0 {
+            return Err(RegexError::syntax("point de code vide", start))
+        }
+    } else {
+        let mut i: usize = 0
+        while i < count {
+            let h: usize = hex_value(cur(p))
+            if h == 255 {
+                return Err(RegexError::syntax("chiffre hexadécimal attendu", p.pos))
+            }
+            value = value * 16 + h
+            p.pos += 1
+            i += 1
+        }
+    }
+    if value > 1114111 || (value >= 55296 && value <= 57343) {
+        return Err(RegexError::syntax("point de code invalide", start))
+    }
+    return Ok(value)
+}
+
+// Nom de propriété après `\p` / `\P` ; ajoute les plages à `set` (`negated`
+// vient de `\P`). Les propriétés Unicode sont fournies par
+// `tables::property_ranges`, qui n'en connaît que quelques-unes pour
+// l'instant : les autres sont `Unsupported`.
+fn parse_property(p: &mut Parser, set: &mut Vec<usize>, upper: bool, start: usize) -> Result<usize, RegexError> {
+    let mut negated: bool = upper
+    let mut name = StringBuilderLite::new()
+    if cur(p) == 123 {
+        p.pos += 1
+        if cur(p) == 94 {
+            negated = !negated
+            p.pos += 1
+        }
+        while cur(p) != 125 {
+            if p.pos >= p.len {
+                return Err(RegexError::syntax("propriété Unicode non fermée", start))
+            }
+            name.push(cur(p))
+            p.pos += 1
+        }
+        p.pos += 1
+    } else {
+        if p.pos >= p.len {
+            return Err(RegexError::syntax("nom de propriété attendu", start))
+        }
+        name.push(cur(p))
+        p.pos += 1
+    }
+    let text: string = name.finish()
+    match tables::property_ranges(&text) {
+        Some(found) => {
+            let canon: Vec<usize> = normalize(&found)
+            if negated {
+                let flipped: Vec<usize> = complement(&canon)
+                append_all(set, &flipped)
+            } else {
+                append_all(set, &canon)
+            }
+            return Ok(a_set())
+        },
+        None => {
+            return Err(RegexError::unsupported("propriété Unicode non prise en charge", start))
+        },
+    }
+}
+
+// Petit constructeur d'octets pour les noms (évite d'importer `StringBuilder`).
+struct StringBuilderLite {
+    bytes: Vec<u8>,
+}
+
+impl StringBuilderLite {
+    fn new() -> StringBuilderLite {
+        return StringBuilderLite { bytes: Vec::new() }
+    }
+
+    fn push(&mut self, c: usize) {
+        self.bytes.push(utf8::byte_of(c))
+    }
+
+    fn finish(&self) -> string {
+        unsafe {
+            return mem.string_from_raw(self.bytes.ptr, self.bytes.len)
+        }
+    }
+}
+
+// Échappement commun au hors-classe et au dedans-de-classe. `p.pos` est sur
+// le caractère qui suit l'antislash. Rend un point de code, ou `a_set()` si
+// des plages ont été ajoutées à `set` (`\d \w \s \D \W \S \p \P`).
+fn parse_escape(p: &mut Parser, set: &mut Vec<usize>, in_class: bool, start: usize) -> Result<usize, RegexError> {
+    if p.pos >= p.len {
+        return Err(RegexError::syntax("antislash en fin de motif", start))
+    }
+    let c: usize = cur(p)
+    if c >= 128 {
+        return Err(RegexError::syntax("échappement non ASCII", p.pos))
+    }
+    p.pos += 1
+    if c == 110 {
+        return Ok(10)
+    }
+    if c == 116 {
+        return Ok(9)
+    }
+    if c == 114 {
+        return Ok(13)
+    }
+    if c == 102 {
+        return Ok(12)
+    }
+    if c == 118 {
+        return Ok(11)
+    }
+    if c == 97 {
+        return Ok(7)
+    }
+    if c == 48 {
+        return Ok(0)
+    }
+    if c == 120 {
+        return parse_hex_digits(p, 2, start)
+    }
+    if c == 117 {
+        return parse_hex_digits(p, 4, start)
+    }
+    if c == 85 {
+        return parse_hex_digits(p, 8, start)
+    }
+    if c == 100 || c == 68 {
+        add_standard(set, 0, c == 68, p.unicode)
+        return Ok(a_set())
+    }
+    if c == 119 || c == 87 {
+        add_standard(set, 1, c == 87, p.unicode)
+        return Ok(a_set())
+    }
+    if c == 115 || c == 83 {
+        add_standard(set, 2, c == 83, p.unicode)
+        return Ok(a_set())
+    }
+    if c == 112 || c == 80 {
+        return parse_property(p, set, c == 80, start)
+    }
+    if c >= 49 && c <= 57 {
+        return Err(RegexError::unsupported("référence arrière non prise en charge (motifs à temps linéaire)", start))
+    }
+    // toute ponctuation ASCII s'échappe en elle-même (et l'espace, pour `(?x)`)
+    if (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126) || c == 32 {
+        return Ok(c)
+    }
+    if in_class {
+        return Err(RegexError::syntax("échappement inconnu dans une classe", start))
+    }
+    return Err(RegexError::syntax("échappement inconnu", start))
+}
+
+// Un élément de classe : point de code, ou ensemble ajouté à `set`.
+fn parse_class_atom(p: &mut Parser, set: &mut Vec<usize>) -> Result<usize, RegexError> {
+    let start: usize = p.pos
+    let c: usize = cur(p)
+    if c == 92 {
+        p.pos += 1
+        return parse_escape(p, set, true, start)
+    }
+    let packed: usize = utf8::decode(p.src, p.len, p.pos)
+    let cp: usize = utf8::packed_cp(packed)
+    if cp == utf8::invalid() {
+        return Err(RegexError::invalid_utf8("octet UTF-8 invalide dans le motif", p.pos))
+    }
+    p.pos += utf8::packed_width(packed)
+    return Ok(cp)
+}
+
+// `[...]` : `p.pos` est sur le crochet ouvrant. Rend l'identifiant de classe.
+fn parse_class(p: &mut Parser) -> Result<usize, RegexError> {
+    let open: usize = p.pos
+    p.pos += 1
+    let mut negated = false
+    if cur(p) == 94 {
+        negated = true
+        p.pos += 1
+    }
+    let mut set: Vec<usize> = Vec::new()
+    let mut first = true
+    while true {
+        if p.pos >= p.len {
+            return Err(RegexError::syntax("classe de caractères non fermée", open))
+        }
+        let c: usize = cur(p)
+        if c == 93 && !first {
+            p.pos += 1
+            break
+        }
+        first = false
+        if p.extended && (c == 32 || (c >= 9 && c <= 13)) {
+            p.pos += 1
+            continue
+        }
+        if c == 91 {
+            if ahead(p, 1) == 58 {
+                // `[:nom:]` ou `[:^nom:]`
+                let mut from: usize = p.pos + 2
+                let mut flip = false
+                if byte_at(p, from) == 94 {
+                    flip = true
+                    from += 1
+                }
+                let mut end: usize = from
+                while is_name_byte(byte_at(p, end)) {
+                    end += 1
+                }
+                if byte_at(p, end) == 58 && byte_at(p, end + 1) == 93 {
+                    let mut name = StringBuilderLite::new()
+                    let mut i: usize = from
+                    while i < end {
+                        name.push(byte_at(p, i))
+                        i += 1
+                    }
+                    let text: string = name.finish()
+                    match posix_ranges(&text) {
+                        Some(found) => {
+                            let canon: Vec<usize> = normalize(&found)
+                            if flip {
+                                let flipped: Vec<usize> = complement(&canon)
+                                append_all(&mut set, &flipped)
+                            } else {
+                                append_all(&mut set, &canon)
+                            }
+                        },
+                        None => {
+                            return Err(RegexError::syntax("classe POSIX inconnue", p.pos))
+                        },
+                    }
+                    p.pos = end + 2
+                    continue
+                }
+            }
+            return Err(RegexError::unsupported("classe imbriquée non prise en charge", p.pos))
+        }
+        if c == 38 && ahead(p, 1) == 38 {
+            return Err(RegexError::unsupported("intersection de classes non prise en charge", p.pos))
+        }
+        let item_start: usize = p.pos
+        let lo: usize = parse_class_atom(p, &mut set)?
+        if lo == a_set() {
+            if cur(p) == 45 && ahead(p, 1) != 93 {
+                return Err(RegexError::syntax("intervalle invalide après une classe", p.pos))
+            }
+            continue
+        }
+        if cur(p) == 45 && ahead(p, 1) != 93 && ahead(p, 1) != 256 {
+            p.pos += 1
+            let hi_start: usize = p.pos
+            let hi: usize = parse_class_atom(p, &mut set)?
+            if hi == a_set() {
+                return Err(RegexError::syntax("intervalle invalide", hi_start))
+            }
+            if hi < lo {
+                return Err(RegexError::syntax("intervalle inversé dans une classe", item_start))
+            }
+            set.push(lo)
+            set.push(hi)
+        } else {
+            set.push(lo)
+            set.push(lo)
+        }
+    }
+    if p.fold {
+        add_case_variants(&mut set)
+    }
+    let canon: Vec<usize> = normalize(&set)
+    if negated {
+        let flipped: Vec<usize> = complement(&canon)
+        return register_class(p, &flipped, open)
+    }
+    return register_class(p, &canon, open)
+}
+
+fn byte_at(p: &mut Parser, i: usize) -> usize {
+    if i >= p.len {
+        return 256
+    }
+    unsafe {
+        return mem.read<u8>(p.src, i) as usize
+    }
+}
+
+// ----- groupes et drapeaux -----
+
+fn read_name(p: &mut Parser, open: usize) -> Result<string, RegexError> {
+    let start: usize = p.pos
+    let mut name = StringBuilderLite::new()
+    while cur(p) != 62 {
+        let c: usize = cur(p)
+        if !is_name_byte(c) {
+            if p.pos >= p.len || c == 256 {
+                return Err(RegexError::syntax("nom de groupe non fermé", open))
+            }
+            return Err(RegexError::syntax("caractère interdit dans un nom de groupe", p.pos))
+        }
+        name.push(c)
+        p.pos += 1
+    }
+    if p.pos == start {
+        return Err(RegexError::syntax("nom de groupe vide", start))
+    }
+    let first: usize = byte_at(p, start)
+    if first >= 48 && first <= 57 {
+        return Err(RegexError::syntax("un nom de groupe ne commence pas par un chiffre", start))
+    }
+    p.pos += 1
+    return Ok(name.finish())
+}
+
+// Début d'un groupe : `p.pos` est sur la parenthèse ouvrante ; rend ce qui
+// précède le corps (capturant ou non, numéro, drapeaux du corps dans `p.nf`…).
+// Séparé de `parse_group` pour que le cadre de pile de la récursion reste petit.
+fn parse_group_head(p: &mut Parser) -> Result<GroupHead, RegexError> {
+    let open: usize = p.pos
+    p.pos += 1
+    let mut capture = true
+    let mut name: string = String.from("")
+    let mut has_name = false
+    let mut new_fold: bool = p.fold
+    let mut new_multi: bool = p.multi
+    let mut new_dotall: bool = p.dotall
+    let mut new_extended: bool = p.extended
+    let mut new_unicode: bool = p.unicode
+    if cur(p) == 63 {
+        let n1: usize = ahead(p, 1)
+        if n1 == 58 {
+            capture = false
+            p.pos += 2
+        } else if n1 == 80 {
+            let n2: usize = ahead(p, 2)
+            if n2 == 60 {
+                p.pos += 3
+                name = read_name(p, open)?
+                has_name = true
+            } else if n2 == 61 || n2 == 62 {
+                return Err(RegexError::unsupported("référence arrière ou récursion non prise en charge", open))
+            } else {
+                return Err(RegexError::syntax("groupe nommé mal formé", open))
+            }
+        } else if n1 == 60 {
+            let n2: usize = ahead(p, 2)
+            if n2 == 61 || n2 == 33 {
+                return Err(RegexError::unsupported("assertion arrière non prise en charge (motifs à temps linéaire)", open))
+            }
+            p.pos += 2
+            name = read_name(p, open)?
+            has_name = true
+        } else if n1 == 61 || n1 == 33 {
+            return Err(RegexError::unsupported("assertion avant non prise en charge (motifs à temps linéaire)", open))
+        } else if n1 == 62 || n1 == 124 {
+            return Err(RegexError::unsupported("groupe atomique ou à numérotation remise à zéro non pris en charge", open))
+        } else {
+            // drapeaux : `(?i)`, `(?-s)`, `(?im-sx:…)`
+            p.pos += 1
+            let mut on = true
+            let mut named: usize = 0
+            let mut dash_last = false
+            while true {
+                let c: usize = cur(p)
+                if c == 41 || c == 58 {
+                    if named == 0 {
+                        return Err(RegexError::syntax("drapeaux vides", open))
+                    }
+                    if dash_last {
+                        return Err(RegexError::syntax("drapeau manquant après « - »", p.pos))
+                    }
+                    break
+                }
+                if c == 256 {
+                    return Err(RegexError::syntax("groupe de drapeaux non fermé", open))
+                }
+                if c == 45 {
+                    if !on {
+                        return Err(RegexError::syntax("drapeau « - » répété", p.pos))
+                    }
+                    on = false
+                } else if c == 105 {
+                    new_fold = on
+                } else if c == 109 {
+                    new_multi = on
+                } else if c == 115 {
+                    new_dotall = on
+                } else if c == 120 {
+                    new_extended = on
+                } else if c == 117 {
+                    new_unicode = on
+                } else if c == 85 || c == 82 {
+                    return Err(RegexError::unsupported("drapeau non pris en charge", p.pos))
+                } else {
+                    return Err(RegexError::syntax("drapeau inconnu", p.pos))
+                }
+                if c != 45 {
+                    named += 1
+                    dash_last = false
+                } else {
+                    dash_last = true
+                }
+                p.pos += 1
+            }
+            if cur(p) == 41 {
+                p.pos += 1
+                p.fold = new_fold
+                p.multi = new_multi
+                p.dotall = new_dotall
+                p.extended = new_extended
+                p.unicode = new_unicode
+                return Ok(GroupHead { flags_only: true, capture: false, index: 0, open: open })
+            }
+            p.pos += 1
+            capture = false
+        }
+    }
+    let mut index: usize = 0
+    if capture {
+        index = p.ngroups
+        p.ngroups += 1
+        if has_name {
+            if p.seen.contains_key(&name) {
+                return Err(RegexError::duplicate_name("nom de groupe déjà utilisé", open))
+            }
+        }
+        p.names.push(name)
+        if has_name {
+            let key: string = String.from(p.names.get(index))
+            p.seen.insert(key, index)
+        }
+    }
+    p.nf = new_fold
+    p.nm = new_multi
+    p.nd = new_dotall
+    p.nx = new_extended
+    p.nu = new_unicode
+    return Ok(GroupHead { flags_only: false, capture: capture, index: index, open: open })
+}
+
+struct GroupHead {
+    flags_only: bool,
+    capture: bool,
+    index: usize,
+    open: usize,
+}
+
+// `(`…`)` : `p.pos` est sur la parenthèse ouvrante. Rend 0 pour un groupe de
+// drapeaux seuls `(?i)` (aucun nœud), sinon le nœud du groupe.
+fn parse_group(p: &mut Parser) -> Result<usize, RegexError> {
+    let head: GroupHead = parse_group_head(p)?
+    if head.flags_only {
+        return Ok(0)
+    }
+    p.depth += 1
+    if p.depth > p.max_nesting {
+        return Err(RegexError::too_deep("imbrication trop profonde", head.open))
+    }
+    let saved_fold: bool = p.fold
+    let saved_multi: bool = p.multi
+    let saved_dotall: bool = p.dotall
+    let saved_extended: bool = p.extended
+    let saved_unicode: bool = p.unicode
+    p.fold = p.nf
+    p.multi = p.nm
+    p.dotall = p.nd
+    p.extended = p.nx
+    p.unicode = p.nu
+    let inner: usize = parse_alternation(p)?
+    if cur(p) != 41 {
+        return Err(RegexError::syntax("parenthèse ouvrante sans fermante", head.open))
+    }
+    p.pos += 1
+    p.fold = saved_fold
+    p.multi = saved_multi
+    p.dotall = saved_dotall
+    p.extended = saved_extended
+    p.unicode = saved_unicode
+    p.depth -= 1
+    if head.capture {
+        let group: usize = add_node(p, 8, head.index, 0, 0, head.open)
+        append_child(p, group, inner)
+        if p.nodes.get(group).height > p.max_height {
+            return Err(RegexError::too_deep("arbre du motif trop profond", head.open))
+        }
+        return Ok(group)
+    }
+    return Ok(inner)
+}
+
+// ----- atomes, répétitions, concaténations, alternatives -----
+
+fn parse_atom(p: &mut Parser) -> Result<usize, RegexError> {
+    let start: usize = p.pos
+    let c: usize = cur(p)
+    if c == 91 {
+        let id: usize = parse_class(p)?
+        return Ok(add_node(p, 4, id, 0, 0, start))
+    }
+    if c == 46 {
+        p.pos += 1
+        let mut all: usize = 0
+        if p.dotall {
+            all = 1
+        }
+        return Ok(add_node(p, 3, 0, 0, all, start))
+    }
+    if c == 94 {
+        p.pos += 1
+        let mut kind: usize = 1
+        if p.multi {
+            kind = 3
+        }
+        return Ok(add_node(p, 9, kind, 0, 0, start))
+    }
+    if c == 36 {
+        p.pos += 1
+        let mut kind: usize = 2
+        if p.multi {
+            kind = 4
+        }
+        return Ok(add_node(p, 9, kind, 0, 0, start))
+    }
+    if c == 42 || c == 43 || c == 63 {
+        return Err(RegexError::syntax("répétition sans expression à répéter", start))
+    }
+    if c == 123 {
+        return Err(RegexError::syntax("« { » sans expression à répéter (écrire \\{ pour la lettre)", start))
+    }
+    if c == 41 {
+        return Err(RegexError::syntax("parenthèse fermante sans ouvrante", start))
+    }
+    if c == 92 {
+        p.pos += 1
+        return parse_escape_atom(p, start)
+    }
+    let packed: usize = utf8::decode(p.src, p.len, p.pos)
+    let cp: usize = utf8::packed_cp(packed)
+    if cp == utf8::invalid() {
+        return Err(RegexError::invalid_utf8("octet UTF-8 invalide dans le motif", p.pos))
+    }
+    p.pos += utf8::packed_width(packed)
+    return Ok(literal(p, cp, start))
+}
+
+fn literal(p: &mut Parser, cp: usize, pos: usize) -> usize {
+    let mut fold: usize = 0
+    if p.fold && other_case(cp) != cp {
+        fold = 1
+    }
+    return add_node(p, 2, cp, 0, fold, pos)
+}
+
+// Échappement hors classe : assertions, classes standard ou littéral.
+fn parse_escape_atom(p: &mut Parser, start: usize) -> Result<usize, RegexError> {
+    let c: usize = cur(p)
+    if c == 98 || c == 66 {
+        p.pos += 1
+        if cur(p) == 123 {
+            return Err(RegexError::unsupported("\\b{…} non pris en charge", start))
+        }
+        let mut kind: usize = 5
+        let mut word_class: usize = 0
+        if p.unicode {
+            kind = 7
+            word_class = standard_class(p, 1, false, start)?
+        }
+        if c == 66 {
+            kind += 1
+        }
+        return Ok(add_node(p, 9, kind, word_class, 0, start))
+    }
+    if c == 65 {
+        p.pos += 1
+        return Ok(add_node(p, 9, 1, 0, 0, start))
+    }
+    if c == 122 {
+        p.pos += 1
+        return Ok(add_node(p, 9, 2, 0, 0, start))
+    }
+    if c == 100 || c == 68 || c == 119 || c == 87 || c == 115 || c == 83 {
+        p.pos += 1
+        let mut kind: usize = 2
+        if c == 100 || c == 68 {
+            kind = 0
+        } else if c == 119 || c == 87 {
+            kind = 1
+        }
+        let negated: bool = c == 68 || c == 87 || c == 83
+        let id: usize = standard_class(p, kind, negated, start)?
+        return Ok(add_node(p, 4, id, 0, 0, start))
+    }
+    let mut set: Vec<usize> = Vec::new()
+    let value: usize = parse_escape(p, &mut set, false, start)?
+    if value == a_set() {
+        let canon: Vec<usize> = normalize(&set)
+        let id: usize = register_class(p, &canon, start)?
+        return Ok(add_node(p, 4, id, 0, 0, start))
+    }
+    return Ok(literal(p, value, start))
+}
+
+// `{n}`, `{n,}`, `{n,m}` : `p.pos` est sur l'accolade ouvrante.
+fn parse_counted(p: &mut Parser) -> Result<Quantifier, RegexError> {
+    let open: usize = p.pos
+    p.pos += 1
+    let min: usize = parse_count(p, open)?
+    let mut max: usize = min
+    if cur(p) == 44 {
+        p.pos += 1
+        if cur(p) == 125 {
+            max = infinite()
+        } else {
+            max = parse_count(p, open)?
+        }
+    }
+    if cur(p) != 125 {
+        return Err(RegexError::syntax("répétition { } mal formée", open))
+    }
+    p.pos += 1
+    if max != infinite() && min > max {
+        return Err(RegexError::syntax("répétition {n,m} avec n > m", open))
+    }
+    let mut biggest: usize = min
+    if max != infinite() && max > biggest {
+        biggest = max
+    }
+    if biggest > p.max_repeat {
+        return Err(RegexError::repeat_too_large("répétition trop grande", open))
+    }
+    return Ok(Quantifier { min: min, max: max })
+}
+
+fn parse_count(p: &mut Parser, open: usize) -> Result<usize, RegexError> {
+    let start: usize = p.pos
+    let mut value: usize = 0
+    while cur(p) >= 48 && cur(p) <= 57 {
+        value = value * 10 + (cur(p) - 48)
+        if value > 100000000 {
+            return Err(RegexError::repeat_too_large("répétition trop grande", open))
+        }
+        p.pos += 1
+    }
+    if p.pos == start {
+        return Err(RegexError::syntax("nombre attendu dans { }", open))
+    }
+    return Ok(value)
+}
+
+struct Quant {
+    found: bool,
+    min: usize,
+    max: usize,
+    greedy: usize,
+    at: usize,
+}
+
+// Quantificateur à `p.pos` (`*`, `+`, `?`, `{…}`, suivi de `?` pour paresseux) ;
+// `found` est faux s'il n'y en a pas.
+fn read_quantifier(p: &mut Parser) -> Result<Quant, RegexError> {
+    let c: usize = cur(p)
+    let at: usize = p.pos
+    let mut min: usize = 0
+    let mut max: usize = infinite()
+    if c == 42 {
+        p.pos += 1
+    } else if c == 43 {
+        min = 1
+        p.pos += 1
+    } else if c == 63 {
+        max = 1
+        p.pos += 1
+    } else if c == 123 {
+        let q: Quantifier = parse_counted(p)?
+        min = q.min
+        max = q.max
+    } else {
+        return Ok(Quant { found: false, min: 0, max: 0, greedy: 1, at: at })
+    }
+    let mut greedy: usize = 1
+    if cur(p) == 63 {
+        greedy = 0
+        p.pos += 1
+    }
+    return Ok(Quant { found: true, min: min, max: max, greedy: greedy, at: at })
+}
+
+fn parse_repeat(p: &mut Parser) -> Result<usize, RegexError> {
+    let mut atom: usize = 0
+    if cur(p) == 40 {
+        atom = parse_group(p)?
+    } else {
+        atom = parse_atom(p)?
+    }
+    if atom == 0 {
+        return Ok(0)
+    }
+    let mut stacked: usize = 0
+    while true {
+        skip_extended(p)
+        let q: Quant = read_quantifier(p)?
+        if !q.found {
+            break
+        }
+        stacked += 1
+        if stacked > p.max_nesting {
+            return Err(RegexError::too_deep("trop de répétitions empilées", q.at))
+        }
+        let repeat: usize = add_node(p, 7, q.min, q.max, q.greedy, q.at)
+        append_child(p, repeat, atom)
+        if p.nodes.get(repeat).height > p.max_height {
+            return Err(RegexError::too_deep("arbre du motif trop profond", q.at))
+        }
+        atom = repeat
+    }
+    return Ok(atom)
+}
+
+fn parse_concat(p: &mut Parser) -> Result<usize, RegexError> {
+    let start: usize = p.pos
+    let mut items: Vec<usize> = Vec::new()
+    while true {
+        skip_extended(p)
+        let c: usize = cur(p)
+        if c == 256 || c == 124 || c == 41 {
+            break
+        }
+        let node: usize = parse_repeat(p)?
+        if node != 0 {
+            items.push(node)
+        }
+    }
+    return Ok(join(p, 5, &items, start))
+}
+
+fn parse_alternation(p: &mut Parser) -> Result<usize, RegexError> {
+    let start: usize = p.pos
+    let mut items: Vec<usize> = Vec::new()
+    items.push(parse_concat(p)?)
+    while cur(p) == 124 {
+        p.pos += 1
+        items.push(parse_concat(p)?)
+    }
+    return Ok(join(p, 6, &items, start))
+}
+
+// Analyse `pattern` selon `opts`. Le premier groupe (numéro 0) est la
+// correspondance entière : `ngroups` le compte.
+fn parse(pattern: &str, opts: &Options) -> Result<Syntax, RegexError> {
+    let len: usize = mem.str_len(pattern)
+    if len > opts.max_pattern_bytes {
+        return Err(RegexError::pattern_too_large("motif trop long", opts.max_pattern_bytes))
+    }
+    let mut max_nesting: usize = opts.max_nesting
+    if max_nesting > 500 {
+        max_nesting = 500
+    }
+    let mut max_repeat: usize = opts.max_repeat
+    if max_repeat > 1000 {
+        max_repeat = 1000
+    }
+    let mut cache: Vec<usize> = Vec::with_capacity(12)
+    let mut k: usize = 0
+    while k < 12 {
+        cache.push(0)
+        k += 1
+    }
+    let mut names: Vec<string> = Vec::new()
+    names.push(String.from(""))
+    let mut p = Parser {
+        src: mem.str_ptr(pattern),
+        len: len,
+        pos: 0,
+        depth: 0,
+        max_nesting: max_nesting,
+        max_height: max_nesting * 4 + 16,
+        max_repeat: max_repeat,
+        max_ranges: opts.max_program * 4,
+        fold: opts.case_insensitive,
+        multi: opts.multi_line,
+        dotall: opts.dot_all,
+        extended: opts.extended,
+        unicode: opts.unicode,
+        nf: false,
+        nm: false,
+        nd: false,
+        nx: false,
+        nu: false,
+        nodes: Vec::new(),
+        meta: Vec::new(),
+        ranges: Vec::new(),
+        names: names,
+        seen: HashMap::new(),
+        std_cache: cache,
+        ngroups: 1,
+        root: 0,
+    }
+    // le nœud 0 est un bouchon : 0 veut dire « aucun nœud »
+    p.nodes.push(Node { kind: 0, a: 0, b: 0, flag: 0, first: 0, last: 0, next: 0, pos: 0, height: 0 })
+    let root: usize = parse_alternation(&mut p)?
+    if p.pos < p.len {
+        return Err(RegexError::syntax("parenthèse fermante sans ouvrante", p.pos))
+    }
+    if p.nodes.get(root).height > p.max_height {
+        return Err(RegexError::too_deep("arbre du motif trop profond", 0))
+    }
+    p.root = root
+    match p {
+        Parser { nodes: nodes, meta: meta, ranges: ranges, names: names, ngroups: ngroups, root: root, .. } => {
+            return Ok(Syntax { nodes: nodes, meta: meta, ranges: ranges, names: names, ngroups: ngroups, root: root })
+        },
+    }
+}

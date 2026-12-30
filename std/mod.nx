@@ -46,5 +46,6 @@ mod mysql;
 mod threading;
 mod crypto;
 mod text;
+mod regex;
 mod fmt;
 mod unicode;
