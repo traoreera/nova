@@ -2455,3 +2455,130 @@ fn f<U>(x: Inconnu, u: U) -> Autre {
         ]
     );
 }
+
+// ----- inférence depuis les bornes (nova.md §23.47) -----
+
+#[test]
+fn parametre_libre_deduit_de_la_borne_d_un_argument() {
+    // `A` n'apparaît pas dans les arguments : l'unique `impl Source<i64> for
+    // Compteur` le donne
+    let errors = check(
+        r#"
+interface Source<T> {
+    fn next(&mut self) -> Option<T>
+}
+
+struct Compteur { n: i64 }
+
+impl Source<i64> for Compteur {
+    fn next(&mut self) -> Option<i64> {
+        return None
+    }
+}
+
+fn premier<I: Source<A>, A>(it: I) -> Option<A> {
+    let mut x = it
+    return x.next()
+}
+
+fn main() -> i32 {
+    let c = Compteur { n: 5 }
+    let r: Option<i64> = premier(c)
+    let s = premier(Compteur { n: 6 })
+    match s {
+        Some(v) => { let w: i64 = v },
+        None => {},
+    }
+    return 0
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn impl_d_interface_a_parametre_du_meme_nom_que_l_interface() {
+    // `impl<T> Source<&T> for Vue<T>` : le `T` de l'interface et celui de
+    // l'`impl` ne se confondent pas (les méthodes par défaut gardent `Vue<T>`)
+    let errors = check(
+        r#"
+interface Source<T> {
+    fn next(&mut self) -> Option<T>
+
+    fn compte(self) -> usize {
+        let mut it = self
+        let mut n: usize = 0
+        while true {
+            match it.next() {
+                Some(_) => { n += 1 },
+                None => { break },
+            }
+        }
+        return n
+    }
+}
+
+struct Vue<T> {
+    items: &Vec<T>,
+    pos: usize,
+}
+
+struct Vec<T> {
+    ptr: *mut T,
+    len: usize,
+}
+
+impl<T> Vec<T> {
+    fn get(&self, i: usize) -> &T {
+        return mem.read<T>(self.ptr, i)
+    }
+}
+
+impl<T> Source<&T> for Vue<T> {
+    fn next(&mut self) -> Option<&T> {
+        return None
+    }
+}
+"#,
+    );
+    // le type retourné par la méthode par défaut est `usize` : la conformité de
+    // l'`impl` ne doit produire aucune erreur de signature
+    assert!(
+        !errors
+            .iter()
+            .any(|e| e.contains("ne respecte pas l'interface")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn litteral_a_gauche_prend_le_type_de_l_operande_de_droite() {
+    // §23.53 : `48 + d` (d: u64) sans type attendu ne retombe plus sur `i32`
+    let errors = check(
+        r#"
+fn f(d: u64, b: u8, n: i64) -> u64 {
+    let e = 48 + d
+    let g = 1 + b
+    let h = 0 < n
+    return e
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn deux_operandes_de_types_differents_restent_refuses() {
+    let errors = check(
+        r#"
+fn f(d: u64, n: i64) -> u64 {
+    let e = d + n
+    return d
+}
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("même type numérique")),
+        "{errors:?}"
+    );
+}

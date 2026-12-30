@@ -1,0 +1,26 @@
+// §22.9 — une variante sans payload nommée par son chemin peut recevoir une
+// méthode : `Couleur::Rouge.valeur()`. Le typage l'acceptait, mais la génération
+// de code ne trouvait pas le type de `Couleur::Rouge` (« méthode introuvable
+// sur '<erreur>' »).
+// sortie: 1 2 3
+enum Couleur {
+    Rouge,
+    Vert,
+    Bleu,
+}
+
+impl Couleur {
+    fn valeur(&self) -> i64 {
+        match self {
+            Couleur::Rouge => { return 1 },
+            Couleur::Vert => { return 2 },
+            Couleur::Bleu => { return 3 },
+        }
+        return 0
+    }
+}
+
+fn main() -> i32 {
+    print(Couleur::Rouge.valeur(), Couleur::Vert.valeur(), Couleur::Bleu.valeur())
+    return 0
+}

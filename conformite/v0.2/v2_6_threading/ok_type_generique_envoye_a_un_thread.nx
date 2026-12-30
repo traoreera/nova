@@ -1,0 +1,55 @@
+// §23.16 — un type générique dont le paramètre porte la borne `Send` peut être
+// confié à un thread, même imbriqué (`Job<S>`, `Shared<Coeur<S>>`).
+// sortie: 42
+// sortie: 7
+use std::threading;
+use std::threading::Send;
+use std::threading::Shared;
+use std::threading::Thread;
+
+struct Coeur<S> {
+    valeur: S,
+    facteur: i64,
+}
+
+struct Tache<S> {
+    coeur: Shared<Coeur<S>>,
+}
+
+fn travail<S>(tache: Tache<S>) -> i64 {
+    let coeur: &Coeur<S> = tache.coeur.get()
+    return coeur.facteur * 6
+}
+
+fn lancer<S: Send>(valeur: S) -> Thread<i64> {
+    let partage: Shared<Coeur<S>> = Shared::new(Coeur { valeur: valeur, facteur: 7 })
+    let entree: fn(Tache<S>) -> i64 = travail
+    return threading::spawn(entree, Tache { coeur: partage.clone() })
+}
+
+struct Serveur<S> {
+    etat: S,
+}
+
+impl<S: Send> Serveur<S> {
+    fn demarrer(self) -> Thread<i64> {
+        match self {
+            Serveur { etat: etat } => {
+                let partage: Shared<Coeur<S>> = Shared::new(Coeur { valeur: etat, facteur: 7 })
+                let entree: fn(Tache<S>) -> i64 = travail
+                return threading::spawn(entree, Tache { coeur: partage.clone() })
+            },
+        }
+        panic("inatteignable")
+    }
+}
+
+fn main() -> i32 {
+    let fil: Thread<i64> = lancer(5)
+    print(fil.join())
+    let un: i64 = 1
+    let serveur: Serveur<i64> = Serveur { etat: un }
+    let autre: Thread<i64> = serveur.demarrer()
+    print(autre.join() / 6)
+    return 0
+}

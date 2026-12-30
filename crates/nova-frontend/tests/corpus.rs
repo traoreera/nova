@@ -544,3 +544,57 @@ fn litteraux_hexadecimaux_octaux_binaires() {
         );
     }
 }
+
+// ----- boucle sur un itérateur (nova.md §23.47) -----
+
+#[test]
+fn for_sur_une_expression_sans_intervalle_est_accepte() {
+    assert_accepted(
+        "for-in",
+        r#"fn f(it: i64) {
+    for x in it {
+        print(x)
+    }
+    for i in 0..3 {
+        print(i)
+    }
+}"#,
+    );
+}
+
+#[test]
+fn for_sans_accolade_apres_l_iterable_est_rejete() {
+    assert_rejected("for-in sans corps", "fn f(it: i64) {\n    for x in it\n}");
+}
+
+// ----- format (nova.md §23.48) : réécrit par le parseur -----
+
+#[test]
+fn format_avec_pieces_est_accepte() {
+    assert_accepted(
+        "format",
+        r#"fn f(x: i64, nom: string) -> string {
+    return format("a{}b{:>5}{nom}{0}{{z}}", x, 5)
+}"#,
+    );
+}
+
+#[test]
+fn format_mal_forme_est_rejete() {
+    for (nom, source) in [
+        ("accolade ouvrante", "fn f(x: i64) { format(\"{\", x) }"),
+        ("accolade fermante", "fn f(x: i64) { format(\"}\", x) }"),
+        ("argument absent", "fn f(x: i64) { format(\"{} {}\", x) }"),
+        ("argument inutilisé", "fn f(x: i64) { format(\"rien\", x) }"),
+        ("nom invalide", "fn f(x: i64) { format(\"{a-b}\", x) }"),
+        ("lu deux fois", "fn f(x: i64) { format(\"{0}{0}\", x + 1) }"),
+    ] {
+        assert_rejected(nom, source);
+    }
+}
+
+#[test]
+fn format_sans_chaine_litterale_reste_un_appel_ordinaire() {
+    // `format` n'est réécrit que si le premier argument est un littéral texte
+    assert_accepted("format ordinaire", "fn f(x: i64) { format(x) }");
+}

@@ -2128,3 +2128,147 @@ fn g(c: bool) {
     );
     assert_eq!(errors.len(), 2, "{errors:?}");
 }
+
+// ----- itérateurs génériques (nova.md §23.47) -----
+
+const SOURCE_GENERIQUE: &str = r#"
+interface Source<T> {
+    fn next(&mut self) -> Option<T>
+}
+
+struct Tour<I, A> {
+    inner: I,
+    compte: usize,
+}
+"#;
+
+#[test]
+fn sortie_generique_par_valeur_ne_retient_pas_le_receveur() {
+    // `self.inner.next()` rend `Option<A>` : `x` ne tient pas `self` emprunté,
+    // le corps du bras peut lire et écrire `self.compte`
+    let source = format!(
+        "{SOURCE_GENERIQUE}{}",
+        r#"
+impl<I: Source<A>, A> Tour<I, A> {
+    fn avancer(&mut self) -> Option<A> {
+        match self.inner.next() {
+            Some(x) => {
+                let n: usize = self.compte
+                self.compte = n + 1
+                return Some(x)
+            },
+            None => { return None },
+        }
+        return None
+    }
+}
+"#
+    );
+    let errors = check_typed(&source);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn deux_appels_successifs_a_travers_une_borne_sont_acceptes() {
+    // le premier résultat reste vivant pendant le second appel : l'emprunt de
+    // `self.gauche` ne l'accompagne pas
+    let errors = check_typed(
+        r#"
+interface Source<T> {
+    fn next(&mut self) -> Option<T>
+}
+
+struct Couple<I, J, A, B> {
+    gauche: I,
+    droite: J,
+}
+
+impl<I: Source<A>, J: Source<B>, A, B> Couple<I, J, A, B> {
+    fn deux(&mut self) -> Option<A> {
+        match self.gauche.next() {
+            Some(a) => {
+                match self.droite.next() {
+                    Some(_) => { return Some(a) },
+                    None => { return None },
+                }
+            },
+            None => { return None },
+        }
+        return None
+    }
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn sortie_structuree_garde_l_emprunt_du_receveur() {
+    // `iter()` rend un type nommé qui garde un `&Vec<T>` : le vecteur reste
+    // emprunté tant que l'itérateur vit
+    let errors = check_typed(
+        r#"
+struct Vue<T> {
+    items: &Vec<T>,
+}
+
+struct Vec<T> {
+    ptr: *mut T,
+    len: usize,
+}
+
+impl<T> Vec<T> {
+    fn vue(&self) -> Vue<T> {
+        return Vue { items: self }
+    }
+
+    fn ajouter(&mut self, v: T) {}
+}
+
+fn f(v: Vec<i64>) {
+    let mut v = v
+    let vue = v.vue()
+    v.ajouter(1)
+    let reste = vue
+}
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("emprunté")),
+        "emprunt attendu : {errors:?}"
+    );
+}
+
+#[test]
+fn champ_receveur_sans_reference_ne_retient_pas_l_argument() {
+    // `p` est une référence, mais le champ receveur `vus: Tas<string>` ne
+    // peut contenir aucune référence : `String.from(&nom)` n'emprunte plus
+    // `nom` une fois l'appel fini, et `nom` peut être déplacé ensuite
+    let errors = check_typed(
+        r#"
+struct Tas<T> {
+    ptr: *mut T,
+    len: usize,
+}
+
+impl<T> Tas<T> {
+    fn ajouter(&mut self, v: T) {
+        unsafe {
+            mem.write(self.ptr, self.len, v)
+        }
+    }
+}
+
+struct Registre {
+    vus: Tas<string>,
+    noms: Tas<string>,
+}
+
+fn enregistrer(p: &mut Registre, nom: string) {
+    p.vus.ajouter(String.from(&nom))
+    p.noms.ajouter(nom)
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}

@@ -34,6 +34,8 @@ struct ProjectFile {
     path: string,
     module: Vec<string>,
     parsed: Parsed,
+    // texte source (sert à `prune_std`)
+    text: string,
     // interfaces visibles, triées (calculées par `resolve_imports`)
     visible: Vec<string>,
 }
@@ -70,6 +72,9 @@ struct Catalog {
     module_set: HashMap<string, bool>,
     symbols: HashMap<string, i64>,
     interfaces: HashMap<string, bool>,
+    // variantes nues d'un enum du module qui le déclare (`module::Variante` →
+    // `module::Enum::Variante`) ; "" quand deux enums du module la portent
+    local_variants: HashMap<string, string>,
 }
 
 struct Resolved {
@@ -249,7 +254,7 @@ fn text_less(a: &string, b: &string) -> bool {
 // ----- catalogue -----
 
 fn new_catalog() -> Catalog {
-    return Catalog { modules: Vec::new(), module_set: HashMap::new(), symbols: HashMap::new(), interfaces: HashMap::new() }
+    return Catalog { modules: Vec::new(), module_set: HashMap::new(), symbols: HashMap::new(), interfaces: HashMap::new(), local_variants: HashMap::new() }
 }
 
 impl Catalog {
@@ -303,6 +308,7 @@ fn load(root: &str) -> Result<Project, string> {
             let mut visited: HashMap<string, bool> = HashMap::new()
             load_file(String.from(root), &source, Vec::new(), root_dir, None, &mut visited, &mut project)
             load_std(&mut visited, &mut project)
+            prune_std(&mut project)
             return Ok(project)
         }
         Err(e) => {
@@ -347,6 +353,136 @@ fn load_std(visited: &mut HashMap<string, bool>, project: &mut Project) {
             }
         }
         None => {}
+    }
+}
+
+// ----- chargement paresseux de la std (`prune_std` de project.rs) -----
+
+fn is_ident_byte(b: u8) -> bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+// les `m` des occurrences `std::m` d'un texte source
+fn std_references(text: &str) -> Vec<string> {
+    let count: usize = mem.str_len(text)
+    let mut found: Vec<string> = Vec::new()
+    let mut i: usize = 0
+    while i + 5 <= count {
+        if text::byte_at(text, i) == 115 && text::byte_at(text, i + 1) == 116 && text::byte_at(text, i + 2) == 100 && text::byte_at(text, i + 3) == 58 && text::byte_at(text, i + 4) == 58 {
+            let mut j: usize = i + 5
+            while j < count && is_ident_byte(text::byte_at(text, j)) {
+                j += 1
+            }
+            if j > i + 5 {
+                found.push(text::substring(text, i + 5, j))
+            }
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    // `format(…)` est réécrit par le parseur en appels à `std::fmt` (§23.48)
+    if text::find(text, "format(").is_some() {
+        found.push(String.from("fmt"))
+    }
+    return found
+}
+
+// module de tête d'un fichier de la std (`std::nom…`), "" sinon
+fn std_top(module: &Vec<string>) -> string {
+    if module.len() >= 2 && *module.get(0) == "std" {
+        return String.from(module.get(1))
+    }
+    return String.from("")
+}
+
+// retire du projet les modules de la std que ni le programme ni un module
+// retenu ne cite (`std::nom`, transitivement) ; `std/mod.nx` reste
+fn prune_std(project: &mut Project) {
+    let mut declared: Vec<string> = Vec::new()
+    let mut i: usize = 0
+    while i < project.files.len() {
+        let file: &ProjectFile = project.files.get(i)
+        let module: &Vec<string> = &file.module
+        if module.len() == 2 && *module.get(0) == "std" {
+            declared.push(String.from(module.get(1)))
+        }
+        i += 1
+    }
+    let mut kept: Vec<string> = Vec::new()
+    let base: [string; 7] = [String.from("core"), String.from("cmp"), String.from("boxed"), String.from("collections"), String.from("iter"), String.from("io"), String.from("text")]
+    let mut b: usize = 0
+    while b < 7 {
+        if tree::contains_string(&declared, &base[b]) {
+            kept.push(String.from(&base[b]))
+        }
+        b += 1
+    }
+    let mut grew = true
+    while grew {
+        grew = false
+        let mut f: usize = 0
+        while f < project.files.len() {
+            let file: &ProjectFile = project.files.get(f)
+            let top: string = std_top(&file.module)
+            let mut reads = false
+            if mem.str_len(&top) > 0 {
+                reads = tree::contains_string(&kept, &top)
+            } else if file.module.len() == 0 || *file.module.get(0) != "std" {
+                reads = true
+            }
+            if reads {
+                let names: Vec<string> = std_references(&file.text)
+                let mut n: usize = 0
+                while n < names.len() {
+                    let name: &string = names.get(n)
+                    if tree::contains_string(&declared, name) && !tree::contains_string(&kept, name) {
+                        kept.push(String.from(name))
+                        grew = true
+                    }
+                    n += 1
+                }
+            }
+            f += 1
+        }
+    }
+    let mut removed: Vec<string> = Vec::new()
+    let mut all: Vec<ProjectFile> = Vec::new()
+    while project.files.len() > 0 {
+        match project.files.pop() {
+            Some(file) => { all.push(file) }
+            None => {}
+        }
+    }
+    while all.len() > 0 {
+        match all.pop() {
+            Some(file) => {
+                let top: string = std_top(&file.module)
+                if mem.str_len(&top) > 0 && !tree::contains_string(&kept, &top) {
+                    removed.push(String.from(&file.path))
+                } else {
+                    project.files.push(file)
+                }
+            }
+            None => {}
+        }
+    }
+    let mut located: Vec<Located> = Vec::new()
+    while project.diagnostics.len() > 0 {
+        match project.diagnostics.pop() {
+            Some(item) => { located.push(item) }
+            None => {}
+        }
+    }
+    while located.len() > 0 {
+        match located.pop() {
+            Some(item) => {
+                if !tree::contains_string(&removed, &item.path) {
+                    project.diagnostics.push(item)
+                }
+            }
+            None => {}
+        }
     }
 }
 
@@ -404,7 +540,7 @@ fn load_file(path: string, source: &string, module: Vec<string>, module_dir: str
         j += 1
     }
     let children = mod_declarations(&parsed.parser.nodes, root)
-    project.files.push(ProjectFile { path: String.from(&path), module: copy_strings(&module), parsed: parsed, visible: Vec::new() })
+    project.files.push(ProjectFile { path: String.from(&path), module: copy_strings(&module), parsed: parsed, text: String.from(source), visible: Vec::new() })
 
     let mut declared: Vec<string> = Vec::new()
     let mut i: usize = 0
@@ -546,6 +682,18 @@ fn resolve_segments(segments: &Vec<string>, current: &Vec<string>, aliases: &Has
         } else if catalog.kind(first) != 0 {
             full = String.from(first)
         } else {
+            // variante nue d'un enum du module courant : elle prime sur
+            // celle, de même nom, d'un autre module (`Other` et `std::io`)
+            if segments.len() == 1 {
+                match catalog.local_variants.get(&local) {
+                    Some(variant) => {
+                        if mem.str_len(variant) > 0 {
+                            return Resolved { full: String.from(variant), kind: 4 }
+                        }
+                    }
+                    None => {}
+                }
+            }
             return unresolved()
         }
     }
@@ -620,7 +768,14 @@ fn build_catalog(files: &Vec<ProjectFile>) -> Catalog {
                     let mut full = StringBuilder::from(&enum_path)
                     full.push_str("::")
                     full.push_str(&variant)
-                    catalog.set_symbol(full.to_string(), 4)
+                    let full_name = full.to_string()
+                    let local_name = qualify(&file.module, &variant)
+                    if catalog.local_variants.contains_key(&local_name) {
+                        catalog.local_variants.insert(local_name, String.from(""))
+                    } else {
+                        catalog.local_variants.insert(local_name, String.from(&full_name))
+                    }
+                    catalog.set_symbol(full_name, 4)
                     v += 1
                 }
                 catalog.set_symbol(enum_path, 3)
@@ -1176,7 +1331,22 @@ fn normalize_expr(nodes: &mut Vec<Node>, e: usize, names: &Names, aliases: &Hash
     }
 }
 
+// `x.m(..)` : chemin `[x, m]` dont la tête est une liaison locale (ou `self`)
+// et dont les segments sont séparés par un seul caractère (le `.`, pas `::`)
+fn is_receiver_call_path(nodes: &Vec<Node>, path: usize, names: &Names) -> bool {
+    if kid_count(nodes, path) != 2 {
+        return false
+    }
+    let first = kid(nodes, path, 0)
+    let second = kid(nodes, path, 1)
+    let name = text_of(nodes, first)
+    return start_of(nodes, second) == end_of(nodes, first) + 1 && tree::contains_string(&names.locals, &name)
+}
+
 fn normalize_call_path(nodes: &mut Vec<Node>, path: usize, names: &Names, aliases: &HashMap<string, string>, catalog: &Catalog) {
+    if is_receiver_call_path(&*nodes, path, names) {
+        return
+    }
     let resolved = resolve_reference(&*nodes, path, &names.current, aliases, catalog)
     if resolved.kind == 2 {
         replace_one(nodes, path, String.from(&resolved.full))

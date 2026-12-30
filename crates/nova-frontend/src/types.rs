@@ -350,6 +350,10 @@ struct FnChecker<'a> {
     /// utilisations de ces liaisons (étendue, nom), pour expliquer une
     /// incompatibilité numérique qui en découle
     defaulted_uses: Vec<(Span, String)>,
+    /// accès `base.champ` dont la base est un appel qui rend une référence
+    /// (`v.get_mut(i).champ`) : emplacement atteint à travers la référence,
+    /// non une valeur temporaire. Étendues des accès.
+    ref_rooted: HashSet<(usize, usize)>,
 }
 
 /// Clé, dans `TypeEnv`, d'une coercion `&T → &dyn I` acceptée sur l'expression
@@ -357,6 +361,15 @@ struct FnChecker<'a> {
 /// codegen fabrique alors le pointeur gras `{donnée, vtable}`.
 pub(crate) fn coerce_key(span: Span) -> String {
     format!("@coerce:{}:{}", span.start, span.end)
+}
+
+/// Clé, dans `TypeEnv`, du type (une référence) que rend l'appel qui occupe
+/// `span` quand cet appel est la base d'un accès `appel().champ` : le
+/// receveur d'une méthode (`v.get_mut(i).items.push(x)`) est alors un
+/// emplacement atteint à travers cette référence. Les étapes suivantes lisent
+/// ce type exact, que leurs propres approximations ne savent pas instancier.
+pub(crate) fn call_ref_key(span: Span) -> String {
+    format!("@refcall:{}:{}", span.start, span.end)
 }
 
 /// Clé, dans `TypeEnv`, d'un appel `b.m(..)` dont le receveur `b: Box<X>` a
@@ -500,6 +513,57 @@ fn check_unknown_field_types(file: &AstFile, program: &Program, diagnostics: &mu
     }
 }
 
+/// Bornes `T: Interface` dont l'interface est inconnue : déclarée nulle part,
+/// ou non importée (`S: Send` sans `use std::threading::Send;`). Sans cette
+/// vérification la borne ne serait jamais satisfaite, et l'erreur n'apparaîtrait
+/// qu'aux appels, loin de la cause.
+fn check_unknown_bound_interfaces(
+    file: &AstFile,
+    program: &Program,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    fn check_params(
+        params: &[crate::ast::TypeParam],
+        program: &Program,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        for param in params {
+            let crate::ast::TypeParam::Ident(_, bounds) = param else {
+                continue;
+            };
+            for bound in bounds {
+                let Some(reference) = crate::resolve::bound_ref_of(bound) else {
+                    continue;
+                };
+                if !program.interfaces.contains_key(&reference.interface) {
+                    diagnostics.push(
+                        Diagnostic::new(
+                            DiagnosticPhase::Semantic,
+                            bound.span(),
+                            format!("interface '{}' inconnue", reference.interface),
+                        )
+                        .with_help("déclarer `interface Nom { … }` ou l'importer avec `use`"),
+                    );
+                }
+            }
+        }
+    }
+    for item in &file.items {
+        match item {
+            TopLevelItem::Function(decl) => check_params(&decl.type_params, program, diagnostics),
+            TopLevelItem::Struct(decl) => check_params(&decl.type_params, program, diagnostics),
+            TopLevelItem::Enum(decl) => check_params(&decl.type_params, program, diagnostics),
+            TopLevelItem::Impl(imp) => {
+                check_params(&imp.type_params, program, diagnostics);
+                for method in &imp.methods {
+                    check_params(&method.type_params, program, diagnostics);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Nom qualifié de `Box` dans la std.
 pub(crate) const BOX_NAME: &str = "std::boxed::Box";
 
@@ -617,7 +681,8 @@ pub(crate) fn method_owner_key(ty: &Ty) -> String {
         Ty::Bool => "bool".to_string(),
         Ty::Char => "char".to_string(),
         Ty::String => "string".to_string(),
-        Ty::Str => "str".to_string(),
+        // une vue `&str` appelle les méthodes de `string` (même disposition)
+        Ty::Str => "string".to_string(),
         _ => String::new(),
     }
 }
@@ -755,6 +820,7 @@ fn check_file(file: &AstFile, program: &Program, bodies: bool) -> (Vec<Diagnosti
     let mut diagnostics = Vec::new();
     check_value_recursion(file, program, &mut diagnostics);
     check_unknown_field_types(file, program, &mut diagnostics);
+    check_unknown_bound_interfaces(file, program, &mut diagnostics);
     let mut env = TypeEnv::new();
     for item in &file.items {
         match item {
@@ -909,15 +975,25 @@ fn implements_help(interface: &str) -> &'static str {
 
 /// Type sans référence à aucun niveau (champs, payloads, arguments de type,
 /// pointés des pointeurs bruts) ni objet-interface : il peut passer d'un
-/// thread à un autre sans qu'un emprunt survive à son référent.
-pub(crate) fn sendable(ty: &Ty, program: &Program, visiting: &mut HashSet<String>) -> bool {
+/// thread à un autre sans qu'un emprunt survive à son référent. Un paramètre
+/// de type, à n'importe quel niveau (`Job<S>`), l'est s'il porte la borne
+/// `Send` dans `local`.
+pub(crate) fn sendable(
+    ty: &Ty,
+    program: &Program,
+    local: &HashMap<String, Vec<crate::resolve::BoundRef>>,
+    visiting: &mut HashSet<String>,
+) -> bool {
     match ty {
-        Ty::Ref { .. } | Ty::Dyn { .. } | Ty::Error | Ty::TypeParam(_) | Ty::SelfT => false,
+        Ty::Ref { .. } | Ty::Dyn { .. } | Ty::Error | Ty::SelfT => false,
+        Ty::TypeParam(name) => local
+            .get(name)
+            .is_some_and(|bounds| bounds.iter().any(|b| b.interface == SEND_INTERFACE)),
         Ty::RawPtr { inner, .. } | Ty::Array { elem: inner, .. } | Ty::Future(inner) => {
-            sendable(inner, program, visiting)
+            sendable(inner, program, local, visiting)
         }
         Ty::Adt { name, args } => {
-            if !args.iter().all(|a| sendable(a, program, visiting)) {
+            if !args.iter().all(|a| sendable(a, program, local, visiting)) {
                 return false;
             }
             if !visiting.insert(name.clone()) {
@@ -930,11 +1006,11 @@ pub(crate) fn sendable(ty: &Ty, program: &Program, visiting: &mut HashSet<String
                 (Some(info), _) => info
                     .fields
                     .iter()
-                    .all(|(_, f)| sendable(&at(f, &info.type_params), program, visiting)),
+                    .all(|(_, f)| sendable(&at(f, &info.type_params), program, local, visiting)),
                 (None, Some(info)) => info.variants.iter().all(|(_, fields)| {
                     fields
                         .iter()
-                        .all(|f| sendable(&at(f, &info.type_params), program, visiting))
+                        .all(|f| sendable(&at(f, &info.type_params), program, local, visiting))
                 }),
                 (None, None) => true,
             };
@@ -966,7 +1042,7 @@ pub(crate) fn type_implements(
     // marqueur structurel : aucun `impl`, satisfait par tout type sans
     // référence (nova.md §23.16)
     if interface == SEND_INTERFACE {
-        return sendable(ty, program, &mut HashSet::new());
+        return sendable(ty, program, local, &mut HashSet::new());
     }
     for imp in &program.impls {
         if imp.interface != interface {
@@ -1028,6 +1104,88 @@ pub(crate) fn type_implements(
         }
     }
     false
+}
+
+/// Arguments d'interface sous lesquels `ty` implémente `interface`, quand ils
+/// sont univoques : un seul `impl` convient (ou une seule borne pour un
+/// paramètre de type). Sert à inférer `A` dans `fn f<I: Iterator<A>, A>(it: I)`
+/// à partir de l'argument `it` (nova.md §23.47).
+pub(crate) fn implemented_interface_args(
+    program: &Program,
+    local: &HashMap<String, Vec<crate::resolve::BoundRef>>,
+    ty: &Ty,
+    interface: &str,
+    depth: usize,
+) -> Option<Vec<Ty>> {
+    if depth > 8 || ty_has_error(ty) {
+        return None;
+    }
+    let mut found: Vec<Vec<Ty>> = Vec::new();
+    if let Ty::TypeParam(name) = ty {
+        for bound in local.get(name)?.iter().filter(|b| b.interface == interface) {
+            if !found.contains(&bound.args) {
+                found.push(bound.args.clone());
+            }
+        }
+    } else {
+        for imp in &program.impls {
+            if imp.interface != interface {
+                continue;
+            }
+            let target = substitute_params(imp.target.clone(), &imp.impl_params);
+            let mut bound: HashMap<String, Ty> = HashMap::new();
+            collect_type_params(&target, ty, &mut bound);
+            let fixed: Vec<Ty> = imp
+                .impl_params
+                .iter()
+                .map(|p| bound.get(p).cloned().unwrap_or(Ty::Error))
+                .collect();
+            if instantiate(&target, &imp.impl_params, &fixed) != *ty {
+                continue;
+            }
+            let interface_args: Vec<Ty> = imp
+                .interface_args
+                .iter()
+                .map(|a| {
+                    instantiate(
+                        &substitute_params(a.clone(), &imp.impl_params),
+                        &imp.impl_params,
+                        &fixed,
+                    )
+                })
+                .collect();
+            let bounds_hold = imp.bounds.iter().all(|(param, list)| {
+                let Some(index) = imp.impl_params.iter().position(|p| p == param) else {
+                    return true;
+                };
+                list.iter().all(|b| {
+                    let bargs: Vec<Ty> = b
+                        .args
+                        .iter()
+                        .map(|a| {
+                            instantiate(
+                                &substitute_params(a.clone(), &imp.impl_params),
+                                &imp.impl_params,
+                                &fixed,
+                            )
+                        })
+                        .collect();
+                    type_implements(
+                        program,
+                        local,
+                        &fixed[index],
+                        &b.interface,
+                        &bargs,
+                        depth + 1,
+                    )
+                })
+            });
+            if bounds_hold && !found.contains(&interface_args) {
+                found.push(interface_args);
+            }
+        }
+    }
+    (found.len() == 1).then(|| found.remove(0))
 }
 
 /// `impl Interface<A> for Type { … }` : l'interface existe, chaque méthode
@@ -1132,10 +1290,25 @@ fn check_interface_method(
             args: Vec::new(),
         })
         .collect();
+    // Les paramètres de l'interface et ceux de la méthode sont remplacés d'un
+    // seul passage, puis `Self` : substituer `Self` d'abord (ou en deux passes)
+    // ferait capturer par l'argument de l'interface un paramètre de même nom
+    // de l'`impl` (`impl<T> Iterator<&T> for VecIter<T>` : `Self` = `VecIter<T>`
+    // ne doit pas devenir `VecIter<&T>`).
+    let all_params: Vec<String> = info
+        .type_params
+        .iter()
+        .chain(isig.type_params.iter())
+        .cloned()
+        .collect();
+    let all_args: Vec<Ty> = interface_args
+        .iter()
+        .chain(own_tys.iter())
+        .cloned()
+        .collect();
     let expect = |ty: &Ty| -> Ty {
-        let ty = substitute_self(ty.clone(), Some(target));
-        let ty = instantiate(&ty, &info.type_params, interface_args);
-        instantiate(&ty, &isig.type_params, &own_tys)
+        let ty = instantiate(ty, &all_params, &all_args);
+        substitute_self(ty, Some(target))
     };
     let mut problems: Vec<String> = Vec::new();
     if own.len() != isig.type_params.len() {
@@ -1392,6 +1565,7 @@ fn check_function(
         visible,
         literal_defaulted: HashMap::new(),
         defaulted_uses: Vec::new(),
+        ref_rooted: HashSet::new(),
     };
     if let Some(return_type) = &function.return_type {
         let rty = checker.ret_ty.clone();
@@ -1618,6 +1792,19 @@ impl<'a> FnChecker<'a> {
         is_place_expr_with(expr, &|name| self.lookup(name).is_some())
     }
 
+    /// `f().a.b` où `f()` rend une référence : emplacement `(*f()).a.b`, que
+    /// l'appel de méthode emprunte sur place (sans copie ni destruction).
+    fn is_ref_rooted_place(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::FieldAccess { base, .. } | ExprKind::Index { base, .. } => {
+                self.ref_rooted.contains(&(expr.span.start, expr.span.end))
+                    || self.is_ref_rooted_place(base)
+            }
+            ExprKind::Paren(inner) => self.is_ref_rooted_place(inner),
+            _ => false,
+        }
+    }
+
     fn declare(&mut self, name: &str, span: Span, ty: Ty) {
         // un paramètre ou une déclaration du même bloc ne peut être masqué
         if self
@@ -1673,6 +1860,19 @@ impl<'a> FnChecker<'a> {
         };
         let target = substitute_params(ty_of(target_ty), &self.type_params);
         let vty = self.infer(&args[0], Some(&target));
+        // entier → `char` : valide si c'est une valeur scalaire Unicode
+        if matches!(target, Ty::Char) && matches!(vty, Ty::Int { bits, .. } if bits <= 64) {
+            return Ty::Adt {
+                name: "Result".to_string(),
+                args: vec![
+                    target,
+                    Ty::Adt {
+                        name: "ConversionError".to_string(),
+                        args: Vec::new(),
+                    },
+                ],
+            };
+        }
         if !(vty.is_numeric() && target.is_numeric()) {
             self.diagnostic(
                 span,
@@ -1773,8 +1973,18 @@ impl<'a> FnChecker<'a> {
                 end,
                 body,
             } => {
-                let ity = self.infer(iterable, None);
-                let ety = self.infer(end, Some(&ity));
+                // `0..n` avec `n: i64` : un début littéral sans suffixe prend le
+                // type de la fin, et non `i32` par défaut
+                let (ity, ety) =
+                    if is_untyped_numeric_literal(iterable) && !is_untyped_numeric_literal(end) {
+                        let ety = self.infer(end, None);
+                        let ity = self.infer(iterable, Some(&ety));
+                        (ity, ety)
+                    } else {
+                        let ity = self.infer(iterable, None);
+                        let ety = self.infer(end, Some(&ity));
+                        (ity, ety)
+                    };
                 if !ity.is_int() || ity != ety {
                     self.diagnostic(
                         stmt.span,
@@ -1934,6 +2144,12 @@ impl<'a> FnChecker<'a> {
             }
             ExprKind::FieldAccess { base, field } => {
                 let bty = self.infer(base, None);
+                if matches!(bty, Ty::Ref { .. } | Ty::RawPtr { .. })
+                    && matches!(base.kind, ExprKind::Call { .. })
+                {
+                    self.ref_rooted.insert((expr.span.start, expr.span.end));
+                    self.recorded.insert(call_ref_key(base.span), bty.clone());
+                }
                 self.field_ty(&bty, &field.name, field.span)
             }
             ExprKind::Index { base, index } => self.index_ty(base, index),
@@ -3334,7 +3550,10 @@ impl<'a> FnChecker<'a> {
             }
             return Ty::Error;
         }
-        if !self.is_place(base) && !matches!(recv_ty, Ty::Ref { .. } | Ty::RawPtr { .. }) {
+        if !self.is_place(base)
+            && !self.is_ref_rooted_place(base)
+            && !matches!(recv_ty, Ty::Ref { .. } | Ty::RawPtr { .. })
+        {
             let type_name = match &recv_ty {
                 Ty::Adt { name, .. } => name.clone(),
                 _ => String::new(),
@@ -4113,7 +4332,9 @@ impl<'a> FnChecker<'a> {
         let complete = args_final.iter().all(|a| !a.is_error());
         if !complete && !has_explicit {
             // inférence depuis les arguments
-            let (inferred_arg_tys, subst) = self.infer_generic_args(sig, args, &bound, expected);
+            let (inferred_arg_tys, mut subst) =
+                self.infer_generic_args(sig, args, &bound, expected);
+            self.infer_from_bounds(sig, &bound, &mut subst);
             let final_args: Vec<Ty> = sig
                 .type_params
                 .iter()
@@ -4158,6 +4379,74 @@ impl<'a> FnChecker<'a> {
         self.record_call_inst(site, &args_final);
         self.check_bounds(sig, &args_final, span);
         instantiate(&sig.ret, &sig.type_params, &args_final)
+    }
+
+    /// Complète `subst` avec ce que les bornes imposent : pour `I: Iterator<A>`
+    /// avec `I` connu et `A` libre, l'unique `impl Iterator<_> for I` donne `A`.
+    /// Ne remplace jamais un paramètre déjà lié (arguments, type attendu).
+    fn infer_from_bounds(
+        &self,
+        sig: &crate::resolve::FnSig,
+        bound: &HashMap<String, Ty>,
+        subst: &mut HashMap<String, Ty>,
+    ) {
+        for _ in 0..sig.type_params.len() {
+            let known: Vec<Ty> = sig
+                .type_params
+                .iter()
+                .map(|p| {
+                    bound
+                        .get(p)
+                        .or_else(|| subst.get(p))
+                        .cloned()
+                        .unwrap_or(Ty::Error)
+                })
+                .collect();
+            let mut changed = false;
+            for (param, bounds) in &sig.bounds {
+                let Some(index) = sig.type_params.iter().position(|p| p == param) else {
+                    continue;
+                };
+                if ty_has_error(&known[index]) {
+                    continue;
+                }
+                for b in bounds {
+                    let forms: Vec<Ty> = b
+                        .args
+                        .iter()
+                        .map(|a| substitute_params(a.clone(), &sig.type_params))
+                        .collect();
+                    if forms.iter().all(|f| !contains_type_param(f)) {
+                        continue;
+                    }
+                    let Some(given) = implemented_interface_args(
+                        self.program,
+                        &self.bounds,
+                        &known[index],
+                        &b.interface,
+                        0,
+                    ) else {
+                        continue;
+                    };
+                    if given.len() != forms.len() {
+                        continue;
+                    }
+                    let mut found: HashMap<String, Ty> = HashMap::new();
+                    for (form, actual) in forms.iter().zip(given.iter()) {
+                        collect_type_params(form, actual, &mut found);
+                    }
+                    for (p, t) in found {
+                        if !bound.contains_key(&p) && !subst.contains_key(&p) {
+                            subst.insert(p, t);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     /// Arguments de type explicites (`f<i32>(x)`) : lient la queue de
@@ -4459,8 +4748,22 @@ impl<'a> FnChecker<'a> {
             | BinaryOp::Shr => expected.filter(|t| matches!(t, Ty::Int { .. } | Ty::Float { .. })),
             _ => None,
         };
-        let lty = self.infer(left, operand_expected);
-        let rty = self.infer(right, Some(&lty));
+        // un littéral sans suffixe à gauche (`48 + d`, `0 < n`) prend le type
+        // numérique de l'opérande de droite quand rien d'autre ne le fixe
+        let (lty, rty) = if operand_expected.is_none()
+            && !matches!(op, BinaryOp::Shl | BinaryOp::Shr)
+            && is_untyped_literal_arithmetic(left)
+            && !is_untyped_literal_arithmetic(right)
+        {
+            let rty = self.infer(right, None);
+            let hint = matches!(rty, Ty::Int { .. } | Ty::Float { .. }).then(|| rty.clone());
+            let lty = self.infer(left, hint.as_ref());
+            (lty, rty)
+        } else {
+            let lty = self.infer(left, operand_expected);
+            let rty = self.infer(right, Some(&lty));
+            (lty, rty)
+        };
         use BinaryOp::*;
         match op {
             Or | And => {
@@ -5401,6 +5704,16 @@ fn cast_ok(from: &Ty, to: &Ty) -> bool {
             },
         ) => (*s1 == *s2 && *b2 >= *b1) || (!*s1 && *s2 && *b2 > *b1),
         (Ty::Float { bits: 32 }, Ty::Float { bits: 64 }) => true,
+        // un `char` est un point de code (≤ 0x10FFFF) : il tient dans tout
+        // entier d'au moins 32 bits ; `u8` → `char` est toujours valide
+        (Ty::Char, Ty::Int { bits, .. }) => *bits >= 32,
+        (
+            Ty::Int {
+                signed: false,
+                bits: 8,
+            },
+            Ty::Char,
+        ) => true,
         _ => false,
     }
 }
@@ -5458,7 +5771,7 @@ pub(crate) fn unhashable_part(
 
 /// Littéral numérique sans suffixe (`0`, `-1`, `2.5`, `(3)`) : son type
 /// vient du contexte, pas de lui.
-fn is_untyped_numeric_literal(expr: &Expr) -> bool {
+pub(crate) fn is_untyped_numeric_literal(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::Paren(inner)
         | ExprKind::Unary {
@@ -5469,6 +5782,37 @@ fn is_untyped_numeric_literal(expr: &Expr) -> bool {
         ExprKind::Literal(Literal::Integer { text, .. }) => split_int_suffix(text).1.is_none(),
         ExprKind::Literal(Literal::Float { text, .. }) => split_float_suffix(text).1.is_none(),
         _ => false,
+    }
+}
+
+/// Expression faite seulement de littéraux numériques sans suffixe et
+/// d'opérations arithmétiques (`-5 - 1`, `(2 * 3) + 1`) : comme un littéral,
+/// son type vient du contexte. Dans `n == -9223372036854775807 - 1`, elle
+/// doit se calculer à la largeur de `n`, pas en `i32`.
+pub(crate) fn is_untyped_literal_arithmetic(expr: &Expr) -> bool {
+    use crate::ast::BinaryOp;
+    match &expr.kind {
+        ExprKind::Paren(inner)
+        | ExprKind::Unary {
+            op: crate::ast::UnaryOp::Neg,
+            expr: inner,
+            ..
+        } => is_untyped_literal_arithmetic(inner),
+        ExprKind::Binary {
+            op:
+                BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::Div
+                | BinaryOp::Rem
+                | BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::BitXor,
+            left,
+            right,
+            ..
+        } => is_untyped_literal_arithmetic(left) && is_untyped_literal_arithmetic(right),
+        _ => is_untyped_numeric_literal(expr),
     }
 }
 

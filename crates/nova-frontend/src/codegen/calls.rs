@@ -541,7 +541,10 @@ pub(super) fn emit_method_call(
     // `&self` sur une valeur temporaire (`make().len()`) : rangée dans un
     // emplacement le temps de l'appel, puis détruite (le typage garantit que
     // le résultat ne la référence pas)
-    let temporary_self = self_by_ref && !recv_is_ref && !is_place_in(recv_expr, gen);
+    let temporary_self = self_by_ref
+        && !recv_is_ref
+        && !is_place_in(recv_expr, gen)
+        && !is_ref_rooted_place(recv_expr, gen);
     let mut temporary: Option<(Ty, LTy, String)> = None;
     let mut arg_strs = Vec::new();
     let all: Vec<&Expr> = std::iter::once(recv_expr).chain(args.iter()).collect();
@@ -649,7 +652,35 @@ fn eval_method_receiver(
 ) -> Result<(LTy, String), CodegenError> {
     if self_by_ref {
         if recv_is_ref {
-            eval_expr(recv, gen)
+            // `&&T`, `&&&T`… : une indirection de trop par niveau (la méthode
+            // reçoit l'adresse de la valeur) ; une vue `&str` se range dans un
+            // emplacement pour devenir l'adresse d'un `string` (même
+            // disposition `{ptr, len}`)
+            let mut levels: usize = 0;
+            let mut base = expr_ty(recv, gen);
+            while let Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } = base {
+                levels += 1;
+                base = *inner;
+            }
+            let (t, mut v) = eval_expr(recv, gen)?;
+            let is_text_view = base == Ty::Str;
+            let loads = if is_text_view {
+                levels.saturating_sub(2)
+            } else {
+                levels.saturating_sub(1)
+            };
+            for _ in 0..loads {
+                let next = gen.fresh_var("drecv");
+                let _ = writeln!(gen.out, "  {next} = load ptr, ptr {v}");
+                v = next;
+            }
+            if is_text_view && levels == 1 {
+                let slot = gen.fresh_var("view_self");
+                let _ = writeln!(gen.out, "  {slot} = alloca {}", t.llvm());
+                let _ = writeln!(gen.out, "  store {} {v}, ptr {slot}", t.llvm());
+                return Ok((LTy::Ptr, slot));
+            }
+            Ok((t, v))
         } else {
             // adresse du receveur : `ptr` direct
             place_ptr(recv, gen).map(|(_, p, _)| (LTy::Ptr, p))

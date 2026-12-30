@@ -155,6 +155,9 @@ impl Gen {
         if sk == 4 && dk == 4 {
             return self.emit_try_as_float_float(&ta, self.tnum(src_ty), self.tnum(target_ty))
         }
+        if sk == 3 && dk == 2 {
+            return self.emit_try_as_int_char(&ta, self.tflag(src_ty), self.tnum(src_ty))
+        }
         self.fail(String.from("try_as codegen: conversion numérique non supportée"))
         return bad()
     }
@@ -272,6 +275,28 @@ impl Gen {
             return bad()
         }
         return self.emit_try_as_finish(ta, &cond, &cast, 0)
+    }
+
+    // `emit_try_as_int_char` : valeur scalaire Unicode (`0..=0x10FFFF` hors substituts)
+    fn emit_try_as_int_char(&mut self, ta: &TryAs, ss: bool, sb: u64) -> Val {
+        if sb > 64 {
+            self.fail(String.from("try_as codegen: entiers > 64 bits non supportés vers char"))
+            return bad()
+        }
+        let wide = self.lt_int(64, ss)
+        let wv = self.coerce(&ta.src_v, ta.src_lty, wide)
+        if self.failed() {
+            return bad()
+        }
+        let in_range = self.fresh_var("tamax")
+        self.wf("  {} = icmp ule i64 {}, 1114111", s2(cp(&in_range), cp(&wv)))
+        let shifted = self.fresh_var("tasub")
+        self.wf("  {} = sub i64 {}, 55296", s2(cp(&shifted), cp(&wv)))
+        let not_surrogate = self.fresh_var("tasur")
+        self.wf("  {} = icmp uge i64 {}, 2048", s2(cp(&not_surrogate), cp(&shifted)))
+        let cond = self.fresh_var("tac")
+        self.wf("  {} = and i1 {}, {}", s3(cp(&cond), cp(&in_range), cp(&not_surrogate)))
+        return self.emit_try_as_finish(ta, &cond, &wv, 0)
     }
 
     // `emit_try_as_unsigned_max` : `c = icmp ule src, 2^bits - 1`

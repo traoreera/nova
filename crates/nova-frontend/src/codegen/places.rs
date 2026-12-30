@@ -182,8 +182,8 @@ pub(super) fn place_field_step(
         *lty = pointee;
         *sem = inner;
     }
-    let adt = match sem {
-        Ty::Adt { name, .. } => name.clone(),
+    let (adt, adt_args) = match sem {
+        Ty::Adt { name, args } => (name.clone(), args.clone()),
         _ => {
             return Err(CodegenError::new(format!(
                 "champ '{}' sur un non-struct",
@@ -209,7 +209,8 @@ pub(super) fn place_field_step(
         .get(idx)
         .cloned()
         .ok_or_else(|| CodegenError::new("index de champ hors limites"))?;
-    let next_sem = info.fields[idx].1.clone();
+    // le type déclaré du champ (`L`) devient celui de l'instance (`User`)
+    let next_sem = types::instantiate(&info.fields[idx].1, &info.type_params, &adt_args);
     let slot = gen.fresh_var("pfld");
     let _ = writeln!(
         gen.out,
@@ -222,12 +223,43 @@ pub(super) fn place_field_step(
     Ok(())
 }
 
+/// Type (une référence) que le typage a enregistré pour l'appel `expr` quand
+/// il sert de base à un accès de champ (`types::call_ref_key`).
+pub(super) fn call_ref_ty(expr: &Expr, gen: &FnGen) -> Option<Ty> {
+    gen.sem_ty(&types::call_ref_key(expr.span))
+}
+
+/// `f().a.b` où `f()` rend une référence : emplacement atteint à travers elle,
+/// que l'appel de méthode emprunte sur place plutôt que de le copier.
+pub(super) fn is_ref_rooted_place(expr: &Expr, gen: &FnGen) -> bool {
+    match &expr.kind {
+        ExprKind::FieldAccess { base, .. } | ExprKind::Index { base, .. } => match &base.kind {
+            ExprKind::Call { .. } => call_ref_ty(base, gen).is_some(),
+            _ => is_ref_rooted_place(base, gen),
+        },
+        ExprKind::Paren(inner) => is_ref_rooted_place(inner, gen),
+        _ => false,
+    }
+}
+
 /// Pointeur vers l'emplacement désigné par `expr` :
 /// `(LTy du contenu, pointeur SSA, Ty sémantique du contenu)`.
 /// Utilisé pour `&`/`&mut`, les cibles d'affectation et `*p`.
 pub(super) fn place_ptr(expr: &Expr, gen: &mut FnGen) -> Result<(LTy, String, Ty), CodegenError> {
     match &expr.kind {
         ExprKind::Paren(inner) => place_ptr(inner, gen),
+        // appel qui rend une référence, base d'un accès (`v.get_mut(i).champ`) :
+        // la référence est rangée dans un emplacement, que `place_field_step`
+        // charge puis suit comme celle d'une liaison de type `&T`
+        ExprKind::Call { .. } if call_ref_ty(expr, gen).is_some() => {
+            let sem = call_ref_ty(expr, gen).unwrap_or(Ty::Error);
+            gen.expected = None;
+            let (lty, val) = eval_expr(expr, gen)?;
+            let slot = gen.fresh_var("rref");
+            let _ = writeln!(gen.out, "  {} = alloca {}", slot, lty.llvm());
+            let _ = writeln!(gen.out, "  store {} {}, ptr {}", lty.llvm(), val, slot);
+            Ok((lty, slot, sem))
+        }
         ExprKind::Path(path) => {
             let name = &path.segments[0].name;
             let Some((alloca, lty)) = gen.lookup(name) else {

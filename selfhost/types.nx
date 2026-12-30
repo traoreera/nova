@@ -480,6 +480,59 @@ fn check_unknown_field_types(r: &mut Resolver, nodes: &Vec<Node>, root: usize, c
     }
 }
 
+// `check_unknown_bound_interfaces` : bornes `T: I` dont l'interface n'est
+// déclarée nulle part ou n'est pas importée (`S: Send` sans `use`)
+fn check_unknown_bound_params(r: &Resolver, nodes: &Vec<Node>, params: usize, checks: &mut Checks) {
+    let mut i: usize = 0
+    while i < kid_count(nodes, params) {
+        let param = kid(nodes, params, i)
+        if is(nodes, param, "TParam") {
+            let list = kid(nodes, param, 1)
+            let mut j: usize = 0
+            while j < kid_count(nodes, list) {
+                let bound = kid(nodes, list, j)
+                if is(nodes, bound, "TPath") {
+                    let path = kid(nodes, bound, 0)
+                    let segments = kid_count(nodes, path)
+                    if segments > 0 {
+                        let name = text_of(nodes, kid(nodes, path, segments - 1))
+                        match r.interface_index(&name) {
+                            Some(found) => {}
+                            None => {
+                                let cause = resolve::quoted("interface '", &name, "' inconnue")
+                                checks.add(resolve::type_start(nodes, bound), resolve::type_end(nodes, bound), cause, Some(String.from("déclarer `interface Nom { … }` ou l'importer avec `use`")))
+                            }
+                        }
+                    }
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+}
+
+fn check_unknown_bound_interfaces(r: &Resolver, nodes: &Vec<Node>, root: usize, checks: &mut Checks) {
+    let mut i: usize = 0
+    while i < kid_count(nodes, root) {
+        let item = kid(nodes, root, i)
+        if is(nodes, item, "Fn") || is(nodes, item, "Struct") {
+            check_unknown_bound_params(r, nodes, kid(nodes, item, 2), checks)
+        } else if is(nodes, item, "Enum") {
+            check_unknown_bound_params(r, nodes, kid(nodes, item, 1), checks)
+        } else if is(nodes, item, "Impl") {
+            check_unknown_bound_params(r, nodes, kid(nodes, item, 0), checks)
+            let methods = kid(nodes, item, 3)
+            let mut m: usize = 0
+            while m < kid_count(nodes, methods) {
+                check_unknown_bound_params(r, nodes, kid(nodes, kid(nodes, methods, m), 2), checks)
+                m += 1
+            }
+        }
+        i += 1
+    }
+}
+
 // ----- objets-interfaces et layout C -----
 
 fn is_boxed_dyn(r: &Resolver, ty: usize) -> bool {
@@ -772,9 +825,25 @@ fn check_drop_signature(r: &mut Resolver, nodes: &Vec<Node>, method: usize, chec
 // `Self` → cible, paramètres de l'interface → arguments de l'`impl`,
 // paramètres propres de la méthode d'interface → ceux de la méthode
 fn expect_ty(r: &mut Resolver, ty: usize, target: usize, iface_params: &Vec<string>, iface_args: &Vec<usize>, own_params: &Vec<string>, own_tys: &Vec<usize>) -> usize {
-    let a = substitute_self(r, ty, target)
-    let b = instantiate(r, a, iface_params, iface_args)
-    return instantiate(r, b, own_params, own_tys)
+    // paramètres de l'interface et de la méthode d'un seul passage, puis `Self`
+    // (voir `check_interface_method` côté Rust : pas de capture par un
+    // paramètre de l'`impl` de même nom)
+    let mut all_params: Vec<string> = Vec::new()
+    let mut all_args: Vec<usize> = Vec::new()
+    let mut a: usize = 0
+    while a < iface_params.len() {
+        all_params.push(String.from(iface_params.get(a)))
+        all_args.push(*iface_args.get(a))
+        a += 1
+    }
+    let mut b: usize = 0
+    while b < own_params.len() {
+        all_params.push(String.from(own_params.get(b)))
+        all_args.push(*own_tys.get(b))
+        b += 1
+    }
+    let c = instantiate(r, ty, &all_params, &all_args)
+    return substitute_self(r, c, target)
 }
 
 fn check_interface_method(r: &mut Resolver, nodes: &Vec<Node>, k: usize, m: usize, iface_args: &Vec<usize>, target: usize, method: usize, checks: &mut Checks) {
@@ -1030,6 +1099,7 @@ fn check_declarations(r: &mut Resolver, nodes: &Vec<Node>, root: usize) -> Vec<D
     let mut checks = Checks { diagnostics: Vec::new() }
     check_value_recursion(r, nodes, root, &mut checks)
     check_unknown_field_types(r, nodes, root, &mut checks)
+    check_unknown_bound_interfaces(&*r, nodes, root, &mut checks)
     let mut i: usize = 0
     while i < kid_count(nodes, root) {
         let item = kid(nodes, root, i)

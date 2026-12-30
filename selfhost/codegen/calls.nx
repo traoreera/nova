@@ -554,7 +554,7 @@ impl Gen {
             }
         }
         let recv_is_ref = self.is_ref_or_raw(call.recv_ty)
-        let temporary_self = self_by_ref && !recv_is_ref && !self.is_place_in(call.recv)
+        let temporary_self = self_by_ref && !recv_is_ref && !self.is_place_in(call.recv) && !self.is_ref_rooted_place(call.recv)
         let mut temp_lty = no_ty()
         let mut temp_slot = String.from("")
         let mut arg_strs: Vec<string> = Vec::new()
@@ -667,7 +667,42 @@ impl Gen {
     fn eval_method_receiver(&mut self, recv: usize, recv_is_ref: bool, self_by_ref: bool) -> Val {
         if self_by_ref {
             if recv_is_ref {
-                return self.eval_expr(recv)
+                // `&&T`, `&&&T`… : une indirection de trop par niveau ; une vue
+                // `&str` se range dans un emplacement pour devenir l'adresse
+                // d'un `string` (même disposition `{ptr, len}`)
+                let mut levels: usize = 0
+                let mut base = self.expr_ty(recv)
+                while self.is_ref_or_raw(base) {
+                    levels += 1
+                    base = self.tkid(base, 0)
+                }
+                let mut r = self.eval_expr(recv)
+                if self.failed() {
+                    return bad()
+                }
+                let is_text_view = self.kind(base) == 6
+                let mut loads: usize = 0
+                if is_text_view {
+                    if levels > 2 {
+                        loads = levels - 2
+                    }
+                } else if levels > 1 {
+                    loads = levels - 1
+                }
+                let mut k: usize = 0
+                while k < loads {
+                    let next = self.fresh_var("drecv")
+                    self.wf("  {} = load ptr, ptr {}", s2(cp(&next), cp(&r.v)))
+                    r = val(r.lty, next)
+                    k += 1
+                }
+                if is_text_view && levels == 1 {
+                    let slot = self.fresh_var("view_self")
+                    self.wf("  {} = alloca {}", s2(cp(&slot), self.ll(r.lty)))
+                    self.wf("  store {} {}, ptr {}", s3(self.ll(r.lty), cp(&r.v), cp(&slot)))
+                    return val(l_ptr(), slot)
+                }
+                return r
             }
             let p = self.place_ptr(recv)
             if self.failed() {

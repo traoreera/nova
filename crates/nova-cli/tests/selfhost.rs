@@ -772,6 +772,26 @@ struct AvecRappel {
     mauvais: fn(i32) -> i32,
 }
 
+// Bornes dont l'interface n'est déclarée nulle part (ou pas importée).
+struct Borne<T: Inconnue> {
+    valeur: T,
+}
+
+enum Choix<A: Fantome, B: Fantome + Ord> {
+    Gauche(A),
+    Droite(B),
+}
+
+fn borne_libre<S: Send>(valeur: S) -> i64 {
+    return 0
+}
+
+impl<S: Absente> Borne<S> {
+    fn lire<U: Aussi>(&self, autre: U) -> i64 {
+        return 0
+    }
+}
+
 fn main() -> i32 {
     return 0
 }
@@ -1559,6 +1579,33 @@ fn owned_nova_identique_au_rust() {
 /// motifs en cascade (gardes, structures, imbriqués, plages, sujet emprunté)
 /// et `try` imbriqués.
 const MIR_CAS: &[(&str, &str)] = &[
+    (
+        "mir_variantes_nues_apres_point_d_interrogation",
+        r#"enum Step {
+    Row,
+    Done,
+}
+
+fn mk(n: i64) -> Result<Step, i32> {
+    if n == 0 { return Ok(Step::Row) }
+    return Ok(Step::Done)
+}
+
+fn lire(n: i64) -> Result<i64, i32> {
+    match mk(n)? {
+        Row => { return Ok(10) }
+        Done => { return Ok(20) }
+    }
+}
+
+fn main() -> i32 {
+    match lire(1) {
+        Ok(v) => { return 0 }
+        Err(e) => { return 1 }
+    }
+}
+"#,
+    ),
     (
         "mir_boucles",
         r#"struct R {

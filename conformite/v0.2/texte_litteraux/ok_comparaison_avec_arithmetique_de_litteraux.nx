@@ -1,0 +1,22 @@
+// §22.6 — une expression faite de littéraux sans suffixe (`-9223372036854775807 - 1`,
+// `3_000_000_000 * 2`) prend elle aussi le type numérique de l'autre opérande
+// d'une comparaison : calculée en `i32`, elle donnait un résultat faux sans
+// aucune erreur (`i64::MIN == -9223372036854775807 - 1` valait `false`).
+// sortie: 1 1 1 1
+// sortie: 1 1 1
+fn oui(b: bool) -> i64 {
+    if b {
+        return 1
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    let plus_bas: i64 = -9223372036854775807 - 1
+    let n: i64 = 6_000_000_000
+    let u: u64 = 18446744073709551615
+    print(oui(plus_bas == -9223372036854775807 - 1), oui(n == 3_000_000_000 * 2), oui(n > 5_000_000_000 + 1), oui(n != 2 * 3))
+    let f: f64 = 1.5
+    print(oui(f == 0.5 + 1.0), oui(u > 4_294_967_296 * 2), oui(u == 0xFFFFFFFFFFFFFFFF))
+    return 0
+}

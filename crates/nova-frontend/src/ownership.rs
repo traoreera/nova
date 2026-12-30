@@ -78,6 +78,13 @@ pub struct CallOriginSummary {
     /// `insert(key: K, value: V)`). Leurs références vivent alors autant que
     /// le conteneur.
     pub(crate) stored_indices: Vec<usize>,
+    /// Sous-ensemble de `argument_indices` qui n'alimente le résultat que par
+    /// une sortie générique PAR VALEUR (`-> Option<T>`) : le résultat ne peut
+    /// alors contenir que ce que l'argument porte (les références qu'il
+    /// range), jamais une référence vers l'argument lui-même — `T` est choisi
+    /// avant l'emprunt. `it.next()` ne retient donc pas `it` ; seul un résultat
+    /// lié par une durée de vie (`-> &T`, `-> Option<&T>`) emprunte le receveur.
+    pub(crate) value_indices: Vec<usize>,
 }
 
 impl CallOriginSummary {
@@ -310,13 +317,14 @@ impl<'a> Analyzer<'a> {
                     }
                 }
                 None => {
-                    let self_elision = function.params.iter().any(|param| {
-                        matches!(
-                            &param.kind,
-                            ParamKind::Receiver(receiver)
-                                if matches!(receiver.kind, ReceiverKind::Ref { .. })
-                        )
-                    });
+                    // un receveur `self` par valeur compte aussi : sa valeur peut
+                    // porter des références (`VecIter` garde un `&Vec<T>`), et les
+                    // méthodes par défaut d'une interface recopiées dans un
+                    // `impl Iterator<&T> for VecIter<T>` rendent `Vec<&T>`
+                    let self_elision = function
+                        .params
+                        .iter()
+                        .any(|param| matches!(&param.kind, ParamKind::Receiver(_)));
                     if self_elision {
                         self.allowed_return_params.insert("self".to_string());
                     } else {
@@ -663,6 +671,17 @@ impl<'a> Analyzer<'a> {
                 }
                 _ => None,
             },
+            // type exact enregistré par le typage pour l'appel qui sert de base à
+            // un accès de champ (`v.get_mut(i).champ`)
+            ExprKind::Call { .. }
+                if self
+                    .fn_env
+                    .contains_key(&crate::types::call_ref_key(expr.span)) =>
+            {
+                self.fn_env
+                    .get(&crate::types::call_ref_key(expr.span))
+                    .cloned()
+            }
             ExprKind::Call { callee, .. } => match &callee.kind {
                 ExprKind::Path(path) => {
                     let program = self.program?;
@@ -671,10 +690,7 @@ impl<'a> Analyzer<'a> {
                         if let Some(ty) = self.fn_env.get(&recv.name) {
                             let (owner, resolved) =
                                 self.resolved_method(callee.span, ty, &method.name)?;
-                            return program
-                                .methods
-                                .get(&(owner, resolved))
-                                .map(|sig| sig.ret.clone());
+                            return method_ret_ty(program, owner, resolved);
                         }
                     }
                     let full = path
@@ -709,10 +725,7 @@ impl<'a> Analyzer<'a> {
                     let program = self.program?;
                     let (owner, resolved) =
                         self.resolved_method_for_owner(callee.span, &type_name, &field.name)?;
-                    program
-                        .methods
-                        .get(&(owner, resolved))
-                        .map(|sig| sig.ret.clone())
+                    method_ret_ty(program, owner, resolved)
                 }
                 _ => None,
             },
@@ -878,7 +891,9 @@ impl<'a> Analyzer<'a> {
             let mut origins = Vec::new();
             for arg in args {
                 let mut argument_origins = self.reference_origins(env, arg);
-                if argument_origins.is_empty() {
+                // une liaison passée par valeur transmet ce qu'elle porte, pas
+                // une référence vers elle-même
+                if argument_origins.is_empty() && !matches!(arg.kind, ExprKind::Path(_)) {
                     if let Some((root, _)) = self.place_root(arg) {
                         argument_origins.push(ReferenceOrigin::Local(root));
                     }
@@ -947,7 +962,7 @@ impl<'a> Analyzer<'a> {
             };
             if let Some(argument) = argument {
                 let mut argument_origins = self.reference_origins(env, argument);
-                if argument_origins.is_empty() {
+                if argument_origins.is_empty() && !summary.value_indices.contains(&index) {
                     if let Some((root, _)) = self.place_root(argument) {
                         argument_origins.push(ReferenceOrigin::Local(root));
                     }
@@ -1057,6 +1072,16 @@ impl<'a> Analyzer<'a> {
         while let crate::types::Ty::Ref { inner, .. } | crate::types::Ty::RawPtr { inner, .. } = ty
         {
             ty = inner;
+        }
+        // le type d'un champ `inner: I` (struct générique) s'écrit `Adt("I")`
+        // dans la table des structs : sous la borne `I: Interface` de l'`impl`,
+        // c'est le paramètre de type `I` (`self.inner.next()`)
+        let as_param;
+        if let crate::types::Ty::Adt { name, args } = ty {
+            if args.is_empty() && self.bounds.contains_key(name) {
+                as_param = crate::types::Ty::TypeParam(name.clone());
+                ty = &as_param;
+            }
         }
         // `b.m(..)` avec `b: Box<X>` déréférencé automatiquement : la méthode est
         // celle de `X` (la boîte reste le receveur : sa mutabilité compte)
@@ -1575,6 +1600,20 @@ impl<'a> Analyzer<'a> {
         if self.binding_known_without_reference(&root) {
             return;
         }
+        // `p.seen.insert(clé, v)` : c'est le type du CHAMP receveur qui compte,
+        // pas celui de la racine (`p: &mut Parser` est une référence)
+        if let ExprKind::FieldAccess { base, .. } = &callee.kind {
+            if let Some(mut ty) = self.expr_ty(base) {
+                while let crate::types::Ty::Ref { inner, .. } = ty {
+                    ty = *inner;
+                }
+                if !ty.is_error()
+                    && !semantic_ty_contains_reference(&ty, self.program, &mut HashSet::new())
+                {
+                    return;
+                }
+            }
+        }
         let Some((uid, depth)) = env.lookup(&root).map(|b| (b.uid, b.depth)) else {
             return;
         };
@@ -1660,6 +1699,22 @@ impl<'a> Analyzer<'a> {
                                 &field.name,
                             );
                         } else {
+                            // emplacement atteint à travers la référence que rend
+                            // un appel (`v.get(i).items.push(x)`) : une méthode
+                            // `&mut self` exige que tout le chemin soit `&mut`
+                            if sig.self_ref == Some(true)
+                                && !recv_is_mut_ref
+                                && self.place_ref_access(base) == Some(false)
+                            {
+                                self.diagnostic(
+                                    field.span,
+                                    format!(
+                                        "appel de '{}' (&mut self) à travers une référence partagée",
+                                        field.name
+                                    ),
+                                    Some("l'appel qui rend la référence doit la rendre mutable (`&mut`)"),
+                                );
+                            }
                             self.eval_place(env, base);
                         }
                         return;
@@ -1684,9 +1739,14 @@ impl<'a> Analyzer<'a> {
         let (mut shared, mut mutable) = (false, false);
         let mut cur = expr;
         loop {
-            if let Some(Ty::Ref { mutable: m, .. } | Ty::RawPtr { mutable: m, .. }) =
-                self.place_ty(cur)
-            {
+            // la racine peut être un appel qui rend une référence
+            // (`v.get_mut(i).champ`) : sa mutabilité est celle du chemin
+            let cur_ty = self.place_ty(cur).or_else(|| {
+                matches!(cur.kind, ExprKind::Call { .. })
+                    .then(|| self.expr_ty(cur))
+                    .flatten()
+            });
+            if let Some(Ty::Ref { mutable: m, .. } | Ty::RawPtr { mutable: m, .. }) = cur_ty {
                 if m {
                     mutable = true;
                 } else {
@@ -2035,7 +2095,14 @@ impl<'a> Analyzer<'a> {
                     let receiver = self.method_receiver_info(callee);
                     let is_field_call = matches!(&callee.kind, ExprKind::FieldAccess { .. });
                     if summary.argument_indices.contains(&0) {
-                        if let Some((root, Some(self_mut))) = &receiver {
+                        // résultat par valeur : l'emprunt du receveur reste
+                        // temporaire, rien n'est retenu
+                        let retained = if summary.value_indices.contains(&0) {
+                            None
+                        } else {
+                            receiver.as_ref()
+                        };
+                        if let Some((root, Some(self_mut))) = retained {
                             let kind = if *self_mut {
                                 RefKind::Mut
                             } else {
@@ -2319,7 +2386,28 @@ impl<'a> Analyzer<'a> {
         self.phantom_carriers += 1;
         let phantom = usize::MAX - self.phantom_carriers;
         let persisted = self.persist_borrows(env, scrutinee, phantom, env.depth);
+        // `match it.next() { Some(x) => … }` avec `-> Option<T>` : l'emprunt du
+        // receveur ne passe pas à `x` (résumé « par valeur »), il finit avec
+        // l'évaluation du sujet
+        if persisted == 0 && self.value_only_receiver_call(scrutinee) {
+            self.clear_temp_borrows(env);
+        }
         (persisted > 0).then_some(phantom)
+    }
+
+    /// `true` si `expr` est un appel dont le résumé est connu et dont le
+    /// résultat ne tient son lien avec le receveur que par une sortie générique
+    /// par valeur (`CallOriginSummary::value_indices`).
+    fn value_only_receiver_call(&self, expr: &Expr) -> bool {
+        let mut expr = expr;
+        while let ExprKind::Paren(inner) = &expr.kind {
+            expr = inner;
+        }
+        let ExprKind::Call { callee, .. } = &expr.kind else {
+            return false;
+        };
+        self.call_origin_summary(callee)
+            .is_some_and(|summary| summary.is_known && summary.value_indices.contains(&0))
     }
 
     fn analyze_statement(&mut self, env: &mut Env, statement: &Statement) {
@@ -3022,6 +3110,7 @@ fn call_origin_summary_for(
     let generic_output = generic_params
         .iter()
         .any(|name| ast_type_mentions_type_param_by_value(output, &HashSet::from([name.clone()])));
+    let value_output = ast_type_value_only(output, &generic_params);
     let has_reference_output = !output_lifetimes.is_empty() || generic_output;
     if !has_reference_output {
         return CallOriginSummary {
@@ -3041,15 +3130,22 @@ fn call_origin_summary_for(
     for param in &function.params {
         match &param.kind {
             ParamKind::Receiver(receiver) => {
-                let tied = generic_output
-                    || receiver
-                        .lifetime
-                        .as_ref()
-                        .is_some_and(|lifetime| output_names.contains(&lifetime.name))
+                let by_lifetime = receiver
+                    .lifetime
+                    .as_ref()
+                    .is_some_and(|lifetime| output_names.contains(&lifetime.name))
                     || (receiver.lifetime.is_none()
                         && output_lifetimes.iter().any(Option::is_none));
-                if tied {
+                if generic_output || by_lifetime {
                     summary.argument_indices.push(argument_index);
+                    // `&self` / `&mut self` : le résultat par valeur ne contient
+                    // pas l'emprunt lui-même (un `self` par valeur, si)
+                    if value_output
+                        && !by_lifetime
+                        && matches!(receiver.kind, ReceiverKind::Ref { .. })
+                    {
+                        summary.value_indices.push(argument_index);
+                    }
                 }
                 argument_index += 1;
             }
@@ -3059,13 +3155,18 @@ fn call_origin_summary_for(
                 // une sortie générique peut recevoir une référence de
                 // n'importe quel argument — sauf d'un scalaire ou d'un
                 // pointeur brut (`index: usize`), qui n'en porte aucune
-                if (generic_output && !ast_type_cannot_carry_reference(ty))
-                    || input_lifetimes
-                        .iter()
-                        .flatten()
-                        .any(|lifetime| output_names.contains(lifetime))
-                {
+                let by_lifetime = input_lifetimes
+                    .iter()
+                    .flatten()
+                    .any(|lifetime| output_names.contains(lifetime));
+                if (generic_output && !ast_type_cannot_carry_reference(ty)) || by_lifetime {
                     summary.argument_indices.push(argument_index);
+                    // paramètre `&I` / `&mut I` : même raisonnement que pour le
+                    // receveur ; un paramètre `T` par valeur, lui, transmet
+                    // l'emprunt qu'il est
+                    if value_output && !by_lifetime && matches!(ty, crate::ast::Type::Ref { .. }) {
+                        summary.value_indices.push(argument_index);
+                    }
                 }
                 argument_index += 1;
             }
@@ -3203,6 +3304,52 @@ fn ast_type_mentions_type_param_by_value(ty: &crate::ast::Type, names: &HashSet<
         crate::ast::Type::Array { elem, .. } => ast_type_mentions_type_param_by_value(elem, names),
         crate::ast::Type::SelfType { .. } => names.contains("Self"),
         _ => false,
+    }
+}
+
+/// Type de retour d'une méthode : celle du type (`owner`, `slot`), ou, quand le
+/// propriétaire est une interface (appel à travers une borne `T: I`), la
+/// signature déclarée par l'interface.
+fn method_ret_ty(
+    program: &crate::resolve::Program,
+    owner: String,
+    slot: String,
+) -> Option<crate::types::Ty> {
+    if let Some(sig) = program.methods.get(&(owner.clone(), slot.clone())) {
+        return Some(sig.ret.clone());
+    }
+    program
+        .interfaces
+        .get(&owner)?
+        .methods
+        .iter()
+        .find(|(name, _, _)| *name == slot)
+        .map(|(_, sig, _)| sig.ret.clone())
+}
+
+/// `true` si le type ne se compose que de paramètres de type, de scalaires et
+/// de conteneurs de la std sans référence (`Option`, `Result`, `Vec`, `Box`) :
+/// une valeur de ce type ne contient que ce que ses paramètres portent, jamais
+/// une référence vers l'argument qui l'a produite. Un autre type nommé
+/// (`VecIter<T>`, qui garde un `&Vec<T>`) peut, lui, retenir l'emprunt du
+/// receveur : il reste lié à lui.
+fn ast_type_value_only(ty: &crate::ast::Type, names: &HashSet<String>) -> bool {
+    match ty {
+        crate::ast::Type::Path { path, type_args } => {
+            let Some(last) = path.segments.last() else {
+                return false;
+            };
+            if type_args.is_empty() && names.contains(&last.name) {
+                return true;
+            }
+            matches!(last.name.as_str(), "Option" | "Result" | "Vec" | "Box")
+                && type_args.iter().all(|arg| match arg {
+                    crate::ast::TypeArg::Type(inner) => ast_type_value_only(inner, names),
+                    crate::ast::TypeArg::Lifetime(_) => false,
+                })
+        }
+        crate::ast::Type::Array { elem, .. } => ast_type_value_only(elem, names),
+        other => ast_type_cannot_carry_reference(other),
     }
 }
 

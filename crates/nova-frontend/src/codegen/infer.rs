@@ -2,6 +2,22 @@
 
 use super::*;
 
+/// Type d'une variante d'enum nommée par `path` (`None`, `Couleur::Rouge`) ;
+/// les arguments de type de l'enum restent à déduire (`Ty::Error`).
+fn unit_variant_ty(path: &crate::ast::Path, gen: &FnGen) -> Option<Ty> {
+    let (e, _) = variant_ref(path, gen)?;
+    let nparams = gen
+        .program
+        .enums
+        .get(&e)
+        .map(|i| i.type_params.len())
+        .unwrap_or(0);
+    Some(Ty::Adt {
+        name: e,
+        args: vec![Ty::Error; nparams],
+    })
+}
+
 /// Type statique approximatif d'une expression (pour coercions et tags).
 pub(super) fn expr_ty(expr: &Expr, gen: &FnGen) -> Ty {
     match &expr.kind {
@@ -13,17 +29,8 @@ pub(super) fn expr_ty(expr: &Expr, gen: &FnGen) -> Ty {
                     return ty;
                 }
                 // variante sans payload : `None`, `Option::None`…
-                if let Some((e, _)) = variant_ref(path, gen) {
-                    let nparams = gen
-                        .program
-                        .enums
-                        .get(&e)
-                        .map(|i| i.type_params.len())
-                        .unwrap_or(0);
-                    return Ty::Adt {
-                        name: e,
-                        args: vec![Ty::Error; nparams],
-                    };
+                if let Some(ty) = unit_variant_ty(path, gen) {
+                    return ty;
                 }
                 if let Some((_, fn_ty)) = function_value(path, gen) {
                     return fn_ty;
@@ -32,6 +39,13 @@ pub(super) fn expr_ty(expr: &Expr, gen: &FnGen) -> Ty {
             }
             if let Some((_, fn_ty)) = function_value(path, gen) {
                 return fn_ty;
+            }
+            // `Couleur::Rouge` : variante sans payload qualifiée (receveur de
+            // `Couleur::Rouge.nom()`, `p.a` n'en est pas une : `p` est une liaison)
+            if gen.binding_ty(&path.segments[0].name).is_none() {
+                if let Some(ty) = unit_variant_ty(path, gen) {
+                    return ty;
+                }
             }
             // chaîne d'accès aux champs : p.a.b
             let mut ty = gen.binding_ty(&path.segments[0].name).unwrap_or(Ty::Error);
@@ -513,6 +527,17 @@ pub(super) fn struct_literal_args(
     };
     if info.type_params.is_empty() {
         return Vec::new();
+    }
+    // le type attendu (`let w: Wrap<i64> = Wrap { last: 5 }`, type de retour)
+    // fixe les arguments, comme dans le vérificateur
+    if let Some(Ty::Adt {
+        name: expected_name,
+        args,
+    }) = &gen.expected
+    {
+        if expected_name == name && args.len() == info.type_params.len() {
+            return args.clone();
+        }
     }
     let mut bound: HashMap<String, Ty> = HashMap::new();
     for f in fields {

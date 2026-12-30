@@ -1,0 +1,51 @@
+// §23.8 — `match f()? { Row => …, Done => … }` : le sujet `f()?` a le type
+// de la valeur de `Ok`/`Some`, donc `Row` et `Done` sont des variantes et non
+// des liaisons attrape-tout (la première branche gagnait toujours).
+// sortie: 10 20 30
+// sortie: 1
+enum Step {
+    Row,
+    Done,
+    Reste,
+}
+
+fn mk(n: i64) -> Result<Step, i32> {
+    if n == 0 {
+        return Ok(Step::Row)
+    }
+    if n == 1 {
+        return Ok(Step::Done)
+    }
+    return Ok(Step::Reste)
+}
+
+fn lire(n: i64) -> Result<i64, i32> {
+    match mk(n)? {
+        Row => { return Ok(10) }
+        Done => { return Ok(20) }
+        Reste => { return Ok(30) }
+    }
+}
+
+fn valeur(n: i64) -> i64 {
+    match lire(n) {
+        Ok(v) => { return v }
+        Err(e) => { return 0 }
+    }
+}
+
+fn premier(entree: Option<Option<i64>>) -> Option<i64> {
+    match entree? {
+        None => { return Some(1) }
+        Some(x) => { return Some(x) }
+    }
+}
+
+fn main() -> i32 {
+    print(valeur(0), valeur(1), valeur(2))
+    match premier(Some(None)) {
+        Some(v) => { print(v) }
+        None => { print(0) }
+    }
+    return 0
+}

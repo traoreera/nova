@@ -164,3 +164,51 @@ fn main() -> void {
     );
     assert_eq!(sortie, "0 7 12 \n");
 }
+
+/// `match f()? { Row => …, Done => … }` : le sujet `f()?` doit être typé par
+/// MIR (valeur de `Ok`/`Some`), sinon les noms de variantes nus deviennent
+/// des liaisons attrape-tout et la première branche gagne.
+#[test]
+fn variantes_nues_sur_un_sujet_avec_point_d_interrogation() {
+    let sortie = compiler_et_executer(
+        "variantes_try",
+        r#"enum Step {
+    Row,
+    Done,
+    Reste,
+}
+
+fn mk(n: i64) -> Result<Step, i32> {
+    if n == 0 { return Ok(Step::Row) }
+    if n == 1 { return Ok(Step::Done) }
+    return Ok(Step::Reste)
+}
+
+fn lire(n: i64) -> Result<i64, i32> {
+    match mk(n)? {
+        Row => { return Ok(10) }
+        Done => { return Ok(20) }
+        Reste => { return Ok(30) }
+    }
+}
+
+fn premier(n: i64) -> Option<i64> {
+    let v: Option<Option<i64>> = Some(None)
+    if n == 0 { return None }
+    match v? {
+        None => { return Some(1) }
+        Some(x) => { return Some(x) }
+    }
+}
+
+fn main() -> i32 {
+    match lire(0) { Ok(v) => { print(v) }, Err(e) => { print(e) } }
+    match lire(1) { Ok(v) => { print(v) }, Err(e) => { print(e) } }
+    match lire(2) { Ok(v) => { print(v) }, Err(e) => { print(e) } }
+    match premier(1) { Some(v) => { print(v) }, None => { print("aucun") } }
+    return 0
+}
+"#,
+    );
+    assert_eq!(sortie, "10 \n20 \n30 \n1 \n");
+}

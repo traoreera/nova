@@ -1,0 +1,10 @@
+// §22.6 — un littéral flottant à exposant sans point (`1e3`, `2E-2`) est
+// valide : le codegen l'écrit `1.0e3` pour LLVM, qui refuse `1e3`.
+// sortie: true true true
+fn main() -> i32 {
+    let mille: f64 = 1e3
+    let centieme: f64 = 2E-2
+    let grand: f64 = 1.5e+20
+    print(mille == 1000.0, centieme == 0.02, grand > 1.0e19)
+    return 0
+}

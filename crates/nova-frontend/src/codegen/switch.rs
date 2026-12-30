@@ -457,11 +457,22 @@ pub(super) fn float_literal(text: &str) -> String {
         .trim_end_matches("f32")
         .trim_end_matches("f64")
         .replace('_', "");
-    if cleaned.contains('.') || cleaned.contains('e') || cleaned.contains('E') {
-        cleaned
-    } else {
-        format!("{}.0", cleaned)
+    // LLVM exige un point avant l'exposant : `1e20` s'écrit `1.0e20`
+    let mut out = String::new();
+    let mut dotted = false;
+    for c in cleaned.chars() {
+        if c == '.' {
+            dotted = true;
+        } else if (c == 'e' || c == 'E') && !dotted {
+            out.push_str(".0");
+            dotted = true;
+        }
+        out.push(c);
     }
+    if !dotted {
+        out.push_str(".0");
+    }
+    out
 }
 
 // ------------------------------------------------------------------

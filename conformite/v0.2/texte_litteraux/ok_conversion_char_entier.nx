@@ -1,0 +1,50 @@
+// §23.48 — conversions entre `char` et entiers : `c as u32` (et `u64`, `i64`) donne
+// le point de code ; `u8 as char` est toujours valide ; `try_as<char>(n)` refuse
+// les substituts (U+D800..U+DFFF) et ce qui dépasse U+10FFFF.
+// sortie: 65 233 128512
+// sortie: 122 97
+// sortie: A
+// sortie: é
+// sortie: none
+// sortie: 😀
+// sortie: none
+// sortie: négatif refusé
+fn point(c: char) -> u32 {
+    return c as u32
+}
+
+fn lettre(n: u8) -> char {
+    return n as char
+}
+
+fn essayer(n: u32) -> char {
+    match try_as<char>(n) {
+        Ok(c) => { return c },
+        Err(_) => { return '?' },
+    }
+}
+
+fn main() -> i32 {
+    let a: char = 'A'
+    let e: char = 'é'
+    let sourire: char = '😀'
+    print(point(a), point(e), point(sourire))
+    let z: u8 = 122
+    let petit: u8 = 97
+    print(point(lettre(z)), point(lettre(petit)))
+    print(lettre(65))
+    print(essayer(233))
+    if essayer(55296) == '?' {
+        print("none")
+    }
+    print(essayer(128512))
+    if essayer(1114112) == '?' {
+        print("none")
+    }
+    let negatif: i64 = -1
+    match try_as<char>(negatif) {
+        Ok(_) => { print("accepté") },
+        Err(_) => { print("négatif refusé") },
+    }
+    return 0
+}

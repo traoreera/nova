@@ -857,7 +857,7 @@ impl Resolver {
         } else if t.kind == 5 {
             out.push_str("string")
         } else if t.kind == 6 {
-            out.push_str("str")
+            out.push_str("string")
         }
         return out.to_string()
     }

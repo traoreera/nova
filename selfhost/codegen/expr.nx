@@ -346,12 +346,18 @@ impl Gen {
             return self.eval_short_circuit(op, left, right)
         }
         let operand_expected = self.binary_operand_expected(op)
-        self.expected = operand_expected
+        let mut left_expected = operand_expected
+        let mut right_expected = operand_expected
+        if operand_expected == no_ty() {
+            left_expected = self.partner_expected(op, left, right)
+            right_expected = self.partner_expected(op, right, left)
+        }
+        self.expected = left_expected
         let l = self.eval_expr(left)
         if self.failed() {
             return bad()
         }
-        self.expected = operand_expected
+        self.expected = right_expected
         let r = self.eval_expr(right)
         self.expected = no_ty()
         if self.failed() {
@@ -517,6 +523,22 @@ impl Gen {
             return false
         }
         return true
+    }
+
+    // `partner_expected`
+    fn partner_expected(&mut self, op: &str, side: usize, other: usize) -> usize {
+        if op == "Shl" || op == "Shr" || !check::is_untyped_literal_arithmetic(self.nodes(), side) {
+            return no_ty()
+        }
+        let t = self.expr_ty(other)
+        if t == no_ty() {
+            return no_ty()
+        }
+        let k = self.kind(t)
+        if k == 3 || k == 4 {
+            return t
+        }
+        return no_ty()
     }
 
     // `binary_operand_expected`

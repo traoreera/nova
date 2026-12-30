@@ -228,6 +228,166 @@ fn push_escaped(out: &mut StringBuilder, b: u8) {
     }
 }
 
+// Pièce d'une chaîne de format : texte littéral (`text`), ou argument — par
+// indice (`index`) ou par nom (`name`, `by_name`) — avec sa spécification (`text`)
+struct FormatPiece {
+    is_text: bool,
+    text: string,
+    by_name: bool,
+    index: usize,
+    name: string,
+}
+
+struct FormatParse {
+    message: string,
+    pieces: Vec<FormatPiece>,
+}
+
+fn format_error(message: &str) -> FormatParse {
+    return FormatParse { message: String.from(message), pieces: Vec::new() }
+}
+
+// `parse_format_string` de `parser.rs` : `{{` / `}}` donnent une accolade,
+// `{arg:spec}` un argument (`arg` : vide, indice ou nom de variable)
+fn parse_format_string(text: &str, count: usize) -> FormatParse {
+    let n: usize = mem.str_len(text)
+    let mut pieces: Vec<FormatPiece> = Vec::new()
+    let mut current = StringBuilder::new()
+    let mut next_implicit: usize = 0
+    let mut i: usize = 0
+    while i < n {
+        let c: u8 = text::byte_at(text, i)
+        if c == 123 {
+            if i + 1 < n && text::byte_at(text, i + 1) == 123 {
+                current.push_byte(123)
+                i += 2
+                continue
+            }
+            let mut close: usize = n
+            let mut found = false
+            let mut j: usize = i + 1
+            while j < n && !found {
+                if text::byte_at(text, j) == 125 {
+                    close = j
+                    found = true
+                } else {
+                    j += 1
+                }
+            }
+            if !found {
+                return format_error("format : accolade ouvrante '{' non fermée (écrire '{{')")
+            }
+            let inner: string = text::substring(text, i + 1, close)
+            let inner_len: usize = mem.str_len(&inner)
+            if current.len() > 0 {
+                pieces.push(FormatPiece { is_text: true, text: current.to_string(), by_name: false, index: 0, name: String.from("") })
+                current.clear()
+            }
+            let mut colon: usize = inner_len
+            let mut k: usize = 0
+            while k < inner_len && colon == inner_len {
+                if text::byte_at(&inner, k) == 58 {
+                    colon = k
+                }
+                k += 1
+            }
+            let head: string = text::substring(&inner, 0, colon)
+            let mut spec: string = String.from("")
+            if colon < inner_len {
+                spec = text::substring(&inner, colon + 1, inner_len)
+            }
+            let head_len: usize = mem.str_len(&head)
+            let mut piece = FormatPiece { is_text: false, text: spec, by_name: false, index: 0, name: String.from("") }
+            if head_len == 0 {
+                piece.index = next_implicit
+                next_implicit += 1
+            } else if all_ascii_digits(&head) {
+                piece.index = parse_index(&head)
+            } else if is_format_name(&head) {
+                piece.by_name = true
+                piece.name = head
+            } else {
+                let message: string = cat3("format : nom d'argument invalide '", &head, "'")
+                return format_error(&message)
+            }
+            if !piece.by_name && piece.index >= count {
+                let mut message = StringBuilder::new()
+                message.push_str("format : argument ")
+                push_usize(&mut message, piece.index)
+                message.push_str(" absent")
+                return format_error(message.as_str())
+            }
+            pieces.push(piece)
+            i = close + 1
+        } else if c == 125 {
+            if i + 1 < n && text::byte_at(text, i + 1) == 125 {
+                current.push_byte(125)
+                i += 2
+            } else {
+                return format_error("format : accolade fermante '}' isolée (écrire '}}')")
+            }
+        } else {
+            current.push_byte(c)
+            i += 1
+        }
+    }
+    if current.len() > 0 {
+        pieces.push(FormatPiece { is_text: true, text: current.to_string(), by_name: false, index: 0, name: String.from("") })
+    }
+    return FormatParse { message: String.from(""), pieces: pieces }
+}
+
+fn all_ascii_digits(value: &str) -> bool {
+    let n: usize = mem.str_len(value)
+    let mut i: usize = 0
+    while i < n {
+        let b: u8 = text::byte_at(value, i)
+        if b < 48 || b > 57 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// `head.parse().unwrap_or(usize::MAX)` : sature au lieu de déborder
+fn parse_index(value: &str) -> usize {
+    let n: usize = mem.str_len(value)
+    let mut result: u64 = 0
+    let mut i: usize = 0
+    while i < n {
+        let digit: u64 = (text::byte_at(value, i) - 48) as u64
+        if result > 1844674407370955161 || (result == 1844674407370955161 && digit > 5) {
+            return 18446744073709551615
+        }
+        result = result * 10 + digit
+        i += 1
+    }
+    return result
+}
+
+fn is_format_name(value: &str) -> bool {
+    let n: usize = mem.str_len(value)
+    if n == 0 {
+        return false
+    }
+    let first: u8 = text::byte_at(value, 0)
+    let letter = (first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first == 95
+    if !letter {
+        return false
+    }
+    let mut i: usize = 1
+    while i < n {
+        let b: u8 = text::byte_at(value, i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
 fn decode_string(lexeme: &str) -> string {
     let mut inner = String.from(lexeme)
     if starts_with(&inner, "c\"") {
@@ -1756,6 +1916,11 @@ impl Parser {
         let name = self.expect_identifier("variable de boucle")?
         self.expect_keyword("in", "'in'")?
         let iterable = self.parse_expression(0, true)?
+        // `for x in expr { … }` (pas de `..`) : boucle sur un itérateur
+        if !self.at_punct("..") {
+            let body = self.parse_block()?
+            return Some(self.iterator_loop(start, name, iterable, body))
+        }
         self.expect_punct("..", "'..'")?
         let end = self.parse_expression(0, true)?
         let body = self.parse_block()?
@@ -1765,6 +1930,343 @@ impl Parser {
         kids.push(end)
         kids.push(body)
         return Some(self.stmt("For", start, String.from(""), kids))
+    }
+
+    // `Parser::iterator_loop` de `parser.rs` : `for x in it { corps }` devient
+    //   if true { let mut __nova_it_N = it
+    //             while true { match __nova_it_N.next@std.iter.Iterator() {
+    //                 Some(x) => { corps }  None => { break } } } }
+    // avec les mêmes étendues synthétiques (voir le commentaire de `parser.rs`).
+    fn iterator_loop(&mut self, for_start: usize, name: usize, iterable: usize, body: usize) -> usize {
+        let it_start = self.start_of(iterable)
+        let it_end = self.end_of(iterable)
+        let whole_end = self.end_of(body)
+        let mut hidden_text = StringBuilder::new()
+        hidden_text.push_str("__nova_it_")
+        push_usize(&mut hidden_text, for_start)
+        let hidden = hidden_text.to_string()
+
+        // `__nova_it_N` (étendue vide au début de l'itérable)
+        let hidden_segment = self.named("Seg", it_start, it_start, &hidden)
+        let hidden_path = self.wrap("Path", it_start, it_start, String.from(""), hidden_segment)
+        let hidden_expr = self.wrap("EPath", it_start, it_start, String.from(""), hidden_path)
+        let next_field = self.named("Ident", it_end, it_end, "next@std.iter.Iterator")
+        let mut callee_kids: Vec<usize> = Vec::new()
+        callee_kids.push(hidden_expr)
+        callee_kids.push(next_field)
+        let callee = self.mk("Member", true, it_start, it_end, String.from(""), callee_kids)
+        let mut call_kids: Vec<usize> = Vec::new()
+        call_kids.push(callee)
+        call_kids.push(self.list(Vec::new()))
+        call_kids.push(self.list(Vec::new()))
+        let next_call = self.mk("Call", true, it_start, it_end, String.from(""), call_kids)
+
+        // `Some(x) => { corps }`
+        let some_segment = self.named("Seg", it_start, it_start, "Some")
+        let some_path = self.wrap("Path", it_start, it_start, String.from(""), some_segment)
+        let name_start = self.start_of(name)
+        let name_end = self.end_of(name)
+        let mut bind_kids: Vec<usize> = Vec::new()
+        bind_kids.push(name)
+        let bind = self.mk("PBind", false, 0, 0, String.from(""), bind_kids)
+        let mut some_args: Vec<usize> = Vec::new()
+        some_args.push(bind)
+        let mut some_pattern_kids: Vec<usize> = Vec::new()
+        some_pattern_kids.push(some_path)
+        some_pattern_kids.push(self.list(some_args))
+        let some_pattern = self.mk("PTuple", true, name_start, name_end, String.from(""), some_pattern_kids)
+        let mut some_kids: Vec<usize> = Vec::new()
+        some_kids.push(some_pattern)
+        some_kids.push(0)
+        some_kids.push(body)
+        let some_arm = self.mk("Arm", true, for_start, whole_end, String.from(""), some_kids)
+
+        // `None => { break }`
+        let none_ident = self.named("Ident", it_end, it_end, "None")
+        let mut none_bind_kids: Vec<usize> = Vec::new()
+        none_bind_kids.push(none_ident)
+        let none_pattern = self.mk("PBind", false, 0, 0, String.from(""), none_bind_kids)
+        let leave = self.mk("Break", true, it_end, it_end, String.from(""), Vec::new())
+        let mut leave_block_kids: Vec<usize> = Vec::new()
+        leave_block_kids.push(leave)
+        let none_block = self.mk("Block", true, it_start, it_end, String.from(""), leave_block_kids)
+        let mut none_kids: Vec<usize> = Vec::new()
+        none_kids.push(none_pattern)
+        none_kids.push(0)
+        none_kids.push(none_block)
+        let none_arm = self.mk("Arm", true, it_start, it_end, String.from(""), none_kids)
+
+        let mut arms: Vec<usize> = Vec::new()
+        arms.push(some_arm)
+        arms.push(none_arm)
+        let mut match_kids: Vec<usize> = Vec::new()
+        match_kids.push(next_call)
+        match_kids.push(self.list(arms))
+        let matching = self.mk("Match", true, for_start, whole_end, String.from(""), match_kids)
+
+        // `while true { match … }`
+        let mut loop_block_kids: Vec<usize> = Vec::new()
+        loop_block_kids.push(matching)
+        let loop_block = self.mk("Block", true, for_start, whole_end, String.from(""), loop_block_kids)
+        let loop_true = self.true_literal_at(it_start)
+        let mut while_kids: Vec<usize> = Vec::new()
+        while_kids.push(loop_true)
+        while_kids.push(loop_block)
+        let looping = self.mk("While", true, for_start, whole_end, String.from(""), while_kids)
+
+        // `let mut __nova_it_N = it`
+        let let_name = self.named("Ident", it_start, it_end, &hidden)
+        let mut let_kids: Vec<usize> = Vec::new()
+        let_kids.push(let_name)
+        let_kids.push(0)
+        let_kids.push(iterable)
+        let binding = self.mk("Let", true, for_start, it_end, String.from(" mut"), let_kids)
+
+        // `if true { … }`
+        let mut then_kids: Vec<usize> = Vec::new()
+        then_kids.push(binding)
+        then_kids.push(looping)
+        let then_block = self.mk("Block", true, for_start, whole_end, String.from(""), then_kids)
+        let condition = self.true_literal_at(it_start)
+        let mut if_kids: Vec<usize> = Vec::new()
+        if_kids.push(condition)
+        if_kids.push(then_block)
+        if_kids.push(0)
+        return self.mk("If", true, for_start, whole_end, String.from(""), if_kids)
+    }
+
+    // Copie profonde d'un sous-arbre (l'indice 0 reste « absent »)
+    fn clone_tree(&mut self, node: usize) -> usize {
+        if node == 0 {
+            return 0
+        }
+        let n = self.nodes.get(node)
+        let name = String.from(&n.name)
+        let has_span = n.has_span
+        let start = n.start
+        let end = n.end
+        let text = String.from(&n.text)
+        let atoms = String.from(&n.atoms)
+        let old_kids = resolve::copy_usizes(&n.kids)
+        let mut kids: Vec<usize> = Vec::new()
+        let mut k: usize = 0
+        while k < old_kids.len() {
+            kids.push(self.clone_tree(*old_kids.get(k)))
+            k += 1
+        }
+        let index = self.mk(&name, has_span, start, end, atoms, kids)
+        return self.set_text(index, &text)
+    }
+
+    // `a::b::c` d'étendue `start..end`
+    fn path_expr(&mut self, start: usize, end: usize, names: &Vec<string>) -> usize {
+        let mut segments: Vec<usize> = Vec::new()
+        let mut k: usize = 0
+        while k < names.len() {
+            segments.push(self.named("Seg", start, end, names.get(k)))
+            k += 1
+        }
+        let path = self.mk("Path", true, start, end, String.from(""), segments)
+        return self.wrap("EPath", start, end, String.from(""), path)
+    }
+
+    // `base.name(args)` d'étendue `start..end`
+    fn method_call(&mut self, base: usize, name: &str, args: Vec<usize>, start: usize, end: usize) -> usize {
+        let field = self.named("Ident", start, end, name)
+        let mut member_kids: Vec<usize> = Vec::new()
+        member_kids.push(base)
+        member_kids.push(field)
+        let member = self.mk("Member", true, start, end, String.from(""), member_kids)
+        let mut call_kids: Vec<usize> = Vec::new()
+        call_kids.push(member)
+        call_kids.push(self.list(Vec::new()))
+        call_kids.push(self.list(args))
+        return self.mk("Call", true, start, end, String.from(""), call_kids)
+    }
+
+    fn text_literal(&mut self, value: &str, start: usize, end: usize) -> usize {
+        let literal = self.leaf("LStr", start, end, quote(value))
+        self.set_text(literal, value)
+        return self.wrap("Lit", start, end, String.from(""), literal)
+    }
+
+    // `format("a{}b{:>5}", x, y)` (nova.md §23.48) : voir `parser.rs::expand_format`
+    fn expand_format(&mut self, call: usize) -> usize {
+        let callee = self.kid(call, 0)
+        let type_args = self.kid(call, 1)
+        let args = self.kid(call, 2)
+        if self.kid_count(type_args) != 0 || !self.is(callee, "EPath") {
+            return call
+        }
+        let callee_path = self.kid(callee, 0)
+        if self.kid_count(callee_path) != 1 {
+            return call
+        }
+        if self.text_of(self.kid(callee_path, 0)) != "format" {
+            return call
+        }
+        if self.kid_count(args) == 0 {
+            return call
+        }
+        let first = self.kid(args, 0)
+        if !self.is(first, "Lit") {
+            return call
+        }
+        let literal = self.kid(first, 0)
+        if !self.is(literal, "LStr") {
+            return call
+        }
+        let whole_start = self.start_of(call)
+        let whole_end = self.end_of(call)
+        let literal_start = self.start_of(literal)
+        let literal_end = self.end_of(literal)
+        let format_text = self.text_of(literal)
+        let mut arguments: Vec<usize> = Vec::new()
+        let mut a: usize = 1
+        while a < self.kid_count(args) {
+            arguments.push(self.kid(args, a))
+            a += 1
+        }
+        let parsed = parse_format_string(&format_text, arguments.len())
+        if mem.str_len(&parsed.message) > 0 {
+            self.diagnostics.push(Diagnostic {
+                start: literal_start,
+                end: literal_end,
+                cause: String.from(&parsed.message),
+                expected: None,
+                found: None,
+                help: None,
+            })
+            return call
+        }
+        let mut reads: Vec<usize> = Vec::new()
+        let mut r: usize = 0
+        while r < arguments.len() {
+            reads.push(0)
+            r += 1
+        }
+        let mut p: usize = 0
+        while p < parsed.pieces.len() {
+            let piece = parsed.pieces.get(p)
+            if !piece.is_text && !piece.by_name {
+                let cell = reads.get_mut(piece.index)
+                *cell = *cell + 1
+            }
+            p += 1
+        }
+        let mut problems = false
+        let mut index: usize = 0
+        while index < arguments.len() {
+            let argument = *arguments.get(index)
+            let count = *reads.get(index)
+            if count == 0 {
+                let mut message = StringBuilder::new()
+                message.push_str("format : argument ")
+                push_usize(&mut message, index)
+                message.push_str(" inutilisé")
+                self.diagnostics.push(Diagnostic {
+                    start: self.start_of(argument),
+                    end: self.end_of(argument),
+                    cause: message.to_string(),
+                    expected: None,
+                    found: None,
+                    help: None,
+                })
+                problems = true
+            } else if count > 1 && !self.is_simple_place(argument) {
+                let mut message = StringBuilder::new()
+                message.push_str("format : argument ")
+                push_usize(&mut message, index)
+                message.push_str(" lu plusieurs fois, le lier d'abord à une variable")
+                self.diagnostics.push(Diagnostic {
+                    start: self.start_of(argument),
+                    end: self.end_of(argument),
+                    cause: message.to_string(),
+                    expected: None,
+                    found: None,
+                    help: None,
+                })
+                problems = true
+            }
+            index += 1
+        }
+        if problems {
+            return call
+        }
+        let mut new_names: Vec<string> = Vec::new()
+        new_names.push(String.from("std"))
+        new_names.push(String.from("fmt"))
+        new_names.push(String.from("Formatter"))
+        new_names.push(String.from("new"))
+        let new_path = self.path_expr(whole_start, whole_end, &new_names)
+        let mut start_kids: Vec<usize> = Vec::new()
+        start_kids.push(new_path)
+        start_kids.push(self.list(Vec::new()))
+        start_kids.push(self.list(Vec::new()))
+        let mut chain = self.mk("Call", true, whole_start, whole_end, String.from(""), start_kids)
+        let mut used: Vec<usize> = Vec::new()
+        let mut u: usize = 0
+        while u < arguments.len() {
+            used.push(0)
+            u += 1
+        }
+        let mut q: usize = 0
+        while q < parsed.pieces.len() {
+            let piece = parsed.pieces.get(q)
+            let piece_text = String.from(&piece.text)
+            if piece.is_text {
+                let value = self.text_literal(&piece_text, literal_start, literal_end)
+                let mut call_args: Vec<usize> = Vec::new()
+                call_args.push(value)
+                chain = self.method_call(chain, "lit", call_args, whole_start, whole_end)
+            } else {
+                let mut receiver: usize = 0
+                if piece.by_name {
+                    let mut one: Vec<string> = Vec::new()
+                    one.push(String.from(&piece.name))
+                    receiver = self.path_expr(literal_start, literal_end, &one)
+                } else {
+                    let original = *arguments.get(piece.index)
+                    let cell = used.get_mut(piece.index)
+                    if *cell == 0 {
+                        receiver = original
+                    } else {
+                        receiver = self.clone_tree(original)
+                    }
+                    *cell = *cell + 1
+                }
+                let mut method = "fmt_to@std.fmt.Display"
+                if ends_with(&piece_text, "?") {
+                    method = "debug_to@std.fmt.Debug"
+                }
+                let span_start = self.start_of(receiver)
+                let span_end = self.end_of(receiver)
+                let spec = self.text_literal(&piece_text, literal_start, literal_end)
+                let mut call_args: Vec<usize> = Vec::new()
+                call_args.push(chain)
+                call_args.push(spec)
+                chain = self.method_call(receiver, method, call_args, span_start, span_end)
+            }
+            q += 1
+        }
+        return self.method_call(chain, "finish", Vec::new(), whole_start, whole_end)
+    }
+
+    // chemin ou accès de champ : relire cette expression ne change rien
+    fn is_simple_place(&self, node: usize) -> bool {
+        if self.is(node, "EPath") {
+            return true
+        }
+        if self.is(node, "Member") || self.is(node, "Paren") {
+            return self.is_simple_place(self.kid(node, 0))
+        }
+        return false
+    }
+
+    // `true` d'étendue vide en `at`
+    fn true_literal_at(&mut self, at: usize) -> usize {
+        let literal = self.leaf("LBool", at, at, String.from(" true"))
+        return self.wrap("Lit", at, at, String.from(""), literal)
     }
 
     fn parse_match_stmt(&mut self, start: usize) -> Option<usize> {
@@ -2437,7 +2939,8 @@ impl Parser {
         kids.push(lhs)
         kids.push(self.list(Vec::new()))
         kids.push(args)
-        return Some(self.mk("Call", true, lhs_start, self.node_end(lhs_start), String.from(""), kids))
+        let call = self.mk("Call", true, lhs_start, self.node_end(lhs_start), String.from(""), kids)
+        return Some(self.expand_format(call))
     }
 
     // `<…>` n'est une liste d'arguments de type que si `(` suit le `>`

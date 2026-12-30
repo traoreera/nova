@@ -222,10 +222,13 @@ struct Summary {
     returns_static: bool,
     known: bool,
     stored: Vec<usize>,
+    // sous-ensemble de `args` lié au résultat par une sortie générique PAR VALEUR
+    // seulement (`CallOriginSummary::value_indices`) ; absent de `describe`
+    values: Vec<usize>,
 }
 
 fn copy_summary(s: &Summary) -> Summary {
-    return Summary { key: String.from(&s.key), args: resolve::copy_usizes(&s.args), returns_static: s.returns_static, known: s.known, stored: resolve::copy_usizes(&s.stored) }
+    return Summary { key: String.from(&s.key), args: resolve::copy_usizes(&s.args), returns_static: s.returns_static, known: s.known, stored: resolve::copy_usizes(&s.stored), values: resolve::copy_usizes(&s.values) }
 }
 
 fn push_list(out: &mut StringBuilder, v: &Vec<usize>) {
@@ -430,6 +433,39 @@ fn ast_type_mentions_type_param_by_value(nodes: &Vec<Node>, ty: usize, names: &V
     return false
 }
 
+// `ast_type_value_only` : paramètres de type, scalaires et conteneurs de la std
+// sans référence (`Option`, `Result`, `Vec`, `Box`) de tels types
+fn ast_type_value_only(nodes: &Vec<Node>, ty: usize, names: &Vec<string>) -> bool {
+    if is(nodes, ty, "TPath") {
+        let path = kid(nodes, ty, 0)
+        let n = kid_count(nodes, path)
+        if n == 0 {
+            return false
+        }
+        let last = text_of(nodes, kid(nodes, path, n - 1))
+        let args = kid(nodes, ty, 1)
+        if kid_count(nodes, args) == 0 && contains_str(names, &last) {
+            return true
+        }
+        if last != "Option" && last != "Result" && last != "Vec" && last != "Box" {
+            return false
+        }
+        let mut i: usize = 0
+        while i < kid_count(nodes, args) {
+            let arg = kid(nodes, args, i)
+            if is(nodes, arg, "Lifetime") || !ast_type_value_only(nodes, arg, names) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    if is(nodes, ty, "Array") {
+        return ast_type_value_only(nodes, kid(nodes, ty, 0), names)
+    }
+    return ast_type_cannot_carry_reference(nodes, ty)
+}
+
 fn ast_type_mentions_any_type_param(nodes: &Vec<Node>, ty: usize, names: &Vec<string>) -> bool {
     if is(nodes, ty, "TPath") {
         if last_segment_in(nodes, ty, names) {
@@ -544,13 +580,14 @@ fn call_origin_summary_for(nodes: &Vec<Node>, function: usize, ip: &ImplParams, 
     let stored = stored_argument_indices(nodes, function, ip)
     let output = kid(nodes, function, 4)
     if output == 0 {
-        return Summary { key: key, args: Vec::new(), returns_static: false, known: false, stored: stored }
+        return Summary { key: key, args: Vec::new(), returns_static: false, known: false, stored: stored, values: Vec::new() }
     }
     let output_lifetimes = lifetimes_of(nodes, output)
     let generic_params = type_param_names(nodes, function, ip)
     let generic_output = ast_type_mentions_type_param_by_value(nodes, output, &generic_params)
+    let value_output = ast_type_value_only(nodes, output, &generic_params)
     if output_lifetimes.len() == 0 && !generic_output {
-        return Summary { key: key, args: Vec::new(), returns_static: false, known: false, stored: stored }
+        return Summary { key: key, args: Vec::new(), returns_static: false, known: false, stored: stored, values: Vec::new() }
     }
     let mut output_names: Vec<string> = Vec::new()
     let mut has_elided = false
@@ -566,6 +603,7 @@ fn call_origin_summary_for(nodes: &Vec<Node>, function: usize, ip: &ImplParams, 
     }
     let returns_static = contains_str(&output_names, "static")
     let mut args: Vec<usize> = Vec::new()
+    let mut values: Vec<usize> = Vec::new()
     let mut argument_index: usize = 0
     let mut i: usize = 0
     while i < param_count(nodes, function) {
@@ -573,31 +611,40 @@ fn call_origin_summary_for(nodes: &Vec<Node>, function: usize, ip: &ImplParams, 
         let first = kid(nodes, param, 0)
         if is(nodes, first, "Receiver") {
             let lt = kid(nodes, first, 0)
-            let mut tied = generic_output
+            let mut by_lifetime = false
             let own_t39 = text_of(nodes, lt)
             if lt != 0 && contains_str(&output_names, &own_t39) {
-                tied = true
+                by_lifetime = true
             }
             if lt == 0 && has_elided {
-                tied = true
+                by_lifetime = true
             }
-            if tied {
+            if generic_output || by_lifetime {
                 args.push(argument_index)
+                // `&self` / `&mut self` : le résultat par valeur ne contient pas
+                // l'emprunt lui-même (un `self` par valeur, si)
+                if value_output && !by_lifetime && receiver_is_ref(nodes, first) {
+                    values.push(argument_index)
+                }
             }
         } else {
             let ty = kid(nodes, param, 1)
             let input = lifetimes_of(nodes, ty)
-            let mut linked = generic_output && !ast_type_cannot_carry_reference(nodes, ty)
+            let mut by_lifetime = false
             let mut l: usize = 0
             while l < input.len() {
                 let lt = input.get(l)
                 if lt != "" && contains_str(&output_names, lt) {
-                    linked = true
+                    by_lifetime = true
                 }
                 l += 1
             }
-            if linked {
+            if (generic_output && !ast_type_cannot_carry_reference(nodes, ty)) || by_lifetime {
                 args.push(argument_index)
+                // paramètre `&I` / `&mut I` : même raisonnement que pour le receveur
+                if value_output && !by_lifetime && is(nodes, ty, "Ref") {
+                    values.push(argument_index)
+                }
             }
         }
         argument_index += 1
@@ -616,7 +663,7 @@ fn call_origin_summary_for(nodes: &Vec<Node>, function: usize, ip: &ImplParams, 
     if args.len() == 0 && !returns_static && !fresh_generic {
         known = false
     }
-    return Summary { key: key, args: args, returns_static: returns_static, known: known, stored: stored }
+    return Summary { key: key, args: args, returns_static: returns_static, known: known, stored: stored, values: values }
 }
 
 fn join_key(owner: &str, slot: &str) -> string {
@@ -1436,8 +1483,26 @@ impl Owner {
                 let entry = self.c.r.program.methods.get(m)
                 return entry.sig.ret
             },
-            None => { return no_ty() },
+            None => {
+            },
         }
+        // propriétaire interface (appel à travers une borne) : signature déclarée
+        match self.c.r.interface_index(owner) {
+            Some(i) => {
+                let info = self.c.r.program.interfaces.get(i)
+                let mut j: usize = 0
+                while j < info.methods.len() {
+                    let m = info.methods.get(j)
+                    if m.name == slot {
+                        return m.sig.ret
+                    }
+                    j += 1
+                }
+            },
+            None => {
+            },
+        }
+        return no_ty()
     }
 
     // `lookup_method_sig` : méthode du type, ou de l'interface `type_name`
@@ -1859,6 +1924,13 @@ impl Owner {
             return no_ty()
         }
         if is(nodes, e, "Call") {
+            // type exact enregistré par le typage pour l'appel qui sert de base
+            // à un accès de champ (`v.get_mut(i).champ`)
+            let ref_key = check::span_key("@refcall:", start_of(nodes, e), end_of(nodes, e))
+            let ref_ty = self.fty(&ref_key)
+            if ref_ty != no_ty() {
+                return ref_ty
+            }
             let callee = kid(nodes, e, 0)
             let s = start_of(nodes, callee)
             let t = end_of(nodes, callee)
@@ -1952,6 +2024,19 @@ impl Owner {
     // `resolved_method`
     fn resolved_method(&mut self, s: usize, t: usize, ty: usize, method: &str) -> Resolved {
         let mut cur = self.strip_refs(ty)
+        // le type d'un champ `inner: I` (struct générique) s'écrit `Adt("I")` dans
+        // la table des structs : sous la borne `I: Interface` de l'`impl`, c'est
+        // le paramètre de type `I` (`self.inner.next()`)
+        let mut as_param = false
+        if self.kind(cur) == 10 {
+            let own_t26 = self.c.kids(cur)
+            if own_t26.len() == 0 {
+                let own_t27 = self.c.name(cur)
+                if self.bound_interfaces(&own_t27).is_some() {
+                    as_param = true
+                }
+            }
+        }
         let own_t25 = check::span_key("@autoderef:", s, t)
         if self.fty(&own_t25) != no_ty() {
             let inner = self.c.box_inner(cur)
@@ -1964,7 +2049,7 @@ impl Owner {
             let own_t24 = self.c.name(cur)
             return resolved(&own_t24, &plain)
         }
-        if self.kind(cur) == 15 {
+        if self.kind(cur) == 15 || as_param {
             let iface = self.recorded_choice("@bound", s, t)
             if iface != "" {
                 return resolved(&iface, &plain)
@@ -2167,7 +2252,12 @@ impl Owner {
         let mut cur = e
         let mut going = true
         while going {
-            let ty = self.place_ty(nodes, cur)
+            let mut ty = self.place_ty(nodes, cur)
+            // la racine peut être un appel qui rend une référence
+            // (`v.get_mut(i).champ`) : sa mutabilité est celle du chemin
+            if ty == no_ty() && is(nodes, cur, "Call") {
+                ty = self.expr_ty(nodes, cur)
+            }
             if self.is_ref_or_raw(ty) {
                 if self.c.flag(ty) {
                     mutable = true
@@ -2361,9 +2451,9 @@ impl Owner {
     }
 
     // origines d'un argument, ou de sa racine si elles sont vides
-    fn argument_origins(&mut self, nodes: &Vec<Node>, arg: usize) -> Vec<Origin> {
+    fn argument_origins(&mut self, nodes: &Vec<Node>, arg: usize, fallback: bool) -> Vec<Origin> {
         let mut origins = self.reference_origins(nodes, arg)
-        if origins.len() == 0 {
+        if origins.len() == 0 && fallback {
             let root = self.place_root(nodes, arg)
             if root.found {
                 origins.push(origin(1, &root.name))
@@ -2382,7 +2472,10 @@ impl Owner {
             let mut origins: Vec<Origin> = Vec::new()
             let mut i: usize = 0
             while i < args.len() {
-                let more = self.argument_origins(nodes, *args.get(i))
+                // une liaison passée par valeur transmet ce qu'elle porte, pas une
+                // référence vers elle-même
+                let by_name = is(nodes, *args.get(i), "EPath")
+                let more = self.argument_origins(nodes, *args.get(i), !by_name)
                 extend_unique(&mut origins, &more)
                 i += 1
             }
@@ -2435,7 +2528,7 @@ impl Owner {
                 let mut segs: Vec<string> = Vec::new()
                 segs.push(String.from(&path_receiver))
                 let mut more = self.path_reference_origins(&segs)
-                if more.len() == 0 {
+                if more.len() == 0 && !contains_usize(&summary.values, index) {
                     more.push(origin(1, &path_receiver))
                 }
                 extend_unique(&mut origins, &more)
@@ -2453,7 +2546,7 @@ impl Owner {
                 if argument == no_ty() {
                     return one_origin(3, "")
                 }
-                let more = self.argument_origins(nodes, argument)
+                let more = self.argument_origins(nodes, argument, !contains_usize(&summary.values, index))
                 extend_unique(&mut origins, &more)
             }
             k += 1
@@ -2887,6 +2980,18 @@ impl Owner {
         if self.known_without_reference(&info.root) {
             return
         }
+        // le type du champ receveur compte, pas celui de la racine
+        if is(nodes, callee, "Member") {
+            let mut receiver_ty = self.expr_ty(nodes, kid(nodes, callee, 0))
+            if receiver_ty != no_ty() {
+                while self.kind(receiver_ty) == 7 {
+                    receiver_ty = self.kid_ty(receiver_ty, 0)
+                }
+                if !self.c.is_error(receiver_ty) && !self.contains_ref(receiver_ty) {
+                    return
+                }
+            }
+        }
         let loc = self.find(&info.root)
         if !loc.found {
             return
@@ -2976,6 +3081,16 @@ impl Owner {
                         if mr.has_root {
                             self.check_method_receiver(&mr.root, mr.recv_mut, sig.self_ref, start_of(nodes, field), end_of(nodes, field), &field_name)
                         } else {
+                            // emplacement atteint à travers la référence que rend
+                            // un appel : une méthode `&mut self` exige que tout le
+                            // chemin soit `&mut`
+                            if sig.self_ref == 2 && !mr.recv_mut && self.place_ref_access(nodes, base) == 1 {
+                                let mut cause = StringBuilder::new()
+                                cause.push_str("appel de '")
+                                cause.push_str(&field_name)
+                                cause.push_str("' (&mut self) à travers une référence partagée")
+                                self.diag(start_of(nodes, field), end_of(nodes, field), cause.to_string(), Some(String.from("l'appel qui rend la référence doit la rendre mutable (`&mut`)")))
+                            }
                             let ignored = self.eval_place(nodes, base)
                         }
                         return
@@ -3167,7 +3282,9 @@ impl Owner {
                         let receiver = self.method_receiver_info(nodes, callee)
                         let is_field_call = is(nodes, callee, "Member")
                         if contains_usize(&summary.args, 0) {
-                            if receiver.found && receiver.self_ref != 0 {
+                            // résultat par valeur : l'emprunt du receveur reste temporaire,
+                            // rien n'est retenu
+                            if receiver.found && receiver.self_ref != 0 && !contains_usize(&summary.values, 0) {
                                 let mut kind: i64 = 1
                                 if receiver.self_ref == 2 {
                                     kind = 2
@@ -3420,10 +3537,35 @@ impl Owner {
         let phantom = no_ty() - self.phantom
         let depth = self.env.depth
         let persisted = self.persist_borrows(nodes, scrutinee, phantom, depth)
+        // `match it.next() { Some(x) => … }` avec `-> Option<T>` : l'emprunt du
+        // receveur ne passe pas à `x` (résumé « par valeur »), il finit avec
+        // l'évaluation du sujet
+        if persisted == 0 && self.value_only_receiver_call(nodes, scrutinee) {
+            self.clear_temp_borrows()
+        }
         if persisted > 0 {
             return phantom
         }
         return no_ty()
+    }
+
+    // `value_only_receiver_call`
+    fn value_only_receiver_call(&mut self, nodes: &Vec<Node>, expr: usize) -> bool {
+        let mut e = expr
+        while is(nodes, e, "Paren") {
+            e = kid(nodes, e, 0)
+        }
+        if !is(nodes, e, "Call") {
+            return false
+        }
+        match self.call_origin_summary(nodes, kid(nodes, e, 0)) {
+            Some(summary) => {
+                return summary.known && contains_usize(&summary.values, 0)
+            },
+            None => {
+                return false
+            },
+        }
     }
 
     fn analyze_statement(&mut self, nodes: &Vec<Node>, s: usize) {
@@ -4007,7 +4149,7 @@ impl Owner {
                 while q < param_count(nodes, function) {
                     let param = param_at(nodes, function, q)
                     let first = kid(nodes, param, 0)
-                    if is(nodes, first, "Receiver") && receiver_is_ref(nodes, first) {
+                    if is(nodes, first, "Receiver") {
                         self_elision = true
                     }
                     q += 1

@@ -14,6 +14,7 @@
 
 use std::collections::vec::Vec;
 use std::collections::hash_map::HashMap;
+use std::text;
 use std::text::StringBuilder;
 use parser::Node;
 use resolve::FnSig;
@@ -514,6 +515,19 @@ impl Mir {
         }
         if self.is(e, "Paren") {
             return self.expr_ty(self.kid(e, 0))
+        }
+        // `x?` : la valeur de `Ok`/`Some`
+        if self.is(e, "Question") {
+            let inner = self.expr_ty(self.kid(e, 0))
+            if inner == no_ty() || self.kind(inner) != 10 {
+                return no_ty()
+            }
+            let name = self.tname(inner)
+            let tail = text::substring(&name, ownership::last_colons_tail(&name), mem.str_len(&name))
+            if (tail == "Result" || tail == "Option") && self.tkids(inner).len() > 0 {
+                return self.kid_ty(inner, 0)
+            }
+            return no_ty()
         }
         if self.is(e, "Borrow") {
             let inner = self.expr_ty(self.kid(e, 0))
@@ -1635,6 +1649,19 @@ impl Mir {
     // `variant_pattern`
     fn variant_pattern(&mut self, p: usize, sty0: usize) -> usize {
         if sty0 == no_ty() {
+            // type du sujet inconnu (appel à travers une borne d'interface) : un
+            // motif nu à initiale majuscule est une variante si une enum en porte
+            // une de ce nom
+            if self.is(p, "PBind") {
+                let ident = self.kid(p, 0)
+                let name = self.text(ident)
+                if tree::starts_uppercase(&name) && self.o.any_enum_has_variant(&name) {
+                    let s = self.start(ident)
+                    let t = self.end(ident)
+                    let path = self.path_of(&name, s, t)
+                    return self.bare_variant(path, s, t)
+                }
+            }
             return p
         }
         let mut sty = sty0

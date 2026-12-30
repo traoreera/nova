@@ -320,10 +320,21 @@ pub(super) fn eval_binary(
     if matches!(op, BinaryOp::And | BinaryOp::Or) {
         return eval_short_circuit(op, left, right, gen);
     }
+    // hors arithmétique attendue (comparaison, opérande d'une condition), un
+    // littéral sans suffixe prend le type numérique de l'autre opérande :
+    // `n == -9_000_000_000` avec `n: i64` ne doit pas passer par `i32`
     let operand_expected = binary_operand_expected(op, gen);
-    gen.expected = operand_expected.clone();
+    let (left_expected, right_expected) = if operand_expected.is_some() {
+        (operand_expected.clone(), operand_expected)
+    } else {
+        (
+            partner_expected(op, left, right, gen),
+            partner_expected(op, right, left, gen),
+        )
+    };
+    gen.expected = left_expected;
     let left_result = eval_expr(left, gen);
-    gen.expected = operand_expected;
+    gen.expected = right_expected;
     let right_result = eval_expr(right, gen);
     gen.expected = None;
     let (lty, lval) = left_result?;
@@ -521,6 +532,17 @@ fn owned_text_temporary(expr: &Expr, gen: &FnGen) -> bool {
         } => false,
         _ => true,
     }
+}
+
+/// Type attendu pour `side` quand c'est un littéral sans suffixe et que
+/// l'autre opérande a un type numérique connu ; sinon rien. Les décalages en
+/// sont exclus : leur opérande droit n'a pas le type du gauche.
+fn partner_expected(op: BinaryOp, side: &Expr, other: &Expr, gen: &FnGen) -> Option<Ty> {
+    if matches!(op, BinaryOp::Shl | BinaryOp::Shr) || !types::is_untyped_literal_arithmetic(side) {
+        return None;
+    }
+    let ty = expr_ty(other, gen);
+    matches!(ty, Ty::Int { .. } | Ty::Float { .. }).then_some(ty)
 }
 
 /// Opérations dont le résultat a le type des opérandes : le type attendu

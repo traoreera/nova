@@ -183,7 +183,12 @@ impl Gen {
             return
         }
         let next_lty = *fields.get(idx)
-        let next_sem = self.field_decl_ty(&adt, idx)
+        // le type déclaré du champ (`L`) devient celui de l'instance (`User`)
+        let decl = self.field_decl_ty(&adt, idx)
+        let info = self.m.o.c.r.program.structs.get(self.struct_index(&adt))
+        let params = resolve::copy_strings(&info.type_params)
+        let args = self.tkids(p.sem)
+        let next_sem = self.inst(decl, &params, &args)
         let slot = self.fresh_var("pfld")
         self.wf("  {} = getelementptr {}, ptr {}, i32 0, i32 {}", s4(cp(&slot), container, cp(&p.ptr), num(idx)))
         p.ptr = slot
@@ -195,6 +200,21 @@ impl Gen {
     fn place_ptr(&mut self, e: usize) -> Place {
         if self.is(e, "Paren") {
             return self.place_ptr(self.kid(e, 0))
+        }
+        // appel qui rend une référence, base d'un accès (`v.get_mut(i).champ`) :
+        // la référence est rangée dans un emplacement, que `place_field_step`
+        // charge puis suit comme celle d'une liaison de type `&T`
+        if self.is(e, "Call") && self.call_ref_ty(e) != no_ty() {
+            let sem = self.call_ref_ty(e)
+            self.expected = no_ty()
+            let r = self.eval_expr(e)
+            if self.failed() {
+                return bad_place()
+            }
+            let slot = self.fresh_var("rref")
+            self.wf("  {} = alloca {}", s2(cp(&slot), self.ll(r.lty)))
+            self.wf("  store {} {}, ptr {}", s3(self.ll(r.lty), cp(&r.v), cp(&slot)))
+            return Place { lty: r.lty, ptr: slot, sem: sem }
         }
         if self.is(e, "EPath") {
             let parts = self.segs(self.kid(e, 0))

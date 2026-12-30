@@ -74,6 +74,29 @@ impl Gen {
     }
 
     // `is_place_in` (`types::is_place_expr_with`)
+    // type (une référence) enregistré par le typage pour l'appel `e` quand il
+    // sert de base à un accès de champ (`types::call_ref_key`)
+    fn call_ref_ty(&self, e: usize) -> usize {
+        let key = check::span_key("@refcall:", self.start(e), self.end(e))
+        return self.sem_ty(&key)
+    }
+
+    // `f().a.b` où `f()` rend une référence : emplacement atteint à travers
+    // elle, que l'appel de méthode emprunte sur place plutôt que de le copier
+    fn is_ref_rooted_place(&self, e: usize) -> bool {
+        if self.is(e, "Member") || self.is(e, "Index") {
+            let base = self.kid(e, 0)
+            if self.is(base, "Call") {
+                return self.call_ref_ty(base) != no_ty()
+            }
+            return self.is_ref_rooted_place(base)
+        }
+        if self.is(e, "Paren") {
+            return self.is_ref_rooted_place(self.kid(e, 0))
+        }
+        return false
+    }
+
     fn is_place_in(&self, e: usize) -> bool {
         if self.is(e, "EPath") {
             let parts = self.segs(self.kid(e, 0))
@@ -86,6 +109,28 @@ impl Gen {
             return self.word(e) == "Deref"
         }
         return false
+    }
+
+    // `unit_variant_ty` : type d'une variante d'enum nommée par `path`
+    // (arguments de type à déduire), `no_ty()` sinon
+    fn unit_variant_ty(&mut self, path: usize) -> usize {
+        let vr = self.variant_ref(path)
+        if !vr.found {
+            return no_ty()
+        }
+        let ei = self.enum_index(&vr.enum_name)
+        let mut nparams: usize = 0
+        if ei != no_ty() {
+            let info = self.m.o.c.r.program.enums.get(ei)
+            nparams = info.type_params.len()
+        }
+        let mut args: Vec<usize> = Vec::new()
+        let mut i: usize = 0
+        while i < nparams {
+            args.push(self.err_ty())
+            i += 1
+        }
+        return self.adt_ty(&vr.enum_name, args)
     }
 
     // `expr_ty`
@@ -101,21 +146,9 @@ impl Gen {
                 if st != no_ty() {
                     return st
                 }
-                let vr = self.variant_ref(path)
-                if vr.found {
-                    let ei = self.enum_index(&vr.enum_name)
-                    let mut nparams: usize = 0
-                    if ei != no_ty() {
-                        let info = self.m.o.c.r.program.enums.get(ei)
-                        nparams = info.type_params.len()
-                    }
-                    let mut args: Vec<usize> = Vec::new()
-                    let mut i: usize = 0
-                    while i < nparams {
-                        args.push(self.err_ty())
-                        i += 1
-                    }
-                    return self.adt_ty(&vr.enum_name, args)
+                let uv = self.unit_variant_ty(path)
+                if uv != no_ty() {
+                    return uv
                 }
                 let fv = self.function_value(path)
                 if fv.found {
@@ -126,6 +159,13 @@ impl Gen {
             let fv = self.function_value(path)
             if fv.found {
                 return fv.ty
+            }
+            // `Couleur::Rouge` : variante sans payload qualifiée
+            if self.binding_ty(parts.get(0)) == no_ty() {
+                let uv = self.unit_variant_ty(path)
+                if uv != no_ty() {
+                    return uv
+                }
             }
             let mut ty = self.binding_ty(parts.get(0))
             if ty == no_ty() {
@@ -588,6 +628,13 @@ impl Gen {
         let params = resolve::copy_strings(&info.type_params)
         if params.len() == 0 {
             return Vec::new()
+        }
+        // le type attendu fixe les arguments, comme dans le vérificateur
+        if self.expected != no_ty() && self.kind(self.expected) == 10 {
+            let expected_kids = self.tkids(self.expected)
+            if self.tname(self.expected) == name && expected_kids.len() == params.len() {
+                return resolve::copy_usizes(&expected_kids)
+            }
         }
         let mut fnames: Vec<string> = Vec::new()
         let mut ftys: Vec<usize> = Vec::new()

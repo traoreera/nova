@@ -1,0 +1,28 @@
+// §22.7 — `&p.left.name` sur une structure générique : le type du champ est
+// celui de l'instance (`User`), non le paramètre déclaré (`L`).
+// sortie: Awa
+// sortie: 32
+struct Paire<L, R> {
+    gauche: L,
+    droite: R,
+}
+
+struct User {
+    name: string,
+    age: i64,
+}
+
+fn lire(p: &Paire<User, i64>) -> i64 {
+    let nom: &string = &p.gauche.name
+    print(nom)
+    let age: &i64 = &p.gauche.age
+    let reste: &i64 = &p.droite
+    return *age + *reste
+}
+
+fn main() -> i32 {
+    let un: i64 = 1
+    let p: Paire<User, i64> = Paire { gauche: User { name: String.from("Awa"), age: 31 }, droite: un }
+    print(lire(&p))
+    return 0
+}

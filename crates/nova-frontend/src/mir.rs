@@ -557,6 +557,16 @@ impl<'a> FnCtx<'a> {
                 _ => None,
             },
             ExprKind::Paren(inner) => self.expr_ty(inner),
+            // `x?` : la valeur de `Ok`/`Some`. Sans cela, `match f()? { Row => … }`
+            // n'a pas de type de sujet et `Row` reste une liaison attrape-tout.
+            ExprKind::Try { expr: inner, .. } => match self.expr_ty(inner)? {
+                Ty::Adt { name, args }
+                    if matches!(name.rsplit("::").next(), Some("Result" | "Option")) =>
+                {
+                    args.into_iter().next()
+                }
+                _ => None,
+            },
             ExprKind::Borrow { mutable, expr, .. } => Some(Ty::Ref {
                 mutable: *mutable,
                 inner: Box::new(self.expr_ty(expr)?),
@@ -637,6 +647,30 @@ impl<'a> FnCtx<'a> {
     /// dispatch enum le traiterait en fourre-tout.
     fn variant_pattern(&self, pattern: &Pattern, sty: Option<&crate::types::Ty>) -> Pattern {
         let Some(mut sty) = sty else {
+            // type du sujet inconnu (`match self.inner.next()` : appel à travers
+            // une borne d'interface) : un motif nu à initiale majuscule est une
+            // variante (règle du langage) si une enum en porte une de ce nom
+            if let Pattern::Binding { name } = pattern {
+                if name.name.starts_with(|c: char| c.is_uppercase())
+                    && self
+                        .program
+                        .enums
+                        .values()
+                        .any(|e| e.variants.iter().any(|(n, _)| n == &name.name))
+                {
+                    return Pattern::TupleVariant {
+                        span: name.span,
+                        path: Path {
+                            segments: vec![PathSegment {
+                                name: name.name.clone(),
+                                span: name.span,
+                            }],
+                            span: name.span,
+                        },
+                        args: Vec::new(),
+                    };
+                }
+            }
             return pattern.clone();
         };
         // filtrage à travers une référence : le motif vise le type référencé

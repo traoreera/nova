@@ -46,7 +46,8 @@ fn int_literal_decimal(value: &str) -> Option<string> {
     }
 }
 
-// `float_literal` : suffixe et `_` ôtés, `.0` ajouté à un entier
+// `float_literal` : suffixe et `_` ôtés, `.0` ajouté à un entier ou avant
+// l'exposant (`1e20` devient `1.0e20`, que LLVM accepte)
 fn float_literal(value: &str) -> string {
     let mut body = String.from(value)
     if codegen::ends_with(&body, "f32") || codegen::ends_with(&body, "f64") {
@@ -57,10 +58,14 @@ fn float_literal(value: &str) -> string {
     let mut i: usize = 0
     while i < mem.str_len(&body) {
         let b = text::byte_at(&body, i)
+        if (b == 101 || b == 69) && !dotted {
+            out.push_str(".0")
+            dotted = true
+        }
         if b != 95 {
             out.push_byte(b)
         }
-        if b == 46 || b == 101 || b == 69 {
+        if b == 46 {
             dotted = true
         }
         i += 1

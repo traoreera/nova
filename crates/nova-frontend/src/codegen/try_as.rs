@@ -113,6 +113,13 @@ pub(super) fn emit_try_as(
         (Ty::Float { bits: sb }, Ty::Float { bits: db }) => {
             emit_try_as_float_float(&ta, *sb, *db, gen)
         }
+        (
+            Ty::Int {
+                signed: ss,
+                bits: sb,
+            },
+            Ty::Char,
+        ) => emit_try_as_int_char(&ta, *ss, *sb, gen),
         _ => Err(CodegenError::new(
             "try_as codegen: conversion numérique non supportée",
         )),
@@ -313,6 +320,36 @@ fn emit_try_as_int_int(
     }
     let cast = coerce(&ta.src_v, &ta.src_lty, &ta.dst, gen)?;
     emit_try_as_finish(ta, cond, cast, 0, gen)
+}
+
+/// `try_as<char>` depuis un entier : une valeur scalaire Unicode est dans
+/// `0..=0x10FFFF` hors des substituts `0xD800..=0xDFFF` (un négatif, vu
+/// comme non signé, dépasse la borne haute).
+fn emit_try_as_int_char(
+    ta: &TryAs,
+    ss: bool,
+    sb: u32,
+    gen: &mut FnGen,
+) -> Result<(LTy, String), CodegenError> {
+    if sb > 64 {
+        return Err(CodegenError::new(
+            "try_as codegen: entiers > 64 bits non supportés vers char",
+        ));
+    }
+    let wide = LTy::Int {
+        bits: 64,
+        signed: ss,
+    };
+    let wv = coerce(&ta.src_v, &ta.src_lty, &wide, gen)?;
+    let in_range = gen.fresh_var("tamax");
+    let _ = writeln!(gen.out, "  {in_range} = icmp ule i64 {wv}, 1114111");
+    let shifted = gen.fresh_var("tasub");
+    let _ = writeln!(gen.out, "  {shifted} = sub i64 {wv}, 55296");
+    let not_surrogate = gen.fresh_var("tasur");
+    let _ = writeln!(gen.out, "  {not_surrogate} = icmp uge i64 {shifted}, 2048");
+    let cond = gen.fresh_var("tac");
+    let _ = writeln!(gen.out, "  {cond} = and i1 {in_range}, {not_surrogate}");
+    emit_try_as_finish(ta, cond, wv, 0, gen)
 }
 
 /// Émet `c = icmp ule src, max_val` avec la source vue comme non signée

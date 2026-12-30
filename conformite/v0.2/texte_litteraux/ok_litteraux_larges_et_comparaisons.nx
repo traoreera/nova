@@ -1,0 +1,21 @@
+// §22.6 — un littéral sans suffixe prend le type numérique de l'autre opérande
+// d'une comparaison ou d'une opération : `n == -9_000_000_000` avec `n: i64`
+// ne passe pas par `i32` (ses bits de poids fort seraient perdus).
+// sortie: 1 1 1 1 0
+// sortie: 1 0
+fn oui(b: bool) -> i64 {
+    if b {
+        return 1
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    let n: i64 = -9_000_000_000
+    let m: i64 = 5_000_000_000
+    let u: u64 = 4_000_000_000
+    print(oui(n == -9_000_000_000), oui(m < 9_000_000_000), oui(n + 5_000_000_000 < 0), oui(u > 3_000_000_000), oui(n != -9_000_000_000))
+    let petit: i32 = 7
+    print(oui(petit == 7), oui(petit > 8))
+    return 0
+}

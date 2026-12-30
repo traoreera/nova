@@ -64,17 +64,25 @@ struct Catalog {
     locals: std::cell::RefCell<HashSet<String>>,
     /// noms qualifiés des interfaces déclarées dans le projet
     interfaces: HashSet<String>,
+    /// variantes nues visibles dans le module qui déclare leur enum :
+    /// `module::Variante` → `module::Enum::Variante`. Une variante nommée
+    /// par deux enums du même module n'y figure pas (elle reste ambiguë).
+    local_variants: HashMap<String, String>,
 }
 
 pub fn load(root: &Path) -> Result<LoadedProject, String> {
-    load_with_overrides(root, &HashMap::new())
+    let mut project = load_with_overrides(root, &HashMap::new())?;
+    prune_std(&mut project);
+    Ok(project)
 }
 
 /// `load` avec des textes qui remplacent ceux du disque, indexés par le
 /// chemin canonique du fichier : utilisé par le serveur de langage pour
 /// analyser les tampons non enregistrés. Un fichier sans `mod` déclaré
 /// est quand même chargé ; les textes des fichiers non surchargés sont
-/// lus normalement.
+/// lus normalement. Contrairement à `load`, toute la std reste chargée
+/// (complétion de `use std::…`, survol) : `prune_std` ne sert qu'à la
+/// compilation.
 pub fn load_with_overrides(
     root: &Path,
     overrides: &HashMap<PathBuf, String>,
@@ -103,6 +111,96 @@ pub fn load_with_overrides(
     );
     load_std(overrides, &mut visited, &mut project);
     Ok(project)
+}
+
+/// Modules de la std chargés pour tout programme : ceux que le compilateur
+/// nomme lui-même (`Option`/`Result`, `Ord`, `Box`, `Vec`, `Iterator` pour `for x in it`, les erreurs d'E/S,
+/// `StringBuilder`). Les autres ne le sont que si le programme les cite.
+const STD_BASE_MODULES: [&str; 7] = ["core", "cmp", "boxed", "collections", "iter", "io", "text"];
+
+/// Les `m` des occurrences `std::m` d'un texte source (commentaires et
+/// chaînes comprises : une sur-approximation charge un module de trop, jamais
+/// un de moins).
+fn std_references(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i + 5 <= bytes.len() {
+        if &bytes[i..i + 5] == b"std::" {
+            let mut j = i + 5;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if j > i + 5 {
+                found.push(text[i + 5..j].to_string());
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    // `format(…)` est réécrit par le parseur en appels à `std::fmt` (§23.48)
+    if text.contains("format(") {
+        found.push("fmt".to_string());
+    }
+    found
+}
+
+/// Retire du projet les modules de la std que ni le programme ni un module
+/// retenu ne cite (`std::nom`, transitivement) : leur IR, leurs unités C
+/// compagnons et leurs bibliothèques `@link` ne pèsent alors pas sur un
+/// programme qui ne s'en sert pas (`nova.md` §23.46). `std/mod.nx` reste.
+fn prune_std(project: &mut LoadedProject) {
+    let top = |file: &ProjectFile| -> Option<String> {
+        match file.module_path.as_slice() {
+            [root, name, ..] if root == "std" => Some(name.clone()),
+            _ => None,
+        }
+    };
+    let declared: HashSet<String> = project
+        .files
+        .iter()
+        .filter_map(|file| match file.module_path.as_slice() {
+            [root, name] if root == "std" => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut kept: HashSet<String> = STD_BASE_MODULES
+        .iter()
+        .filter(|name| declared.contains(**name))
+        .map(|name| name.to_string())
+        .collect();
+    loop {
+        let mut grew = false;
+        for file in &project.files {
+            let reads = match top(file) {
+                Some(name) => kept.contains(&name),
+                None => file.module_path.first().map(String::as_str) != Some("std"),
+            };
+            if !reads {
+                continue;
+            }
+            for name in std_references(file.source.text()) {
+                if declared.contains(&name) && kept.insert(name) {
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let mut removed: HashSet<PathBuf> = HashSet::new();
+    project.files.retain(|file| match top(file) {
+        Some(name) if !kept.contains(&name) => {
+            removed.insert(file.source.path().to_path_buf());
+            false
+        }
+        _ => true,
+    });
+    project
+        .diagnostics
+        .retain(|located| !removed.contains(located.source.path()));
 }
 
 /// Texte d'un fichier source : surcharge du tampon si présente, sinon
@@ -507,6 +605,7 @@ fn build_catalog(files: &[ProjectFile]) -> Catalog {
             .insert(format!("core::ffi::{name}"), SymbolKind::Type);
     }
 
+    let mut ambiguous_locals: HashSet<String> = HashSet::new();
     for file in files {
         let module = join_path(&file.module_path);
         catalog.modules.insert(module.clone());
@@ -522,10 +621,17 @@ fn build_catalog(files: &[ProjectFile]) -> Catalog {
                     let enum_path = qualify(&file.module_path, &decl.name.name);
                     catalog.symbols.insert(enum_path.clone(), SymbolKind::Type);
                     for variant in &decl.variants {
-                        catalog.symbols.insert(
-                            format!("{enum_path}::{}", variant.name.name),
-                            SymbolKind::Variant,
-                        );
+                        let full = format!("{enum_path}::{}", variant.name.name);
+                        catalog.symbols.insert(full.clone(), SymbolKind::Variant);
+                        let local = qualify(&file.module_path, &variant.name.name);
+                        match catalog.local_variants.entry(local) {
+                            std::collections::hash_map::Entry::Occupied(taken) => {
+                                ambiguous_locals.insert(taken.key().clone());
+                            }
+                            std::collections::hash_map::Entry::Vacant(free) => {
+                                free.insert(full);
+                            }
+                        }
                     }
                 }
                 TopLevelItem::Interface(decl) => {
@@ -551,6 +657,9 @@ fn build_catalog(files: &[ProjectFile]) -> Catalog {
                 _ => {}
             }
         }
+    }
+    for name in ambiguous_locals {
+        catalog.local_variants.remove(&name);
     }
     catalog
 }
@@ -615,6 +724,14 @@ fn resolve_reference(
                 (local, &segments[1..])
             } else if catalog.kind(first).is_some() || catalog.modules.contains(first) {
                 (first.clone(), &segments[1..])
+            } else if let Some(variant) = catalog
+                .local_variants
+                .get(&local)
+                .filter(|_| segments.len() == 1)
+            {
+                // variante nue d'un enum du module courant : elle prime sur
+                // celle, de même nom, d'un autre module (`Other` et `std::io`)
+                return Some((variant.clone(), SymbolKind::Variant));
             } else {
                 return None;
             }
@@ -967,12 +1084,27 @@ fn normalize_expr(
     }
 }
 
+/// `x.m(..)` arrive comme le chemin `[x, m]`, que rien ne distingue de
+/// `x::m(..)` dans l'AST. Quand `x` est une liaison locale (ou `self`) et que
+/// les deux segments sont séparés par un seul caractère (le `.`, pas `::`),
+/// c'est un appel de méthode : le requalifier en fonction libre de même nom
+/// (`self.int(5)` → `int(5)`) changerait le programme sans le dire.
+fn is_receiver_call_path(path: &crate::ast::Path, catalog: &Catalog) -> bool {
+    let [first, second] = path.segments.as_slice() else {
+        return false;
+    };
+    second.span.start == first.span.end + 1 && catalog.locals.borrow().contains(&first.name)
+}
+
 fn normalize_call_path(
     path: &mut crate::ast::Path,
     current: &[String],
     aliases: &HashMap<String, String>,
     catalog: &Catalog,
 ) {
+    if is_receiver_call_path(path, catalog) {
+        return;
+    }
     let Some((resolved, kind)) = resolve_reference(path, current, aliases, catalog) else {
         return;
     };
