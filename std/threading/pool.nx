@@ -1,0 +1,281 @@
+// Pool de threads `ThreadPool<T>` (nova.md §23.16) : un nombre fixe de threads
+// qui exécutent chacun, pour chaque travail `T` reçu, le gestionnaire
+// `fn(T)` fixé à la création (pas de fermetures : l'état passe par `T`, par
+// exemple des `Shared<…>`).
+//
+// Usage :
+//   use std::threading::Send;
+//   use std::threading::Shared;
+//   use std::threading::AtomicI64;
+//   use std::threading::pool::ThreadPool;
+//
+//   fn traiter(compteur: Shared<AtomicI64>) { compteur.get().fetch_add(1) }
+//   let total: Shared<AtomicI64> = Shared::new(AtomicI64::new(0))
+//   let pool: ThreadPool<Shared<AtomicI64>> = ThreadPool::new(4, traiter)
+//   pool.submit(total.clone())
+//   let faits = pool.join()          // attend les travaux en file et en cours
+//
+// File d'attente : `ThreadPool::new` crée une file NON BORNÉE (`submit` ne
+// bloque jamais) ; `ThreadPool::bounded(workers, capacité, handler)` borne le
+// nombre de travaux EN ATTENTE (hors travaux en cours d'exécution) : `submit`
+// bloque tant que la file est pleine, `try_submit` rend le travail refusé.
+//
+// Arrêt : `join(self)` ferme la file, laisse les threads vider ce qui est déjà
+// en file puis les joint, et rend le nombre de travaux exécutés. Détruire le
+// pool sans `join` fait la même chose (aucun thread ni travail n'est abandonné,
+// rien ne fuit) : la destruction attend donc la fin des travaux déjà soumis.
+// `shutdown(&mut self)` fait la même chose sans consommer le pool : ensuite
+// `submit` rend `false`.
+//
+// Un `panic` ou une exception qui sort du gestionnaire termine le programme
+// (comme dans `main` ou dans un `Thread`). Un gestionnaire qui soumet au pool
+// qui l'exécute (par un `Shared<ThreadPool<T>>`) peut bloquer si la file est
+// bornée et pleine. `T` doit être `Send` (sans référence).
+
+use std::threading::Send;
+use std::threading::Shared;
+use std::threading::Thread;
+use std::threading::Mutex;
+use std::threading::Condition;
+use std::threading::spawn;
+use std::collections::vec::Vec;
+use std::collections::vec_deque::VecDeque;
+
+struct PoolState<T> {
+    queue: VecDeque<T>,
+    // plus aucun travail ne sera accepté ; les threads s'arrêtent file vidée
+    closed: bool,
+    // travaux en cours d'exécution
+    active: i64,
+    // travaux terminés
+    completed: i64,
+}
+
+// Ce que partagent les threads du pool et son propriétaire.
+struct PoolCore<T> {
+    state: Mutex<PoolState<T>>,
+    // un travail est arrivé, ou la file est fermée
+    work: Condition,
+    // une place s'est libérée dans la file bornée
+    space: Condition,
+    // la file est vide et plus aucun travail ne tourne
+    idle: Condition,
+    handler: fn(T),
+    // travaux en attente au plus ; 0 = file non bornée
+    capacity: usize,
+}
+
+struct WorkerStart<T> {
+    core: Shared<PoolCore<T>>,
+}
+
+// Prochain travail, en attendant qu'il y en ait ; `None` quand la file est
+// fermée et vide. Le verrou est rendu au retour.
+fn next_job<T>(core: &PoolCore<T>) -> Option<T> {
+    let mut gate = core.state.lock()
+    while gate.get().queue.len() == 0 && !gate.get().closed {
+        core.work.wait(&mut gate)
+    }
+    let state: &mut PoolState<T> = gate.get_mut()
+    let job: Option<T> = state.queue.pop_front()
+    if job.is_some() {
+        state.active += 1
+        core.space.notify_one()
+    }
+    return job
+}
+
+// Note la fin d'un travail ; réveille `wait_idle` quand tout est fini.
+fn finish_job<T>(core: &PoolCore<T>) {
+    let mut gate = core.state.lock()
+    let state: &mut PoolState<T> = gate.get_mut()
+    state.active -= 1
+    state.completed += 1
+    if state.active == 0 && state.queue.len() == 0 {
+        core.idle.notify_all()
+    }
+}
+
+// Ferme la file : plus aucun travail n'est accepté, les threads se terminent
+// quand elle est vide.
+fn close_queue<T>(core: &PoolCore<T>) {
+    let mut gate = core.state.lock()
+    let state: &mut PoolState<T> = gate.get_mut()
+    state.closed = true
+    core.work.notify_all()
+    core.space.notify_all()
+}
+
+// Un thread du pool : exécute les travaux jusqu'à la fermeture de la file
+// vidée. Rend le nombre de travaux qu'il a exécutés.
+fn pool_worker<T>(start: WorkerStart<T>) -> i64 {
+    let core: &PoolCore<T> = start.core.get()
+    let mut ran: i64 = 0
+    while true {
+        let job: Option<T> = next_job(core)
+        match job {
+            Some(work) => {
+                (core.handler)(work)
+                finish_job(core)
+                ran += 1
+            },
+            None => {
+                return ran
+            },
+        }
+    }
+    return ran
+}
+
+// Pool de threads exécutant un `fn(T)` sur chaque travail soumis.
+struct ThreadPool<T> {
+    core: Shared<PoolCore<T>>,
+    threads: Vec<Thread<i64>>,
+}
+
+// Lance `count` threads sur le cœur partagé.
+fn spawn_workers<T: Send>(shared: &Shared<PoolCore<T>>, count: usize) -> Vec<Thread<i64>> {
+    let mut threads: Vec<Thread<i64>> = Vec::new()
+    let mut i: usize = 0
+    while i < count {
+        let entry: fn(WorkerStart<T>) -> i64 = pool_worker
+        threads.push(spawn(entry, WorkerStart { core: shared.clone() }))
+        i += 1
+    }
+    return threads
+}
+
+fn at_least_one(workers: usize) -> usize {
+    if workers == 0 {
+        return 1
+    }
+    return workers
+}
+
+fn empty_state<T>() -> PoolState<T> {
+    return PoolState { queue: VecDeque::new(), closed: false, active: 0, completed: 0 }
+}
+
+impl<T: Send> ThreadPool<T> {
+    // Pool de `workers` threads (au moins 1) à file NON BORNÉE.
+    fn new(workers: usize, handler: fn(T)) -> ThreadPool<T> {
+        // (les valeurs sont liées avant le littéral : l'analyse d'emprunts ne suit
+        // pas un `fn(T)` passé en argument d'un appel qui renvoie un type générique)
+        let count: usize = at_least_one(workers)
+        let state: PoolState<T> = empty_state()
+        let gate: Mutex<PoolState<T>> = Mutex::new(state)
+        let work: Condition = Condition::new()
+        let space: Condition = Condition::new()
+        let idle: Condition = Condition::new()
+        let shared: Shared<PoolCore<T>> = Shared::new(PoolCore { state: gate, work: work, space: space, idle: idle, handler: handler, capacity: 0 })
+        let threads: Vec<Thread<i64>> = spawn_workers(&shared, count)
+        return ThreadPool { core: shared, threads: threads }
+    }
+
+    // Pool de `workers` threads (au moins 1) dont la file garde au plus
+    // `capacity` travaux en attente (0 = non bornée).
+    fn bounded(workers: usize, capacity: usize, handler: fn(T)) -> ThreadPool<T> {
+        let count: usize = at_least_one(workers)
+        let state: PoolState<T> = empty_state()
+        let gate: Mutex<PoolState<T>> = Mutex::new(state)
+        let work: Condition = Condition::new()
+        let space: Condition = Condition::new()
+        let idle: Condition = Condition::new()
+        let shared: Shared<PoolCore<T>> = Shared::new(PoolCore { state: gate, work: work, space: space, idle: idle, handler: handler, capacity: capacity })
+        let threads: Vec<Thread<i64>> = spawn_workers(&shared, count)
+        return ThreadPool { core: shared, threads: threads }
+    }
+}
+
+impl<T> ThreadPool<T> {
+    // Nombre de threads du pool.
+    fn workers(&self) -> usize {
+        return self.threads.len()
+    }
+
+    // Confie `job` au pool ; `false` (et le travail est détruit) si le pool est
+    // fermé par `shutdown`. Dans une file bornée pleine, attend qu'une place se
+    // libère (ou la fermeture).
+    fn submit(&self, job: T) -> bool {
+        let core: &PoolCore<T> = self.core.get()
+        let mut gate = core.state.lock()
+        if core.capacity > 0 {
+            while gate.get().queue.len() >= core.capacity && !gate.get().closed {
+                core.space.wait(&mut gate)
+            }
+        }
+        if gate.get().closed {
+            return false
+        }
+        let state: &mut PoolState<T> = gate.get_mut()
+        state.queue.push_back(job)
+        core.work.notify_one()
+        return true
+    }
+
+    // Comme `submit`, sans attendre : `None` si le travail est accepté, `Some(job)`
+    // (le travail rendu) si la file bornée est pleine ou le pool fermé.
+    fn try_submit(&self, job: T) -> Option<T> {
+        let core: &PoolCore<T> = self.core.get()
+        let mut gate = core.state.lock()
+        if gate.get().closed || (core.capacity > 0 && gate.get().queue.len() >= core.capacity) {
+            return Some(job)
+        }
+        let state: &mut PoolState<T> = gate.get_mut()
+        state.queue.push_back(job)
+        core.work.notify_one()
+        return None
+    }
+
+    // Attend que la file soit vide et qu'aucun travail ne tourne (le pool reste utilisable).
+    fn wait_idle(&self) {
+        let core: &PoolCore<T> = self.core.get()
+        let mut gate = core.state.lock()
+        while gate.get().queue.len() > 0 || gate.get().active > 0 {
+            core.idle.wait(&mut gate)
+        }
+    }
+
+    // Travaux en attente dans la file (hors travaux en cours).
+    fn pending(&self) -> usize {
+        let core: &PoolCore<T> = self.core.get()
+        let gate = core.state.lock()
+        return gate.get().queue.len()
+    }
+
+    // Travaux terminés depuis la création.
+    fn completed(&self) -> i64 {
+        let core: &PoolCore<T> = self.core.get()
+        let gate = core.state.lock()
+        return gate.get().completed
+    }
+
+    // Ferme la file (les `submit` suivants rendent `false`), attend les travaux en
+    // file et en cours, joint les threads ; sans effet la seconde fois.
+    fn shutdown(&mut self) {
+        close_queue(self.core.get())
+        let mut joining: bool = true
+        while joining {
+            match self.threads.pop() {
+                Some(thread) => {
+                    thread.join()
+                },
+                None => {
+                    joining = false
+                },
+            }
+        }
+    }
+
+    // Arrêt propre : rend le nombre total de travaux exécutés.
+    fn join(self) -> i64 {
+        let mut me: ThreadPool<T> = self
+        me.shutdown()
+        return me.completed()
+    }
+
+    // Une destruction sans `join` attend aussi la fin des travaux soumis.
+    fn drop(&mut self) {
+        self.shutdown()
+    }
+}

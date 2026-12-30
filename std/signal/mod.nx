@@ -1,0 +1,264 @@
+// Signaux POSIX : surveiller, lire, attendre, ignorer (nova.md §23.NN).
+//
+//   use std::signal;
+//   use std::signal::Signal;
+//   signal::watch(Signal::Interrupt)?              // Ctrl-C ne tue plus le programme
+//   while !signal::wait(Signal::Interrupt, 100) {  // 100 ms de sommeil passif par tour
+//       travailler()
+//   }
+//   print("arrêt demandé")
+//
+// `watch` installe un gestionnaire (`sigaction`) qui ne fait que lever un
+// drapeau et réveiller `wait` : on lit ensuite l'événement depuis le code
+// ordinaire (`caught` regarde, `take` regarde et remet à zéro, `wait` attend
+// puis fait comme `take`). Aucune fonction NOVA ne s'exécute dans le
+// gestionnaire. Un signal reçu plusieurs fois avant d'être lu ne compte
+// qu'une fois.
+//
+// Le gestionnaire est installé SANS `SA_RESTART` : un appel système bloquant
+// du thread qui reçoit le signal rend `EINTR` plutôt que de reprendre. La std
+// de `networking` (`accept`, `read`, `write`, `connect`), de `process` et de
+// `threading` reprend d'elle-même sur `EINTR` : un signal n'y fait donc jamais
+// échouer d'opération, mais ne les interrompt pas non plus — pour sortir d'un
+// `accept`, voir `http::Running::stop` plus bas. La lecture de l'entrée
+// standard (`io::read_line`, `io::read_all`) n'est PAS reprise : elle rend
+// `Err(IoError::Other(4))` (`EINTR`, `code() == 4` sous Linux) ; le programme
+// regarde alors `take` pour savoir si c'est un signal surveillé.
+//
+// Avec plusieurs threads, le noyau livre un signal envoyé au processus à
+// n'importe quel thread qui ne le masque pas : le drapeau est commun et
+// `wait` se réveille quel que soit le thread récepteur.
+//
+// Arrêter proprement un `std::http::Server` sur Ctrl-C :
+//
+//   signal::watch(Signal::Interrupt)?
+//   signal::watch(Signal::Terminate)?
+//   let en_marche = serveur.listen("0.0.0.0", 8080, 4)?
+//   let mut arret = false
+//   while !arret {
+//       if signal::wait(Signal::Interrupt, 200) || signal::take(Signal::Terminate) {
+//           arret = true
+//       }
+//   }
+//   let servies = en_marche.stop()                 // sort les threads d'`accept`, puis les joint
+//
+// Plateforme : POSIX (testé sous Linux, glibc).
+
+use std::collections::vec::Vec;
+use std::io;
+use std::io::Done;
+use std::io::IoError;
+
+// ----- fonctions C de l'unité compagnon `mod.c` (nova.md §23.20) -----
+
+@extern("C")
+fn nova_rt_signal_number(kind: i32) -> i32
+
+@extern("C")
+fn nova_rt_signal_watch(kind: i32) -> i32
+
+@extern("C")
+fn nova_rt_signal_ignore(kind: i32) -> i32
+
+@extern("C")
+fn nova_rt_signal_reset(kind: i32) -> i32
+
+@extern("C")
+fn nova_rt_signal_caught(kind: i32) -> i32
+
+@extern("C")
+fn nova_rt_signal_take(kind: i32) -> i32
+
+@extern("C")
+fn nova_rt_signal_send_self(kind: i32) -> i32
+
+@extern("C")
+fn nova_rt_signal_send_process(kind: i32) -> i32
+
+@extern("C")
+fn nova_rt_signal_wait(mask: i32, timeout_ms: i64) -> i32
+
+// Les signaux gérés. `Pipe` : écrire sur un tube fermé tue le processus par
+// défaut ; avec `watch` ou `ignore` l'écriture échoue en `EPIPE` (la std de
+// `networking` ne déclenche déjà jamais SIGPIPE). `Child` : fin d'un processus
+// fils (`SA_NOCLDSTOP` : les arrêts ne comptent pas).
+enum Signal {
+    // SIGINT, Ctrl-C
+    Interrupt,
+    // SIGTERM, demande d'arrêt (`kill`, systemd, docker stop)
+    Terminate,
+    // SIGHUP, terminal fermé ou demande de rechargement
+    Hangup,
+    // SIGUSR1
+    User1,
+    // SIGUSR2
+    User2,
+    // SIGPIPE
+    Pipe,
+    // SIGCHLD
+    Child,
+    // SIGALRM
+    Alarm,
+}
+
+impl Signal {
+    // Rang dans l'enum, tel que le compagnon C le connaît.
+    fn index(&self) -> i32 {
+        match self {
+            Interrupt => { return 0 },
+            Terminate => { return 1 },
+            Hangup => { return 2 },
+            User1 => { return 3 },
+            User2 => { return 4 },
+            Pipe => { return 5 },
+            Child => { return 6 },
+            Alarm => { return 7 },
+        }
+    }
+
+    // Numéro du signal sur la plateforme (2 pour `Interrupt` sous Linux).
+    fn number(&self) -> i32 {
+        let mut number: i32 = 0
+        unsafe { number = nova_rt_signal_number(self.index()) }
+        return number
+    }
+
+    // Nom POSIX, sans le préfixe `SIG`.
+    fn name(&self) -> &str {
+        match self {
+            Interrupt => { return "INT" },
+            Terminate => { return "TERM" },
+            Hangup => { return "HUP" },
+            User1 => { return "USR1" },
+            User2 => { return "USR2" },
+            Pipe => { return "PIPE" },
+            Child => { return "CHLD" },
+            Alarm => { return "ALRM" },
+        }
+    }
+
+    // Copie de la valeur (un `enum` NOVA se déplace : les fonctions de ce
+    // module prennent le signal par valeur, `copy` sert à en réutiliser un).
+    fn copy(&self) -> Signal {
+        match self {
+            Interrupt => { return Signal::Interrupt },
+            Terminate => { return Signal::Terminate },
+            Hangup => { return Signal::Hangup },
+            User1 => { return Signal::User1 },
+            User2 => { return Signal::User2 },
+            Pipe => { return Signal::Pipe },
+            Child => { return Signal::Child },
+            Alarm => { return Signal::Alarm },
+        }
+    }
+
+    // Signal de rang `index` (0 à 7), `None` au-delà.
+    fn from_index(index: i32) -> Option<Signal> {
+        match index {
+            0 => { return Some(Signal::Interrupt) },
+            1 => { return Some(Signal::Terminate) },
+            2 => { return Some(Signal::Hangup) },
+            3 => { return Some(Signal::User1) },
+            4 => { return Some(Signal::User2) },
+            5 => { return Some(Signal::Pipe) },
+            6 => { return Some(Signal::Child) },
+            7 => { return Some(Signal::Alarm) },
+            _ => { return None },
+        }
+    }
+}
+
+fn outcome(status: i32) -> Result<Done, IoError> {
+    if status != 0 {
+        return Err(io::last_error())
+    }
+    return Ok(Done { })
+}
+
+// Surveille `sig` : il ne tue plus le processus, il lève un drapeau. Les
+// signaux reçus avant l'appel ne sont pas rattrapés ; un drapeau déjà levé
+// n'est pas remis à zéro (`take` pour cela). Peut être rappelé sans effet.
+fn watch(sig: Signal) -> Result<Done, IoError> {
+    let mut status: i32 = 0
+    unsafe { status = nova_rt_signal_watch(sig.index()) }
+    return outcome(status)
+}
+
+// Vrai si `sig` a été reçu depuis la dernière lecture par `take`/`wait` (ou
+// `reset`). Ne remet rien à zéro.
+fn caught(sig: Signal) -> bool {
+    let mut flag: i32 = 0
+    unsafe { flag = nova_rt_signal_caught(sig.index()) }
+    return flag != 0
+}
+
+// Comme `caught`, et remet le drapeau à zéro : un signal est compté une fois.
+fn take(sig: Signal) -> bool {
+    let mut flag: i32 = 0
+    unsafe { flag = nova_rt_signal_take(sig.index()) }
+    return flag != 0
+}
+
+// Ignore `sig` (`SIG_IGN`). Un drapeau déjà levé reste lisible.
+fn ignore(sig: Signal) -> Result<Done, IoError> {
+    let mut status: i32 = 0
+    unsafe { status = nova_rt_signal_ignore(sig.index()) }
+    return outcome(status)
+}
+
+// Rétablit le comportement par défaut du système (`SIG_DFL` : par exemple,
+// `Interrupt` et `Terminate` tuent de nouveau le processus) et efface le
+// drapeau.
+fn reset(sig: Signal) -> Result<Done, IoError> {
+    let mut status: i32 = 0
+    unsafe { status = nova_rt_signal_reset(sig.index()) }
+    return outcome(status)
+}
+
+// Envoie `sig` au thread appelant (`raise`), de façon synchrone : si `sig` est
+// surveillé, son drapeau est levé au retour. Si `sig` n'est ni surveillé ni
+// ignoré, son comportement par défaut s'applique — pour la plupart, la mort
+// du processus. Prévu pour les tests.
+fn send_self(sig: Signal) -> Result<Done, IoError> {
+    let mut status: i32 = 0
+    unsafe { status = nova_rt_signal_send_self(sig.index()) }
+    return outcome(status)
+}
+
+// Envoie `sig` au processus (`kill(getpid(), sig)`), comme le ferait un autre
+// processus : le noyau choisit un thread qui ne le masque pas (en pratique le
+// principal) et le drapeau se lève de façon asynchrone — utiliser `wait`
+// plutôt que `caught` juste après. Utilisable depuis un autre thread pour
+// réveiller le thread principal.
+fn send_process(sig: Signal) -> Result<Done, IoError> {
+    let mut status: i32 = 0
+    unsafe { status = nova_rt_signal_send_process(sig.index()) }
+    return outcome(status)
+}
+
+// Attend jusqu'à `timeout_ms` millisecondes que `sig` soit reçu ; vrai (et le
+// drapeau remis à zéro, comme `take`) si c'est le cas. Le thread dort dans
+// `poll` sur un tube de réveil : aucun CPU n'est consommé et la réaction à un
+// signal est immédiate. `timeout_ms == 0` ne fait que `take` ; un délai
+// négatif attend sans limite. Il faut avoir appelé `watch(sig)` avant : sinon
+// le signal n'est jamais reçu par l'attente et elle dure tout le délai.
+fn wait(sig: Signal, timeout_ms: i64) -> bool {
+    let mut got: i32 = 0
+    unsafe { got = nova_rt_signal_wait(1 << sig.index(), timeout_ms) }
+    return got >= 0
+}
+
+// Comme `wait` pour plusieurs signaux : rend le premier reçu parmi `sigs`
+// (celui de plus petit rang s'il y en a plusieurs ; les autres drapeaux
+// restent levés), `None` à l'expiration du délai.
+fn wait_any(sigs: &Vec<Signal>, timeout_ms: i64) -> Option<Signal> {
+    let mut mask: i32 = 0
+    let mut i: usize = 0
+    while i < sigs.len() {
+        mask = mask | (1 << sigs.get(i).index())
+        i += 1
+    }
+    let mut got: i32 = 0
+    unsafe { got = nova_rt_signal_wait(mask, timeout_ms) }
+    return Signal::from_index(got)
+}

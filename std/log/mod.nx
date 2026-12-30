@@ -1,0 +1,593 @@
+// Journal : niveaux, destinations, champs structurés (nova.md §23.35).
+//
+//   use std::log;
+//   use std::log::{Level, Logger};
+//   let logger = Logger::new_stderr(Level::Info)
+//   logger.info("démarrage")                 // 2026-12-30T09:00:00.123Z INFO démarrage
+//   let mut fields: Vec<log::Field> = Vec::new()
+//   fields.push(log::field("user", "Awa K."))
+//   fields.push(log::field_i64("n", 3))
+//   logger.warn_with("connexion refusée", &fields)
+//   // 2026-12-30T09:00:00.124Z WARN connexion refusée user="Awa K." n=3
+//
+// Un `Logger` est `Send` et ses méthodes prennent `&self` : plusieurs threads
+// l'utilisent à travers un `Shared<Logger>` (`shared.get()`), un `Mutex` interne
+// sérialise l'écriture, donc chaque ligne est écrite d'un seul bloc, sans
+// entrelacement. Le niveau minimal se change à chaud (`set_level`, atomique).
+//
+// Formats : `Text` (`HORODATAGE NIVEAU message clé=valeur…`) et `JsonLines` (un
+// objet JSON par ligne : `time`, `level`, `msg`, puis les champs).
+// L'horodatage est en UTC, à la milliseconde. Les caractères de contrôle d'un
+// message ou d'une valeur ne cassent jamais la ligne : ils sont écrits
+// `\n`, `\r`, `\t`, `\xNN` (en JSON, échappements JSON).
+//
+// Destinations : `stderr` (`write(2)`), `stdout` (par stdio, dans l'ordre de
+// `print`) ou un fichier ouvert en ajout à chaque ligne (`std::filesystem::
+// append` : compatible avec une rotation externe). Un échec d'écriture ne fait
+// jamais échouer le programme : il est compté (`failures`).
+
+mod sys;
+
+use std::cmp::Ord;
+use std::collections::vec::Vec;
+use std::env;
+use std::filesystem;
+use std::io;
+use std::io::IoError;
+use std::json::Json;
+use std::text;
+use std::text::StringBuilder;
+use std::threading::AtomicI64;
+use std::threading::Mutex;
+use std::time;
+use std::time::DateTime;
+
+// ----- niveaux -----
+
+// Gravité croissante : `Trace` < `Debug` < `Info` < `Warn` < `Error`.
+enum Level {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl Level {
+    // 0 (`Trace`) à 4 (`Error`).
+    fn rank(&self) -> i64 {
+        match self {
+            Trace => { return 0 },
+            Debug => { return 1 },
+            Info => { return 2 },
+            Warn => { return 3 },
+            Error => { return 4 },
+        }
+        return 0
+    }
+
+    // Niveau de rang `rank` ; hors de 0..=4, le plus proche.
+    fn from_rank(rank: i64) -> Level {
+        if rank <= 0 {
+            return Level::Trace
+        }
+        if rank == 1 {
+            return Level::Debug
+        }
+        if rank == 2 {
+            return Level::Info
+        }
+        if rank == 3 {
+            return Level::Warn
+        }
+        return Level::Error
+    }
+
+    // `TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR` (copie possédée : utilisable
+    // sur une valeur temporaire, `Level::Info.name()`).
+    fn name(&self) -> string {
+        match self {
+            Trace => { return String.from("TRACE") },
+            Debug => { return String.from("DEBUG") },
+            Info => { return String.from("INFO") },
+            Warn => { return String.from("WARN") },
+            Error => { return String.from("ERROR") },
+        }
+        return String.from("INFO")
+    }
+
+    // Lit un nom de niveau sans égard à la casse : `trace`, `debug`, `info`,
+    // `warn` (ou `warning`), `error` ; `None` pour tout autre texte.
+    fn parse(name: &str) -> Option<Level> {
+        if text::equals_ignore_case(name, "trace") {
+            return Some(Level::Trace)
+        }
+        if text::equals_ignore_case(name, "debug") {
+            return Some(Level::Debug)
+        }
+        if text::equals_ignore_case(name, "info") {
+            return Some(Level::Info)
+        }
+        if text::equals_ignore_case(name, "warn") || text::equals_ignore_case(name, "warning") {
+            return Some(Level::Warn)
+        }
+        if text::equals_ignore_case(name, "error") {
+            return Some(Level::Error)
+        }
+        return None
+    }
+
+    // Copie du niveau (`Level` n'est pas copiable).
+    fn copy(&self) -> Level {
+        return Level::from_rank(self.rank())
+    }
+}
+
+impl Ord for Level {
+    fn less(&self, other: &Level) -> bool {
+        return self.rank() < other.rank()
+    }
+}
+
+// Niveau donné par la variable d'environnement `name` (`LOG=debug`) ; `default`
+// si elle est absente ou ne nomme pas un niveau.
+fn level_from_env(name: &str, default: Level) -> Level {
+    match env::var(name) {
+        Some(value) => {
+            match Level::parse(&value) {
+                Some(level) => { return level },
+                None => {},
+            }
+        },
+        None => {},
+    }
+    return default
+}
+
+// ----- champs -----
+
+// Champ structuré d'une ligne : `clé=valeur`. Les valeurs sont des textes.
+struct Field {
+    key: string,
+    value: string,
+}
+
+fn field(key: &str, value: &str) -> Field {
+    return Field { key: String.from(key), value: String.from(value) }
+}
+
+fn field_i64(key: &str, value: i64) -> Field {
+    return Field { key: String.from(key), value: text::from_i64(value) }
+}
+
+fn field_bool(key: &str, value: bool) -> Field {
+    if value {
+        return Field { key: String.from(key), value: String.from("true") }
+    }
+    return Field { key: String.from(key), value: String.from("false") }
+}
+
+fn field_f64(key: &str, value: f64) -> Field {
+    return Field { key: String.from(key), value: text::from_f64(value) }
+}
+
+// ----- mise en forme -----
+
+enum Format {
+    Text,
+    JsonLines,
+}
+
+enum Sink {
+    Stderr,
+    Stdout,
+    File(string),
+}
+
+fn hex_digit(value: u32) -> u8 {
+    if value < 10 {
+        return text::low_byte(value + 48)
+    }
+    return text::low_byte(value + 87)
+}
+
+// Écrit l'octet de contrôle `byte` : `\n`, `\r`, `\t` ou `\xNN`.
+fn push_control(out: &mut StringBuilder, byte: u8) {
+    if byte == 10 {
+        out.push_str("\\n")
+    } else if byte == 13 {
+        out.push_str("\\r")
+    } else if byte == 9 {
+        out.push_str("\\t")
+    } else {
+        let code: u32 = byte as u32
+        out.push_str("\\x")
+        out.push_byte(hex_digit(code >> 4))
+        out.push_byte(hex_digit(code & 15))
+    }
+}
+
+fn is_control(byte: u8) -> bool {
+    return byte < 32 || byte == 127
+}
+
+// Message : seuls les caractères de contrôle sont écrits échappés.
+fn push_message(out: &mut StringBuilder, message: &str) {
+    let count: usize = mem.str_len(message)
+    let mut i: usize = 0
+    while i < count {
+        let byte: u8 = text::byte_at(message, i)
+        if is_control(byte) {
+            push_control(out, byte)
+        } else {
+            out.push_byte(byte)
+        }
+        i += 1
+    }
+}
+
+// Clé : un octet de contrôle, une espace, `=` ou `"` devient `_` ; une clé vide
+// s'écrit `_`.
+fn push_key(out: &mut StringBuilder, key: &str) {
+    let count: usize = mem.str_len(key)
+    if count == 0 {
+        out.push_byte(95)
+        return
+    }
+    let mut i: usize = 0
+    while i < count {
+        let byte: u8 = text::byte_at(key, i)
+        if byte <= 32 || byte == 61 || byte == 34 || byte == 127 {
+            out.push_byte(95)
+        } else {
+            out.push_byte(byte)
+        }
+        i += 1
+    }
+}
+
+// Vrai si la valeur doit être entre guillemets : vide, ou avec une espace, un
+// guillemet, `=`, `\` ou un caractère de contrôle.
+fn needs_quotes(value: &str) -> bool {
+    let count: usize = mem.str_len(value)
+    if count == 0 {
+        return true
+    }
+    let mut i: usize = 0
+    while i < count {
+        let byte: u8 = text::byte_at(value, i)
+        if byte <= 32 || byte == 34 || byte == 61 || byte == 92 || byte == 127 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// Valeur d'un champ : telle quelle, ou entre guillemets avec `\"`, `\\` et les
+// contrôles échappés.
+fn push_value(out: &mut StringBuilder, value: &str) {
+    if !needs_quotes(value) {
+        out.push_str(value)
+        return
+    }
+    out.push_byte(34)
+    let count: usize = mem.str_len(value)
+    let mut i: usize = 0
+    while i < count {
+        let byte: u8 = text::byte_at(value, i)
+        if byte == 34 {
+            out.push_str("\\\"")
+        } else if byte == 92 {
+            out.push_str("\\\\")
+        } else if is_control(byte) {
+            push_control(out, byte)
+        } else {
+            out.push_byte(byte)
+        }
+        i += 1
+    }
+    out.push_byte(34)
+}
+
+fn push_field(out: &mut StringBuilder, field: &Field) {
+    out.push_byte(32)
+    push_key(out, &field.key)
+    out.push_byte(61)
+    push_value(out, &field.value)
+}
+
+// `2026-12-30T09:00:00.123Z` pour `millis` millisecondes depuis 1970 UTC.
+fn format_timestamp(millis: i64) -> string {
+    let seconds: i64 = time::floor_div(millis, 1000)
+    let remainder: i64 = millis - seconds * 1000
+    let date = DateTime::from_unix(seconds)
+    let iso: string = date.to_iso8601()
+    let mut out = StringBuilder::new()
+    let mut i: usize = 0
+    while i + 1 < mem.str_len(&iso) {
+        out.push_byte(text::byte_at(&iso, i))
+        i += 1
+    }
+    out.push_byte(46)
+    time::pad(&mut out, remainder, 3)
+    out.push_byte(90)
+    return out.to_string()
+}
+
+fn is_reserved_key(key: &str) -> bool {
+    return key == "time" || key == "level" || key == "msg"
+}
+
+// Ajoute `fields` à l'objet JSON ; une clé réservée reçoit un `_` en tête.
+fn set_fields(doc: &mut Json, fields: &Vec<Field>) {
+    let mut i: usize = 0
+    while i < fields.len() {
+        let field: &Field = fields.get(i)
+        if is_reserved_key(&field.key) {
+            let mut renamed = StringBuilder::new()
+            renamed.push_byte(95)
+            renamed.push_str(&field.key)
+            let name: string = renamed.to_string()
+            doc.set(&name, Json::text(&field.value))
+        } else {
+            doc.set(&field.key, Json::text(&field.value))
+        }
+        i += 1
+    }
+}
+
+// ----- écriture -----
+
+// Écrit tout `data` sur le descripteur `fd` ; `false` si le système refuse.
+fn write_all(fd: i32, data: &str) -> bool {
+    let total: usize = mem.str_len(data)
+    let mut done: usize = 0
+    let mut refused: i64 = 0
+    while done < total {
+        let mut written: i64 = 0
+        unsafe {
+            let base: *mut u8 = mem.cast<u8>(mem.str_ptr(data))
+            written = sys::write(fd, mem.addr<u8>(base, done), total - done)
+        }
+        if written <= 0 {
+            // quelques reprises (appel interrompu), puis abandon
+            refused += 1
+            if refused > 8 {
+                return false
+            }
+        } else {
+            done += try_as<usize>(written).unwrap()
+        }
+    }
+    return true
+}
+
+// Écrit `line` (sans fin de ligne) sur la sortie standard, par stdio.
+fn write_stdout(line: &str) -> bool {
+    let bytes: Vec<u8> = io::c_string(line)
+    let mut status: i32 = 0
+    unsafe { status = sys::puts(bytes.ptr) }
+    return status >= 0
+}
+
+// ----- journal -----
+
+// Journal : niveau minimal, destination, format, champs fixes. Voir l'en-tête du
+// module pour le partage entre threads.
+struct Logger {
+    level: AtomicI64,
+    sink: Sink,
+    format: Format,
+    context: Vec<Field>,
+    // protège l'écriture ; la valeur est le nombre de lignes écrites
+    guard: Mutex<i64>,
+    failed: AtomicI64,
+}
+
+impl Logger {
+    fn make(sink: Sink, level: Level) -> Logger {
+        let written: i64 = 0
+        return Logger {
+            level: AtomicI64::new(level.rank()),
+            sink: sink,
+            format: Format::Text,
+            context: Vec::new(),
+            guard: Mutex::new(written),
+            failed: AtomicI64::new(written),
+        }
+    }
+
+    // Journal sur la sortie d'erreur.
+    fn new_stderr(level: Level) -> Logger {
+        return Logger::make(Sink::Stderr, level)
+    }
+
+    // Journal sur la sortie standard (dans l'ordre de `print`).
+    fn new_stdout(level: Level) -> Logger {
+        return Logger::make(Sink::Stdout, level)
+    }
+
+    // Journal ajouté à la fin du fichier `path` (créé au besoin, rouvert à
+    // chaque ligne) ; erreur si le fichier ne peut pas être ouvert en ajout.
+    fn to_file(path: &str, level: Level) -> Result<Logger, IoError> {
+        let touched: usize = filesystem::append(path, "")?
+        return Ok(Logger::make(Sink::File(String.from(path)), level))
+    }
+
+    // Journal sur la sortie d'erreur, au niveau donné par la variable
+    // d'environnement `name` (`default` si absente ou invalide).
+    fn from_env(name: &str, default: Level) -> Logger {
+        return Logger::new_stderr(level_from_env(name, default))
+    }
+
+    // Ajoute un champ fixe, écrit sur chaque ligne avant ceux de l'appel. À
+    // poser avant de partager le journal.
+    fn with_field(self, key: &str, value: &str) -> Logger {
+        let mut me = self
+        me.context.push(field(key, value))
+        return me
+    }
+
+    // Choisit le format des lignes.
+    fn with_format(self, format: Format) -> Logger {
+        let mut me = self
+        me.format = format
+        return me
+    }
+
+    // Change le niveau minimal ; effet immédiat pour tous les threads.
+    fn set_level(&self, level: Level) {
+        self.level.store(level.rank())
+    }
+
+    fn level(&self) -> Level {
+        return Level::from_rank(self.level.load())
+    }
+
+    // Vrai si une ligne de ce niveau serait écrite (évite de construire un
+    // message coûteux).
+    fn enabled(&self, level: Level) -> bool {
+        return level.rank() >= self.level.load()
+    }
+
+    // Nombre de lignes écrites avec succès.
+    fn lines(&self) -> i64 {
+        let guard = self.guard.lock()
+        return *guard.get()
+    }
+
+    // Nombre de lignes dont l'écriture a échoué (disque plein, fichier devenu
+    // inaccessible…).
+    fn failures(&self) -> i64 {
+        return self.failed.load()
+    }
+
+    // La ligne (sans fin de ligne) que `log_with` écrirait à `millis`
+    // millisecondes depuis 1970 UTC.
+    fn format_line(&self, millis: i64, level: Level, message: &str, fields: &Vec<Field>) -> string {
+        let stamp: string = format_timestamp(millis)
+        let label: string = level.name()
+        match &self.format {
+            Text => {
+                let mut out = StringBuilder::new()
+                out.push_str(&stamp)
+                out.push_byte(32)
+                out.push_str(&label)
+                if mem.str_len(message) > 0 {
+                    out.push_byte(32)
+                    push_message(&mut out, message)
+                }
+                let mut i: usize = 0
+                while i < self.context.len() {
+                    push_field(&mut out, self.context.get(i))
+                    i += 1
+                }
+                let mut j: usize = 0
+                while j < fields.len() {
+                    push_field(&mut out, fields.get(j))
+                    j += 1
+                }
+                return out.to_string()
+            },
+            JsonLines => {
+                let mut doc = Json::object()
+                doc.set("time", Json::text(&stamp))
+                doc.set("level", Json::text(&label))
+                doc.set("msg", Json::text(message))
+                set_fields(&mut doc, &self.context)
+                set_fields(&mut doc, fields)
+                return doc.to_string()
+            },
+        }
+        return String.from("")
+    }
+
+    // Écrit une ligne si `level` atteint le niveau minimal.
+    fn log(&self, level: Level, message: &str) {
+        let none: Vec<Field> = Vec::new()
+        self.log_with(level, message, &none)
+    }
+
+    // Idem, avec des champs propres à cet appel. L'horloge est lue sous le
+    // verrou : les horodatages ne décroissent jamais dans la sortie.
+    fn log_with(&self, level: Level, message: &str, fields: &Vec<Field>) {
+        if !self.enabled(level.copy()) {
+            return
+        }
+        let mut guard = self.guard.lock()
+        let line: string = self.format_line(time::unix_millis(), level, message, fields)
+        if self.write_line(&line) {
+            let count: &mut i64 = guard.get_mut()
+            *count += 1
+        } else {
+            self.failed.fetch_add(1)
+        }
+    }
+
+    // Écrit `line` plus une fin de ligne, d'un seul bloc ; `false` si
+    // l'écriture échoue. À appeler sous le verrou.
+    fn write_line(&self, line: &str) -> bool {
+        match &self.sink {
+            Stderr => {
+                let mut out = StringBuilder::with_capacity(mem.str_len(line) + 1)
+                out.push_str(line)
+                out.push_byte(10)
+                return write_all(2, out.as_str())
+            },
+            Stdout => {
+                return write_stdout(line)
+            },
+            File(path) => {
+                let mut out = StringBuilder::with_capacity(mem.str_len(line) + 1)
+                out.push_str(line)
+                out.push_byte(10)
+                match filesystem::append(path, out.as_str()) {
+                    Ok(_) => { return true },
+                    Err(_) => { return false },
+                }
+            },
+        }
+        return false
+    }
+
+    fn trace(&self, message: &str) {
+        self.log(Level::Trace, message)
+    }
+
+    fn debug(&self, message: &str) {
+        self.log(Level::Debug, message)
+    }
+
+    fn info(&self, message: &str) {
+        self.log(Level::Info, message)
+    }
+
+    fn warn(&self, message: &str) {
+        self.log(Level::Warn, message)
+    }
+
+    fn error(&self, message: &str) {
+        self.log(Level::Error, message)
+    }
+
+    fn trace_with(&self, message: &str, fields: &Vec<Field>) {
+        self.log_with(Level::Trace, message, fields)
+    }
+
+    fn debug_with(&self, message: &str, fields: &Vec<Field>) {
+        self.log_with(Level::Debug, message, fields)
+    }
+
+    fn info_with(&self, message: &str, fields: &Vec<Field>) {
+        self.log_with(Level::Info, message, fields)
+    }
+
+    fn warn_with(&self, message: &str, fields: &Vec<Field>) {
+        self.log_with(Level::Warn, message, fields)
+    }
+
+    fn error_with(&self, message: &str, fields: &Vec<Field>) {
+        self.log_with(Level::Error, message, fields)
+    }
+}

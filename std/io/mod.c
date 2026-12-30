@@ -93,6 +93,7 @@ typedef struct {
 void *nova_rt_stdin_line(void) {
     /* une invite écrite par `print` doit paraître avant d'attendre */
     fflush(stdout);
+    clearerr(stdin);
     NovaBuffer *buffer = calloc(1, sizeof(NovaBuffer));
     if (buffer == NULL) {
         errno = ENOMEM;
@@ -121,6 +122,7 @@ void *nova_rt_stdin_line(void) {
 /* Tout le reste de l'entrée standard ; NULL sur erreur (`errno`). */
 void *nova_rt_stdin_all(void) {
     fflush(stdout);
+    clearerr(stdin);
     NovaBuffer *buffer = calloc(1, sizeof(NovaBuffer));
     if (buffer == NULL) {
         errno = ENOMEM;

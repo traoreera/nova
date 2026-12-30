@@ -1,0 +1,12 @@
+// Déclarations de la libc pour `std::cli` (POSIX). Module interne, non
+// destiné aux programmes : passer par `std::cli`, qui encapsule l'`unsafe`.
+// Tout pointeur C est un `*mut u8` (voir `std/filesystem/sys.nx`).
+
+// `write(2)` : rend le nombre d'octets écrits, ou -1.
+@extern("C")
+fn write(fd: i32, data: *mut u8, count: u64) -> i64
+
+// `puts(3)` : écrit la chaîne C puis `\n` sur `stdout`, par stdio (donc dans
+// l'ordre de `print`).
+@extern("C")
+fn puts(text: *mut u8) -> i32

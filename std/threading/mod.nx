@@ -24,6 +24,11 @@
 
 use std::collections::vec_deque::VecDeque;
 
+// Synchronisation étendue (`RwLock`, `Barrier`, `Once`, `Semaphore`) et pool de
+// threads (`ThreadPool`) : sous-modules en NOVA pur au-dessus de ce module.
+mod sync;
+mod pool;
+
 // ----- fonctions C de l'unité compagnon `mod.c` (nova.md §23.20) -----
 
 @extern("C")
