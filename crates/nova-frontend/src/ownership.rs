@@ -54,6 +54,11 @@ enum ReferenceOrigin {
 #[derive(Clone, Debug)]
 struct Borrow {
     target: String,
+    /// Champs successifs depuis la liaison racine que l'emprunt couvre
+    /// (`&mut p.a.b` → `["a", "b"]`) ; vide = toute la liaison. Deux emprunts
+    /// de la même racine ne se gênent que si l'un des chemins est un préfixe
+    /// de l'autre : `&mut p.a` et `&mut p.b` coexistent.
+    path: Vec<String>,
     kind: RefKind,
     temp: bool,
     depth: usize,
@@ -61,6 +66,11 @@ struct Borrow {
     /// l'emprunt (`let r = &x` → `r`). L'emprunt est vivant tant
     /// qu'au moins un porteur est vivant (NLL).
     carriers: Vec<usize>,
+    /// Emprunt pris À TRAVERS une référence (`node.suivant()` avec
+    /// `node: &Node`, `&p.a` avec `p: &mut Paire`) : il porte sur le référent,
+    /// pas sur la liaison. Réaffecter la liaison (`node = next`) ne le
+    /// contredit donc pas, et l'abandonne (`analyze_assignment`).
+    via_ref: bool,
 }
 
 /// Résumé d'origine d'un appel : quels arguments (receveur compris, en
@@ -561,16 +571,31 @@ impl<'a> Analyzer<'a> {
             .any(|uid| self.carrier_alive(env, *uid))
     }
 
-    fn has_mut_borrow(&self, env: &Env, name: &str) -> bool {
-        env.borrows
-            .iter()
-            .any(|b| b.target == name && b.kind == RefKind::Mut && self.borrow_is_live(env, b))
+    fn has_mut_borrow(&self, env: &Env, name: &str, path: &[String]) -> bool {
+        env.borrows.iter().any(|b| {
+            b.target == name
+                && b.kind == RefKind::Mut
+                && paths_overlap(&b.path, path)
+                && self.borrow_is_live(env, b)
+        })
     }
 
-    fn has_any_borrow(&self, env: &Env, name: &str) -> bool {
-        env.borrows
-            .iter()
-            .any(|b| b.target == name && self.borrow_is_live(env, b))
+    fn has_any_borrow(&self, env: &Env, name: &str, path: &[String]) -> bool {
+        env.borrows.iter().any(|b| {
+            b.target == name && paths_overlap(&b.path, path) && self.borrow_is_live(env, b)
+        })
+    }
+
+    /// Comme `has_any_borrow`, sans les emprunts pris à travers la référence
+    /// `name` : ceux-là portent sur son référent, que réaffecter la liaison
+    /// ne touche pas.
+    fn has_own_borrow(&self, env: &Env, name: &str, path: &[String]) -> bool {
+        env.borrows.iter().any(|b| {
+            b.target == name
+                && !b.via_ref
+                && paths_overlap(&b.path, path)
+                && self.borrow_is_live(env, b)
+        })
     }
 
     fn clear_temp_borrows(&mut self, env: &mut Env) {
@@ -1361,7 +1386,11 @@ impl<'a> Analyzer<'a> {
                     copyable
                 } else {
                     // chemin multi-segments : lecture, pas de déplacement partiel
-                    self.check_binding_state(env, &root.name, root.span);
+                    let fields: Vec<String> = path.segments[1..]
+                        .iter()
+                        .map(|segment| segment.name.clone())
+                        .collect();
+                    self.check_binding_state_at(env, &root.name, &fields, root.span);
                     false
                 }
             }
@@ -1383,11 +1412,12 @@ impl<'a> Analyzer<'a> {
                 self.eval_callee(env, callee);
                 self.store_into_receiver(env, callee, args);
                 self.release_receiver_borrow(env, callee);
+                self.release_argument_borrows(env, expr, callee, args);
                 false
             }
-            ExprKind::FieldAccess { base, .. } => {
+            ExprKind::FieldAccess { .. } => {
                 let copyable = self.reject_partial_move(expr, consume);
-                self.eval_place(env, base);
+                self.eval_field_chain(env, expr);
                 copyable
             }
             ExprKind::Index { base, index } => {
@@ -1490,7 +1520,7 @@ impl<'a> Analyzer<'a> {
     /// peut porter une référence garde l'emprunt (il sera persisté par le
     /// `let` qui le reçoit).
     fn release_receiver_borrow(&mut self, env: &mut Env, callee: &Expr) {
-        let Some((root, Some(self_mut))) = self.method_receiver_info(callee) else {
+        let Some((root, path, Some(self_mut))) = self.method_receiver_info(callee) else {
             return;
         };
         if self.call_result_may_hold_reference(callee) {
@@ -1504,9 +1534,70 @@ impl<'a> Analyzer<'a> {
         if let Some(index) = env
             .borrows
             .iter()
-            .rposition(|b| b.temp && b.target == root && b.kind == kind)
+            .rposition(|b| b.temp && b.target == root && b.path == path && b.kind == kind)
         {
             env.borrows.remove(index);
+        }
+    }
+
+    /// Fin de l'appel `f(&mut p, &q)` : un emprunt écrit directement comme
+    /// argument n'a plus d'objet quand le résultat ne peut contenir aucune
+    /// référence et que l'appel ne range aucun argument dans un autre
+    /// (résumé trouvé, `stored_indices` vide). On le libère sans attendre la
+    /// fin du statement : `print(f(&mut p), p.b.n)` lit `p` après l'appel.
+    /// Type du résultat ou résumé introuvable → l'emprunt reste jusqu'à la
+    /// fin du statement, comme avant.
+    fn release_argument_borrows(
+        &mut self,
+        env: &mut Env,
+        call: &Expr,
+        callee: &Expr,
+        args: &[Expr],
+    ) {
+        let Some(ret) = self.expr_ty(call) else {
+            return;
+        };
+        if ret.is_error() || semantic_ty_contains_reference(&ret, self.program, &mut HashSet::new())
+        {
+            return;
+        }
+        // `is_known` n'entre pas en jeu : il dit d'où vient une *référence
+        // résultat*, et celui-ci n'en porte pas ; seuls les rangements comptent
+        let without_stores = self
+            .call_origin_summary(callee)
+            .is_some_and(|summary| summary.stored_indices.is_empty());
+        if !without_stores {
+            return;
+        }
+        for arg in args {
+            let mut inner = arg;
+            while let ExprKind::Paren(next) = &inner.kind {
+                inner = next;
+            }
+            let ExprKind::Borrow {
+                mutable,
+                expr: place,
+                ..
+            } = &inner.kind
+            else {
+                continue;
+            };
+            let Some((root, _)) = self.place_root(place) else {
+                continue;
+            };
+            let path = self.place_path(place).map(|(_, p)| p).unwrap_or_default();
+            let kind = if *mutable {
+                RefKind::Mut
+            } else {
+                RefKind::Shared
+            };
+            if let Some(index) = env
+                .borrows
+                .iter()
+                .rposition(|b| b.temp && b.target == root && b.path == path && b.kind == kind)
+            {
+                env.borrows.remove(index);
+            }
         }
     }
 
@@ -1622,7 +1713,7 @@ impl<'a> Analyzer<'a> {
         if summary.stored_indices.is_empty() {
             return;
         }
-        let Some((root, Some(true))) = self.method_receiver_info(callee) else {
+        let Some((root, _, Some(true))) = self.method_receiver_info(callee) else {
             return;
         };
         // un conteneur dont le type ne peut contenir aucune référence
@@ -1665,6 +1756,40 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// Lecture de `p.a.b` : la chaîne de champs est vérifiée sur son propre
+    /// chemin (`["a", "b"]`), pas sur la liaison entière, pour qu'un emprunt
+    /// mutable de `p.c` ne la bloque pas. Une base qui n'est pas une liaison
+    /// (`f().a`, `v[i].a`, `(*p).a`) s'évalue comme avant.
+    fn eval_field_chain(&mut self, env: &mut Env, expr: &Expr) {
+        let mut fields: Vec<String> = Vec::new();
+        let mut cur = expr;
+        loop {
+            match &cur.kind {
+                ExprKind::FieldAccess { base, field } => {
+                    fields.push(field.name.clone());
+                    cur = base;
+                }
+                ExprKind::Paren(inner) => cur = inner,
+                _ => break,
+            }
+        }
+        fields.reverse();
+        match &cur.kind {
+            ExprKind::Path(path) if !path.segments.is_empty() => {
+                let mut full: Vec<String> = path.segments[1..]
+                    .iter()
+                    .map(|segment| segment.name.clone())
+                    .collect();
+                full.extend(fields);
+                let root = &path.segments[0];
+                self.check_binding_state_at(env, &root.name, &full, root.span);
+            }
+            _ => {
+                self.eval_place(env, cur);
+            }
+        }
+    }
+
     fn eval_callee(&mut self, env: &mut Env, expr: &Expr) {
         match &expr.kind {
             ExprKind::Path(path) => {
@@ -1686,6 +1811,7 @@ impl<'a> Analyzer<'a> {
                                 self.check_method_receiver(
                                     env,
                                     &recv,
+                                    &[],
                                     recv_is_mut_ref,
                                     sig.self_ref,
                                     path.segments[1].span,
@@ -1720,9 +1846,12 @@ impl<'a> Analyzer<'a> {
                             return;
                         }
                         if let Some(recv_name) = recv_name {
+                            let recv_path =
+                                self.place_path(base).map(|(_, p)| p).unwrap_or_default();
                             self.check_method_receiver(
                                 env,
                                 &recv_name,
+                                &recv_path,
                                 recv_is_mut_ref,
                                 sig.self_ref,
                                 field.span,
@@ -1848,10 +1977,12 @@ impl<'a> Analyzer<'a> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_method_receiver(
         &mut self,
         env: &mut Env,
         recv: &str,
+        path: &[String],
         recv_is_mut_ref: bool,
         self_ref: Option<bool>,
         span: Span,
@@ -1861,7 +1992,7 @@ impl<'a> Analyzer<'a> {
             return;
         };
         if binding.state != BindState::Init {
-            self.check_binding_state(env, recv, span);
+            self.check_binding_state_at(env, recv, path, span);
             return;
         }
         match self_ref {
@@ -1873,7 +2004,7 @@ impl<'a> Analyzer<'a> {
                         Some("déclarer la variable avec 'let mut' ou passer une référence mutable"),
                     );
                 }
-                if self.has_any_borrow(env, recv) {
+                if self.has_any_borrow(env, recv, path) {
                     self.diagnostic(
                         span,
                         format!("'{recv}' est déjà emprunté pour l'appel de '{method}'"),
@@ -1882,15 +2013,17 @@ impl<'a> Analyzer<'a> {
                 } else {
                     env.borrows.push(Borrow {
                         target: recv.to_string(),
+                        path: path.to_vec(),
                         kind: RefKind::Mut,
                         temp: true,
                         depth: env.depth,
                         carriers: Vec::new(),
+                        via_ref: self.root_is_reference(recv),
                     });
                 }
             }
             Some(false) => {
-                if self.has_mut_borrow(env, recv) {
+                if self.has_mut_borrow(env, recv, path) {
                     self.diagnostic(
                         span,
                         format!("'{recv}' est mutablement emprunté pendant l'appel de '{method}'"),
@@ -1899,16 +2032,18 @@ impl<'a> Analyzer<'a> {
                 } else {
                     env.borrows.push(Borrow {
                         target: recv.to_string(),
+                        path: path.to_vec(),
                         kind: RefKind::Shared,
                         temp: true,
                         depth: env.depth,
                         carriers: Vec::new(),
+                        via_ref: self.root_is_reference(recv),
                     });
                 }
             }
             None => {
                 if !binding.copyable {
-                    if self.has_any_borrow(env, recv) {
+                    if self.has_any_borrow(env, recv, &[]) {
                         self.diagnostic(
                             span,
                             format!(
@@ -1927,6 +2062,13 @@ impl<'a> Analyzer<'a> {
     }
 
     fn check_binding_state(&mut self, env: &Env, name: &str, span: Span) {
+        self.check_binding_state_at(env, name, &[], span);
+    }
+
+    /// Comme `check_binding_state`, pour une lecture limitée au champ `path`
+    /// de la liaison : seuls les emprunts mutables qui recouvrent ce champ
+    /// la gênent.
+    fn check_binding_state_at(&mut self, env: &Env, name: &str, path: &[String], span: Span) {
         let Some(binding) = env.lookup(name) else {
             return; // nom non résolu : phase de résolution ultérieure
         };
@@ -1954,7 +2096,7 @@ impl<'a> Analyzer<'a> {
             }
             BindState::Init => {}
         }
-        if self.has_mut_borrow(env, name) {
+        if self.has_mut_borrow(env, name, path) {
             self.diagnostic(
                 span,
                 format!("'{name}' est mutablement emprunté"),
@@ -1972,7 +2114,7 @@ impl<'a> Analyzer<'a> {
         };
         self.check_binding_state(env, name, span);
         if consume && !copyable {
-            if self.has_any_borrow(env, name) {
+            if self.has_any_borrow(env, name, &[]) {
                 self.diagnostic(
                     span,
                     format!("déplacement de '{name}' pendant qu'il est emprunté"),
@@ -2006,11 +2148,88 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// Racine et chemin de champs d'un emplacement : `p.a.b` → (`p`, `["a",
+    /// "b"]`). Le chemin s'arrête au premier indice ou déréférencement
+    /// (`p.v[i].x` → `["v"]`, `(*p).a` → `[]`) : cet accès couvre tout ce qui
+    /// précède, les champs suivants ne le précisent pas.
+    fn place_path(&self, expr: &Expr) -> Option<(String, Vec<String>)> {
+        self.place_path_walk(expr)
+            .map(|(root, path, _)| (root, path))
+    }
+
+    fn place_path_walk(&self, expr: &Expr) -> Option<(String, Vec<String>, bool)> {
+        match &expr.kind {
+            ExprKind::Path(path) => {
+                let first = path.segments.first()?;
+                let fields = path.segments[1..]
+                    .iter()
+                    .map(|segment| segment.name.clone())
+                    .collect();
+                Some((first.name.clone(), fields, false))
+            }
+            ExprKind::FieldAccess { base, field } => {
+                let (root, mut fields, closed) = self.place_path_walk(base)?;
+                if !closed {
+                    fields.push(field.name.clone());
+                }
+                Some((root, fields, closed))
+            }
+            ExprKind::Index { base, .. } => {
+                let (root, fields, _) = self.place_path_walk(base)?;
+                Some((root, fields, true))
+            }
+            ExprKind::Unary {
+                op: crate::ast::UnaryOp::Deref,
+                expr: inner,
+                ..
+            } => {
+                let (root, fields, _) = self.place_path_walk(inner)?;
+                Some((root, fields, true))
+            }
+            ExprKind::Paren(inner) | ExprKind::Borrow { expr: inner, .. } => {
+                self.place_path_walk(inner)
+            }
+            _ => None,
+        }
+    }
+
+    /// `p.a`, `p.a.b`, `v[i]`, `p.v[i]` : un emplacement atteint par champ ou
+    /// indice depuis sa racine (pas la racine seule).
+    fn is_field_or_index_place(&self, expr: &Expr) -> bool {
+        matches!(
+            &expr.kind,
+            ExprKind::FieldAccess { .. } | ExprKind::Index { .. }
+        ) || matches!(&expr.kind, ExprKind::Path(p) if p.segments.len() > 1)
+    }
+
+    /// La liaison `root` est-elle une référence ou un pointeur mutable ? Son
+    /// type réel (paramètre `&mut T` inclus) fait foi, pas son `let mut`.
+    fn root_is_mut_ref(&self, env: &Env, root: &str) -> bool {
+        env.lookup(root)
+            .is_some_and(|b| b.ref_kind == Some(RefKind::Mut))
+            || self.fn_env.get(root).is_some_and(|t| {
+                matches!(
+                    t,
+                    crate::types::Ty::Ref { mutable: true, .. }
+                        | crate::types::Ty::RawPtr { mutable: true, .. }
+                )
+            })
+    }
+
+    /// La liaison est-elle une référence (`&T`/`&mut T`) selon le typage ?
+    /// Sans type (analyse non typée) : non, donc rien ne change.
+    fn root_is_reference(&self, root: &str) -> bool {
+        self.fn_env
+            .get(root)
+            .is_some_and(|t| matches!(t, crate::types::Ty::Ref { .. }))
+    }
+
     fn eval_borrow(&mut self, env: &mut Env, mutable: bool, inner: &Expr, amp_span: Span) {
-        let Some((root, _)) = self.place_root(inner) else {
+        let Some((root, through_deref)) = self.place_root(inner) else {
             self.eval_place(env, inner);
             return;
         };
+        let path = self.place_path(inner).map(|(_, p)| p).unwrap_or_default();
 
         // évalue d'abord l'emplacement : la lecture a lieu avant l'emprunt
         self.eval_place(env, inner);
@@ -2034,7 +2253,12 @@ impl<'a> Analyzer<'a> {
             return;
         }
         if mutable {
-            if !is_mutable {
+            // `&mut p.a` / `&mut *p` à travers une `&mut` : la liaison n'a pas
+            // à être `mut`, c'est la référence qui donne l'accès
+            let accessible = is_mutable
+                || through_deref
+                || (self.is_field_or_index_place(inner) && self.root_is_mut_ref(env, &root));
+            if !accessible {
                 self.diagnostic(
                     amp_span,
                     format!("emprunt mutable de '{root}' qui n'est pas déclaré 'mut'"),
@@ -2042,7 +2266,7 @@ impl<'a> Analyzer<'a> {
                 );
                 return;
             }
-            if self.has_any_borrow(env, &root) {
+            if self.has_any_borrow(env, &root, &path) {
                 self.diagnostic(
                     amp_span,
                     format!("'{root}' est déjà emprunté"),
@@ -2050,7 +2274,7 @@ impl<'a> Analyzer<'a> {
                 );
                 return;
             }
-        } else if self.has_mut_borrow(env, &root) {
+        } else if self.has_mut_borrow(env, &root, &path) {
             self.diagnostic(
                 amp_span,
                 format!("emprunt partagé de '{root}' pendant un emprunt mutable"),
@@ -2059,12 +2283,16 @@ impl<'a> Analyzer<'a> {
             return;
         }
 
+        let via_ref =
+            (through_deref || self.is_field_or_index_place(inner)) && self.root_is_reference(&root);
         env.borrows.push(Borrow {
             target: root,
+            path,
             kind,
             temp: true,
             depth: env.depth,
             carriers: Vec::new(),
+            via_ref,
         });
     }
 
@@ -2085,10 +2313,10 @@ impl<'a> Analyzer<'a> {
         count
     }
 
-    /// Racine et nature (`self_ref`) du receveur d'un appel `recv.méthode(..)`
-    /// — forme chemin `[recv, méthode]` ou `base.méthode(..)` —, ou `None`
-    /// pour un appel sans receveur.
-    fn method_receiver_info(&self, callee: &Expr) -> Option<(String, Option<bool>)> {
+    /// Racine, chemin de champs et nature (`self_ref`) du receveur d'un appel
+    /// `recv.méthode(..)` — forme chemin `[recv, méthode]` ou
+    /// `base.méthode(..)` —, ou `None` pour un appel sans receveur.
+    fn method_receiver_info(&self, callee: &Expr) -> Option<(String, Vec<String>, Option<bool>)> {
         match &callee.kind {
             ExprKind::Path(path) => {
                 let (recv, key) = self.receiver_path_call(path, callee.span)?;
@@ -2096,13 +2324,14 @@ impl<'a> Analyzer<'a> {
                 // la méthode est après le DERNIER `::`
                 let (type_name, method) = key.rsplit_once("::")?;
                 let sig = self.lookup_method_sig(type_name, method)?;
-                Some((recv.name.clone(), sig.self_ref))
+                Some((recv.name.clone(), Vec::new(), sig.self_ref))
             }
             ExprKind::FieldAccess { base, field } => {
                 let (root, _, type_name, resolved) =
                     self.resolve_method_receiver(base, &field.name, callee.span)?;
                 let sig = self.lookup_method_sig(&type_name, &resolved)?;
-                Some((root?, sig.self_ref))
+                let path = self.place_path(base).map(|(_, p)| p).unwrap_or_default();
+                Some((root?, path, sig.self_ref))
             }
             _ => None,
         }
@@ -2132,18 +2361,15 @@ impl<'a> Analyzer<'a> {
                         } else {
                             receiver.as_ref()
                         };
-                        if let Some((root, Some(self_mut))) = retained {
+                        if let Some((root, path, Some(self_mut))) = retained {
                             let kind = if *self_mut {
                                 RefKind::Mut
                             } else {
                                 RefKind::Shared
                             };
-                            if let Some(borrow) = env
-                                .borrows
-                                .iter_mut()
-                                .rev()
-                                .find(|b| b.temp && &b.target == root && b.kind == kind)
-                            {
+                            if let Some(borrow) = env.borrows.iter_mut().rev().find(|b| {
+                                b.temp && &b.target == root && &b.path == path && b.kind == kind
+                            }) {
                                 borrow.temp = false;
                                 borrow.depth = depth;
                                 if !borrow.carriers.contains(&carrier) {
@@ -2173,6 +2399,7 @@ impl<'a> Analyzer<'a> {
         } = &expr.kind
         {
             if let Some((root, _)) = self.place_root(inner) {
+                let path = self.place_path(inner).map(|(_, p)| p).unwrap_or_default();
                 let kind = if *mutable {
                     RefKind::Mut
                 } else {
@@ -2182,7 +2409,7 @@ impl<'a> Analyzer<'a> {
                     .borrows
                     .iter_mut()
                     .rev()
-                    .find(|b| b.temp && b.target == root && b.kind == kind)
+                    .find(|b| b.temp && b.target == root && b.path == path && b.kind == kind)
                 {
                     borrow.temp = false;
                     borrow.depth = depth;
@@ -2599,21 +2826,18 @@ impl<'a> Analyzer<'a> {
             // le type réel de la racine (paramètre &mut inclus)
             // fait foi
             let via_mut_ref = !through_deref
-                && (matches!(
-                    target.kind,
-                    ExprKind::FieldAccess { .. } | ExprKind::Index { .. }
-                ) || matches!(&target.kind, ExprKind::Path(p) if p.segments.len() > 1))
-                && (env
-                    .lookup(root_name)
-                    .is_some_and(|b| b.ref_kind == Some(RefKind::Mut))
-                    || self.fn_env.get(root_name).is_some_and(|t| {
-                        matches!(
-                            t,
-                            crate::types::Ty::Ref { mutable: true, .. }
-                                | crate::types::Ty::RawPtr { mutable: true, .. }
-                        )
-                    }));
-            self.check_assignable(env, root_name, target.span, *through_deref || via_mut_ref);
+                && self.is_field_or_index_place(target)
+                && self.root_is_mut_ref(env, root_name);
+            let path = self.place_path(target).map(|(_, p)| p).unwrap_or_default();
+            let rebind = matches!(&target.kind, ExprKind::Path(p) if p.segments.len() == 1);
+            self.check_assignable(
+                env,
+                root_name,
+                &path,
+                target.span,
+                *through_deref || via_mut_ref,
+                rebind,
+            );
         } else {
             self.diagnostic(
                 target.span,
@@ -2654,6 +2878,16 @@ impl<'a> Analyzer<'a> {
             }
         }
         self.eval_value(env, value);
+        // `node = next` : la liaison désigne un autre référent ; les emprunts
+        // pris à travers l'ancienne référence ne la concernent plus
+        if simple_rebind {
+            if let Some((root_name, _)) = &root {
+                if self.root_is_reference(root_name) {
+                    env.borrows
+                        .retain(|b| !(b.via_ref && &b.target == root_name));
+                }
+            }
+        }
         // les porteurs de références suivent la réaffectation :
         // `x = v` simple remplace tout ce que x détenait ;
         // `x.f = v` / `*p = v` ne touchent qu'au sous-emplacement
@@ -2920,7 +3154,15 @@ impl<'a> Analyzer<'a> {
         self.merge_states(env, &exits);
     }
 
-    fn check_assignable(&mut self, env: &Env, name: &str, span: Span, skip_mut_check: bool) {
+    fn check_assignable(
+        &mut self,
+        env: &Env,
+        name: &str,
+        path: &[String],
+        span: Span,
+        skip_mut_check: bool,
+        rebind: bool,
+    ) {
         let Some(binding) = env.lookup(name) else {
             return;
         };
@@ -2938,7 +3180,14 @@ impl<'a> Analyzer<'a> {
                 None,
             );
         }
-        if self.has_any_borrow(env, name) {
+        // `node = next` sur une référence : seuls comptent les emprunts de la
+        // liaison elle-même, pas ceux de son référent
+        let borrowed = if rebind && self.root_is_reference(name) {
+            self.has_own_borrow(env, name, path)
+        } else {
+            self.has_any_borrow(env, name, path)
+        };
+        if borrowed {
             self.diagnostic(
                 span,
                 format!("affectation de '{name}' pendant qu'il est emprunté"),
@@ -3445,6 +3694,13 @@ pub(crate) fn semantic_ty_contains_reference(
         crate::types::Ty::TypeParam(_) | crate::types::Ty::Error => true,
         _ => false,
     }
+}
+
+/// Deux chemins de champs se recouvrent quand l'un est un préfixe de l'autre
+/// (le chemin vide couvre toute la liaison).
+fn paths_overlap(a: &[String], b: &[String]) -> bool {
+    let common = a.len().min(b.len());
+    a[..common] == b[..common]
 }
 
 fn extend_unique(target: &mut Vec<ReferenceOrigin>, additions: Vec<ReferenceOrigin>) {

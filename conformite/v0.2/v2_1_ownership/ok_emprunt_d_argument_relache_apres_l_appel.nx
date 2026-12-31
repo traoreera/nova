@@ -1,0 +1,33 @@
+// V2.1 — un `&mut p` ou `&p` écrit comme argument ne vit que le temps de
+// l'appel quand le résultat ne porte aucune référence : `p` se relit dans le
+// même statement, et deux appels qui l'empruntent peuvent se suivre.
+// sortie: 10 4
+// sortie: 18
+// sortie: 19
+struct Cellule {
+    n: i64,
+}
+
+struct Couple {
+    a: Cellule,
+    b: Cellule,
+}
+
+fn cumule(p: &mut Couple) -> i64 {
+    p.a.n = p.a.n + 1
+    return p.a.n + p.b.n
+}
+
+fn lit(p: &Couple) -> i64 {
+    return p.a.n
+}
+
+fn main() -> i32 {
+    let mut p = Couple { a: Cellule { n: 5 }, b: Cellule { n: 4 } }
+    print(cumule(&mut p), p.b.n)
+    let x = cumule(&mut p) + lit(&p)
+    print(x)
+    let y = lit(&p) + cumule(&mut p)
+    print(y)
+    return 0
+}

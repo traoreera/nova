@@ -1,0 +1,51 @@
+// V2.1 — deux champs d'une même liaison s'empruntent en même temps, aussi à
+// travers une `&mut` reçue en paramètre ; une méthode d'un champ et la lecture
+// d'un autre ne se gênent pas non plus.
+// sortie: 11 22
+// sortie: 9 9
+struct Dedans {
+    n: i64,
+    m: i64,
+}
+
+struct Pilote {
+    total: i64,
+}
+
+impl Pilote {
+    fn ajoute(&mut self, k: i64) {
+        self.total = self.total + k
+    }
+}
+
+struct Paire {
+    a: Dedans,
+    b: Dedans,
+    c: Pilote,
+    d: Pilote,
+}
+
+fn remplit(p: &mut Paire) {
+    let x = &mut p.a.n
+    let y = &mut p.a.m
+    let z = &mut p.b
+    *x = 11
+    *y = 22
+    z.n = 5
+}
+
+fn cumule(p: &mut Paire) -> i64 {
+    let r = &mut p.c
+    p.d.ajoute(4)
+    r.ajoute(5)
+    return p.d.total + r.total
+}
+
+fn main() -> i32 {
+    let mut p = Paire { a: Dedans { n: 1, m: 2 }, b: Dedans { n: 3, m: 4 }, c: Pilote { total: 0 }, d: Pilote { total: 0 } }
+    remplit(&mut p)
+    print(p.a.n, p.a.m)
+    let somme = cumule(&mut p)
+    print(somme, p.b.n + p.b.m)
+    return 0
+}

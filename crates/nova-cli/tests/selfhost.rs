@@ -1565,6 +1565,487 @@ fn prendre(t: string) -> bool {
 }
 "#,
     ),
+    (
+        "owned_champs_disjoints",
+        r#"struct Dedans {
+    n: i64,
+    m: i64,
+}
+
+struct Pilote {
+    total: i64,
+}
+
+impl Pilote {
+    fn ajoute(&mut self, k: i64) {
+        self.total = self.total + k
+    }
+
+    fn lit(&self) -> i64 {
+        return self.total
+    }
+}
+
+struct Paire {
+    a: Dedans,
+    b: Dedans,
+    c: Pilote,
+    d: Pilote,
+    t: [i64; 4],
+}
+
+fn neuve() -> Paire {
+    return Paire { a: Dedans { n: 1, m: 2 }, b: Dedans { n: 3, m: 4 }, c: Pilote { total: 0 }, d: Pilote { total: 0 }, t: [0, 0, 0, 0] }
+}
+
+fn somme(x: &mut Dedans, y: &mut Dedans) -> i64 {
+    x.n = y.n + 1
+    return x.n
+}
+
+fn locaux() -> i64 {
+    let mut p = neuve()
+    let x = &mut p.a
+    let y = &mut p.b
+    x.n = 10
+    y.n = 20
+    return p.a.n + p.b.n
+}
+
+fn sous_champs(p: &mut Paire) -> i64 {
+    let x = &mut p.a.n
+    let y = &mut p.a.m
+    let z = &mut p.b
+    *x = 1
+    *y = 2
+    z.n = 3
+    return p.b.n
+}
+
+fn lecture_ecriture(p: &mut Paire) -> i64 {
+    let r = &mut p.a
+    let lu = p.b.n
+    p.b.m = 9
+    r.n = lu
+    return p.b.m
+}
+
+fn methodes(p: &mut Paire) -> i64 {
+    let r = &mut p.c
+    p.d.ajoute(4)
+    r.ajoute(5)
+    return p.d.lit() + r.lit()
+}
+
+fn arguments(p: &mut Paire) -> i64 {
+    return somme(&mut p.a, &mut p.b)
+}
+
+fn partage(p: &mut Paire) -> i64 {
+    let r = &p.a
+    p.b.n = 7
+    p.d.ajoute(1)
+    return r.n + p.b.n
+}
+
+fn main() -> i32 {
+    return 0
+}
+"#,
+    ),
+    (
+        "owned_champs_recouverts",
+        r#"struct Dedans {
+    n: i64,
+    m: i64,
+}
+
+struct Pilote {
+    total: i64,
+}
+
+impl Pilote {
+    fn ajoute(&mut self, k: i64) {
+        self.total = self.total + k
+    }
+
+    fn lit(&self) -> i64 {
+        return self.total
+    }
+}
+
+struct Paire {
+    a: Dedans,
+    b: Dedans,
+    c: Pilote,
+    d: Pilote,
+    t: [i64; 4],
+}
+
+fn neuve() -> Paire {
+    return Paire { a: Dedans { n: 1, m: 2 }, b: Dedans { n: 3, m: 4 }, c: Pilote { total: 0 }, d: Pilote { total: 0 }, t: [0, 0, 0, 0] }
+}
+
+fn somme(x: &mut Dedans, y: &mut Dedans) -> i64 {
+    x.n = y.n + 1
+    return x.n
+}
+
+fn deux_fois() -> i64 {
+    let mut p = neuve()
+    let x = &mut p.a
+    let y = &mut p.a
+    x.n = 1
+    y.n = 2
+    return 0
+}
+
+fn partage_pendant_mutable() -> i64 {
+    let mut p = neuve()
+    let x = &mut p.a
+    let y = &p.a
+    x.n = 5
+    return y.n
+}
+
+fn liaison_entiere() -> i64 {
+    let mut p = neuve()
+    let x = &mut p.a
+    let y = &p
+    x.n = 5
+    return y.b.n
+}
+
+fn liaison_entiere_d_abord() -> i64 {
+    let mut p = neuve()
+    let y = &p
+    let x = &mut p.a
+    x.n = 5
+    return y.b.n
+}
+
+fn sous_champ_puis_champ() -> i64 {
+    let mut p = neuve()
+    let x = &mut p.a.n
+    let y = &mut p.a
+    *x = 5
+    y.m = 1
+    return 0
+}
+
+fn ecriture_du_champ_emprunte() -> i64 {
+    let mut p = neuve()
+    let x = &mut p.a
+    p.a.n = 9
+    x.m = 5
+    return 0
+}
+
+fn ecriture_du_champ_entier() -> i64 {
+    let mut p = neuve()
+    let x = &mut p.a.n
+    p.a = Dedans { n: 0, m: 0 }
+    *x = 5
+    return 0
+}
+
+fn ecriture_de_la_liaison() -> i64 {
+    let mut p = neuve()
+    let x = &mut p.a
+    p = neuve()
+    x.n = 5
+    return 0
+}
+
+fn methode_du_champ_emprunte() -> i64 {
+    let mut p = neuve()
+    let r = &mut p.c
+    p.c.ajoute(4)
+    r.ajoute(5)
+    return 0
+}
+
+fn indice() -> i64 {
+    let mut p = neuve()
+    let x = &mut p.t[0]
+    let y = &p.t[1]
+    *x = 5
+    return *y
+}
+
+fn par_reference_partagee(p: &Paire) -> i64 {
+    let x = &mut p.a
+    x.n = 1
+    return 0
+}
+
+fn la_reference_elle_meme(p: &mut Paire) -> i64 {
+    let x = &mut p
+    return 0
+}
+
+fn main() -> i32 {
+    return 0
+}
+"#,
+    ),
+    (
+        "owned_arguments_liberes",
+        r#"struct Cellule {
+    n: i64,
+}
+
+struct Couple {
+    a: Cellule,
+    b: Cellule,
+}
+
+impl Couple {
+    fn somme(&self, autre: &Couple) -> i64 {
+        return self.a.n + autre.a.n
+    }
+}
+
+fn cumule(p: &mut Couple) -> i64 {
+    p.a.n = p.a.n + 1
+    return p.a.n + p.b.n
+}
+
+fn lit(p: &Couple) -> i64 {
+    return p.a.n
+}
+
+fn cellule(c: &mut Cellule) -> i64 {
+    c.n = c.n + 1
+    return c.n
+}
+
+fn deux(x: &mut Couple, y: &Couple) -> i64 {
+    return x.a.n + y.a.n
+}
+
+fn deux_mut(x: &mut Couple, y: &mut Couple) -> i64 {
+    return x.a.n + y.a.n
+}
+
+fn garde<'a>(p: &'a mut Couple) -> &'a mut Cellule {
+    return &mut p.a
+}
+
+fn neuf() -> Couple {
+    return Couple { a: Cellule { n: 1 }, b: Cellule { n: 2 } }
+}
+
+fn libere() -> i64 {
+    let mut p = neuf()
+    let mut q = neuf()
+    print(cumule(&mut p), p.b.n)
+    let x = cumule(&mut p) + lit(&p)
+    let y = lit(&p) + cumule(&mut p)
+    let z = q.somme(&p) + cumule(&mut p) + q.somme(&p)
+    let w = cellule(&mut p.a) + p.a.n
+    let v = cumule((&mut p)) + lit(&p)
+    return x + y + z + w + v
+}
+
+fn main() -> i32 {
+    return 0
+}
+"#,
+    ),
+    (
+        "owned_arguments_gardes",
+        r#"struct Cellule {
+    n: i64,
+}
+
+struct Couple {
+    a: Cellule,
+    b: Cellule,
+}
+
+impl Couple {
+    fn somme(&self, autre: &Couple) -> i64 {
+        return self.a.n + autre.a.n
+    }
+}
+
+fn cumule(p: &mut Couple) -> i64 {
+    p.a.n = p.a.n + 1
+    return p.a.n + p.b.n
+}
+
+fn lit(p: &Couple) -> i64 {
+    return p.a.n
+}
+
+fn cellule(c: &mut Cellule) -> i64 {
+    c.n = c.n + 1
+    return c.n
+}
+
+fn deux(x: &mut Couple, y: &Couple) -> i64 {
+    return x.a.n + y.a.n
+}
+
+fn deux_mut(x: &mut Couple, y: &mut Couple) -> i64 {
+    return x.a.n + y.a.n
+}
+
+fn garde<'a>(p: &'a mut Couple) -> &'a mut Cellule {
+    return &mut p.a
+}
+
+fn neuf() -> Couple {
+    return Couple { a: Cellule { n: 1 }, b: Cellule { n: 2 } }
+}
+
+fn r1() -> i64 {
+    let mut p = neuf()
+    return deux(&mut p, &p)
+}
+
+fn r2() -> i64 {
+    let mut p = neuf()
+    return cumule(&mut p) + deux_mut(&mut p, &mut p)
+}
+
+fn r3() -> i64 {
+    let mut p = neuf()
+    let r = garde(&mut p)
+    let k = lit(&p)
+    r.n = 3
+    return k
+}
+
+fn r4() -> i64 {
+    let mut p = neuf()
+    let r = &mut p.a
+    let k = cellule(&mut p.a)
+    r.n = 1
+    return k
+}
+
+fn main() -> i32 {
+    return 0
+}
+"#,
+    ),
+    (
+        "owned_references_reaffectees",
+        r#"struct Noeud {
+    val: i64,
+    fin: bool,
+}
+
+impl Noeud {
+    fn choisit<'a>(&'a self, autre: &'a Noeud) -> Option<&'a Noeud> {
+        if self.fin {
+            return None
+        }
+        return Some(autre)
+    }
+
+    fn lit<'a>(&'a self) -> &'a i64 {
+        return &self.val
+    }
+
+    fn avance<'a>(&'a mut self) -> &'a mut Noeud {
+        return self
+    }
+}
+
+fn parcours(a: &Noeud, b: &Noeud) -> i64 {
+    let mut node = a
+    let mut total: i64 = 0
+    while true {
+        total += node.val
+        match node.choisit(b) {
+            Some(next) => { node = next },
+            None => { break },
+        }
+    }
+    return total
+}
+
+fn prete(a: &Noeud, b: &Noeud) -> i64 {
+    let mut cur = a
+    let r = cur.lit()
+    cur = b
+    return *r + cur.val
+}
+
+fn curseur(a: &mut Noeud) -> i64 {
+    let mut cur = a
+    let mut i: i64 = 0
+    while i < 3 {
+        cur = cur.avance()
+        cur.val = cur.val + 1
+        i += 1
+    }
+    return cur.val
+}
+
+fn main() -> i32 {
+    return 0
+}
+"#,
+    ),
+    (
+        "owned_references_reaffectees_refusees",
+        r#"struct Noeud {
+    val: i64,
+    fin: bool,
+}
+
+impl Noeud {
+    fn choisit<'a>(&'a self, autre: &'a Noeud) -> Option<&'a Noeud> {
+        if self.fin {
+            return None
+        }
+        return Some(autre)
+    }
+
+    fn lit<'a>(&'a self) -> &'a i64 {
+        return &self.val
+    }
+
+    fn avance<'a>(&'a mut self) -> &'a mut Noeud {
+        return self
+    }
+}
+
+fn k1(p: &mut Noeud) -> i64 {
+    let r = p.lit()
+    *p = Noeud { val: 9, fin: true }
+    return *r
+}
+
+fn k2(p: &mut Noeud) -> i64 {
+    let r = p.lit()
+    p.val = 5
+    return *r
+}
+
+fn k3(a: &Noeud, b: &Noeud) -> i64 {
+    let mut cur = a
+    let r = &cur
+    cur = b
+    return (*r).val
+}
+
+fn k4() -> i64 {
+    let mut n = Noeud { val: 1, fin: false }
+    let r = n.lit()
+    n = Noeud { val: 2, fin: false }
+    return *r
+}
+
+fn main() -> i32 {
+    return 0
+}
+"#,
+    ),
 ];
 
 #[test]

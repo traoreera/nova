@@ -1,0 +1,21 @@
+// V2.1 — `&cur` emprunte la liaison `cur` elle-même : la réaffecter pendant
+// que l'emprunt vit reste refusé (seuls les emprunts du référent sont
+// indifférents à la réaffectation).
+// erreur: affectation de 'cur' pendant qu'il est emprunté
+struct Noeud {
+    val: i64,
+}
+
+fn f(a: &Noeud, b: &Noeud) -> i64 {
+    let mut cur = a
+    let r = &cur
+    cur = b
+    return (*r).val
+}
+
+fn main() -> i32 {
+    let a = Noeud { val: 1 }
+    let b = Noeud { val: 2 }
+    print(f(&a, &b))
+    return 0
+}
