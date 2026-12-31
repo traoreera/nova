@@ -1,0 +1,267 @@
+// Requêtes préparées : paramètres, lignes et colonnes.
+use std::collections::vec::Vec;
+use std::io;
+use std::io::Done;
+use std::sqlite::sys;
+use std::sqlite::SqliteError;
+use std::sqlite::Statement;
+use std::sqlite::Step;
+use std::sqlite::ColumnType;
+use std::sqlite::c_text;
+use std::sqlite::failure;
+use std::sqlite::nova_rt_sqlite_bind_text;
+use std::sqlite::nova_rt_sqlite_bind_blob;
+use std::sqlite::nova_rt_sqlite_column_size;
+use std::sqlite::nova_rt_sqlite_copy;
+use std::sqlite::err::error_from;
+
+impl Statement {
+    fn check_rc(&self, rc: i32) -> Result<Done, SqliteError> {
+        if rc != 0 {
+            unsafe { return Err(error_from(sys::sqlite3_db_handle(self.handle), rc)) }
+        }
+        return Ok(Done { })
+    }
+
+    // ----- paramètres (à partir de 1) -----
+
+    fn bind_null(&mut self, index: i32) -> Result<Done, SqliteError> {
+        let mut rc: i32 = 0
+        unsafe { rc = sys::sqlite3_bind_null(self.handle, index) }
+        return self.check_rc(rc)
+    }
+
+    fn bind_int(&mut self, index: i32, value: i64) -> Result<Done, SqliteError> {
+        let mut rc: i32 = 0
+        unsafe { rc = sys::sqlite3_bind_int64(self.handle, index, value) }
+        return self.check_rc(rc)
+    }
+
+    fn bind_bool(&mut self, index: i32, value: bool) -> Result<Done, SqliteError> {
+        if value {
+            return self.bind_int(index, 1)
+        }
+        return self.bind_int(index, 0)
+    }
+
+    fn bind_double(&mut self, index: i32, value: f64) -> Result<Done, SqliteError> {
+        let mut rc: i32 = 0
+        unsafe { rc = sys::sqlite3_bind_double(self.handle, index, value) }
+        return self.check_rc(rc)
+    }
+
+    // Le texte est copié tel quel (UTF-8, NUL compris), jamais interprété.
+    fn bind_text(&mut self, index: i32, value: &str) -> Result<Done, SqliteError> {
+        let mut rc: i32 = 0
+        unsafe {
+            rc = nova_rt_sqlite_bind_text(self.handle, index, mem.cast<u8>(mem.str_ptr(value)), try_as<i64>(mem.str_len(value)).unwrap())
+        }
+        return self.check_rc(rc)
+    }
+
+    fn bind_blob(&mut self, index: i32, value: &Vec<u8>) -> Result<Done, SqliteError> {
+        let mut rc: i32 = 0
+        unsafe {
+            rc = nova_rt_sqlite_bind_blob(self.handle, index, value.ptr, try_as<i64>(value.len()).unwrap())
+        }
+        return self.check_rc(rc)
+    }
+
+    // `NULL` si `value` est `None`.
+    fn bind_option_int(&mut self, index: i32, value: Option<i64>) -> Result<Done, SqliteError> {
+        match value {
+            Some(v) => { return self.bind_int(index, v) }
+            None => { return self.bind_null(index) }
+        }
+    }
+
+    fn bind_option_double(&mut self, index: i32, value: Option<f64>) -> Result<Done, SqliteError> {
+        match value {
+            Some(v) => { return self.bind_double(index, v) }
+            None => { return self.bind_null(index) }
+        }
+    }
+
+    fn bind_option_text(&mut self, index: i32, value: &Option<string>) -> Result<Done, SqliteError> {
+        match value {
+            Some(v) => { return self.bind_text(index, v) }
+            None => { return self.bind_null(index) }
+        }
+    }
+
+    // Nombre de paramètres de l'instruction (le plus grand indice).
+    fn parameter_count(&self) -> i32 {
+        unsafe { return sys::sqlite3_bind_parameter_count(self.handle) }
+    }
+
+    // Indice d'un paramètre nommé (`:nom`, `@nom` ou `$nom`, avec son
+    // préfixe), 0 s'il n'existe pas.
+    fn parameter_index(&self, name: &str) -> i32 {
+        let name_c = io::c_string(name)
+        unsafe { return sys::sqlite3_bind_parameter_index(self.handle, name_c.ptr) }
+    }
+
+    // ----- exécution -----
+
+    // Avance d'une ligne.
+    fn step(&mut self) -> Result<Step, SqliteError> {
+        let mut rc: i32 = 0
+        unsafe { rc = sys::sqlite3_step(self.handle) }
+        if rc == 100 {
+            return Ok(Step::Row)
+        }
+        if rc == 101 {
+            return Ok(Step::Done)
+        }
+        unsafe {
+            let error = error_from(sys::sqlite3_db_handle(self.handle), rc)
+            sys::sqlite3_reset(self.handle) // libère les verrous
+            return Err(error)
+        }
+    }
+
+    // true : une ligne est disponible ; false : terminé. Après `false`, appeler
+    // `reset` avant de relire (un nouveau `next` recommencerait la requête).
+    //     while requete.next()? { ... }
+    fn next(&mut self) -> Result<bool, SqliteError> {
+        match self.step()? {
+            Row => { return Ok(true) }
+            Done => { return Ok(false) }
+        }
+    }
+
+    // Exécute jusqu'au bout puis réarme : INSERT, UPDATE, DELETE.
+    fn run(&mut self) -> Result<Done, SqliteError> {
+        while self.next()? {
+        }
+        self.reset()
+        return Ok(Done { })
+    }
+
+    // Revient au début ; les paramètres liés sont conservés.
+    fn reset(&mut self) {
+        unsafe { sys::sqlite3_reset(self.handle) }
+    }
+
+    // Remet tous les paramètres à NULL.
+    fn clear_bindings(&mut self) {
+        unsafe { sys::sqlite3_clear_bindings(self.handle) }
+    }
+
+    // ----- colonnes (à partir de 0) -----
+
+    fn column_count(&self) -> i32 {
+        unsafe { return sys::sqlite3_column_count(self.handle) }
+    }
+
+    fn column_name(&self, index: i32) -> string {
+        if index < 0 || index >= self.column_count() {
+            panic("sqlite : colonne hors limites")
+        }
+        unsafe { return c_text(sys::sqlite3_column_name(self.handle, index)) }
+    }
+
+    // SQLite ne définit rien hors d'une ligne courante : on arrête net.
+    fn require_column(&self, index: i32) {
+        let mut count: i32 = 0
+        unsafe { count = sys::sqlite3_data_count(self.handle) }
+        if index < 0 || index >= count {
+            panic("sqlite : colonne hors limites ou aucune ligne courante")
+        }
+    }
+
+    fn column_is_null(&self, index: i32) -> bool {
+        self.require_column(index)
+        unsafe { return sys::sqlite3_column_type(self.handle, index) == 5 }
+    }
+
+    // Type de la valeur de la ligne courante (le type d'une colonne SQLite
+    // varie d'une ligne à l'autre).
+    fn column_type(&self, index: i32) -> ColumnType {
+        self.require_column(index)
+        let mut code: i32 = 0
+        unsafe { code = sys::sqlite3_column_type(self.handle, index) }
+        match code {
+            1 => { return ColumnType::Integer }
+            2 => { return ColumnType::Real }
+            3 => { return ColumnType::Text }
+            4 => { return ColumnType::Blob }
+            _ => { return ColumnType::Null }
+        }
+    }
+
+    // NULL donne 0 (et "" pour le texte, un vecteur vide pour un blob) :
+    // `column_is_null` ou les variantes `column_option_*` les distinguent.
+    fn column_int(&self, index: i32) -> i64 {
+        self.require_column(index)
+        unsafe { return sys::sqlite3_column_int64(self.handle, index) }
+    }
+
+    fn column_bool(&self, index: i32) -> bool {
+        return self.column_int(index) != 0
+    }
+
+    fn column_double(&self, index: i32) -> f64 {
+        self.require_column(index)
+        unsafe { return sys::sqlite3_column_double(self.handle, index) }
+    }
+
+    fn column_text(&self, index: i32) -> string {
+        self.require_column(index)
+        unsafe {
+            let ptr: *mut u8 = sys::sqlite3_column_text(self.handle, index)
+            if mem.is_null(ptr) {
+                return String.from("")
+            }
+            let size: i64 = nova_rt_sqlite_column_size(self.handle, index)
+            return mem.string_from_raw(ptr, try_as<usize>(size).unwrap())
+        }
+    }
+
+    fn column_blob(&self, index: i32) -> Vec<u8> {
+        self.require_column(index)
+        unsafe {
+            let ptr: *mut u8 = sys::sqlite3_column_blob(self.handle, index)
+            let size: i64 = nova_rt_sqlite_column_size(self.handle, index)
+            let count: usize = try_as<usize>(size).unwrap()
+            let mut bytes: Vec<u8> = Vec::with_capacity(count)
+            if count > 0 && !mem.is_null(ptr) {
+                nova_rt_sqlite_copy(bytes.ptr, ptr, size)
+                bytes.len = count
+            }
+            return bytes
+        }
+    }
+
+    fn column_option_int(&self, index: i32) -> Option<i64> {
+        if self.column_is_null(index) {
+            return None
+        }
+        return Some(self.column_int(index))
+    }
+
+    fn column_option_double(&self, index: i32) -> Option<f64> {
+        if self.column_is_null(index) {
+            return None
+        }
+        return Some(self.column_double(index))
+    }
+
+    fn column_option_text(&self, index: i32) -> Option<string> {
+        if self.column_is_null(index) {
+            return None
+        }
+        return Some(self.column_text(index))
+    }
+
+    fn column_option_blob(&self, index: i32) -> Option<Vec<u8>> {
+        if self.column_is_null(index) {
+            return None
+        }
+        return Some(self.column_blob(index))
+    }
+
+    fn drop(&mut self) {
+        unsafe { sys::sqlite3_finalize(self.handle) }
+    }
+}

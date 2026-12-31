@@ -1,0 +1,387 @@
+// Ed25519 (RFC 8032 §5.1, nova.md §23.44) : signatures de Schnorr sur la
+// courbe d'Edwards tordue d'Edwards25519, avec SHA-512.
+//
+// Points en coordonnées étendues (x, y, z, t), addition unifiée (a = -1) de
+// l'arithmétique de `crypto::field25519` ; multiplication scalaire par
+// doublements et additions avec échange conditionnel sans branche. Le calcul
+// ne branche pas sur la clé secrète, mais il n'a pas été audité et NOVA n'offre
+// aucune garantie de temps constant. Le décodage des clés publiques et la
+// vérification suivent la RFC 8032 : y >= p, S >= L et x = 0 avec signe 1 sont
+// refusés ; la vérification est « stricte » (non cofacteur) : [S]B = R + [k]A
+// par comparaison des encodages.
+//
+// `seed` est la clé privée de 32 octets de la RFC (« secret key »), `public_key`
+// en tire la clé publique de 32 octets ; les signatures font 64 octets (R || S).
+// Coûts : `public_key` ≈ une multiplication scalaire (~20 ms),
+// `sign` deux, `verify` deux.
+//
+// Usage :
+//   use std::crypto::ed25519;
+//   let publique = ed25519::public_key(&graine)?
+//   let signature = ed25519::sign(&graine, &message)?
+//   if ed25519::verify(&publique, &message, &signature) { … }
+
+use std::collections::vec::Vec;
+use std::crypto::CryptoError;
+use std::crypto::Sha512;
+use std::crypto::field25519;
+
+// Point d'Edwards en coordonnées étendues (X, Y, Z, T) rangées dans cet ordre :
+// x = X/Z, y = Y/Z, xy = T/Z. Un tableau de quatre éléments de corps est
+// copiable, contrairement à une structure.
+fn identity() -> [[i64; 16]; 4] {
+    return [field25519::fe_zero(), field25519::fe_one(), field25519::fe_one(), field25519::fe_zero()]
+}
+
+// Le point de base B (RFC 8032 §5.1) : y = 4/5, x pair.
+fn base_point() -> [[i64; 16]; 4] {
+    let x: [i64; 16] = [0xd51a, 0x8f25, 0x2d60, 0xc956, 0xa7b2, 0x9525, 0xc760, 0x692c, 0xdc5c, 0xfdd6, 0xe231, 0xc0a4, 0x53fe, 0xcd6e, 0x36d3, 0x2169]
+    let y: [i64; 16] = [0x6658, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666]
+    return [x, y, field25519::fe_one(), field25519::fe_mul(x, y)]
+}
+
+// Ordre L du sous-groupe de B : 2^252 + 27742317777372353535851937790883648493
+// (octets petit-boutiens).
+fn group_order() -> [i64; 32] {
+    return [
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+    ]
+}
+
+// Somme unifiée de deux points (« add-2008-hwcd-3 », a = -1) ; vaut aussi
+// pour le doublement.
+fn add(p: [[i64; 16]; 4], q: [[i64; 16]; 4]) -> [[i64; 16]; 4] {
+    let a = field25519::fe_mul(field25519::fe_sub(p[1], p[0]), field25519::fe_sub(q[1], q[0]))
+    let b = field25519::fe_mul(field25519::fe_add(p[0], p[1]), field25519::fe_add(q[0], q[1]))
+    let c = field25519::fe_mul(field25519::fe_mul(p[3], q[3]), field25519::fe_d2())
+    let zz = field25519::fe_mul(p[2], q[2])
+    let d = field25519::fe_add(zz, zz)
+    let e = field25519::fe_sub(b, a)
+    let f = field25519::fe_sub(d, c)
+    let g = field25519::fe_add(d, c)
+    let h = field25519::fe_add(b, a)
+    return [
+        field25519::fe_mul(e, f),
+        field25519::fe_mul(h, g),
+        field25519::fe_mul(g, f),
+        field25519::fe_mul(e, h),
+    ]
+}
+
+// `p` si `bit` vaut 0, `q` si `bit` vaut 1 (sans branche).
+fn select(p: [[i64; 16]; 4], q: [[i64; 16]; 4], bit: i64) -> [[i64; 16]; 4] {
+    return [
+        field25519::fe_select(p[0], q[0], bit),
+        field25519::fe_select(p[1], q[1], bit),
+        field25519::fe_select(p[2], q[2], bit),
+        field25519::fe_select(p[3], q[3], bit),
+    ]
+}
+
+// Bit `index` (0 = poids faible) de `s`.
+fn scalar_bit(s: [u8; 32], index: usize) -> i64 {
+    return ((s[index / 8] >> (try_as<u32>(index % 8).unwrap())) & 1) as i64
+}
+
+// s·q par doublements et additions, du bit 255 au bit 0.
+fn scalar_mult(q: [[i64; 16]; 4], s: [u8; 32]) -> [[i64; 16]; 4] {
+    let mut p = identity()
+    let mut r = q
+    let mut i: usize = 256
+    while i > 0 {
+        i -= 1
+        let bit = scalar_bit(s, i)
+        let swapped_p = select(p, r, bit)
+        let swapped_r = select(r, p, bit)
+        let sum = add(swapped_r, swapped_p)
+        let double = add(swapped_p, swapped_p)
+        p = select(double, sum, bit)
+        r = select(sum, double, bit)
+    }
+    return p
+}
+
+// Encodage de 32 octets : y, avec le bit de poids fort pour la parité de x.
+fn pack(p: [[i64; 16]; 4]) -> [u8; 32] {
+    let zi = field25519::fe_invert(p[2])
+    let tx = field25519::fe_mul(p[0], zi)
+    let ty = field25519::fe_mul(p[1], zi)
+    let mut out = field25519::fe_pack(ty)
+    out[31] = out[31] ^ (field25519::fe_parity(tx) << 7)
+    return out
+}
+
+// Décode une clé publique A et rend -A (utile à la vérification), ou `None`
+// si les 32 octets ne sont pas l'encodage canonique d'un point de la courbe
+// (RFC 8032 §5.1.3).
+fn unpack_negated(data: &Vec<u8>) -> Option<[[i64; 16]; 4]> {
+    if data.len() != 32 {
+        return None
+    }
+    let y = field25519::fe_unpack(data, 0)
+    // y doit être canonique : réencodé, il redonne les octets (bit 255 exclu)
+    let canonical = field25519::fe_pack(y)
+    let mut i: usize = 0
+    while i < 32 {
+        let mut expected: u8 = *data.get(i)
+        if i == 31 {
+            expected = expected & 0x7f
+        }
+        if canonical[i] != expected {
+            return None
+        }
+        i += 1
+    }
+    let sign: u8 = (*data.get(31)) >> 7
+    let one = field25519::fe_one()
+    let y2 = field25519::fe_square(y)
+    // u = y^2 - 1, v = d y^2 + 1 ; x = u v^3 (u v^7)^((p-5)/8)
+    let u = field25519::fe_sub(y2, one)
+    let v = field25519::fe_add(field25519::fe_mul(y2, field25519::fe_d()), one)
+    let v2 = field25519::fe_square(v)
+    let v3 = field25519::fe_mul(v2, v)
+    let v7 = field25519::fe_mul(field25519::fe_square(v3), v)
+    let mut x = field25519::fe_mul(field25519::fe_mul(u, v3), field25519::fe_pow2523(field25519::fe_mul(u, v7)))
+    // v x^2 doit valoir u (ou -u : alors on multiplie x par sqrt(-1))
+    let check = field25519::fe_mul(field25519::fe_square(x), v)
+    if !field25519::fe_equal(check, u) {
+        x = field25519::fe_mul(x, field25519::fe_sqrt_m1())
+        let check2 = field25519::fe_mul(field25519::fe_square(x), v)
+        if !field25519::fe_equal(check2, u) {
+            return None
+        }
+    }
+    if field25519::fe_equal(x, field25519::fe_zero()) && sign == 1 {
+        return None
+    }
+    // x de parité `sign` pour A ; on veut -A : parité opposée
+    if field25519::fe_parity(x) == sign {
+        x = field25519::fe_sub(field25519::fe_zero(), x)
+    }
+    return Some([x, y, one, field25519::fe_mul(x, y)])
+}
+
+// Réduit le nombre de 512 bits `r` (octets petit-boutiens) modulo L (adapté
+// de TweetNaCl `modL`) ; rend 32 octets petit-boutiens.
+fn mod_l(r: [i64; 64]) -> [u8; 32] {
+    let l = group_order()
+    let mut x = r
+    let mut i: usize = 64
+    while i > 32 {
+        i -= 1
+        let mut carry: i64 = 0
+        let mut j: usize = i - 32
+        while j < i - 12 {
+            x[j] = x[j] + carry - x[i] * 16 * l[j - (i - 32)]
+            carry = (x[j] + 128) >> 8
+            x[j] = x[j] - (carry << 8)
+            j += 1
+        }
+        x[j] = x[j] + carry
+        x[i] = 0
+    }
+    let mut carry: i64 = 0
+    let mut j: usize = 0
+    while j < 32 {
+        x[j] = x[j] + carry - (x[31] >> 4) * l[j]
+        carry = x[j] >> 8
+        x[j] = x[j] & 255
+        j += 1
+    }
+    j = 0
+    while j < 32 {
+        x[j] = x[j] - carry * l[j]
+        j += 1
+    }
+    let mut out = field25519::zero_bytes32()
+    i = 0
+    while i < 32 {
+        x[i + 1] = x[i + 1] + (x[i] >> 8)
+        out[i] = try_as<u8>(x[i] & 255).unwrap()
+        i += 1
+    }
+    return out
+}
+
+fn zero_wide() -> [i64; 64] {
+    return [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+}
+
+// SHA-512 de la concaténation de trois suites d'octets.
+fn hash3(a: &Vec<u8>, b: &Vec<u8>, c: &Vec<u8>) -> Vec<u8> {
+    let mut h = Sha512::new()
+    h.update_bytes(a)
+    h.update_bytes(b)
+    h.update_bytes(c)
+    return h.finish()
+}
+
+// Condensat de 64 octets réduit modulo L.
+fn reduce_hash(digest: &Vec<u8>) -> [u8; 32] {
+    let mut x = zero_wide()
+    let mut i: usize = 0
+    while i < 64 {
+        x[i] = (*digest.get(i)) as i64
+        i += 1
+    }
+    return mod_l(x)
+}
+
+fn to_vec(bytes: [u8; 32]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(32)
+    let mut i: usize = 0
+    while i < 32 {
+        out.push(bytes[i])
+        i += 1
+    }
+    return out
+}
+
+// Scalaire secret `a` et préfixe de la graine (RFC 8032 §5.1.5) : SHA-512 de
+// la graine, moitié basse bridée, moitié haute pour le nonce déterministe.
+fn expand_seed(seed: &Vec<u8>) -> Vec<u8> {
+    let mut h = Sha512::new()
+    h.update_bytes(seed)
+    let mut digest = h.finish()
+    let first: u8 = *digest.get(0)
+    let last: u8 = *digest.get(31)
+    digest.set(0, first & 248)
+    digest.set(31, (last & 127) | 64)
+    return digest
+}
+
+fn scalar_of(digest: &Vec<u8>) -> [u8; 32] {
+    let mut a = field25519::zero_bytes32()
+    let mut i: usize = 0
+    while i < 32 {
+        a[i] = *digest.get(i)
+        i += 1
+    }
+    return a
+}
+
+// Clé publique de 32 octets de la graine de 32 octets (RFC 8032 §5.1.5).
+// `InvalidKeyLength` si la graine n'a pas 32 octets.
+fn public_key(seed: &Vec<u8>) -> Result<Vec<u8>, CryptoError> {
+    if seed.len() != 32 {
+        return Err(CryptoError::InvalidKeyLength)
+    }
+    let digest = expand_seed(seed)
+    let a = scalar_of(&digest)
+    return Ok(to_vec(pack(scalar_mult(base_point(), a))))
+}
+
+// Signature de 64 octets (R || S) de `message` sous la graine de 32 octets
+// (RFC 8032 §5.1.6). Déterministe : la même graine et le même message donnent
+// toujours la même signature. `InvalidKeyLength` si la graine n'a pas 32 octets.
+fn sign(seed: &Vec<u8>, message: &Vec<u8>) -> Result<Vec<u8>, CryptoError> {
+    if seed.len() != 32 {
+        return Err(CryptoError::InvalidKeyLength)
+    }
+    let digest = expand_seed(seed)
+    let a = scalar_of(&digest)
+    let public = to_vec(pack(scalar_mult(base_point(), a)))
+    // r = H(préfixe || M) mod L ; R = r·B
+    let mut prefix: Vec<u8> = Vec::with_capacity(32)
+    let mut i: usize = 32
+    while i < 64 {
+        prefix.push(*digest.get(i))
+        i += 1
+    }
+    let empty: Vec<u8> = Vec::new()
+    let r_digest = hash3(&prefix, message, &empty)
+    let r = reduce_hash(&r_digest)
+    let r_point = to_vec(pack(scalar_mult(base_point(), r)))
+    // k = H(R || A || M) mod L ; S = r + k a mod L
+    let k_digest = hash3(&r_point, &public, message)
+    let k = reduce_hash(&k_digest)
+    let mut x = zero_wide()
+    i = 0
+    while i < 32 {
+        x[i] = r[i] as i64
+        i += 1
+    }
+    i = 0
+    while i < 32 {
+        let mut j: usize = 0
+        while j < 32 {
+            x[i + j] = x[i + j] + (k[i] as i64) * (a[j] as i64)
+            j += 1
+        }
+        i += 1
+    }
+    let s = mod_l(x)
+    let mut out = r_point
+    i = 0
+    while i < 32 {
+        out.push(s[i])
+        i += 1
+    }
+    return Ok(out)
+}
+
+// `s` (32 octets petit-boutiens) est-il strictement inférieur à L ?
+fn below_group_order(s: &Vec<u8>, at: usize) -> bool {
+    let l = group_order()
+    let mut i: usize = 32
+    while i > 0 {
+        i -= 1
+        let byte: u8 = *s.get(at + i)
+        let limit: i64 = l[i]
+        let value: i64 = byte as i64
+        if value < limit {
+            return true
+        }
+        if value > limit {
+            return false
+        }
+    }
+    return false
+}
+
+// Vérifie la signature `signature` (64 octets) de `message` sous la clé
+// publique `public` (32 octets). Faux pour toute entrée invalide : mauvaise
+// taille, clé publique qui n'est pas un point canonique de la courbe, S >= L,
+// signature qui ne correspond pas.
+fn verify(public: &Vec<u8>, message: &Vec<u8>, signature: &Vec<u8>) -> bool {
+    if public.len() != 32 || signature.len() != 64 {
+        return false
+    }
+    if !below_group_order(signature, 32) {
+        return false
+    }
+    let mut negated = identity()
+    match unpack_negated(public) {
+        Some(p) => { negated = p },
+        None => { return false },
+    }
+    let mut r_bytes: Vec<u8> = Vec::with_capacity(32)
+    let mut i: usize = 0
+    while i < 32 {
+        r_bytes.push(*signature.get(i))
+        i += 1
+    }
+    let k_digest = hash3(&r_bytes, public, message)
+    let k = reduce_hash(&k_digest)
+    let mut s = field25519::zero_bytes32()
+    i = 0
+    while i < 32 {
+        s[i] = *signature.get(32 + i)
+        i += 1
+    }
+    // S·B - k·A doit se réencoder en R
+    let check = pack(add(scalar_mult(negated, k), scalar_mult(base_point(), s)))
+    let mut diff: u8 = 0
+    i = 0
+    while i < 32 {
+        diff = diff | (check[i] ^ *r_bytes.get(i))
+        i += 1
+    }
+    return diff == 0
+}

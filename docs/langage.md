@@ -5,7 +5,7 @@ Ce document décrit le langage NOVA tel qu'implémenté par le compilateur de ce
 ## 1. Vue d'ensemble
 
 - Paradigme : impératif, typé statiquement, compilation ahead-of-time vers LLVM IR puis exécutable natif.
-- Fichiers source : `.nova`.
+- Fichiers source : `.nx`.
 - Point d'entrée : `fn main() -> ... { ... }` (le type de retour peut être absent/`void` ou un entier ; le wrapper C retourne `0` pour `void`).
 - Pipeline : lexing/parsing -> résolution/imports -> typage -> ownership -> HIR -> MIR -> LLVM IR -> `llvm-as`/`llc`/`cc`.
 
@@ -16,7 +16,7 @@ Ce document décrit le langage NOVA tel qu'implémenté par le compilateur de ce
 - Commentaires : `//` (ligne) et `/* ... */` (bloc).
 - Identifiants : `[A-Za-z_][A-Za-z0-9_]*` (les mots-clés sont réservés).
 - Littéraux :
-  - entiers : décimal, `0x...`, `0b...`, avec suffixe de type optionnel (`i8`..`i128`, `u8`..`u128`, `isize`, `usize`) ;
+  - entiers : décimal, hexadécimal `0x...`, octal `0o...`, binaire `0b...` (nova.md §23.22), `_` comme séparateur, avec suffixe de type optionnel (`i8`..`i128`, `u8`..`u128`, `isize`, `usize`) ;
   - flottants : décimal, avec suffixe optionnel (`f32`, `f64`) ;
   - booléens : `true`, `false` ;
   - caractères : `'a'` ;
@@ -136,7 +136,7 @@ match valeur {
 
 ## 6. Modules et imports
 
-- Déclaration de module : `mod foo;` (résolu vers `foo.nova` ou `foo/mod.nova` selon le chargeur de projet).
+- Déclaration de module : `mod foo;` (résolu vers `foo.nx` ou `foo/mod.nx` selon le chargeur de projet).
 - Import : `use chemin::vers::symbole;` et alias `use chemin::vers::symbole as Alias;`.
 - Les chemins sont normalisés en chemins qualifiés après résolution.
 - La bibliothèque standard `std/` est chargée automatiquement (module `std`, surchargeable via `NOVA_STDLIB`). Les `impl` de `std` sont enregistrées globalement ; les fonctions libres s'importent explicitement (`use std::core::option::flatten;`).
@@ -167,14 +167,15 @@ Limites connues (v0.1) : analyse conservative (résumés d'appels approximatifs,
 - `await` attend une future (et cède au runtime selon le modèle de fibres).
 - `spawn(future)` planifie une future.
 - `block_on(future)` exécute jusqu'à complétion.
-- Le runtime async est fourni par `crates/nova-cli/runtime/async.c` et lié aux binaires.
+- Le runtime async (fibres, ordonnanceur, arguments) est fourni par `std/mod.c`, compagnon C de `std/mod.nx`, et lié aux binaires.
 
 ## 10. FFI C et interop
 
 - Export C : `@export("C") fn ...` ou méthode `@export("C")` (nom C non manglé selon la génération d'en-tête/binaire ; les méthodes exportées utilisent `Type_method`, avec receveur pointeur pour `&self`/`&mut self` et valeur pour `self`).
 - Représentation/layout : `@repr(C)`, `@align(N)` pour les structures compatibles.
-- Génération d'en-tête : `nova header fichier.nova -o fichier.h`.
-- Liaison d'unités C/objets/archives : `nova build fichier.nova -o app --link support.c`.
+- Génération d'en-tête : `nova header fichier.nx -o fichier.h`.
+- Liaison d'unités C/objets/archives : `nova build fichier.nx -o app --link support.c`.
+- Unité C compagnon (nova.md §23.20) : `foo.c` (ou `foo/mod.c`) à côté du module `foo.nx` (ou `foo/mod.nx`) est compilé et lié automatiquement ; la std place ainsi son C système dans `std/<module>/mod.c`.
 - Les types exposés à l'ABI C doivent être représentables en C ; les cas non supportés sont diagnostiqués.
 
 ## 11. Bibliothèque standard (état v0.1)
@@ -183,9 +184,9 @@ Limites connues (v0.1) : analyse conservative (résumés d'appels approximatifs,
 - `std::core` : `assert`, `assert_msg`.
 - `std::math` : fonctions numériques de base (`abs`, `min`, `max`, `clamp`, `sqrt`, `powi`).
 - `panic(msg)` : builtin.
-- Modules `collections`, `filesystem`, `networking`, `threading`, `crypto` : coquilles/limités selon disponibilité v0.1.
+- Modules `collections`, `filesystem`, `networking`, `threading` : implémentés (voir nova.md §23) ; `crypto` : SHA-2 et HMAC en NOVA pur (§23.21).
 
-Exemple (`examples/std.nova`, extrait) :
+Exemple (`examples/std.nx`, extrait) :
 ```nova
 use std::core::option::flatten;
 
@@ -198,10 +199,10 @@ fn divide(a: i64, b: i64) -> Result<i64, i64> {
 ## 12. Compilation et cibles
 
 ```sh
-nova check fichier.nova
-nova build fichier.nova -o sortie.ll
-nova build fichier.nova -o programme [--target <triple>] [--cc <cmd>] [--link fichier.c|.o|.a]
-nova header fichier.nova -o sortie.h
+nova check fichier.nx
+nova build fichier.nx -o sortie.ll
+nova build fichier.nx -o programme [--target <triple>] [--cc <cmd>] [--link fichier.c|.o|.a]
+nova header fichier.nx -o sortie.h
 ```
 - Sortie `.ll` : émission LLVM IR uniquement.
 - Sortie binaire : nécessite `llvm-as`, `llc`, `cc`.

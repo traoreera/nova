@@ -1,0 +1,10 @@
+// V2.1 — deux `&mut` vivants sur la même valeur sont rejetés.
+// erreur: emprunté
+fn main() -> i32 {
+    let mut x: i64 = 1
+    let a = &mut x
+    let b = &mut x
+    *a = 2
+    *b = 3
+    return 0
+}

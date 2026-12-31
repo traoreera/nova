@@ -54,7 +54,7 @@ fn compiler_et_executer(source: &str) -> Execution {
         .as_nanos();
     let numero = COMPTEUR.fetch_add(1, Ordering::SeqCst);
     let base = std::env::temp_dir().join(format!("nova_coll_{nonce}_{numero}"));
-    let fichier = base.with_extension("nova");
+    let fichier = base.with_extension("nx");
     let binaire = base.clone();
     let _nettoyage = Nettoyage(vec![
         fichier.clone(),
@@ -394,4 +394,358 @@ fn main() -> i32 {
     );
     assert_eq!(run.code, Some(0), "{}", run.sortie());
     assert_eq!(run.lignes(), vec!["-3.5", "deux 2.5 -0.5 4", "2.5"]);
+}
+
+// ---------------------------------------------------------------------------
+// Drop flags : une valeur déplacée sur certains chemins seulement est
+// détruite exactement une fois, au bon endroit, selon le chemin réellement
+// pris à l'exécution.
+// ---------------------------------------------------------------------------
+
+const CONSUME: &str = r#"
+fn consume(r: Res) {
+    print("consume", r.id)
+}
+"#;
+
+fn executer_avec_consume(main: &str) -> Vec<String> {
+    executer(&format!("{CONSUME}\n{main}")).lignes()
+}
+
+#[test]
+fn deplacement_dans_un_if_non_pris_detruit_en_fin_de_portee() {
+    // avant : `r` était retiré des destructions dès qu'une branche le
+    // déplaçait, d'où une fuite quand la branche n'était pas prise
+    let source = |c: &str| {
+        format!(
+            r#"
+fn main() -> i32 {{
+    let r = Res {{ id: 1 }}
+    let c = {c}
+    if c {{
+        consume(r)
+    }}
+    print("fin")
+    return 0
+}}
+"#
+        )
+    };
+    assert_eq!(
+        executer_avec_consume(&source("false")),
+        vec!["fin", "drop 1"]
+    );
+    assert_eq!(
+        executer_avec_consume(&source("true")),
+        vec!["consume 1", "drop 1", "fin"]
+    );
+}
+
+#[test]
+fn deplacement_dans_un_bras_expression_de_match() {
+    // avant : un bras `=> consume(r)` ne consommait pas `r`, détruit une
+    // seconde fois (sur une valeur mise à zéro) en fin de fonction
+    let source = |o: &str| {
+        format!(
+            r#"
+fn main() -> i32 {{
+    let r = Res {{ id: 1 }}
+    let o: Option<i64> = {o}
+    match o {{
+        Some(v) => consume(r)
+        None => print("rien")
+    }}
+    print("fin")
+    return 0
+}}
+"#
+        )
+    };
+    assert_eq!(
+        executer_avec_consume(&source("Some(3)")),
+        vec!["consume 1", "drop 1", "fin"]
+    );
+    assert_eq!(
+        executer_avec_consume(&source("None")),
+        vec!["rien", "fin", "drop 1"]
+    );
+}
+
+#[test]
+fn reaffectation_apres_deplacement_ne_detruit_pas_l_ancienne_valeur() {
+    // avant : l'affectation détruisait la valeur déplacée (`drop 0`)
+    assert_eq!(
+        executer_avec_consume(
+            r#"
+fn main() -> i32 {
+    let mut r = Res { id: 1 }
+    consume(r)
+    r = Res { id: 2 }
+    print("fin")
+    return 0
+}
+"#
+        ),
+        vec!["consume 1", "drop 1", "fin", "drop 2"]
+    );
+}
+
+#[test]
+fn reinitialisation_dans_une_branche_vit_jusqu_a_la_portee_de_declaration() {
+    // avant : la nouvelle valeur était détruite à la fin du bloc `if`
+    let source = |c: &str| {
+        format!(
+            r#"
+fn main() -> i32 {{
+    let mut r = Res {{ id: 1 }}
+    let c = {c}
+    if c {{
+        consume(r)
+        r = Res {{ id: 3 }}
+    }}
+    print("fin")
+    return 0
+}}
+"#
+        )
+    };
+    assert_eq!(
+        executer_avec_consume(&source("true")),
+        vec!["consume 1", "drop 1", "fin", "drop 3"]
+    );
+    assert_eq!(
+        executer_avec_consume(&source("false")),
+        vec!["fin", "drop 1"]
+    );
+}
+
+#[test]
+fn deplacement_avant_break_selon_l_iteration() {
+    let source = |k: i64| {
+        format!(
+            r#"
+fn main() -> i32 {{
+    let r = Res {{ id: 1 }}
+    let mut i: i64 = 0
+    while i < 3 {{
+        if i == {k} {{
+            consume(r)
+            break
+        }}
+        i += 1
+    }}
+    print("fin")
+    return 0
+}}
+"#
+        )
+    };
+    assert_eq!(
+        executer_avec_consume(&source(1)),
+        vec!["consume 1", "drop 1", "fin"]
+    );
+    assert_eq!(executer_avec_consume(&source(5)), vec!["fin", "drop 1"]);
+}
+
+#[test]
+fn deplacement_dans_un_try_interrompu_par_une_exception() {
+    let source = |b: &str| {
+        format!(
+            r#"
+fn boom(b: bool) {{
+    if b {{
+        raise 7
+    }}
+}}
+
+fn main() -> i32 {{
+    let r = Res {{ id: 1 }}
+    try {{
+        boom({b})
+        consume(r)
+    }}
+    except {{
+        print("attrapé")
+    }}
+    print("fin")
+    return 0
+}}
+"#
+        )
+    };
+    assert_eq!(
+        executer_avec_consume(&source("true")),
+        vec!["attrapé", "fin", "drop 1"]
+    );
+    assert_eq!(
+        executer_avec_consume(&source("false")),
+        vec!["consume 1", "drop 1", "fin"]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Motifs empruntés : inspecter un enum par référence ne le déplace pas, et
+// ses valeurs à destructeur ne sont détruites qu'une fois, par leur
+// propriétaire.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn motif_emprunte_parcourt_un_arbre_sans_le_detruire() {
+    let run = executer(
+        r#"
+use std::boxed::Box;
+
+enum Node {
+    Leaf(Res),
+    Pair(Box<Node>, Box<Node>),
+}
+
+impl Node {
+    fn sum(&self) -> i64 {
+        let mut total: i64 = 0
+        match self {
+            Leaf(r) => { total = r.id }
+            Pair(a, b) => { total = a.as_ref().sum() + b.as_ref().sum() }
+        }
+        return total
+    }
+}
+
+fn main() -> i32 {
+    let tree = Pair(Box::new(Leaf(Res { id: 1 })), Box::new(Leaf(Res { id: 2 })))
+    print("somme", tree.sum())
+    print("encore", tree.sum())
+    print("fin")
+    return 0
+}
+"#,
+    );
+    let lignes = run.lignes();
+    assert_eq!(&lignes[..3], &["somme 3", "encore 3", "fin"], "{lignes:?}");
+    // chaque feuille est détruite une fois, après la fin du programme
+    let mut drops: Vec<&String> = lignes[3..].iter().collect();
+    drops.sort();
+    assert_eq!(drops, vec!["drop 1", "drop 2"], "{lignes:?}");
+}
+
+#[test]
+fn motif_emprunte_mutable_modifie_en_place() {
+    let run = executer(
+        r#"
+enum Slot {
+    Full(Res),
+    Empty,
+}
+
+fn renumber(s: &mut Slot) {
+    match s {
+        Full(r) => { r.id = r.id + 10 }
+        Empty => {}
+    }
+}
+
+fn main() -> i32 {
+    let mut s = Full(Res { id: 1 })
+    renumber(&mut s)
+    match &s {
+        Full(r) => { print("id", r.id) }
+        Empty => {}
+    }
+    print("fin")
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.lignes(), vec!["id 11", "fin", "drop 11"]);
+}
+
+#[test]
+fn motif_emprunte_rend_une_reference_vers_un_champ() {
+    let run = executer(
+        r#"
+enum Tok {
+    Ident(string),
+    Num(i64),
+}
+
+impl Tok {
+    fn text(&self) -> &string {
+        match self {
+            Ident(s) => { return s }
+            _ => {}
+        }
+        panic("pas un identifiant")
+    }
+}
+
+fn main() -> i32 {
+    let t = Ident(String.from("abc"))
+    print(*t.text())
+    print(*t.text())
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.lignes(), vec!["abc", "abc"]);
+}
+
+// ---------------------------------------------------------------------------
+// `&self` sur une valeur temporaire : empruntée le temps de l'appel, puis
+// détruite une fois, y compris dans une condition et sur une exception.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn methode_sur_une_valeur_temporaire_la_detruit_apres_l_appel() {
+    let run = executer(
+        r#"
+impl Res {
+    fn get(&self) -> i64 {
+        return self.id
+    }
+    fn bump(&mut self) -> i64 {
+        self.id = self.id + 10
+        return self.id
+    }
+    fn fail(&self) -> i64 {
+        raise 9i64
+        return 0
+    }
+}
+
+fn make(id: i64) -> Res {
+    return Res { id: id }
+}
+
+fn risky() -> i64 {
+    try {
+        return make(7).fail()
+    }
+    except i64 as e {
+        return e
+    }
+}
+
+fn main() -> i32 {
+    let a = make(1).get()
+    print("get", a)
+    let b = make(2).bump()
+    print("bump", b)
+    let mut i: i64 = 0
+    while i < make(2).get() {
+        i += 1
+    }
+    print("tours", i)
+    let r = risky()
+    print("risky", r)
+    return 0
+}
+"#,
+    );
+    assert_eq!(
+        run.lignes(),
+        vec![
+            "drop 1", "get 1", "drop 12", "bump 12", "drop 2", "drop 2", "drop 2", "tours 2",
+            "drop 7", "risky 9"
+        ]
+    );
 }

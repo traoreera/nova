@@ -1,0 +1,678 @@
+// Sommes de contrôle et hachages non cryptographiques, en NOVA pur
+// (nova.md §23.NN) : CRC-32 (IEEE) et CRC-32C (Castagnoli), Adler-32, FNV-1a
+// (32 et 64 bits), xxHash32 et xxHash64.
+//
+//   use std::hash;
+//   hash::crc32("123456789")                     // 0xcbf43926
+//   let mut h = hash::Crc32::new()               // incrémental
+//   h.update("1234")
+//   h.update("56789")
+//   print(h.finish())                            // 3421780262 = 0xcbf43926
+//   hash::xxh64("abc", 0)                        // 0x44bc2cf5ad770999
+//   hash::fnv1a64_bytes(&octets)                 // données déjà en `Vec<u8>`
+//
+// Chaque hachage existe d'une traite sur un `&str` (`crc32`) et sur un
+// `&Vec<u8>` (`crc32_bytes`) ; un texte est lu comme ses octets, sans
+// validation UTF-8. `Crc32` (IEEE ou Castagnoli), `Adler32`, `Fnv1a32` et
+// `Fnv1a64` sont aussi incrémentaux : `update*` autant de fois que voulu,
+// `finish` rend la valeur sans rien consommer (on peut continuer, ou
+// `reset` pour recommencer). Ce sont des empreintes de détection d'erreurs
+// et de tables de hachage : AUCUNE n'est résistante aux attaques
+// (voir `std::crypto` pour SHA-2). Les entiers renvoyés sont ceux des
+// vecteurs officiels : `crc32("")` vaut 0, `adler32("")` vaut 1.
+
+use std::collections::vec::Vec;
+
+// ----- accès aux octets -----
+
+// Début des octets d'un texte (la lecture reste dans `mem.str_len`).
+fn str_data(data: &str) -> *mut u8 {
+    unsafe {
+        return mem.cast<u8>(mem.str_ptr(data))
+    }
+}
+
+fn rotl32(x: u32, n: u32) -> u32 {
+    return (x << n) | (x >> (32 - n))
+}
+
+fn rotl64(x: u64, n: u64) -> u64 {
+    return (x << n) | (x >> (64 - n))
+}
+
+// Mot de 32 bits petit-boutiste lu à l'octet `at` ; l'appelant garantit `at + 4 <= len`.
+fn read_u32(p: *mut u8, at: usize) -> u32 {
+    unsafe {
+        let b0: u32 = mem.read<u8>(p, at) as u32
+        let b1: u32 = mem.read<u8>(p, at + 1) as u32
+        let b2: u32 = mem.read<u8>(p, at + 2) as u32
+        let b3: u32 = mem.read<u8>(p, at + 3) as u32
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    }
+}
+
+fn read_u64(p: *mut u8, at: usize) -> u64 {
+    let low: u64 = read_u32(p, at) as u64
+    let high: u64 = read_u32(p, at + 4) as u64
+    return low | (high << 32)
+}
+
+fn read_byte(p: *mut u8, at: usize) -> u8 {
+    unsafe {
+        return mem.read<u8>(p, at)
+    }
+}
+
+// Écriture hexadécimale en minuscules sur 8 chiffres.
+fn hex32(value: u32) -> string {
+    return hex_digits(value as u64, 8)
+}
+
+// Écriture hexadécimale en minuscules sur 16 chiffres.
+fn hex64(value: u64) -> string {
+    return hex_digits(value, 16)
+}
+
+fn hex_digits(value: u64, count: usize) -> string {
+    let mut out: Vec<u8> = Vec::with_capacity(count)
+    let mut i: usize = 0
+    while i < count {
+        let shift: u64 = ((count - 1 - i) * 4) as u64
+        let nibble: u8 = try_as<u8>((value >> shift) & 15).unwrap()
+        if nibble < 10 {
+            out.push(48 + nibble)
+        } else {
+            out.push(87 + nibble)
+        }
+        i += 1
+    }
+    unsafe {
+        return mem.string_from_raw(out.ptr, out.len)
+    }
+}
+
+// ----- CRC-32 : IEEE (0xedb88320 réfléchi) ou Castagnoli (0x82f63b78) -----
+
+// Table de 256 entrées du CRC réfléchi de polynôme `poly`.
+fn crc_table(poly: u32) -> Vec<u32> {
+    let mut table: Vec<u32> = Vec::with_capacity(256)
+    let mut n: u32 = 0
+    while n < 256 {
+        let mut c: u32 = n
+        let mut k: u32 = 0
+        while k < 8 {
+            if (c & 1) == 1 {
+                c = poly ^ (c >> 1)
+            } else {
+                c = c >> 1
+            }
+            k += 1
+        }
+        table.push(c)
+        n += 1
+    }
+    return table
+}
+
+// CRC-32 incrémental. La table de 256 mots est calculée à la création
+// (`new`/`new_c`) : pour beaucoup de petits blocs, garder un `Crc32` et
+// utiliser `reset` plutôt que d'appeler `crc32` à chaque fois.
+struct Crc32 {
+    table: Vec<u32>,
+    state: u32,
+}
+
+impl Crc32 {
+    // CRC-32 IEEE 802.3 (zlib, gzip, PNG, Ethernet).
+    fn new() -> Crc32 {
+        return Crc32 { table: crc_table(0xedb88320), state: 0xffffffff }
+    }
+
+    // CRC-32C Castagnoli (iSCSI, ext4, SCTP).
+    fn new_c() -> Crc32 {
+        return Crc32 { table: crc_table(0x82f63b78), state: 0xffffffff }
+    }
+
+    fn update(&mut self, data: &str) {
+        self.update_raw(str_data(data), mem.str_len(data))
+    }
+
+    fn update_bytes(&mut self, data: &Vec<u8>) {
+        self.update_raw(data.ptr, data.len())
+    }
+
+    fn update_byte(&mut self, byte: u8) {
+        let index: usize = ((self.state ^ (byte as u32)) & 0xff) as usize
+        self.state = *self.table.get(index) ^ (self.state >> 8)
+    }
+
+    fn update_raw(&mut self, p: *mut u8, count: usize) {
+        let mut c: u32 = self.state
+        let mut i: usize = 0
+        while i < count {
+            let index: usize = ((c ^ (read_byte(p, i) as u32)) & 0xff) as usize
+            c = *self.table.get(index) ^ (c >> 8)
+            i += 1
+        }
+        self.state = c
+    }
+
+    // Valeur du CRC des octets reçus jusqu'ici.
+    fn finish(&self) -> u32 {
+        return self.state ^ 0xffffffff
+    }
+
+    // Recommence à vide (la table est gardée).
+    fn reset(&mut self) {
+        self.state = 0xffffffff
+    }
+}
+
+fn crc32(data: &str) -> u32 {
+    let mut h = Crc32::new()
+    h.update(data)
+    return h.finish()
+}
+
+fn crc32_bytes(data: &Vec<u8>) -> u32 {
+    let mut h = Crc32::new()
+    h.update_bytes(data)
+    return h.finish()
+}
+
+fn crc32c(data: &str) -> u32 {
+    let mut h = Crc32::new_c()
+    h.update(data)
+    return h.finish()
+}
+
+fn crc32c_bytes(data: &Vec<u8>) -> u32 {
+    let mut h = Crc32::new_c()
+    h.update_bytes(data)
+    return h.finish()
+}
+
+// ----- Adler-32 (RFC 1950) -----
+
+// Adler-32 incrémental : deux sommes modulo 65521. Faible sur les textes
+// très courts ; fait pour zlib.
+struct Adler32 {
+    a: u32,
+    b: u32,
+}
+
+impl Adler32 {
+    fn new() -> Adler32 {
+        return Adler32 { a: 1, b: 0 }
+    }
+
+    fn update(&mut self, data: &str) {
+        self.update_raw(str_data(data), mem.str_len(data))
+    }
+
+    fn update_bytes(&mut self, data: &Vec<u8>) {
+        self.update_raw(data.ptr, data.len())
+    }
+
+    fn update_byte(&mut self, byte: u8) {
+        self.a = (self.a + (byte as u32)) % 65521
+        self.b = (self.b + self.a) % 65521
+    }
+
+    fn update_raw(&mut self, p: *mut u8, count: usize) {
+        let mut a: u32 = self.a
+        let mut b: u32 = self.b
+        let mut i: usize = 0
+        while i < count {
+            a = (a + (read_byte(p, i) as u32)) % 65521
+            b = (b + a) % 65521
+            i += 1
+        }
+        self.a = a
+        self.b = b
+    }
+
+    fn finish(&self) -> u32 {
+        return (self.b << 16) | self.a
+    }
+
+    fn reset(&mut self) {
+        self.a = 1
+        self.b = 0
+    }
+}
+
+fn adler32(data: &str) -> u32 {
+    let mut h = Adler32::new()
+    h.update(data)
+    return h.finish()
+}
+
+fn adler32_bytes(data: &Vec<u8>) -> u32 {
+    let mut h = Adler32::new()
+    h.update_bytes(data)
+    return h.finish()
+}
+
+// ----- FNV-1a -----
+
+// FNV-1a 32 bits incrémental (base 2166136261, premier 16777619).
+struct Fnv1a32 {
+    state: u32,
+}
+
+impl Fnv1a32 {
+    fn new() -> Fnv1a32 {
+        return Fnv1a32 { state: 0x811c9dc5 }
+    }
+
+    fn update(&mut self, data: &str) {
+        self.update_raw(str_data(data), mem.str_len(data))
+    }
+
+    fn update_bytes(&mut self, data: &Vec<u8>) {
+        self.update_raw(data.ptr, data.len())
+    }
+
+    fn update_byte(&mut self, byte: u8) {
+        self.state = (self.state ^ (byte as u32)) * 16777619
+    }
+
+    fn update_raw(&mut self, p: *mut u8, count: usize) {
+        let mut h: u32 = self.state
+        let mut i: usize = 0
+        while i < count {
+            h = (h ^ (read_byte(p, i) as u32)) * 16777619
+            i += 1
+        }
+        self.state = h
+    }
+
+    fn finish(&self) -> u32 {
+        return self.state
+    }
+
+    fn reset(&mut self) {
+        self.state = 0x811c9dc5
+    }
+}
+
+// FNV-1a 64 bits incrémental (base 0xcbf29ce484222325, premier 0x100000001b3).
+struct Fnv1a64 {
+    state: u64,
+}
+
+impl Fnv1a64 {
+    fn new() -> Fnv1a64 {
+        return Fnv1a64 { state: 0xcbf29ce484222325 }
+    }
+
+    fn update(&mut self, data: &str) {
+        self.update_raw(str_data(data), mem.str_len(data))
+    }
+
+    fn update_bytes(&mut self, data: &Vec<u8>) {
+        self.update_raw(data.ptr, data.len())
+    }
+
+    fn update_byte(&mut self, byte: u8) {
+        self.state = (self.state ^ (byte as u64)) * 0x100000001b3
+    }
+
+    fn update_raw(&mut self, p: *mut u8, count: usize) {
+        let mut h: u64 = self.state
+        let mut i: usize = 0
+        while i < count {
+            h = (h ^ (read_byte(p, i) as u64)) * 0x100000001b3
+            i += 1
+        }
+        self.state = h
+    }
+
+    fn finish(&self) -> u64 {
+        return self.state
+    }
+
+    fn reset(&mut self) {
+        self.state = 0xcbf29ce484222325
+    }
+}
+
+fn fnv1a32(data: &str) -> u32 {
+    let mut h = Fnv1a32::new()
+    h.update(data)
+    return h.finish()
+}
+
+fn fnv1a32_bytes(data: &Vec<u8>) -> u32 {
+    let mut h = Fnv1a32::new()
+    h.update_bytes(data)
+    return h.finish()
+}
+
+fn fnv1a64(data: &str) -> u64 {
+    let mut h = Fnv1a64::new()
+    h.update(data)
+    return h.finish()
+}
+
+fn fnv1a64_bytes(data: &Vec<u8>) -> u64 {
+    let mut h = Fnv1a64::new()
+    h.update_bytes(data)
+    return h.finish()
+}
+
+// ----- xxHash32 -----
+
+fn xxh32_round(acc: u32, input: u32) -> u32 {
+    return rotl32(acc + input * 0x85ebca77, 13) * 0x9e3779b1
+}
+
+fn xxh32_raw(p: *mut u8, count: usize, seed: u32) -> u32 {
+    let prime1: u32 = 0x9e3779b1
+    let prime2: u32 = 0x85ebca77
+    let prime3: u32 = 0xc2b2ae3d
+    let prime4: u32 = 0x27d4eb2f
+    let prime5: u32 = 0x165667b1
+    let mut pos: usize = 0
+    let mut h: u32 = 0
+    if count >= 16 {
+        let mut v1: u32 = seed + prime1 + prime2
+        let mut v2: u32 = seed + prime2
+        let mut v3: u32 = seed
+        let mut v4: u32 = seed - prime1
+        while pos + 16 <= count {
+            v1 = xxh32_round(v1, read_u32(p, pos))
+            v2 = xxh32_round(v2, read_u32(p, pos + 4))
+            v3 = xxh32_round(v3, read_u32(p, pos + 8))
+            v4 = xxh32_round(v4, read_u32(p, pos + 12))
+            pos += 16
+        }
+        h = rotl32(v1, 1) + rotl32(v2, 7) + rotl32(v3, 12) + rotl32(v4, 18)
+    } else {
+        h = seed + prime5
+    }
+    // la longueur compte modulo 2^32, comme dans l'algorithme
+    let length: u32 = try_as<u32>((count as u64) & 0xffffffff).unwrap()
+    h = h + length
+    while pos + 4 <= count {
+        h = rotl32(h + read_u32(p, pos) * prime3, 17) * prime4
+        pos += 4
+    }
+    while pos < count {
+        h = rotl32(h + (read_byte(p, pos) as u32) * prime5, 11) * prime1
+        pos += 1
+    }
+    h = (h ^ (h >> 15)) * prime2
+    h = (h ^ (h >> 13)) * prime3
+    return h ^ (h >> 16)
+}
+
+// xxHash 32 bits de `data` avec la graine `seed` (0 dans la plupart des
+// programmes).
+fn xxh32(data: &str, seed: u32) -> u32 {
+    return xxh32_raw(str_data(data), mem.str_len(data), seed)
+}
+
+fn xxh32_bytes(data: &Vec<u8>, seed: u32) -> u32 {
+    return xxh32_raw(data.ptr, data.len(), seed)
+}
+
+// ----- xxHash64 -----
+
+fn xxh64_round(acc: u64, input: u64) -> u64 {
+    return rotl64(acc + input * 0xc2b2ae3d27d4eb4f, 31) * 0x9e3779b185ebca87
+}
+
+fn xxh64_merge(acc: u64, value: u64) -> u64 {
+    let mixed: u64 = xxh64_round(0, value)
+    return (acc ^ mixed) * 0x9e3779b185ebca87 + 0x85ebca77c2b2ae63
+}
+
+fn xxh64_raw(p: *mut u8, count: usize, seed: u64) -> u64 {
+    let prime1: u64 = 0x9e3779b185ebca87
+    let prime2: u64 = 0xc2b2ae3d27d4eb4f
+    let prime3: u64 = 0x165667b19e3779f9
+    let prime4: u64 = 0x85ebca77c2b2ae63
+    let prime5: u64 = 0x27d4eb2f165667c5
+    let mut pos: usize = 0
+    let mut h: u64 = 0
+    if count >= 32 {
+        let mut v1: u64 = seed + prime1 + prime2
+        let mut v2: u64 = seed + prime2
+        let mut v3: u64 = seed
+        let mut v4: u64 = seed - prime1
+        while pos + 32 <= count {
+            v1 = xxh64_round(v1, read_u64(p, pos))
+            v2 = xxh64_round(v2, read_u64(p, pos + 8))
+            v3 = xxh64_round(v3, read_u64(p, pos + 16))
+            v4 = xxh64_round(v4, read_u64(p, pos + 24))
+            pos += 32
+        }
+        h = rotl64(v1, 1) + rotl64(v2, 7) + rotl64(v3, 12) + rotl64(v4, 18)
+        h = xxh64_merge(h, v1)
+        h = xxh64_merge(h, v2)
+        h = xxh64_merge(h, v3)
+        h = xxh64_merge(h, v4)
+    } else {
+        h = seed + prime5
+    }
+    h = h + (count as u64)
+    while pos + 8 <= count {
+        let k: u64 = xxh64_round(0, read_u64(p, pos))
+        h = rotl64(h ^ k, 27) * prime1 + prime4
+        pos += 8
+    }
+    if pos + 4 <= count {
+        h = rotl64(h ^ ((read_u32(p, pos) as u64) * prime1), 23) * prime2 + prime3
+        pos += 4
+    }
+    while pos < count {
+        h = rotl64(h ^ ((read_byte(p, pos) as u64) * prime5), 11) * prime1
+        pos += 1
+    }
+    h = (h ^ (h >> 33)) * prime2
+    h = (h ^ (h >> 29)) * prime3
+    return h ^ (h >> 32)
+}
+
+// xxHash 64 bits de `data` avec la graine `seed`.
+fn xxh64(data: &str, seed: u64) -> u64 {
+    return xxh64_raw(str_data(data), mem.str_len(data), seed)
+}
+
+fn xxh64_bytes(data: &Vec<u8>, seed: u64) -> u64 {
+    return xxh64_raw(data.ptr, data.len(), seed)
+}
+
+// ----- MD5 (RFC 1321) -----
+
+// Constantes de MD5 : partie entière de 2^32 × |sin(i + 1)|.
+fn md5_k() -> [u32; 64] {
+    return [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee,
+        0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be,
+        0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa,
+        0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c,
+        0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05,
+        0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039,
+        0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1,
+        0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    ]
+}
+
+// Décalage du tour `i` : quatre séries de quatre valeurs répétées.
+fn md5_shift(i: usize) -> u32 {
+    let r: usize = i % 4
+    if i < 16 {
+        if r == 0 { return 7 }
+        if r == 1 { return 12 }
+        if r == 2 { return 17 }
+        return 22
+    }
+    if i < 32 {
+        if r == 0 { return 5 }
+        if r == 1 { return 9 }
+        if r == 2 { return 14 }
+        return 20
+    }
+    if i < 48 {
+        if r == 0 { return 4 }
+        if r == 1 { return 11 }
+        if r == 2 { return 16 }
+        return 23
+    }
+    if r == 0 { return 6 }
+    if r == 1 { return 10 }
+    if r == 2 { return 15 }
+    return 21
+}
+
+// MD5 incrémental : `update` autant de fois que voulu, puis `finish` une
+// seule fois (16 octets). MD5 est CASSÉ (collisions triviales) : il ne
+// sert qu'à reproduire des protocoles ou formats hérités (UUID v3, sommes
+// de contrôle de fichiers anciens), jamais à protéger quoi que ce soit.
+struct Md5 {
+    state: [u32; 4],
+    block: Vec<u8>,
+    filled: usize,
+    length: u64,
+}
+
+impl Md5 {
+    fn new() -> Md5 {
+        let mut block: Vec<u8> = Vec::with_capacity(64)
+        let mut i: usize = 0
+        while i < 64 {
+            block.push(0)
+            i += 1
+        }
+        return Md5 {
+            state: [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476],
+            block: block,
+            filled: 0,
+            length: 0,
+        }
+    }
+
+    fn update(&mut self, data: &str) {
+        let count: usize = mem.str_len(data)
+        let mut i: usize = 0
+        while i < count {
+            self.update_byte(read_byte(str_data(data), i))
+            i += 1
+        }
+    }
+
+    fn update_bytes(&mut self, data: &Vec<u8>) {
+        let mut i: usize = 0
+        while i < data.len() {
+            self.update_byte(*data.get(i))
+            i += 1
+        }
+    }
+
+    fn update_byte(&mut self, byte: u8) {
+        self.block.set(self.filled, byte)
+        self.filled += 1
+        self.length += 1
+        if self.filled == 64 {
+            self.compress()
+            self.filled = 0
+        }
+    }
+
+    fn compress(&mut self) {
+        let k: [u32; 64] = md5_k()
+        let mut m: Vec<u32> = Vec::with_capacity(16)
+        let mut t: usize = 0
+        while t < 16 {
+            let raw0: u8 = *self.block.get(t * 4)
+            let b0: u32 = raw0 as u32
+            let raw1: u8 = *self.block.get(t * 4 + 1)
+            let b1: u32 = raw1 as u32
+            let raw2: u8 = *self.block.get(t * 4 + 2)
+            let b2: u32 = raw2 as u32
+            let raw3: u8 = *self.block.get(t * 4 + 3)
+            let b3: u32 = raw3 as u32
+            m.push(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+            t += 1
+        }
+        let mut a: u32 = self.state[0]
+        let mut b: u32 = self.state[1]
+        let mut c: u32 = self.state[2]
+        let mut d: u32 = self.state[3]
+        let mut i: usize = 0
+        while i < 64 {
+            let mut f: u32 = 0
+            let mut g: usize = 0
+            if i < 16 {
+                f = (b & c) | ((b ^ 0xffffffff) & d)
+                g = i
+            } else if i < 32 {
+                f = (d & b) | ((d ^ 0xffffffff) & c)
+                g = (5 * i + 1) % 16
+            } else if i < 48 {
+                f = b ^ c ^ d
+                g = (3 * i + 5) % 16
+            } else {
+                f = c ^ (b | (d ^ 0xffffffff))
+                g = (7 * i) % 16
+            }
+            let mixed: u32 = f + a + k[i] + *m.get(g)
+            a = d
+            d = c
+            c = b
+            b = b + rotl32(mixed, md5_shift(i))
+            i += 1
+        }
+        self.state[0] = self.state[0] + a
+        self.state[1] = self.state[1] + b
+        self.state[2] = self.state[2] + c
+        self.state[3] = self.state[3] + d
+    }
+
+    // Remplit, ajoute la longueur et rend les 16 octets de l'empreinte.
+    fn finish(&mut self) -> Vec<u8> {
+        let bits: u64 = self.length * 8
+        self.update_byte(0x80)
+        while self.filled != 56 {
+            self.update_byte(0)
+        }
+        let mut shift: u64 = 0
+        while shift < 64 {
+            self.update_byte(try_as<u8>((bits >> shift) & 0xff).unwrap())
+            shift += 8
+        }
+        let mut out: Vec<u8> = Vec::with_capacity(16)
+        let mut i: usize = 0
+        while i < 16 {
+            let word: u32 = self.state[i / 4]
+            let offset: u32 = try_as<u32>((i % 4) * 8).unwrap()
+            out.push(try_as<u8>((word >> offset) & 0xff).unwrap())
+            i += 1
+        }
+        return out
+    }
+}
+
+// MD5 d'un texte (octets quelconques) : 16 octets. Hérité, voir `Md5`.
+fn md5(data: &str) -> Vec<u8> {
+    let mut h = Md5::new()
+    h.update(data)
+    return h.finish()
+}
+
+fn md5_bytes(data: &Vec<u8>) -> Vec<u8> {
+    let mut h = Md5::new()
+    h.update_bytes(data)
+    return h.finish()
+}

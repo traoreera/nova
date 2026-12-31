@@ -1,0 +1,13 @@
+// V2.2 — une référence retournée par `get` emprunte le vecteur : `push`
+// est refusé tant qu'elle est vivante.
+// erreur: emprunté
+use std::collections::vec::Vec;
+
+fn main() -> i32 {
+    let mut v: Vec<i64> = Vec::new()
+    v.push(1)
+    let r = v.get(0)
+    v.push(2)
+    print(*r)
+    return 0
+}

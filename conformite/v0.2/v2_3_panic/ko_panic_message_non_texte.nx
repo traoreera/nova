@@ -1,0 +1,6 @@
+// V2.3 — le message de `panic` est un texte.
+// erreur: panic attend un message &str ou string, reçu 'i32'
+fn main() -> i32 {
+    panic(42)
+    return 0
+}

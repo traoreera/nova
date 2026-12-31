@@ -1,0 +1,12 @@
+// §23.8 — l'exhaustivité tient compte des motifs imbriqués (témoin cité).
+// erreur: motif non couvert : Some(None)
+fn f(o: Option<Option<i64>>) -> i64 {
+    match o {
+        Some(Some(v)) => { return v }
+        None => { return 0 }
+    }
+}
+
+fn main() -> i32 {
+    return 0
+}

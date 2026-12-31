@@ -98,7 +98,7 @@ mod tests {
 
     #[test]
     fn renders_a_localized_diagnostic_with_cause_and_help() {
-        let source = SourceFile::new("src/main.nova", "fn main() {\n  @\n}");
+        let source = SourceFile::new("src/main.nx", "fn main() {\n  @\n}");
         let span = source.span(14, 15).unwrap();
         let diagnostic = Diagnostic::new(DiagnosticPhase::Lexical, span, "unexpected character")
             .with_context("attribute or expression")
@@ -108,7 +108,7 @@ mod tests {
 
         assert_eq!(
             diagnostic.render(&source),
-            "src/main.nova:2:3: lexical error: unexpected character\n  context: attribute or expression\n  expected: a valid NOVA token\n  found: @\n  help: remove the character"
+            "src/main.nx:2:3: lexical error: unexpected character\n  context: attribute or expression\n  expected: a valid NOVA token\n  found: @\n  help: remove the character"
         );
     }
 }

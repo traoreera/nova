@@ -1,0 +1,32 @@
+// Collections dynamiques.
+//
+// `vec`       : `Vec<T>`, tampon contigu extensible au-dessus de `mem.*`.
+// `vec_deque` : `VecDeque<T>`, file à double entrée (tampon circulaire).
+// `hash_map`  : `HashMap<K, V>`, adressage ouvert ; clés hachées
+//               structurellement par le compilateur (`mem.hash`, `mem.equal`).
+// `hash_set`  : `HashSet<T>`, ensemble de hachage (opérations d'ensemble).
+// `btree_map` : `BTreeMap<K: Ord, V>`, table ordonnée (AVL en O(log n), accès par
+//               rang, bornes et intervalles).
+// `btree_set` : `BTreeSet<T: Ord>`, ensemble ordonné.
+// `binary_heap` : `BinaryHeap<T: Ord>`, tas max (`Reverse<T>` pour un tas min).
+// `clone`     : l'interface `Clone`, exigée par les opérations d'ensemble qui
+//               construisent de nouveaux ensembles.
+// Les itérateurs attendent les fonctions comme valeurs (V2.5) ; en attendant,
+// parcourir par indice, par case ou par rang.
+//
+// Usage : `use std::collections::vec::Vec;`
+//         `use std::collections::vec_deque::VecDeque;`
+//         `use std::collections::hash_map::HashMap;`
+//         `use std::collections::hash_set::HashSet;`
+//         `use std::collections::btree_map::BTreeMap;`
+//         `use std::collections::btree_set::BTreeSet;`
+//         `use std::collections::binary_heap::BinaryHeap;`
+
+mod vec;
+mod vec_deque;
+mod hash_map;
+mod clone;
+mod hash_set;
+mod btree_map;
+mod btree_set;
+mod binary_heap;

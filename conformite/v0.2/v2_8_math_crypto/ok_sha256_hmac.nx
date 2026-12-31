@@ -1,0 +1,16 @@
+// V2.8 — `std::crypto` : SHA-256 de "abc" (FIPS 180-4) et HMAC-SHA-256
+// (RFC 4231, cas 2), comparaison à temps constant.
+// sortie: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+// sortie: 5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843
+// sortie: true false
+use std::crypto;
+
+fn main() -> i32 {
+    let h = crypto::sha256("abc")
+    print(crypto::to_hex(&h))
+    let m = crypto::hmac_sha256("Jefe", "what do ya want for nothing?")
+    print(crypto::to_hex(&m))
+    let h2 = crypto::sha256("abc")
+    print(crypto::equal(&h, &h2), crypto::equal(&h, &m))
+    return 0
+}

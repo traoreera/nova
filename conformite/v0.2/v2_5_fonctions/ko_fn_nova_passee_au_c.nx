@@ -1,0 +1,11 @@
+// V2.5 — un rappel C (`extern fn`) ne peut pas recevoir une fonction NOVA
+// ordinaire (convention d'appel avec sortie d'exception).
+// erreur: 'fn(i64) -> i64' au lieu de 'extern fn(i64) -> i64'
+fn double(x: i64) -> i64 {
+    return x * 2
+}
+
+fn main() -> i32 {
+    let f: extern fn(i64) -> i64 = double
+    return 0
+}

@@ -1,0 +1,25 @@
+{
+  "name": "tree-sitter-nova",
+  "version": "0.1.0",
+  "description": "Grammaire tree-sitter de NOVA (.nx) — jetons pour la coloration syntaxique",
+  "license": "MIT OR Apache-2.0",
+  "keywords": ["nova"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/traoreera/nova"
+  },
+  "files": ["src", "queries", "grammar.js", "tree-sitter.json"],
+  "tree-sitter": [
+    {
+      "scope": "source.nova",
+      "file-types": ["nx"],
+      "injection-regex": "nova"
+    }
+  ],
+  "scripts": {
+    "test": "tree-sitter test"
+  },
+  "devDependencies": {
+    "tree-sitter-cli": "^0.25.0"
+  }
+}

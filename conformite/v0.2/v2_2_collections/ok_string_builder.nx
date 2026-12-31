@@ -1,0 +1,14 @@
+// V2.2 — `StringBuilder` : concaténation et conversion en `string`.
+// sortie: nova-42 7
+use std::text::StringBuilder;
+
+fn main() -> i32 {
+    let mut sb = StringBuilder::new()
+    sb.push_str("nova")
+    sb.push_str("-")
+    sb.push_byte(52u8)
+    sb.push_code_point(50u32)
+    let s = sb.to_string()
+    print(s, mem.str_len(&s))
+    return 0
+}

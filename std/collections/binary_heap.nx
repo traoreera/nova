@@ -1,0 +1,187 @@
+// Tas binaire `BinaryHeap<T>` : TAS MAX (`pop` rend le plus grand élément
+// selon `T: Ord`, `std::cmp`), rangé dans un `Vec<T>` ; `push` et `pop` en
+// O(log n), `peek` en O(1), `from_vec` en O(n), `into_sorted_vec` en O(n log n).
+//
+// Usage :
+//   use std::collections::binary_heap::BinaryHeap;
+//   let mut h: BinaryHeap<i64> = BinaryHeap::new()
+//   h.push(3)
+//   h.push(9)
+//   let grand = h.pop()            // Some(9)
+//
+// TAS MIN : envelopper les éléments dans `Reverse`, dont l'ordre est inversé :
+//   use std::collections::binary_heap::Reverse;
+//   let mut h: BinaryHeap<Reverse<i64>> = BinaryHeap::new()
+//   h.push(Reverse { value: 3 })
+//   h.push(Reverse { value: 9 })
+//   match h.pop() { Some(r) => { … r.value … }, None => { } }      // 3
+//
+// Propriété : le tas possède ses éléments ; `pop` et `into_sorted_vec` les
+// rendent, `clear` et `drop` les détruisent une fois. À égalité d'ordre, l'ordre
+// de sortie est quelconque (le tas n'est pas stable).
+
+use std::cmp::Ord;
+use std::collections::vec::Vec;
+
+struct BinaryHeap<T> {
+    items: Vec<T>,
+}
+
+// Élément d'ordre inversé : `BinaryHeap<Reverse<T>>` est un tas MIN.
+struct Reverse<T> {
+    value: T,
+}
+
+impl<T: Ord> Ord for Reverse<T> {
+    fn less(&self, other: &Reverse<T>) -> bool {
+        return other.value.less(&self.value)
+    }
+}
+
+impl<T: Ord> BinaryHeap<T> {
+    // Tas vide.
+    fn new() -> BinaryHeap<T> {
+        return BinaryHeap { items: Vec::new() }
+    }
+
+    // Tas vide pouvant recevoir `capacity` éléments sans réallocation.
+    fn with_capacity(capacity: usize) -> BinaryHeap<T> {
+        return BinaryHeap { items: Vec::with_capacity(capacity) }
+    }
+
+    // Tas construit sur les éléments de `items` (en O(n)).
+    fn from_vec(items: Vec<T>) -> BinaryHeap<T> {
+        let mut heap: BinaryHeap<T> = BinaryHeap { items: items }
+        let n: usize = heap.items.len()
+        let mut i: usize = n / 2
+        while i > 0 {
+            i -= 1
+            heap.sift_down(i, n)
+        }
+        return heap
+    }
+
+    fn len(&self) -> usize {
+        return self.items.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        return self.items.len() == 0
+    }
+
+    // Plus grand élément (référence), ou `None` si le tas est vide.
+    fn peek(&self) -> Option<&T> {
+        if self.items.len() == 0 {
+            return None
+        }
+        return Some(self.items.get(0))
+    }
+
+    // Échange les éléments `i` et `j`.
+    fn swap(&mut self, i: usize, j: usize) {
+        if i == j {
+            return
+        }
+        if i >= self.items.len() || j >= self.items.len() {
+            panic("BinaryHeap::swap : indice hors bornes")
+        }
+        unsafe {
+            let p: *mut T = self.items.ptr
+            let a: T = mem.read<T>(p, i)
+            let b: T = mem.read<T>(p, j)
+            mem.write<T>(p, i, b)
+            mem.write<T>(p, j, a)
+        }
+    }
+
+    // Remonte l'élément `pos` tant qu'il dépasse son père.
+    fn sift_up(&mut self, start: usize) {
+        let mut pos: usize = start
+        while pos > 0 {
+            let parent: usize = (pos - 1) / 2
+            let climbs: bool = self.items.get(parent).less(self.items.get(pos))
+            if climbs {
+                self.swap(parent, pos)
+                pos = parent
+            } else {
+                return
+            }
+        }
+    }
+
+    // Descend l'élément `start` tant qu'un fils (d'indice < `end`) le dépasse.
+    fn sift_down(&mut self, start: usize, end: usize) {
+        let mut pos: usize = start
+        while true {
+            let mut child: usize = pos * 2 + 1
+            if child >= end {
+                return
+            }
+            if child + 1 < end {
+                let right_wins: bool = self.items.get(child).less(self.items.get(child + 1))
+                if right_wins {
+                    child += 1
+                }
+            }
+            let descends: bool = self.items.get(pos).less(self.items.get(child))
+            if descends {
+                self.swap(pos, child)
+                pos = child
+            } else {
+                return
+            }
+        }
+    }
+
+    // Ajoute `value`.
+    fn push(&mut self, value: T) {
+        self.items.push(value)
+        let last: usize = self.items.len() - 1
+        self.sift_up(last)
+    }
+
+    // Retire et rend le plus grand élément, ou `None` si le tas est vide.
+    fn pop(&mut self) -> Option<T> {
+        let n: usize = self.items.len()
+        if n == 0 {
+            return None
+        }
+        self.swap(0, n - 1)
+        let top: Option<T> = self.items.pop()
+        self.sift_down(0, n - 1)
+        return top
+    }
+
+    // Détruit tous les éléments.
+    fn clear(&mut self) {
+        self.items.clear()
+    }
+
+    // Les éléments en ordre CROISSANT ; consomme le tas.
+    fn into_sorted_vec(self) -> Vec<T> {
+        let mut heap: BinaryHeap<T> = self
+        let mut end: usize = heap.items.len()
+        while end > 1 {
+            end -= 1
+            heap.swap(0, end)
+            heap.sift_down(0, end)
+        }
+        match heap {
+            BinaryHeap { items: items } => {
+                return items
+            },
+        }
+        return Vec::new()
+    }
+
+    // Les éléments dans l'ordre du tas (le premier est le plus grand) ;
+    // consomme le tas.
+    fn into_vec(self) -> Vec<T> {
+        match self {
+            BinaryHeap { items: items } => {
+                return items
+            },
+        }
+        return Vec::new()
+    }
+}

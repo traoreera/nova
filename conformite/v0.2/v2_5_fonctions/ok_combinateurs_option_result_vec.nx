@@ -1,0 +1,50 @@
+// V2.5 — combinateurs de la std sur pointeurs de fonction : `Option::map`,
+// `and_then`, `Result::map`, `Vec::{map, fold, any, retain, sort_by}`.
+// sortie: 8 3 6
+// sortie: 3 12 true
+// sortie: 4 2
+use std::collections::vec::Vec;
+
+fn plus_un(x: i64) -> i64 {
+    return x + 1
+}
+
+fn moitie(x: i64) -> Option<i64> {
+    if x % 2 == 0 {
+        return Some(x / 2)
+    }
+    return None
+}
+
+fn somme(acc: i64, x: &i64) -> i64 {
+    return acc + *x
+}
+
+fn grand(x: &i64) -> bool {
+    return *x > 3
+}
+
+fn pair(x: &i64) -> bool {
+    return *x % 2 == 0
+}
+
+fn decroissant(a: &i64, b: &i64) -> bool {
+    return *a > *b
+}
+
+fn main() -> i32 {
+    let a: Option<i64> = Some(7)
+    let b: Option<i64> = Some(6)
+    let r: Result<i64, string> = Ok(5)
+    print(a.map(plus_un).unwrap_or(0), b.and_then(moitie).unwrap_or(0), r.map(plus_un).unwrap_or(0))
+    let mut v: Vec<i64> = Vec::new()
+    v.push(2)
+    v.push(4)
+    v.push(6)
+    print(v.len(), v.fold(0, somme), v.any(grand))
+    v.retain(pair)
+    v.push(1)
+    v.sort_by(decroissant)
+    print(v.len(), *v.get(2))
+    return 0
+}

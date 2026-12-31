@@ -1,0 +1,312 @@
+// Ensemble ordonné `BTreeSet<T>` : une `BTreeMap<T, Marqueur>` dont on ne
+// garde que les clés (AVL en O(log n), voir `btree_map`). Les éléments sont
+// ordonnés par `T: Ord` ; deux éléments sont égaux quand aucun n'est
+// strictement avant l'autre.
+//
+// Usage :
+//   use std::collections::btree_set::BTreeSet;
+//   let mut s: BTreeSet<i64> = BTreeSet::new()
+//   s.insert(5)                    // true ; un doublon rend false
+//   s.insert(2)
+//   let petit = s.first()          // Some(&2)
+//   let i = s.lower_bound(&3)      // 1 : rang du plus petit élément ≥ 3
+//   let x = s.key_at(i)            // &5
+//
+// Parcours dans l'ordre : par rang (`key_at(i)`, O(log n)), par `for_each` /
+// `for_each_range` (O(n), O(log n + k)) ; `lower_bound`/`upper_bound`/`range`/
+// `range_inclusive` bornent un parcours par rang (voir `btree_map`).
+//
+// Propriété : l'ensemble possède ses éléments ; `insert` d'un doublon détruit
+// l'argument, `remove` détruit l'élément, `pop_first`/`pop_last` le rendent.
+//
+// Opérations d'ensemble : `is_subset`/`is_superset`/`is_disjoint` n'exigent
+// que `T: Ord` ; `union`/`intersection`/`difference`/`symmetric_difference`/
+// `to_vec` rendent de NOUVELLES structures (opérandes inchangés) et exigent en
+// plus `T: Clone` (voir `std::collections::clone`).
+
+use std::cmp::Ord;
+use std::collections::btree_map::BTreeMap;
+use std::collections::btree_map::RankRange;
+use std::collections::btree_map::Entry;
+use std::collections::clone::Clone;
+use std::collections::vec::Vec;
+
+// Valeur associée aux clés : un type de taille nulle.
+struct Marker {
+}
+
+struct BTreeSet<T> {
+    map: BTreeMap<T, Marker>,
+}
+
+// La clé d'une entrée (le marqueur est détruit).
+fn entry_key<T>(entry: Entry<T, Marker>) -> T {
+    match entry {
+        Entry { key: k, value: _ } => {
+            return k
+        },
+    }
+    panic("BTreeSet : entrée inatteignable")
+}
+
+impl<T: Ord> BTreeSet<T> {
+    // Ensemble vide.
+    fn new() -> BTreeSet<T> {
+        return BTreeSet { map: BTreeMap::new() }
+    }
+
+    fn len(&self) -> usize {
+        return self.map.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        return self.map.len() == 0
+    }
+
+    // Ajoute `value` ; `false` si un élément égal était déjà là (l'ensemble
+    // garde l'ancien, l'argument est détruit).
+    fn insert(&mut self, value: T) -> bool {
+        match self.map.insert(value, Marker { }) {
+            Some(_) => {
+                return false
+            },
+            None => {
+                return true
+            },
+        }
+    }
+
+    fn contains(&self, value: &T) -> bool {
+        return self.map.contains_key(value)
+    }
+
+    // Retire l'élément égal à `value` ; `false` s'il n'y en avait pas.
+    fn remove(&mut self, value: &T) -> bool {
+        match self.map.remove(value) {
+            Some(_) => {
+                return true
+            },
+            None => {
+                return false
+            },
+        }
+    }
+
+    // Détruit tous les éléments.
+    fn clear(&mut self) {
+        self.map.clear()
+    }
+
+    // Plus petit élément, ou `None` si l'ensemble est vide.
+    fn first(&self) -> Option<&T> {
+        return self.map.first_key()
+    }
+
+    // Plus grand élément, ou `None` si l'ensemble est vide.
+    fn last(&self) -> Option<&T> {
+        return self.map.last_key()
+    }
+
+    // Retire et rend le plus petit élément.
+    fn pop_first(&mut self) -> Option<T> {
+        let popped: Option<Entry<T, Marker>> = self.map.pop_first()
+        if popped.is_none() {
+            return None
+        }
+        return Some(entry_key(popped.unwrap()))
+    }
+
+    // Retire et rend le plus grand élément.
+    fn pop_last(&mut self) -> Option<T> {
+        let popped: Option<Entry<T, Marker>> = self.map.pop_last()
+        if popped.is_none() {
+            return None
+        }
+        return Some(entry_key(popped.unwrap()))
+    }
+
+    // ----- parcours et bornes -----
+
+    // L'élément de rang `rank` (0 = le plus petit) ; `panic` si `rank >= len()`.
+    fn key_at(&self, rank: usize) -> &T {
+        return self.map.key_at(rank)
+    }
+
+    // Rang de `value` (nombre d'éléments strictement plus petits), ou `None`.
+    fn rank_of(&self, value: &T) -> Option<usize> {
+        return self.map.rank_of(value)
+    }
+
+    // Nombre d'éléments < `value` : rang du plus petit élément ≥ `value`.
+    fn lower_bound(&self, value: &T) -> usize {
+        return self.map.lower_bound(value)
+    }
+
+    // Nombre d'éléments ≤ `value` : rang du plus petit élément > `value`.
+    fn upper_bound(&self, value: &T) -> usize {
+        return self.map.upper_bound(value)
+    }
+
+    // Rangs des éléments de `[from, to[`.
+    fn range(&self, from: &T, to: &T) -> RankRange {
+        return self.map.range(from, to)
+    }
+
+    // Rangs des éléments de `[from, to]`.
+    fn range_inclusive(&self, from: &T, to: &T) -> RankRange {
+        return self.map.range_inclusive(from, to)
+    }
+
+    fn walk(&self, h: usize, f: fn(&T)) {
+        if h == 0 {
+            return
+        }
+        self.walk(self.map.left(h), f)
+        f(self.map.keys.get(h - 1))
+        self.walk(self.map.right(h), f)
+    }
+
+    // Appelle `f(&élément)` pour chaque élément, par ordre croissant.
+    fn for_each(&self, f: fn(&T)) {
+        self.walk(self.map.root, f)
+    }
+
+    fn walk_range(&self, h: usize, from: &T, to: &T, f: fn(&T)) {
+        if h == 0 {
+            return
+        }
+        let candidate: &T = self.map.keys.get(h - 1)
+        let above_from: bool = !candidate.less(from)
+        let below_to: bool = candidate.less(to)
+        if above_from {
+            self.walk_range(self.map.left(h), from, to, f)
+        }
+        if above_from && below_to {
+            f(candidate)
+        }
+        if below_to {
+            self.walk_range(self.map.right(h), from, to, f)
+        }
+    }
+
+    // Appelle `f` sur les éléments de `[from, to[`, par ordre croissant, en
+    // O(log n + k).
+    fn for_each_range(&self, from: &T, to: &T, f: fn(&T)) {
+        self.walk_range(self.map.root, from, to, f)
+    }
+
+    // ----- relations (sans copie) -----
+
+    // Tous les éléments de `self` sont dans `other`.
+    fn is_subset(&self, other: &BTreeSet<T>) -> bool {
+        if self.map.len() > other.map.len() {
+            return false
+        }
+        let mut i: usize = 0
+        while i < self.map.len() {
+            if !other.map.contains_key(self.map.key_at(i)) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+
+    // Tous les éléments de `other` sont dans `self`.
+    fn is_superset(&self, other: &BTreeSet<T>) -> bool {
+        return other.is_subset(self)
+    }
+
+    // Aucun élément en commun.
+    fn is_disjoint(&self, other: &BTreeSet<T>) -> bool {
+        let mut i: usize = 0
+        while i < self.map.len() {
+            if other.map.contains_key(self.map.key_at(i)) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+}
+
+// Opérations qui construisent un nouvel ensemble : `T: Ord + Clone`.
+impl<T: Ord + Clone> BTreeSet<T> {
+    // Copie de l'ensemble.
+    fn clone_set(&self) -> BTreeSet<T> {
+        let mut out: BTreeSet<T> = BTreeSet::new()
+        let mut i: usize = 0
+        while i < self.map.len() {
+            let key: &T = self.map.key_at(i)
+            out.insert(key.clone())
+            i += 1
+        }
+        return out
+    }
+
+    // Éléments de `self` ou de `other`.
+    fn union(&self, other: &BTreeSet<T>) -> BTreeSet<T> {
+        let mut out: BTreeSet<T> = self.clone_set()
+        let mut i: usize = 0
+        while i < other.map.len() {
+            let key: &T = other.map.key_at(i)
+            out.insert(key.clone())
+            i += 1
+        }
+        return out
+    }
+
+    // Éléments de `self` qui sont aussi dans `other`.
+    fn intersection(&self, other: &BTreeSet<T>) -> BTreeSet<T> {
+        let mut out: BTreeSet<T> = BTreeSet::new()
+        let mut i: usize = 0
+        while i < self.map.len() {
+            let key: &T = self.map.key_at(i)
+            if other.map.contains_key(key) {
+                out.insert(key.clone())
+            }
+            i += 1
+        }
+        return out
+    }
+
+    // Éléments de `self` qui ne sont pas dans `other`.
+    fn difference(&self, other: &BTreeSet<T>) -> BTreeSet<T> {
+        let mut out: BTreeSet<T> = BTreeSet::new()
+        let mut i: usize = 0
+        while i < self.map.len() {
+            let key: &T = self.map.key_at(i)
+            if !other.map.contains_key(key) {
+                out.insert(key.clone())
+            }
+            i += 1
+        }
+        return out
+    }
+
+    // Éléments dans exactement un des deux ensembles.
+    fn symmetric_difference(&self, other: &BTreeSet<T>) -> BTreeSet<T> {
+        let mut out: BTreeSet<T> = self.difference(other)
+        let mut i: usize = 0
+        while i < other.map.len() {
+            let key: &T = other.map.key_at(i)
+            if !self.map.contains_key(key) {
+                out.insert(key.clone())
+            }
+            i += 1
+        }
+        return out
+    }
+
+    // Les éléments, copiés dans un vecteur trié.
+    fn to_vec(&self) -> Vec<T> {
+        let mut out: Vec<T> = Vec::with_capacity(self.map.len())
+        let mut i: usize = 0
+        while i < self.map.len() {
+            let key: &T = self.map.key_at(i)
+            out.push(key.clone())
+            i += 1
+        }
+        return out
+    }
+}

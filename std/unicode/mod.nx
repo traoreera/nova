@@ -1,0 +1,1143 @@
+// Unicode : UTF-8 strict, propriétés des caractères, casse, normalisation,
+// segmentation et largeur d'affichage (nova.md §23.NN).
+//
+//   use std::unicode;
+//   let d = unicode::decode_at("é", 0)             // Decoded { cp: 233, len: 2, valid: true }
+//   let maj = unicode::to_upper("straße")           // "STRASSE"
+//   let nfc = unicode::nfc(&texte)?                 // « e » + U+0301 devient U+00E9
+//   let g = unicode::graphemes("🇫🇷é")               // deux amas de graphèmes
+//
+// Les points de code sont des `u32` (le type `char` n'a pas de conversion d'entier) ;
+// les textes sont de l'UTF-8. Un `string` NOVA peut contenir n'importe quels octets
+// (il vient parfois d'un réseau ou d'un fichier) : chaque fonction dit ce qu'elle fait
+// d'un octet mal formé. La règle commune est celle des « sous-parties maximales » : une
+// séquence mal formée compte pour UN point de code invalide.
+//
+// Les données (catégories, casse, décompositions, graphèmes, mots, largeurs) viennent
+// de l'Unicode 17.0.0, GÉNÉRÉES par `tools/gen_unicode.py` dans `tables.h` ; tout le
+// travail se fait dans l'unité C compagnon `mod.c` (nova.md §23.20). Les tables y sont
+// de petits tries à deux niveaux : rien n'est construit à l'exécution côté NOVA.
+
+use std::collections::vec::Vec;
+use std::text;
+use std::text::StringBuilder;
+
+// ----- fonctions C de l'unité compagnon `mod.c` -----
+
+@extern("C")
+fn nova_rt_unicode_version() -> i64
+
+@extern("C")
+fn nova_rt_unicode_out_status(handle: *mut u8) -> i32
+
+@extern("C")
+fn nova_rt_unicode_out_len(handle: *mut u8) -> i64
+
+@extern("C")
+fn nova_rt_unicode_out_data(handle: *mut u8) -> *mut u8
+
+@extern("C")
+fn nova_rt_unicode_out_copy(handle: *mut u8, dst: *mut u8)
+
+@extern("C")
+fn nova_rt_unicode_out_free(handle: *mut u8)
+
+@extern("C")
+fn nova_rt_unicode_decode(s: *mut u8, n: i64, pos: i64) -> i64
+
+@extern("C")
+fn nova_rt_unicode_valid_up_to(s: *mut u8, n: i64) -> i64
+
+@extern("C")
+fn nova_rt_unicode_count(s: *mut u8, n: i64) -> i64
+
+@extern("C")
+fn nova_rt_unicode_utf16_len(s: *mut u8, n: i64) -> i64
+
+@extern("C")
+fn nova_rt_unicode_encode(cp: i64, dst: *mut u8) -> i32
+
+@extern("C")
+fn nova_rt_unicode_lossy(s: *mut u8, n: i64) -> *mut u8
+
+@extern("C")
+fn nova_rt_unicode_code_points(s: *mut u8, n: i64, strict: i32) -> *mut u8
+
+@extern("C")
+fn nova_rt_unicode_from_code_points(cps: *mut u8, count: i64) -> *mut u8
+
+@extern("C")
+fn nova_rt_unicode_to_utf16(s: *mut u8, n: i64) -> *mut u8
+
+@extern("C")
+fn nova_rt_unicode_from_utf16(units: *mut u8, count: i64) -> *mut u8
+
+@extern("C")
+fn nova_rt_unicode_category(cp: i64) -> i32
+
+@extern("C")
+fn nova_rt_unicode_ccc(cp: i64) -> i32
+
+@extern("C")
+fn nova_rt_unicode_flags(cp: i64) -> i32
+
+@extern("C")
+fn nova_rt_unicode_digit(cp: i64) -> i32
+
+@extern("C")
+fn nova_rt_unicode_eaw(cp: i64) -> i32
+
+@extern("C")
+fn nova_rt_unicode_char_width(cp: i64, cjk: i32) -> i32
+
+@extern("C")
+fn nova_rt_unicode_string_width(s: *mut u8, n: i64, cjk: i32) -> i64
+
+@extern("C")
+fn nova_rt_unicode_simple_case(cp: i64, mode: i32) -> i64
+
+@extern("C")
+fn nova_rt_unicode_case_map(s: *mut u8, n: i64, mode: i32, locale: i32) -> *mut u8
+
+@extern("C")
+fn nova_rt_unicode_compare_ci(a: *mut u8, na: i64, b: *mut u8, nb: i64) -> i32
+
+@extern("C")
+fn nova_rt_unicode_normalize(s: *mut u8, n: i64, form: i32) -> *mut u8
+
+@extern("C")
+fn nova_rt_unicode_is_normalized(s: *mut u8, n: i64, form: i32) -> i32
+
+@extern("C")
+fn nova_rt_unicode_eq_normalized(a: *mut u8, na: i64, b: *mut u8, nb: i64, form: i32) -> i32
+
+@extern("C")
+fn nova_rt_unicode_graphemes(s: *mut u8, n: i64) -> *mut u8
+
+@extern("C")
+fn nova_rt_unicode_words(s: *mut u8, n: i64, only_words: i32) -> *mut u8
+
+// ----- types -----
+
+// Résultat de `decode_at`. `valid` est faux pour une séquence mal formée : `cp` vaut
+// alors U+FFFD et `len` est la sous-partie maximale (1 à 3 octets, jamais 0) ; hors du
+// texte, `len` vaut 0.
+struct Decoded {
+    cp: u32,
+    len: usize,
+    valid: bool,
+}
+
+// Cause d'un échec de conversion.
+enum UnicodeError {
+    // le texte n'est pas de l'UTF-8 bien formé
+    InvalidUtf8,
+    // une valeur n'est pas un scalaire Unicode (> 0x10FFFF ou substitut)
+    InvalidCodePoint,
+    // substitut UTF-16 isolé
+    InvalidUtf16,
+    // mémoire épuisée
+    OutOfMemory,
+}
+
+impl UnicodeError {
+    // Description courte, en français.
+    fn message(&self) -> string {
+        match self {
+            InvalidUtf8 => { return String.from("UTF-8 mal formé") },
+            InvalidCodePoint => { return String.from("point de code invalide") },
+            InvalidUtf16 => { return String.from("UTF-16 mal formé (substitut isolé)") },
+            OutOfMemory => { return String.from("mémoire épuisée") },
+        }
+    }
+}
+
+// Catégorie générale (les 30 valeurs de General_Category).
+enum Category {
+    UppercaseLetter,
+    LowercaseLetter,
+    TitlecaseLetter,
+    ModifierLetter,
+    OtherLetter,
+    NonspacingMark,
+    SpacingMark,
+    EnclosingMark,
+    DecimalNumber,
+    LetterNumber,
+    OtherNumber,
+    ConnectorPunctuation,
+    DashPunctuation,
+    OpenPunctuation,
+    ClosePunctuation,
+    InitialPunctuation,
+    FinalPunctuation,
+    OtherPunctuation,
+    MathSymbol,
+    CurrencySymbol,
+    ModifierSymbol,
+    OtherSymbol,
+    SpaceSeparator,
+    LineSeparator,
+    ParagraphSeparator,
+    Control,
+    FormatCharacter,
+    Surrogate,
+    PrivateUse,
+    Unassigned,
+}
+
+impl Category {
+    // Catégorie du numéro `index` (l'ordre de `Category`, 0 = Lu … 29 = Cn).
+    fn from_index(index: i32) -> Category {
+        match index {
+            0 => { return Category::UppercaseLetter },
+            1 => { return Category::LowercaseLetter },
+            2 => { return Category::TitlecaseLetter },
+            3 => { return Category::ModifierLetter },
+            4 => { return Category::OtherLetter },
+            5 => { return Category::NonspacingMark },
+            6 => { return Category::SpacingMark },
+            7 => { return Category::EnclosingMark },
+            8 => { return Category::DecimalNumber },
+            9 => { return Category::LetterNumber },
+            10 => { return Category::OtherNumber },
+            11 => { return Category::ConnectorPunctuation },
+            12 => { return Category::DashPunctuation },
+            13 => { return Category::OpenPunctuation },
+            14 => { return Category::ClosePunctuation },
+            15 => { return Category::InitialPunctuation },
+            16 => { return Category::FinalPunctuation },
+            17 => { return Category::OtherPunctuation },
+            18 => { return Category::MathSymbol },
+            19 => { return Category::CurrencySymbol },
+            20 => { return Category::ModifierSymbol },
+            21 => { return Category::OtherSymbol },
+            22 => { return Category::SpaceSeparator },
+            23 => { return Category::LineSeparator },
+            24 => { return Category::ParagraphSeparator },
+            25 => { return Category::Control },
+            26 => { return Category::FormatCharacter },
+            27 => { return Category::Surrogate },
+            28 => { return Category::PrivateUse },
+            _ => { return Category::Unassigned },
+        }
+    }
+
+    // Numéro de la catégorie (0 = Lu … 29 = Cn).
+    fn index(&self) -> i32 {
+        match self {
+            UppercaseLetter => { return 0 },
+            LowercaseLetter => { return 1 },
+            TitlecaseLetter => { return 2 },
+            ModifierLetter => { return 3 },
+            OtherLetter => { return 4 },
+            NonspacingMark => { return 5 },
+            SpacingMark => { return 6 },
+            EnclosingMark => { return 7 },
+            DecimalNumber => { return 8 },
+            LetterNumber => { return 9 },
+            OtherNumber => { return 10 },
+            ConnectorPunctuation => { return 11 },
+            DashPunctuation => { return 12 },
+            OpenPunctuation => { return 13 },
+            ClosePunctuation => { return 14 },
+            InitialPunctuation => { return 15 },
+            FinalPunctuation => { return 16 },
+            OtherPunctuation => { return 17 },
+            MathSymbol => { return 18 },
+            CurrencySymbol => { return 19 },
+            ModifierSymbol => { return 20 },
+            OtherSymbol => { return 21 },
+            SpaceSeparator => { return 22 },
+            LineSeparator => { return 23 },
+            ParagraphSeparator => { return 24 },
+            Control => { return 25 },
+            FormatCharacter => { return 26 },
+            Surrogate => { return 27 },
+            PrivateUse => { return 28 },
+            Unassigned => { return 29 },
+        }
+    }
+
+    // Code à deux lettres de la catégorie (`Lu`, `Nd`, `Cn`…).
+    fn code(&self) -> string {
+        let names = "LuLlLtLmLoMnMcMeNdNlNoPcPdPsPePiPfPoSmScSkSoZsZlZpCcCfCsCoCn"
+        let at: usize = 2 * narrow(self.index() as i64)
+        return text::substring(names, at, at + 2)
+    }
+}
+
+// East_Asian_Width (UAX #11).
+enum EastAsianWidth {
+    Neutral,
+    Ambiguous,
+    Fullwidth,
+    Halfwidth,
+    Narrow,
+    Wide,
+}
+
+impl EastAsianWidth {
+    // Code UAX #11 : `N`, `A`, `F`, `H`, `Na`, `W`.
+    fn code(&self) -> string {
+        match self {
+            Neutral => { return String.from("N") },
+            Ambiguous => { return String.from("A") },
+            Fullwidth => { return String.from("F") },
+            Halfwidth => { return String.from("H") },
+            Narrow => { return String.from("Na") },
+            Wide => { return String.from("W") },
+        }
+    }
+}
+
+// Forme de normalisation (UAX #15).
+enum Form {
+    // composition canonique
+    Nfc,
+    // décomposition canonique
+    Nfd,
+    // composition de compatibilité
+    Nfkc,
+    // décomposition de compatibilité
+    Nfkd,
+}
+
+impl Form {
+    fn code(&self) -> i32 {
+        match self {
+            Nfc => { return 0 },
+            Nfd => { return 1 },
+            Nfkc => { return 2 },
+            Nfkd => { return 3 },
+        }
+    }
+}
+
+// Localisation de la casse : `Root` (règles de base), `Turkic` (turc et azéri :
+// `I` ↔ `ı`, `i` ↔ `İ`). Le lituanien n'est pas pris en charge.
+enum Locale {
+    Root,
+    Turkic,
+}
+
+impl Locale {
+    fn code(&self) -> i32 {
+        match self {
+            Root => { return 0 },
+            Turkic => { return 1 },
+        }
+    }
+}
+
+// ----- conversions et ponts vers le C -----
+
+fn wide(count: usize) -> i64 {
+    match try_as<i64>(count) {
+        Ok(value) => { return value },
+        Err(_) => { return 9223372036854775807 },
+    }
+    return 0
+}
+
+fn narrow(count: i64) -> usize {
+    match try_as<usize>(count) {
+        Ok(value) => { return value },
+        Err(_) => { return 0 },
+    }
+    return 0
+}
+
+fn to_u32(value: i64, fallback: u32) -> u32 {
+    match try_as<u32>(value) {
+        Ok(v) => { return v },
+        Err(_) => { return fallback },
+    }
+    return fallback
+}
+
+// Octets d'un texte, pour le C (la lecture seule ne les modifie jamais).
+fn bytes_of(text: &str) -> *mut u8 {
+    unsafe {
+        return mem.cast<u8>(mem.str_ptr(text))
+    }
+}
+
+fn length_of(text: &str) -> i64 {
+    return wide(mem.str_len(text))
+}
+
+fn error_of(status: i32) -> UnicodeError {
+    if status == 1 {
+        return UnicodeError::InvalidUtf8
+    }
+    if status == 3 {
+        return UnicodeError::InvalidCodePoint
+    }
+    if status == 4 {
+        return UnicodeError::InvalidUtf16
+    }
+    return UnicodeError::OutOfMemory
+}
+
+// Texte d'une poignée de sortie du C (qui est libérée), ou l'erreur qu'elle porte.
+fn take_string(handle: *mut u8) -> Result<string, UnicodeError> {
+    let mut status: i32 = 2
+    unsafe {
+        status = nova_rt_unicode_out_status(handle)
+    }
+    if status != 0 {
+        unsafe {
+            nova_rt_unicode_out_free(handle)
+        }
+        return Err(error_of(status))
+    }
+    let mut result: string = String.from("")
+    unsafe {
+        let count: usize = narrow(nova_rt_unicode_out_len(handle))
+        result = mem.string_from_raw(nova_rt_unicode_out_data(handle), count)
+        nova_rt_unicode_out_free(handle)
+    }
+    return Ok(result)
+}
+
+// Texte d'une opération qui ne peut échouer que faute de mémoire : comme toute
+// allocation de NOVA, l'épuisement de la mémoire arrête le programme.
+fn string_or_abort(handle: *mut u8) -> string {
+    match take_string(handle) {
+        Ok(value) => { return value },
+        Err(_) => { panic("std::unicode : mémoire épuisée") },
+    }
+    return String.from("")
+}
+
+// Tableau de `u32` d'une poignée (libérée), ou l'erreur.
+fn take_code_points(handle: *mut u8) -> Result<Vec<u32>, UnicodeError> {
+    let mut status: i32 = 2
+    unsafe {
+        status = nova_rt_unicode_out_status(handle)
+    }
+    if status != 0 {
+        unsafe {
+            nova_rt_unicode_out_free(handle)
+        }
+        return Err(error_of(status))
+    }
+    let mut out: Vec<u32> = Vec::new()
+    unsafe {
+        let count: usize = narrow(nova_rt_unicode_out_len(handle))
+        out.reserve(count)
+        nova_rt_unicode_out_copy(handle, mem.cast<u8>(out.ptr))
+        out.len = count
+        nova_rt_unicode_out_free(handle)
+    }
+    return Ok(out)
+}
+
+// Positions (octets) d'une poignée d'`i64` (libérée).
+fn take_positions(handle: *mut u8) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new()
+    unsafe {
+        if nova_rt_unicode_out_status(handle) != 0 {
+            nova_rt_unicode_out_free(handle)
+            panic("std::unicode : mémoire épuisée")
+        }
+        let count: usize = narrow(nova_rt_unicode_out_len(handle))
+        let data: *mut i64 = mem.cast<i64>(nova_rt_unicode_out_data(handle))
+        out.reserve(count)
+        let mut i: usize = 0
+        while i < count {
+            out.push(narrow(mem.read<i64>(data, i)))
+            i += 1
+        }
+        nova_rt_unicode_out_free(handle)
+    }
+    return out
+}
+
+// ----- UTF-8 -----
+
+// Version de la base Unicode des tables, sous la forme `17.0.0`.
+fn version() -> string {
+    let mut packed: i64 = 0
+    unsafe {
+        packed = nova_rt_unicode_version()
+    }
+    let mut out = StringBuilder::new()
+    let major: string = text::from_i64(packed / 10000)
+    let minor: string = text::from_i64((packed / 100) % 100)
+    let patch: string = text::from_i64(packed % 100)
+    out.push_str(&major)
+    out.push_str(".")
+    out.push_str(&minor)
+    out.push_str(".")
+    out.push_str(&patch)
+    return out.to_string()
+}
+
+// Décode le point de code qui commence à l'octet `pos`. UTF-8 STRICT : les formes
+// trop longues (`C0 80`), les substituts (`ED A0 80`), les valeurs au-delà de
+// 0x10FFFF (`F4 90 80 80`, `F5`…), les octets de suite isolés (`80`) et les séquences
+// tronquées donnent `valid: false`, `cp: 0xFFFD` et `len` = sous-partie maximale
+// (au moins 1). Si `pos` n'est pas dans le texte : `Decoded { cp: 0, len: 0, valid: false }`.
+fn decode_at(text: &str, pos: usize) -> Decoded {
+    let mut packed: i64 = 0
+    unsafe {
+        packed = nova_rt_unicode_decode(bytes_of(text), length_of(text), wide(pos))
+    }
+    let cp: u32 = to_u32(packed & 4294967295, 65533)
+    let len: usize = narrow((packed >> 32) & 255)
+    let valid: bool = ((packed >> 40) & 1) == 1
+    return Decoded { cp: cp, len: len, valid: valid }
+}
+
+// Vrai si tout le texte est de l'UTF-8 bien formé (le vide l'est).
+fn is_valid_utf8(text: &str) -> bool {
+    return valid_up_to(text) == mem.str_len(text)
+}
+
+// Longueur du plus long préfixe bien formé, en octets : l'indice du premier octet
+// fautif, ou la longueur du texte s'il est valide.
+fn valid_up_to(text: &str) -> usize {
+    let mut upto: i64 = 0
+    unsafe {
+        upto = nova_rt_unicode_valid_up_to(bytes_of(text), length_of(text))
+    }
+    return narrow(upto)
+}
+
+// Copie du texte où chaque séquence mal formée est remplacée par U+FFFD.
+fn to_valid_utf8(text: &str) -> string {
+    let mut handle: *mut u8 = bytes_of(text)
+    unsafe {
+        handle = nova_rt_unicode_lossy(bytes_of(text), length_of(text))
+    }
+    return string_or_abort(handle)
+}
+
+// Ajoute `cp` à `out` en UTF-8. Faux, sans rien écrire, si `cp` n'est pas un scalaire
+// Unicode (> 0x10FFFF ou substitut 0xD800..=0xDFFF).
+fn encode(cp: u32, out: &mut StringBuilder) -> bool {
+    if cp > 1114111 {
+        return false
+    }
+    if cp >= 55296 && cp <= 57343 {
+        return false
+    }
+    out.push_code_point(cp)
+    return true
+}
+
+// Nombre d'octets de l'UTF-8 de `cp` (1 à 4), ou 0 si ce n'est pas un scalaire Unicode.
+fn utf8_len(cp: u32) -> usize {
+    if cp > 1114111 {
+        return 0
+    }
+    if cp >= 55296 && cp <= 57343 {
+        return 0
+    }
+    if cp < 128 {
+        return 1
+    }
+    if cp < 2048 {
+        return 2
+    }
+    if cp < 65536 {
+        return 3
+    }
+    return 4
+}
+
+// Nombre de points de code ; une séquence mal formée en compte un.
+fn char_count(text: &str) -> usize {
+    let mut count: i64 = 0
+    unsafe {
+        count = nova_rt_unicode_count(bytes_of(text), length_of(text))
+    }
+    return narrow(count)
+}
+
+// Points de code du texte ; une séquence mal formée devient U+FFFD (remplacement).
+// Pour refuser un texte mal formé : `code_points_strict`.
+fn code_points(text: &str) -> Vec<u32> {
+    let mut handle: *mut u8 = bytes_of(text)
+    unsafe {
+        handle = nova_rt_unicode_code_points(bytes_of(text), length_of(text), 0)
+    }
+    match take_code_points(handle) {
+        Ok(value) => { return value },
+        Err(_) => { panic("std::unicode : mémoire épuisée") },
+    }
+    return Vec::new()
+}
+
+// Points de code du texte, ou `InvalidUtf8` s'il contient une séquence mal formée.
+fn code_points_strict(text: &str) -> Result<Vec<u32>, UnicodeError> {
+    let mut handle: *mut u8 = bytes_of(text)
+    unsafe {
+        handle = nova_rt_unicode_code_points(bytes_of(text), length_of(text), 1)
+    }
+    return take_code_points(handle)
+}
+
+// Texte formé des points de code de `cps` ; `InvalidCodePoint` si l'un n'est pas un
+// scalaire Unicode (substitut, > 0x10FFFF).
+fn from_code_points(cps: &Vec<u32>) -> Result<string, UnicodeError> {
+    let mut handle: *mut u8 = bytes_of("")
+    unsafe {
+        handle = nova_rt_unicode_from_code_points(mem.cast<u8>(cps.ptr), wide(cps.len()))
+    }
+    return take_string(handle)
+}
+
+// Octet de `text` à l'indice `index` (le texte contient l'indice).
+fn byte_of(text: &str, index: usize) -> u8 {
+    unsafe {
+        let source: *const u8 = mem.str_ptr(text)
+        return mem.read<u8>(source, index)
+    }
+}
+
+// Indice du point de code suivant celui qui commence à `pos` ; la longueur du texte
+// si `pos` est à la fin ou au-delà. Une séquence mal formée avance de sa
+// sous-partie maximale (au moins un octet), donc la boucle
+// `while p < len { p = next_boundary(t, p) }` termine toujours.
+fn next_boundary(text: &str, pos: usize) -> usize {
+    let total: usize = mem.str_len(text)
+    if pos >= total {
+        return total
+    }
+    let d: Decoded = decode_at(text, pos)
+    return pos + d.len
+}
+
+// Indice du point de code qui finit à `pos` (borné à la longueur du texte) ; 0 au
+// début. Inverse de `next_boundary` y compris sur du texte mal formé.
+fn prev_boundary(text: &str, pos: usize) -> usize {
+    let total: usize = mem.str_len(text)
+    let mut end: usize = pos
+    if end > total {
+        end = total
+    }
+    if end == 0 {
+        return 0
+    }
+    let lowest: usize = saturating_sub(end, 4)
+    let mut start: usize = end - 1
+    while start > lowest && (byte_of(text, start) & 192) == 128 {
+        start -= 1
+    }
+    let d: Decoded = decode_at(text, start)
+    if start + d.len == end {
+        return start
+    }
+    return end - 1
+}
+
+// `value - amount`, ou 0 si `value < amount`.
+fn saturating_sub(value: usize, amount: usize) -> usize {
+    if value < amount {
+        return 0
+    }
+    return value - amount
+}
+
+// Vrai si `pos` est le début d'un point de code (ou la fin du texte) : ce n'est pas
+// un octet de suite `10xxxxxx`. Faux au-delà de la fin.
+fn is_char_boundary(text: &str, pos: usize) -> bool {
+    let total: usize = mem.str_len(text)
+    if pos > total {
+        return false
+    }
+    if pos == 0 || pos == total {
+        return true
+    }
+    return (byte_of(text, pos) & 192) != 128
+}
+
+// UTF-16 du texte, ou `InvalidUtf8` s'il est mal formé.
+fn to_utf16(text: &str) -> Result<Vec<u16>, UnicodeError> {
+    let mut handle: *mut u8 = bytes_of(text)
+    unsafe {
+        handle = nova_rt_unicode_to_utf16(bytes_of(text), length_of(text))
+    }
+    let mut status: i32 = 2
+    unsafe {
+        status = nova_rt_unicode_out_status(handle)
+    }
+    if status != 0 {
+        unsafe {
+            nova_rt_unicode_out_free(handle)
+        }
+        return Err(error_of(status))
+    }
+    let mut out: Vec<u16> = Vec::new()
+    unsafe {
+        let count: usize = narrow(nova_rt_unicode_out_len(handle))
+        out.reserve(count)
+        nova_rt_unicode_out_copy(handle, mem.cast<u8>(out.ptr))
+        out.len = count
+        nova_rt_unicode_out_free(handle)
+    }
+    return Ok(out)
+}
+
+// Texte d'une suite UTF-16 ; `InvalidUtf16` sur un substitut isolé.
+fn from_utf16(units: &Vec<u16>) -> Result<string, UnicodeError> {
+    let mut handle: *mut u8 = bytes_of("")
+    unsafe {
+        handle = nova_rt_unicode_from_utf16(mem.cast<u8>(units.ptr), wide(units.len()))
+    }
+    return take_string(handle)
+}
+
+// Nombre d'unités UTF-16 du texte (un séquence mal formée compte comme U+FFFD).
+fn utf16_len(text: &str) -> usize {
+    let mut count: i64 = 0
+    unsafe {
+        count = nova_rt_unicode_utf16_len(bytes_of(text), length_of(text))
+    }
+    return narrow(count)
+}
+
+// ----- propriétés des points de code -----
+//
+// Un `cp` qui n'est pas un point de code (> 0x10FFFF) n'a aucune propriété : catégorie
+// `Unassigned`, prédicats faux, largeur 1.
+
+// Catégorie générale de `cp`.
+fn general_category(cp: u32) -> Category {
+    let mut index: i32 = 29
+    unsafe {
+        index = nova_rt_unicode_category(cp as i64)
+    }
+    return Category::from_index(index)
+}
+
+fn flags_of(cp: u32) -> i32 {
+    let mut flags: i32 = 0
+    unsafe {
+        flags = nova_rt_unicode_flags(cp as i64)
+    }
+    return flags
+}
+
+fn category_index(cp: u32) -> i32 {
+    let mut index: i32 = 29
+    unsafe {
+        index = nova_rt_unicode_category(cp as i64)
+    }
+    return index
+}
+
+// Propriété Alphabetic (lettres, nombres-lettres, marques alphabétiques…).
+fn is_alphabetic(cp: u32) -> bool {
+    return (flags_of(cp) & 1) != 0
+}
+
+// Propriété Lowercase.
+fn is_lowercase(cp: u32) -> bool {
+    return (flags_of(cp) & 2) != 0
+}
+
+// Propriété Uppercase.
+fn is_uppercase(cp: u32) -> bool {
+    return (flags_of(cp) & 4) != 0
+}
+
+// Propriété White_Space (espaces, tabulation, fins de ligne, NBSP, U+3000…).
+fn is_whitespace(cp: u32) -> bool {
+    return (flags_of(cp) & 8) != 0
+}
+
+// Propriété Default_Ignorable_Code_Point (soft hyphen, ZWJ/ZWNJ, sélecteurs de variante…).
+fn is_default_ignorable(cp: u32) -> bool {
+    return (flags_of(cp) & 16) != 0
+}
+
+// Propriété Cased (a une version majuscule ou minuscule).
+fn is_cased(cp: u32) -> bool {
+    return (flags_of(cp) & 32) != 0
+}
+
+// Propriété Extended_Pictographic (emoji et pictogrammes).
+fn is_extended_pictographic(cp: u32) -> bool {
+    return (flags_of(cp) & 128) != 0
+}
+
+// Catégorie N* (Nd, Nl, No : chiffres, chiffres romains, fractions, exposants…).
+fn is_numeric(cp: u32) -> bool {
+    let c: i32 = category_index(cp)
+    return c >= 8 && c <= 10
+}
+
+// Alphabetic ou numérique.
+fn is_alphanumeric(cp: u32) -> bool {
+    return is_alphabetic(cp) || is_numeric(cp)
+}
+
+// Catégorie Cc (C0, C1 et DEL).
+fn is_control(cp: u32) -> bool {
+    return category_index(cp) == 25
+}
+
+// Catégorie P*.
+fn is_punctuation(cp: u32) -> bool {
+    let c: i32 = category_index(cp)
+    return c >= 11 && c <= 17
+}
+
+// Catégorie S*.
+fn is_symbol(cp: u32) -> bool {
+    let c: i32 = category_index(cp)
+    return c >= 18 && c <= 21
+}
+
+// Catégorie L*.
+fn is_letter(cp: u32) -> bool {
+    return category_index(cp) <= 4
+}
+
+// Catégorie M* (marques).
+fn is_mark(cp: u32) -> bool {
+    let c: i32 = category_index(cp)
+    return c >= 5 && c <= 7
+}
+
+// Chiffre décimal (catégorie Nd) : tous les systèmes d'écriture, pas seulement `0`–`9`.
+fn is_digit(cp: u32) -> bool {
+    return category_index(cp) == 8
+}
+
+// Valeur (0 à 9) d'un chiffre décimal, `None` pour tout autre point de code.
+fn digit_value(cp: u32) -> Option<u32> {
+    let mut value: i32 = -1
+    unsafe {
+        value = nova_rt_unicode_digit(cp as i64)
+    }
+    if value < 0 {
+        return None
+    }
+    return Some(to_u32(value as i64, 0))
+}
+
+// Classe de combinaison canonique (0 pour un caractère de base, 1 à 254 pour une marque).
+fn combining_class(cp: u32) -> u8 {
+    let mut value: i32 = 0
+    unsafe {
+        value = nova_rt_unicode_ccc(cp as i64)
+    }
+    match try_as<u8>(value) {
+        Ok(b) => { return b },
+        Err(_) => { return 0 },
+    }
+    return 0
+}
+
+// East_Asian_Width (UAX #11).
+fn east_asian_width(cp: u32) -> EastAsianWidth {
+    let mut value: i32 = 0
+    unsafe {
+        value = nova_rt_unicode_eaw(cp as i64)
+    }
+    match value {
+        1 => { return EastAsianWidth::Ambiguous },
+        2 => { return EastAsianWidth::Fullwidth },
+        3 => { return EastAsianWidth::Halfwidth },
+        4 => { return EastAsianWidth::Narrow },
+        5 => { return EastAsianWidth::Wide },
+        _ => { return EastAsianWidth::Neutral },
+    }
+    return EastAsianWidth::Neutral
+}
+
+// Colonnes d'un terminal occupées par `cp` : 0 (contrôles, marques, formats, invisibles,
+// voyelles et finales Hangul), 2 (East Asian Width `W` ou `F`) ou 1. Les caractères
+// ambigus (`A`) valent 1.
+fn char_width(cp: u32) -> usize {
+    let mut width: i32 = 1
+    unsafe {
+        width = nova_rt_unicode_char_width(cp as i64, 0)
+    }
+    return narrow(width as i64)
+}
+
+// Comme `char_width`, mais les caractères d'East Asian Width ambigu valent 2 (contexte CJK).
+fn char_width_cjk(cp: u32) -> usize {
+    let mut width: i32 = 1
+    unsafe {
+        width = nova_rt_unicode_char_width(cp as i64, 1)
+    }
+    return narrow(width as i64)
+}
+
+// Largeur d'affichage du texte : somme des largeurs de ses amas de graphèmes
+// (`e` + accent = 1, drapeau ou famille en emoji = 2, `日本` = 4). Une séquence
+// mal formée compte pour 1.
+fn string_width(text: &str) -> usize {
+    let mut width: i64 = 0
+    unsafe {
+        width = nova_rt_unicode_string_width(bytes_of(text), length_of(text), 0)
+    }
+    return narrow(width)
+}
+
+// Comme `string_width` avec les caractères ambigus sur 2 colonnes.
+fn string_width_cjk(text: &str) -> usize {
+    let mut width: i64 = 0
+    unsafe {
+        width = nova_rt_unicode_string_width(bytes_of(text), length_of(text), 1)
+    }
+    return narrow(width)
+}
+
+// ----- casse -----
+
+fn simple_case(cp: u32, mode: i32) -> u32 {
+    let mut mapped: i64 = 0
+    unsafe {
+        mapped = nova_rt_unicode_simple_case(cp as i64, mode)
+    }
+    return to_u32(mapped, cp)
+}
+
+// Minuscule simple (un point de code vers un point de code) ; `cp` si aucune.
+fn simple_lower(cp: u32) -> u32 {
+    return simple_case(cp, 0)
+}
+
+// Majuscule simple ; `cp` si aucune (`ß` reste `ß` : sa majuscule est `SS`, voir `to_upper`).
+fn simple_upper(cp: u32) -> u32 {
+    return simple_case(cp, 1)
+}
+
+// Casse de titre simple (`ǆ` donne `ǅ`) ; `cp` si aucune.
+fn simple_title(cp: u32) -> u32 {
+    return simple_case(cp, 2)
+}
+
+// Repli de casse simple (`ẞ` donne `ß`) ; `cp` si aucun.
+fn simple_fold(cp: u32) -> u32 {
+    return simple_case(cp, 3)
+}
+
+fn case_map(text: &str, mode: i32, locale: i32) -> string {
+    let mut handle: *mut u8 = bytes_of(text)
+    unsafe {
+        handle = nova_rt_unicode_case_map(bytes_of(text), length_of(text), mode, locale)
+    }
+    return string_or_abort(handle)
+}
+
+// Minuscules du texte (correspondances complètes de SpecialCasing : `İ` donne `i̇`, et le
+// sigma final : `ΟΔΟΣ` donne `οδος`). Les séquences mal formées sont recopiées telles quelles.
+fn to_lower(text: &str) -> string {
+    return case_map(text, 0, 0)
+}
+
+// Majuscules du texte (`ß` donne `SS`, `ﬁ` donne `FI`, `ŉ` donne `ʼN`…).
+fn to_upper(text: &str) -> string {
+    return case_map(text, 1, 0)
+}
+
+// Casse de titre : dans chaque mot (UAX #29), la première lettre « cased » passe en
+// casse de titre (`ǆ` donne `ǅ`, `ß` donne `Ss`) et le reste du mot en minuscules ;
+// `they're` donne `They're` (l'apostrophe ne coupe pas le mot).
+fn to_title(text: &str) -> string {
+    return case_map(text, 2, 0)
+}
+
+// Repli de casse complet (`ß` donne `ss`, `ﬃ` donne `ffi`) : deux textes sont égaux à
+// la casse près si leurs replis sont égaux (`eq_ignore_case` le fait sans allouer).
+fn casefold(text: &str) -> string {
+    return case_map(text, 3, 0)
+}
+
+// `to_lower` selon une localisation (`Locale::Turkic` : `I` donne `ı`, `İ` donne `i`).
+fn to_lower_locale(text: &str, locale: Locale) -> string {
+    return case_map(text, 0, locale.code())
+}
+
+// `to_upper` selon une localisation (`Locale::Turkic` : `i` donne `İ`).
+fn to_upper_locale(text: &str, locale: Locale) -> string {
+    return case_map(text, 1, locale.code())
+}
+
+// `to_title` selon une localisation.
+fn to_title_locale(text: &str, locale: Locale) -> string {
+    return case_map(text, 2, locale.code())
+}
+
+// `casefold` selon une localisation (`Locale::Turkic` : `I` donne `ı`, `İ` donne `i`).
+fn casefold_locale(text: &str, locale: Locale) -> string {
+    return case_map(text, 3, locale.code())
+}
+
+// Ordre des replis de casse, point de code par point de code : -1, 0 ou 1. Sans
+// allocation. Un octet mal formé se compare comme lui-même (deux textes mal formés ne
+// sont égaux que s'ils le sont octet pour octet).
+fn compare_ci(a: &str, b: &str) -> i32 {
+    let mut order: i32 = 0
+    unsafe {
+        order = nova_rt_unicode_compare_ci(bytes_of(a), length_of(a), bytes_of(b), length_of(b))
+    }
+    return order
+}
+
+// Égalité à la casse près (repli complet : `Straße` = `STRASSE`). Sans allocation.
+fn eq_ignore_case(a: &str, b: &str) -> bool {
+    return compare_ci(a, b) == 0
+}
+
+// Ordre des points de code (celui des octets UTF-8) : -1, 0 ou 1.
+fn compare_codepoints(a: &str, b: &str) -> i32 {
+    if a < b {
+        return -1
+    }
+    if a == b {
+        return 0
+    }
+    return 1
+}
+
+// ----- normalisation -----
+
+// Texte normalisé dans la forme `form` ; `InvalidUtf8` si `text` est mal formé.
+fn normalize(text: &str, form: Form) -> Result<string, UnicodeError> {
+    let mut handle: *mut u8 = bytes_of(text)
+    unsafe {
+        handle = nova_rt_unicode_normalize(bytes_of(text), length_of(text), form.code())
+    }
+    return take_string(handle)
+}
+
+// Décomposition canonique (marques dans l'ordre canonique, Hangul décomposé).
+fn nfd(text: &str) -> Result<string, UnicodeError> {
+    return normalize(text, Form::Nfd)
+}
+
+// Décomposition canonique, puis composition canonique (`e` + U+0301 donne `é`).
+fn nfc(text: &str) -> Result<string, UnicodeError> {
+    return normalize(text, Form::Nfc)
+}
+
+// Décomposition de compatibilité (`ﬁ` donne `fi`, `²` donne `2`).
+fn nfkd(text: &str) -> Result<string, UnicodeError> {
+    return normalize(text, Form::Nfkd)
+}
+
+// Décomposition de compatibilité, puis composition canonique.
+fn nfkc(text: &str) -> Result<string, UnicodeError> {
+    return normalize(text, Form::Nfkc)
+}
+
+// Vrai si `text` est déjà dans la forme `form` (un test rapide évite le plus souvent de
+// normaliser). Faux si le texte est mal formé.
+fn is_normalized(text: &str, form: Form) -> bool {
+    let mut answer: i32 = 0
+    unsafe {
+        answer = nova_rt_unicode_is_normalized(bytes_of(text), length_of(text), form.code())
+    }
+    return answer == 1
+}
+
+fn is_nfc(text: &str) -> bool {
+    return is_normalized(text, Form::Nfc)
+}
+
+fn is_nfd(text: &str) -> bool {
+    return is_normalized(text, Form::Nfd)
+}
+
+fn is_nfkc(text: &str) -> bool {
+    return is_normalized(text, Form::Nfkc)
+}
+
+fn is_nfkd(text: &str) -> bool {
+    return is_normalized(text, Form::Nfkd)
+}
+
+// Égalité dans la forme `form` : `form(a) == form(b)`. Faux si l'un des textes est mal formé.
+fn eq_normalized_form(a: &str, b: &str, form: Form) -> bool {
+    let mut answer: i32 = 0
+    unsafe {
+        answer = nova_rt_unicode_eq_normalized(bytes_of(a), length_of(a), bytes_of(b), length_of(b), form.code())
+    }
+    return answer == 1
+}
+
+// Équivalence canonique : `é` précomposé = `e` + accent combinant.
+fn eq_normalized(a: &str, b: &str) -> bool {
+    return eq_normalized_form(a, b, Form::Nfd)
+}
+
+// ----- segmentation (UAX #29) -----
+//
+// Une séquence mal formée forme un point de code isolé de classe « autre » (comme U+FFFD).
+
+// Positions (en octets) des frontières d'amas de graphèmes, début (0) et fin (longueur)
+// compris : `n` amas donnent `n + 1` positions, le texte vide `[0]`.
+fn grapheme_boundaries(text: &str) -> Vec<usize> {
+    let mut handle: *mut u8 = bytes_of(text)
+    unsafe {
+        handle = nova_rt_unicode_graphemes(bytes_of(text), length_of(text))
+    }
+    return take_positions(handle)
+}
+
+// Amas de graphèmes étendus (UAX #29 : CRLF, marques, ZWJ + emoji, drapeaux par paires,
+// jamos Hangul, Prepend, SpacingMark, consonnes conjointes indiennes).
+fn graphemes(text: &str) -> Vec<string> {
+    let bounds: Vec<usize> = grapheme_boundaries(text)
+    return pieces(text, &bounds)
+}
+
+// Nombre d'amas de graphèmes.
+fn grapheme_count(text: &str) -> usize {
+    let bounds: Vec<usize> = grapheme_boundaries(text)
+    return bounds.len() - 1
+}
+
+fn pieces(text: &str, bounds: &Vec<usize>) -> Vec<string> {
+    let mut out: Vec<string> = Vec::new()
+    let mut i: usize = 1
+    while i < bounds.len() {
+        out.push(text::substring(text, *bounds.get(i - 1), *bounds.get(i)))
+        i += 1
+    }
+    return out
+}
+
+// Positions (en octets) des frontières de mots, début et fin compris ; même convention
+// que `grapheme_boundaries`. Les espaces et la ponctuation forment des segments.
+fn word_boundaries(text: &str) -> Vec<usize> {
+    let mut handle: *mut u8 = bytes_of(text)
+    unsafe {
+        handle = nova_rt_unicode_words(bytes_of(text), length_of(text), 0)
+    }
+    return take_positions(handle)
+}
+
+// Tous les segments de la segmentation en mots (mots, espaces, ponctuation), dans l'ordre :
+// leur concaténation redonne le texte.
+fn word_segments(text: &str) -> Vec<string> {
+    let bounds: Vec<usize> = word_boundaries(text)
+    return pieces(text, &bounds)
+}
+
+// Les seuls mots : segments qui contiennent au moins un caractère alphabétique ou
+// numérique (les espaces et la ponctuation sont écartés).
+fn words(text: &str) -> Vec<string> {
+    let mut handle: *mut u8 = bytes_of(text)
+    unsafe {
+        handle = nova_rt_unicode_words(bytes_of(text), length_of(text), 1)
+    }
+    let pairs: Vec<usize> = take_positions(handle)
+    let mut out: Vec<string> = Vec::new()
+    let mut i: usize = 0
+    while i + 1 < pairs.len() {
+        out.push(text::substring(text, *pairs.get(i), *pairs.get(i + 1)))
+        i += 2
+    }
+    return out
+}

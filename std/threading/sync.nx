@@ -1,0 +1,426 @@
+// Synchronisation étendue de `std::threading` (nova.md §23.16), en NOVA pur sur
+// `Mutex` et `Condition` : verrou lecteurs/écrivain, barrière, exécution
+// unique et sémaphore.
+//
+// Usage :
+//   use std::threading::Shared;
+//   use std::threading::sync::RwLock;
+//   let table: Shared<RwLock<i64>> = Shared::new(RwLock::new(0))
+//   { let lecture = table.get().read() … lecture.get() … }     // plusieurs à la fois
+//   { let mut ecriture = table.get().write() … ecriture.set(1) }  // un seul, exclusif
+//
+// Comme `Mutex`, ces objets se partagent entre threads par `Shared<…>` (les
+// méthodes prennent `&self`). Une garde libère à sa destruction (fin de bloc) ;
+// elle n'est pas liée par l'ownership à sa source : ne pas la garder après la
+// destruction du verrou (limite v0.2, comme `Guard`).
+//
+// Aucune de ces primitives n'est ré-entrante : reprendre depuis le même thread
+// une garde déjà tenue (lecture sous lecture comprise, un écrivain pouvant
+// attendre entre-temps) peut bloquer à jamais.
+
+use std::threading::Mutex;
+use std::threading::Condition;
+
+// ----- verrou lecteurs / écrivain -----
+
+// État protégé par le verrou interne : lecteurs actifs, écrivain actif, écrivains
+// en attente (qui gardent la priorité sur les nouveaux lecteurs : pas de famine
+// des écrivains).
+struct RwState {
+    readers: i64,
+    writer: bool,
+    writers_waiting: i64,
+}
+
+// Cœur du verrou, alloué à part pour que les gardes y accèdent même si le
+// `RwLock` est déplacé.
+struct RwCore {
+    state: Mutex<RwState>,
+    changed: Condition,
+}
+
+// Valeur protégée par un verrou lecteurs/écrivain : `read` donne une
+// `ReadGuard` (autant de lecteurs simultanés qu'on veut), `write` une
+// `WriteGuard` (exclusive : aucun lecteur ni autre écrivain). Les écrivains en
+// attente passent avant les nouveaux lecteurs.
+struct RwLock<T> {
+    core: *mut RwCore,
+    value: *mut T,
+}
+
+// Accès partagé en lecture ; libère à la destruction.
+struct ReadGuard<T> {
+    core: *mut RwCore,
+    value: *mut T,
+}
+
+// Accès exclusif en écriture ; libère à la destruction.
+struct WriteGuard<T> {
+    core: *mut RwCore,
+    value: *mut T,
+}
+
+impl<T> RwLock<T> {
+    fn new(value: T) -> RwLock<T> {
+        unsafe {
+            let cell: *mut T = mem.cast<T>(mem.alloc(sync_bytes(mem.size_of<T>())))
+            mem.write(cell, 0, value)
+            let core: *mut RwCore = mem.cast<RwCore>(mem.alloc(sync_bytes(mem.size_of<RwCore>())))
+            let state: Mutex<RwState> = Mutex::new(RwState { readers: 0, writer: false, writers_waiting: 0 })
+            mem.write(core, 0, RwCore { state: state, changed: Condition::new() })
+            return RwLock { core: core, value: cell }
+        }
+    }
+
+    // Prend l'accès partagé (attend qu'aucun écrivain ne tienne ou n'attende le verrou).
+    fn read(&self) -> ReadGuard<T> {
+        unsafe {
+            let core: &RwCore = &*mem.addr<RwCore>(self.core, 0)
+            let mut gate = core.state.lock()
+            while gate.get().writer || gate.get().writers_waiting > 0 {
+                core.changed.wait(&mut gate)
+            }
+            let state: &mut RwState = gate.get_mut()
+            state.readers += 1
+        }
+        return ReadGuard { core: self.core, value: self.value }
+    }
+
+    // Comme `read`, sans attendre : `None` si l'accès n'est pas libre.
+    fn try_read(&self) -> Option<ReadGuard<T>> {
+        unsafe {
+            let core: &RwCore = &*mem.addr<RwCore>(self.core, 0)
+            let mut gate = core.state.lock()
+            if gate.get().writer || gate.get().writers_waiting > 0 {
+                return None
+            }
+            let state: &mut RwState = gate.get_mut()
+            state.readers += 1
+        }
+        return Some(ReadGuard { core: self.core, value: self.value })
+    }
+
+    // Prend l'accès exclusif (attend la fin des lecteurs et de l'écrivain en cours).
+    fn write(&self) -> WriteGuard<T> {
+        unsafe {
+            let core: &RwCore = &*mem.addr<RwCore>(self.core, 0)
+            let mut gate = core.state.lock()
+            let waiting: &mut RwState = gate.get_mut()
+            waiting.writers_waiting += 1
+            while gate.get().writer || gate.get().readers > 0 {
+                core.changed.wait(&mut gate)
+            }
+            let state: &mut RwState = gate.get_mut()
+            state.writers_waiting -= 1
+            state.writer = true
+        }
+        return WriteGuard { core: self.core, value: self.value }
+    }
+
+    // Comme `write`, sans attendre : `None` si le verrou n'est pas libre.
+    fn try_write(&self) -> Option<WriteGuard<T>> {
+        unsafe {
+            let core: &RwCore = &*mem.addr<RwCore>(self.core, 0)
+            let mut gate = core.state.lock()
+            if gate.get().writer || gate.get().readers > 0 {
+                return None
+            }
+            let state: &mut RwState = gate.get_mut()
+            state.writer = true
+        }
+        return Some(WriteGuard { core: self.core, value: self.value })
+    }
+
+    // Lecteurs qui tiennent le verrou à l'instant (indicatif : change aussitôt).
+    fn readers(&self) -> i64 {
+        unsafe {
+            let core: &RwCore = &*mem.addr<RwCore>(self.core, 0)
+            let gate = core.state.lock()
+            return gate.get().readers
+        }
+    }
+
+    // Écrivains bloqués en attente du verrou à l'instant (indicatif).
+    fn writers_waiting(&self) -> i64 {
+        unsafe {
+            let core: &RwCore = &*mem.addr<RwCore>(self.core, 0)
+            let gate = core.state.lock()
+            return gate.get().writers_waiting
+        }
+    }
+
+    fn drop(&mut self) {
+        unsafe {
+            mem.drop_in_place<T>(self.value, 0)
+            mem.free(mem.cast<u8>(self.value))
+            mem.drop_in_place<RwCore>(self.core, 0)
+            mem.free(mem.cast<u8>(self.core))
+        }
+    }
+}
+
+impl<T> ReadGuard<T> {
+    fn get(&self) -> &T {
+        unsafe {
+            return &*mem.addr<T>(self.value, 0)
+        }
+    }
+
+    fn drop(&mut self) {
+        unsafe {
+            let core: &RwCore = &*mem.addr<RwCore>(self.core, 0)
+            let mut gate = core.state.lock()
+            let state: &mut RwState = gate.get_mut()
+            state.readers -= 1
+            if state.readers == 0 {
+                core.changed.notify_all()
+            }
+        }
+    }
+}
+
+impl<T> WriteGuard<T> {
+    fn get(&self) -> &T {
+        unsafe {
+            return &*mem.addr<T>(self.value, 0)
+        }
+    }
+
+    fn get_mut(&mut self) -> &mut T {
+        unsafe {
+            return &mut *mem.addr<T>(self.value, 0)
+        }
+    }
+
+    // Remplace la valeur protégée (l'ancienne est détruite).
+    fn set(&mut self, value: T) {
+        unsafe {
+            mem.drop_in_place<T>(self.value, 0)
+            mem.write(self.value, 0, value)
+        }
+    }
+
+    fn drop(&mut self) {
+        unsafe {
+            let core: &RwCore = &*mem.addr<RwCore>(self.core, 0)
+            let mut gate = core.state.lock()
+            let state: &mut RwState = gate.get_mut()
+            state.writer = false
+            core.changed.notify_all()
+        }
+    }
+}
+
+// Taille d'allocation d'au moins un octet (`mem.alloc(0)` est refusé).
+fn sync_bytes(size: usize) -> usize {
+    if size == 0 {
+        return 1
+    }
+    return size
+}
+
+// ----- barrière -----
+
+struct BarrierState {
+    arrived: i64,
+    generation: i64,
+}
+
+// Point de rendez-vous de `parties` threads : `wait` bloque jusqu'à ce que
+// `parties` threads l'aient appelée, puis les libère tous ensemble. Réutilisable :
+// la barrière repart à zéro à chaque tour.
+struct Barrier {
+    parties: i64,
+    state: Mutex<BarrierState>,
+    released: Condition,
+}
+
+impl Barrier {
+    // Barrière pour `parties` threads (au moins 1).
+    fn new(parties: i64) -> Barrier {
+        let mut n: i64 = parties
+        if n < 1 {
+            n = 1
+        }
+        return Barrier {
+            parties: n,
+            state: Mutex::new(BarrierState { arrived: 0, generation: 0 }),
+            released: Condition::new(),
+        }
+    }
+
+    // Nombre de threads attendus par tour.
+    fn parties(&self) -> i64 {
+        return self.parties
+    }
+
+    // Attend les autres ; rend `true` pour exactement un thread par tour (le
+    // dernier arrivé, « chef de file »), `false` pour les autres.
+    fn wait(&self) -> bool {
+        let mut gate = self.state.lock()
+        let generation: i64 = gate.get().generation
+        let state: &mut BarrierState = gate.get_mut()
+        state.arrived += 1
+        if state.arrived >= self.parties {
+            state.arrived = 0
+            state.generation += 1
+            self.released.notify_all()
+            return true
+        }
+        while gate.get().generation == generation {
+            self.released.wait(&mut gate)
+        }
+        return false
+    }
+}
+
+// ----- exécution unique -----
+
+// Exécute une action au plus une fois, même appelée depuis plusieurs threads :
+// les autres appels attendent la fin de la première, puis rendent aussitôt.
+// L'action est exécutée verrou pris : elle ne doit pas rappeler `call_once` sur
+// le même `Once`. (Sans fermetures, l'état se passe par `call_once_with`.)
+struct Once {
+    done: Mutex<bool>,
+}
+
+impl Once {
+    fn new() -> Once {
+        return Once { done: Mutex::new(false) }
+    }
+
+    // Appelle `f` si personne ne l'a fait ; `true` si c'est CET appel qui l'a exécutée.
+    fn call_once(&self, f: fn()) -> bool {
+        let mut gate = self.done.lock()
+        if *gate.get() {
+            return false
+        }
+        f()
+        gate.set(true)
+        return true
+    }
+
+    // Comme `call_once` pour une action `fn(A)` : `arg` est consommé par `f` ;
+    // s'il n'y a rien à exécuter, il est détruit.
+    fn call_once_with<A>(&self, f: fn(A), arg: A) -> bool {
+        let mut gate = self.done.lock()
+        if *gate.get() {
+            return false
+        }
+        f(arg)
+        gate.set(true)
+        return true
+    }
+
+    // `true` une fois l'action terminée.
+    fn is_completed(&self) -> bool {
+        let gate = self.done.lock()
+        return *gate.get()
+    }
+}
+
+// ----- sémaphore -----
+
+struct SemaphoreCore {
+    permits: Mutex<i64>,
+    released: Condition,
+}
+
+// Sémaphore compteur : `acquire` prend un permis (attend s'il n'y en a plus),
+// `release` en rend un. `release` au-delà du nombre initial est permis (le
+// compteur n'est pas borné).
+struct Semaphore {
+    core: *mut SemaphoreCore,
+}
+
+// Permis pris par `Semaphore::permit`, rendu à la destruction.
+struct Permit {
+    core: *mut SemaphoreCore,
+}
+
+impl Semaphore {
+    // Sémaphore avec `permits` permis disponibles (un nombre négatif vaut 0).
+    fn new(permits: i64) -> Semaphore {
+        let mut n: i64 = permits
+        if n < 0 {
+            n = 0
+        }
+        unsafe {
+            let core: *mut SemaphoreCore = mem.cast<SemaphoreCore>(mem.alloc(sync_bytes(mem.size_of<SemaphoreCore>())))
+            mem.write(core, 0, SemaphoreCore { permits: Mutex::new(n), released: Condition::new() })
+            return Semaphore { core: core }
+        }
+    }
+
+    // Prend un permis ; attend qu'il y en ait un.
+    fn acquire(&self) {
+        unsafe {
+            let core: &SemaphoreCore = &*mem.addr<SemaphoreCore>(self.core, 0)
+            let mut gate = core.permits.lock()
+            while *gate.get() <= 0 {
+                core.released.wait(&mut gate)
+            }
+            let count: &mut i64 = gate.get_mut()
+            *count -= 1
+        }
+    }
+
+    // Prend un permis s'il y en a un, sans attendre ; `true` si pris.
+    fn try_acquire(&self) -> bool {
+        unsafe {
+            let core: &SemaphoreCore = &*mem.addr<SemaphoreCore>(self.core, 0)
+            let mut gate = core.permits.lock()
+            if *gate.get() <= 0 {
+                return false
+            }
+            let count: &mut i64 = gate.get_mut()
+            *count -= 1
+        }
+        return true
+    }
+
+    // Rend un permis et réveille un thread en attente.
+    fn release(&self) {
+        unsafe {
+            let core: &SemaphoreCore = &*mem.addr<SemaphoreCore>(self.core, 0)
+            let mut gate = core.permits.lock()
+            let count: &mut i64 = gate.get_mut()
+            *count += 1
+            core.released.notify_one()
+        }
+    }
+
+    // Nombre de permis disponibles à l'instant (indicatif : il peut changer aussitôt).
+    fn available(&self) -> i64 {
+        unsafe {
+            let core: &SemaphoreCore = &*mem.addr<SemaphoreCore>(self.core, 0)
+            let gate = core.permits.lock()
+            return *gate.get()
+        }
+    }
+
+    // Prend un permis (en attendant) et le rend à la destruction du `Permit`.
+    fn permit(&self) -> Permit {
+        self.acquire()
+        return Permit { core: self.core }
+    }
+
+    fn drop(&mut self) {
+        unsafe {
+            mem.drop_in_place<SemaphoreCore>(self.core, 0)
+            mem.free(mem.cast<u8>(self.core))
+        }
+    }
+}
+
+impl Permit {
+    fn drop(&mut self) {
+        unsafe {
+            let core: &SemaphoreCore = &*mem.addr<SemaphoreCore>(self.core, 0)
+            let mut gate = core.permits.lock()
+            let count: &mut i64 = gate.get_mut()
+            *count += 1
+            core.released.notify_one()
+        }
+    }
+}

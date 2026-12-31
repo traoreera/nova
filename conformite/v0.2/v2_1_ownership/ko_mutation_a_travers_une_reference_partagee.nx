@@ -1,0 +1,16 @@
+// V2.1 — `v.get(i)` rend une référence partagée : une méthode `&mut self` sur
+// un champ atteint à travers elle est refusée (elle muterait l'élément
+// emprunté en lecture seule).
+// erreur: (&mut self) à travers une référence partagée
+use std::collections::vec::Vec;
+
+struct Sac {
+    items: Vec<i64>,
+}
+
+fn main() -> i32 {
+    let mut l: Vec<Sac> = Vec::new()
+    l.push(Sac { items: Vec::new() })
+    l.get(0).items.push(5)
+    return 0
+}

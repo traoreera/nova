@@ -8,7 +8,7 @@ fn exception_levee_dans_une_fonction_est_capturee_par_l_appelant() {
         .duration_since(UNIX_EPOCH)
         .expect("system clock is after UNIX epoch")
         .as_nanos();
-    let source = std::env::temp_dir().join(format!("nova_exception_{nonce}.nova"));
+    let source = std::env::temp_dir().join(format!("nova_exception_{nonce}.nx"));
     let binary = std::env::temp_dir().join(format!("nova_exception_{nonce}"));
     fs::write(
         &source,
@@ -58,7 +58,7 @@ fn exception_non_capturee_par_un_try_interieur_atteint_le_try_exterieur() {
         .duration_since(UNIX_EPOCH)
         .expect("system clock is after UNIX epoch")
         .as_nanos();
-    let source = std::env::temp_dir().join(format!("nova_nested_exception_{nonce}.nova"));
+    let source = std::env::temp_dir().join(format!("nova_nested_exception_{nonce}.nx"));
     let binary = std::env::temp_dir().join(format!("nova_nested_exception_{nonce}"));
     fs::write(
         &source,
@@ -111,7 +111,7 @@ fn exception_non_rattrapee_est_signalee_a_la_frontiere_du_programme() {
         .duration_since(UNIX_EPOCH)
         .expect("system clock is after UNIX epoch")
         .as_nanos();
-    let source = std::env::temp_dir().join(format!("nova_uncaught_exception_{nonce}.nova"));
+    let source = std::env::temp_dir().join(format!("nova_uncaught_exception_{nonce}.nx"));
     let binary = std::env::temp_dir().join(format!("nova_uncaught_exception_{nonce}"));
     fs::write(
         &source,
@@ -151,7 +151,7 @@ fn exception_dans_un_initialiseur_ne_detruit_pas_la_valeur_non_initialisee() {
         .duration_since(UNIX_EPOCH)
         .expect("system clock is after UNIX epoch")
         .as_nanos();
-    let source = std::env::temp_dir().join(format!("nova_init_exception_{nonce}.nova"));
+    let source = std::env::temp_dir().join(format!("nova_init_exception_{nonce}.nx"));
     let binary = std::env::temp_dir().join(format!("nova_init_exception_{nonce}"));
     fs::write(
         &source,
@@ -199,7 +199,7 @@ fn exception_async_remonte_a_travers_await_et_peut_etre_rattrapee() {
         .duration_since(UNIX_EPOCH)
         .expect("system clock is after UNIX epoch")
         .as_nanos();
-    let source = std::env::temp_dir().join(format!("nova_async_exception_{nonce}.nova"));
+    let source = std::env::temp_dir().join(format!("nova_async_exception_{nonce}.nx"));
     let binary = std::env::temp_dir().join(format!("nova_async_exception_{nonce}"));
     fs::write(
         &source,
@@ -253,4 +253,93 @@ fn main() -> i64 {
     let _ = fs::remove_file(&source);
     let _ = fs::remove_file(&binary);
     assert_eq!(run.status.code(), Some(82));
+}
+
+/// Une exception qu'aucun `except` du `try` n'accepte (type différent, ou
+/// `panic`) quitte la fonction : les locaux déclarés avant le `try` sont
+/// détruits comme les autres (le bloc de propagation les oubliait).
+#[test]
+fn exception_non_appariee_detruit_les_locaux_d_avant_le_try() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is after UNIX epoch")
+        .as_nanos();
+    let source = std::env::temp_dir().join(format!("nova_unmatched_exception_{nonce}.nx"));
+    let binary = std::env::temp_dir().join(format!("nova_unmatched_exception_{nonce}"));
+    fs::write(
+        &source,
+        r#"
+struct Trace {
+    nom: string,
+}
+
+impl Trace {
+    fn drop(&mut self) {
+        print(self.nom)
+    }
+}
+
+fn lever() {
+    raise true
+}
+
+fn milieu() {
+    let a = Trace { nom: String.from("milieu") }
+    try {
+        let b = Trace { nom: String.from("corps") }
+        lever()
+    }
+    except i64 as e {
+        print("faux")
+    }
+}
+
+fn paniquer() {
+    let c = Trace { nom: String.from("paniquer") }
+    try {
+        panic("fin")
+    }
+    except bool as e {
+        print("faux")
+    }
+}
+
+fn main() -> i32 {
+    try {
+        milieu()
+    }
+    except bool as e {
+        print("attrapé")
+    }
+    paniquer()
+    return 0
+}
+"#,
+    )
+    .expect("write unmatched exception fixture");
+    let build = Command::new(env!("CARGO_BIN_EXE_nova"))
+        .arg("build")
+        .arg(&source)
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .expect("run nova build");
+    assert!(
+        build.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&binary).output().expect("run fixture");
+    let _ = fs::remove_file(&source);
+    let _ = fs::remove_file(&binary);
+    assert!(!run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let lignes: Vec<&str> = stdout.lines().map(str::trim_end).collect();
+    assert_eq!(
+        lignes,
+        ["corps", "milieu", "attrapé", "paniquer", "NOVA panic: fin"],
+        "stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
 }

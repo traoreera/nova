@@ -1,0 +1,1093 @@
+// Serveur HTTP/1.1 asynchrone (nova.md §23.52) : une tâche par connexion, quelques
+// fils pour tout le monde.
+//
+//   use std::aio::http_server::AsyncServer;
+//   use std::http::Request;
+//   use std::http::Response;
+//   use std::threading::AtomicI64;
+//
+//   fn bonjour(compteur: &AtomicI64, requete: &Request) -> Response {
+//       let n: i64 = compteur.fetch_add(1) + 1
+//       return Response::text(200, "bonjour")
+//   }
+//   let mut serveur: AsyncServer<AtomicI64> = AsyncServer::new(AtomicI64::new(0))
+//   serveur.get("/", bonjour)
+//   serveur.max_connections(20000)
+//   let en_marche = serveur.listen("127.0.0.1", 8080)?     // rend la main aussitôt
+//   ...
+//   let servies = en_marche.stop()                         // arrêt propre
+//
+// `AsyncServer<S>` a la même API que `std::http::Server<S>` (routes `fn(&S,
+// &Request) -> Response`, `before`, `after`, `cors`, `security_headers`,
+// `rate_limit`, `request_log`, mêmes garde-fous de lecture) mais ne dédie
+// aucun fil à une connexion : l'acceptation et chaque connexion sont des
+// tâches du runtime asynchrone (`std::aio`), garées auprès du réacteur
+// (`epoll`) quand elles attendent le réseau. Dix mille connexions inactives
+// ne coûtent que dix mille petites tâches (une pile de fibre chacune, pas de
+// fil), et un client lent n'en retarde aucun autre.
+//
+// Conception. Une `async fn` ne peut être ni générique ni recevoir de
+// référence ou de pointeur : les deux tâches racines (`accept_task`,
+// `connection_task`) ne reçoivent que des entiers (l'identifiant d'un
+// contexte `std::aio::ctx_*` et un descripteur). Le contexte contient un
+// `Box<dyn ServerCore>` : l'état générique `AsyncCore<S>` (routes, état `S`,
+// compteurs) s'y cache derrière une interface, et c'est une méthode de cette
+// interface (`serve`, `accept_loop`) qui fait le travail, dans du code
+// générique ordinaire exécuté sur la pile de la tâche. Les lectures et
+// écritures (`AsyncStream`) y sont de simples appels qui garent la tâche : pas
+// besoin d'`async fn` au-delà des deux racines.
+//
+// Les gestionnaires sont SYNCHRONES : ils s'exécutent jusqu'au bout sur un
+// worker du runtime (2 fils) ; un gestionnaire long ou bloquant retarde
+// d'autant les autres connexions. Il peut en revanche appeler les opérations
+// de `std::aio` (`pause`, `AsyncStream::connect`…) qui, elles, garent la tâche
+// sans occuper le worker. L'état partagé `S` (`S: Send`) est lu par `&S` depuis
+// les deux workers à la fois : `Mutex`, `AtomicI64`, `Channel`…
+//
+// Garde-fous : ligne de requête et lignes d'en-tête bornées (8 Kio), nombre
+// d'en-têtes borné (100), taille totale des en-têtes bornée (32 Kio par
+// défaut), corps borné (`max_body`, 1 Mio) en `Content-Length` comme en
+// `chunked`, `Transfer-Encoding` ambigu refusé (request smuggling), valeurs
+// d'en-tête purgées de CR/LF/NUL à l'écriture, 400/413/431/505, 408 pour un
+// client trop lent. Contre les clients qui goutte à goutte (« slowloris ») :
+// délai d'inactivité entre deux requêtes (`idle_timeout`, 5 s), échéance
+// ABSOLUE pour lire la requête et ses en-têtes (`header_timeout`, 10 s) puis son
+// corps (`body_timeout`, 30 s), et pour écrire la réponse (`write_timeout`,
+// 10 s). `max_connections(n)` borne les connexions simultanées : au-delà,
+// `503 Service Unavailable` (`Retry-After: 1`) ou, avec `queue_when_full(true)`,
+// l'acceptation est suspendue (les connexions attendent dans la file du noyau).
+//
+// Arrêt : `stop()` lève un jeton d'annulation que toutes les attentes du serveur
+// surveillent ; les connexions inactives se ferment aussitôt, celles qui
+// traitent une requête la finissent (`Connection: close`), puis `stop` rend le
+// nombre de requêtes servies. `wait()` attend la même fin sans la provoquer.
+// Un programme doit arrêter son serveur avant de quitter (`main` attend les
+// tâches : `nova_rt_shutdown`).
+//
+// Absent : upgrade WebSocket, flux SSE, fichiers statiques, TLS, HTTP/2 ;
+// `std::http::Server` les offre (avec un fil par connexion).
+
+use std::aio;
+use std::aio::AsyncListener;
+use std::aio::AsyncStream;
+use std::boxed::Box;
+use std::collections::vec::Vec;
+use std::http;
+use std::http::guard;
+use std::http::guard::Cors;
+use std::http::guard::RateLimit;
+use std::http::guard::Security;
+use std::http::After;
+use std::http::Before;
+use std::http::BodyPlan;
+use std::http::Header;
+use std::http::HttpError;
+use std::http::Request;
+use std::http::Response;
+use std::http::Route;
+use std::io::Done;
+use std::io::IoError;
+use std::text;
+use std::text::StringBuilder;
+use std::threading;
+use std::threading::AtomicI64;
+use std::threading::Send;
+use std::time;
+use std::url;
+
+// ----- lecture asynchrone d'une requête -----
+
+// Erreur d'E/S d'une lecture : une ligne trop longue est un 431, le reste est
+// une erreur de réseau (délai, annulation, fermeture).
+fn line_error(error: IoError) -> HttpError {
+    if aio::is_too_long(&error) {
+        return HttpError::HeaderTooLarge
+    }
+    return HttpError::Network(error)
+}
+
+// `ConnectionReset` : le pair a fermé au milieu d'un message (`AsyncStream`).
+fn is_reset(error: &IoError) -> bool {
+    match error {
+        ConnectionReset => { return true },
+        _ => { return false },
+    }
+    return false
+}
+
+fn network(error: IoError) -> HttpError {
+    return HttpError::Network(error)
+}
+
+// Ligne suivante (sans `\r\n`), au plus `max` octets ; `None` en fin de flux
+// propre ; une fin de flux au milieu d'une ligne est `Closed`.
+fn read_line(stream: &mut AsyncStream, max: usize) -> Result<Option<string>, HttpError> {
+    match stream.read_line_max(max) {
+        Ok(line) => { return Ok(line) },
+        Err(e) => {
+            if is_reset(&e) && stream.buffered() > 0 {
+                return Err(HttpError::Closed)
+            }
+            return Err(line_error(e))
+        },
+    }
+    return Err(HttpError::Closed)
+}
+
+// Ligne obligatoire (la fin de flux est une erreur).
+fn need_line(stream: &mut AsyncStream) -> Result<string, HttpError> {
+    match read_line(stream, http::max_line())? {
+        Some(line) => { return Ok(line) },
+        None => { return Err(HttpError::Closed) },
+    }
+    return Err(HttpError::Closed)
+}
+
+// En-têtes jusqu'à la ligne vide : `max_head` borne le total des octets lus.
+fn read_headers(stream: &mut AsyncStream, max_head: usize) -> Result<Vec<Header>, HttpError> {
+    let mut headers: Vec<Header> = Vec::new()
+    let mut total: usize = 0
+    let mut done = false
+    while !done {
+        match read_line(stream, http::max_line())? {
+            Some(line) => {
+                total += mem.str_len(&line) + 2
+                if total > max_head {
+                    return Err(HttpError::HeaderTooLarge)
+                }
+                if mem.str_len(&line) == 0 {
+                    done = true
+                } else {
+                    if headers.len() >= http::max_headers() {
+                        return Err(HttpError::HeaderTooLarge)
+                    }
+                    headers.push(http::parse_header_line(&line)?)
+                }
+            },
+            None => { return Err(HttpError::Closed) },
+        }
+    }
+    return Ok(headers)
+}
+
+// Exactement `count` octets, lus par morceaux (aucune allocation d'avance sur
+// une longueur annoncée par le client).
+fn read_exact(stream: &mut AsyncStream, count: usize) -> Result<string, HttpError> {
+    let mut out = StringBuilder::new()
+    let mut remaining: usize = count
+    while remaining > 0 {
+        let mut ask: usize = remaining
+        if ask > 8192 {
+            ask = 8192
+        }
+        let piece: string = stream.read(ask).map_err(network)?
+        let got: usize = mem.str_len(&piece)
+        if got == 0 {
+            return Err(HttpError::Closed)
+        }
+        out.push_str(&piece)
+        remaining -= got
+    }
+    return Ok(out.to_string())
+}
+
+// Corps `Transfer-Encoding: chunked`, au plus `max_body` octets.
+fn read_chunked(stream: &mut AsyncStream, max_body: usize) -> Result<string, HttpError> {
+    let mut out = StringBuilder::new()
+    let mut total: usize = 0
+    let mut done = false
+    while !done {
+        let line: string = need_line(stream)?
+        let mut size_text: string = String.from(&line)
+        match text::find(&line, ";") {
+            Some(at) => { size_text = text::substring(&line, 0, at) },
+            None => {},
+        }
+        let trimmed: string = text::trim(&size_text)
+        let size: usize = http::hex_size(&trimmed).ok_or(HttpError::Malformed)?
+        if size == 0 {
+            // en-têtes de fin : ignorés jusqu'à la ligne vide (100 au plus)
+            let mut trailing = true
+            let mut trailers: usize = 0
+            while trailing {
+                let extra: string = need_line(stream)?
+                if mem.str_len(&extra) == 0 {
+                    trailing = false
+                } else {
+                    trailers += 1
+                    if trailers > http::max_headers() {
+                        return Err(HttpError::HeaderTooLarge)
+                    }
+                }
+            }
+            done = true
+        } else {
+            total += size
+            if total > max_body {
+                return Err(HttpError::TooLarge)
+            }
+            let chunk: string = read_exact(stream, size)?
+            out.push_str(&chunk)
+            let end: string = need_line(stream)?
+            if mem.str_len(&end) != 0 {
+                return Err(HttpError::Malformed)
+            }
+        }
+    }
+    return Ok(out.to_string())
+}
+
+fn read_body(stream: &mut AsyncStream, plan: &BodyPlan, max_body: usize) -> Result<string, HttpError> {
+    if plan.kind == 1 {
+        return read_exact(stream, plan.length)
+    }
+    if plan.kind == 2 {
+        return read_chunked(stream, max_body)
+    }
+    return Ok(String.from(""))
+}
+
+// Limites et échéances de lecture d'une requête.
+struct ReadLimits {
+    max_body: usize,
+    max_head: usize,
+    header_ms: i64,
+    body_ms: i64,
+}
+
+// Lit une requête ; `None` si le pair ferme avant d'en envoyer une. L'échéance
+// de `header_ms` court dès l'appel (l'appelant a déjà attendu le premier
+// octet) et couvre ligne de requête et en-têtes ; celle de `body_ms` repart
+// pour le corps.
+fn read_request(stream: &mut AsyncStream, limits: &ReadLimits) -> Result<Option<Request>, HttpError> {
+    stream.set_deadline(limits.header_ms)
+    let mut line: string = String.from("")
+    let mut reading = true
+    let mut blanks: usize = 0
+    while reading {
+        match read_line(stream, http::max_line())? {
+            Some(candidate) => {
+                if mem.str_len(&candidate) > 0 {
+                    line = candidate
+                    reading = false
+                } else {
+                    // quelques lignes vides avant la requête sont tolérées (RFC 9112 §2.2)
+                    blanks += 1
+                    if blanks > 10 {
+                        return Err(HttpError::Malformed)
+                    }
+                }
+            },
+            None => { return Ok(None) },
+        }
+    }
+    let parts: Vec<string> = text::split(&line, " ")
+    if parts.len() != 3 {
+        return Err(HttpError::Malformed)
+    }
+    let method: &string = parts.get(0)
+    let target: &string = parts.get(1)
+    let version: &string = parts.get(2)
+    if !http::all_upper(method) {
+        return Err(HttpError::Malformed)
+    }
+    if *version != "HTTP/1.1" && *version != "HTTP/1.0" {
+        if text::starts_with(version, "HTTP/") {
+            return Err(HttpError::Unsupported)
+        }
+        return Err(HttpError::Malformed)
+    }
+    if !text::starts_with(target, "/") && *target != "*" {
+        return Err(HttpError::Malformed)
+    }
+    let headers: Vec<Header> = read_headers(stream, limits.max_head)?
+    // deux `Host` : message ambigu (RFC 9112 §3.2)
+    if http::find_headers(&headers, "host").len() > 1 {
+        return Err(HttpError::Malformed)
+    }
+    let plan: BodyPlan = http::body_plan(&headers, limits.max_body)?
+    if plan.kind != 0 && *version == "HTTP/1.1" && http::has_token(&headers, "expect", "100-continue") {
+        let interim = stream.write_all("HTTP/1.1 100 Continue\r\n\r\n")
+    }
+    stream.set_deadline(limits.body_ms)
+    let body: string = read_body(stream, &plan, limits.max_body)?
+    stream.clear_deadline()
+    let split = url::parse_target(target)
+    return Ok(Some(Request {
+        method: String.from(method),
+        target: String.from(target),
+        path: String.from(&split.path),
+        query: String.from(&split.query),
+        version: String.from(version),
+        headers: headers,
+        body: body,
+        params: Vec::new(),
+        secure: false,
+    }))
+}
+
+// ----- réponses -----
+
+// Réponse d'erreur puis fermeture « lingering » : on ferme l'écriture et on
+// vide un peu l'entrée (500 ms, 64 Kio au plus), sinon le noyau répond par un
+// RST à un client qui envoie encore et lui fait perdre la réponse.
+fn send_error(stream: &mut AsyncStream, status: u16, message: &str, write_ms: i64) {
+    let response = Response::text(status, message)
+    let wire: string = http::response_text(&response, false, false)
+    stream.set_timeout(write_ms)
+    stream.set_deadline(write_ms)
+    let sent = stream.write_all(&wire)
+    let closed = stream.shutdown_write()
+    linger(stream)
+}
+
+// Vide l'entrée un instant (500 ms, 64 Kio) avant la fermeture.
+fn linger(stream: &mut AsyncStream) {
+    stream.set_timeout(0)
+    stream.set_deadline(500)
+    let mut drained: usize = 0
+    let mut more = true
+    while more && drained < 65536 {
+        match stream.read(8192) {
+            Ok(piece) => {
+                let got: usize = mem.str_len(&piece)
+                if got == 0 {
+                    more = false
+                } else {
+                    drained += got
+                }
+            },
+            Err(e) => { more = false },
+        }
+    }
+}
+
+// Adresse IP du pair (vide si inconnue).
+fn peer_ip(stream: &AsyncStream) -> string {
+    match stream.peer_addr() {
+        Ok(addr) => { return String.from(&addr.ip) },
+        Err(e) => { return String.from("") },
+    }
+    return String.from("")
+}
+
+fn join_strings(items: &Vec<string>, separator: &str) -> string {
+    let mut out = StringBuilder::new()
+    let mut i: usize = 0
+    while i < items.len() {
+        if i > 0 {
+            out.push_str(separator)
+        }
+        out.push_str(items.get(i))
+        i += 1
+    }
+    return out.to_string()
+}
+
+// ----- le serveur, côté construction -----
+
+struct AsyncServer<S> {
+    routes: Vec<Route<S>>,
+    befores: Vec<Before<S>>,
+    afters: Vec<After<S>>,
+    cors_cfg: Cors,
+    security_cfg: Security,
+    limiter: RateLimit,
+    log_on: bool,
+    state: S,
+    max_body: usize,
+    max_head: usize,
+    idle_ms: i64,
+    header_ms: i64,
+    body_ms: i64,
+    write_ms: i64,
+    max_connections: i64,
+    queue_full: bool,
+    max_requests: i64,
+}
+
+impl<S> AsyncServer<S> {
+    // Serveur sans route ; `state` est rendu aux gestionnaires par `&S`.
+    fn new(state: S) -> AsyncServer<S> {
+        let cors_cfg: Cors = Cors::disabled()
+        let security_cfg: Security = Security::disabled()
+        let limiter: RateLimit = RateLimit::new(0, 1000)
+        return AsyncServer {
+            routes: Vec::new(),
+            befores: Vec::new(),
+            afters: Vec::new(),
+            cors_cfg: cors_cfg,
+            security_cfg: security_cfg,
+            limiter: limiter,
+            log_on: false,
+            state: state,
+            max_body: 1048576,
+            max_head: 32768,
+            idle_ms: 5000,
+            header_ms: 10000,
+            body_ms: 30000,
+            write_ms: 10000,
+            max_connections: 0,
+            queue_full: false,
+            max_requests: 1000,
+        }
+    }
+
+    // Enregistre `handler` pour `method` et `pattern` (`/utilisateurs/:id`,
+    // `/fichiers/*`). Les routes sont essayées dans l'ordre ; un `GET` répond
+    // aussi à `HEAD`.
+    fn route(&mut self, method: &str, pattern: &str, handler: fn(&S, &Request) -> Response) {
+        self.routes.push(Route { method: String.from(method), pattern: String.from(pattern), handler: handler })
+    }
+
+    fn get(&mut self, pattern: &str, handler: fn(&S, &Request) -> Response) {
+        self.route("GET", pattern, handler)
+    }
+
+    fn post(&mut self, pattern: &str, handler: fn(&S, &Request) -> Response) {
+        self.route("POST", pattern, handler)
+    }
+
+    fn put(&mut self, pattern: &str, handler: fn(&S, &Request) -> Response) {
+        self.route("PUT", pattern, handler)
+    }
+
+    fn delete(&mut self, pattern: &str, handler: fn(&S, &Request) -> Response) {
+        self.route("DELETE", pattern, handler)
+    }
+
+    fn patch(&mut self, pattern: &str, handler: fn(&S, &Request) -> Response) {
+        self.route("PATCH", pattern, handler)
+    }
+
+    // Intergiciel exécuté avant l'aiguillage (voir `std::http::Server::before`).
+    fn before(&mut self, hook: fn(&S, &mut Request) -> Option<Response>) {
+        self.befores.push(Before { handler: hook })
+    }
+
+    // Intergiciel exécuté sur la réponse finale (voir `Server::after`).
+    fn after(&mut self, hook: fn(&S, &Request, &mut Response)) {
+        self.afters.push(After { handler: hook })
+    }
+
+    fn cors(&mut self, allow_origin: &str, allow_methods: &str, allow_headers: &str) {
+        self.cors_cfg = Cors::new(allow_origin, allow_methods, allow_headers)
+    }
+
+    fn cors_options(&mut self, credentials: bool, max_age: i64) {
+        self.cors_cfg.credentials = credentials
+        self.cors_cfg.max_age = max_age
+    }
+
+    // Journal d'accès sur stderr : `ip MÉTHODE chemin statut duréems`.
+    fn request_log(&mut self, enabled: bool) {
+        self.log_on = enabled
+    }
+
+    fn security_headers(&mut self, enabled: bool) {
+        self.security_cfg.enabled = enabled
+    }
+
+    fn content_security_policy(&mut self, policy: &str) {
+        self.security_cfg.csp = String.from(policy)
+    }
+
+    // Au plus `max_requests` requêtes par fenêtre de `window_ms` et par IP (429).
+    fn rate_limit(&mut self, max_requests: i64, window_ms: i64) {
+        self.limiter = RateLimit::new(max_requests, window_ms)
+    }
+
+    // Taille maximale d'un corps de requête (413 au-delà) ; 1 Mio par défaut.
+    fn max_body(&mut self, bytes: usize) {
+        self.max_body = bytes
+    }
+
+    // Taille totale maximale de la ligne de requête et des en-têtes (431) ;
+    // 32 Kio par défaut.
+    fn max_head(&mut self, bytes: usize) {
+        self.max_head = bytes
+    }
+
+    // Nombre maximal de connexions simultanées (0 : pas de limite). Au-delà :
+    // `503` avec `Retry-After: 1`, ou file d'attente (`queue_when_full`).
+    fn max_connections(&mut self, count: i64) {
+        self.max_connections = count
+    }
+
+    // Au lieu de répondre 503, cesse d'accepter tant que la limite est atteinte :
+    // les connexions patientent dans la file d'écoute du noyau (128 places).
+    fn queue_when_full(&mut self, enabled: bool) {
+        self.queue_full = enabled
+    }
+
+    // Inactivité tolérée entre deux requêtes d'une connexion ouverte (5 s).
+    fn idle_timeout(&mut self, ms: i64) {
+        self.idle_ms = ms
+    }
+
+    // Temps total accordé au client pour envoyer ligne de requête et en-têtes
+    // une fois le premier octet arrivé (10 s) : 408 au-delà.
+    fn header_timeout(&mut self, ms: i64) {
+        self.header_ms = ms
+    }
+
+    // Temps total accordé au client pour envoyer le corps (30 s) : 408 au-delà.
+    fn body_timeout(&mut self, ms: i64) {
+        self.body_ms = ms
+    }
+
+    // Temps total accordé pour écrire une réponse (10 s) : un client qui ne lit
+    // pas est coupé.
+    fn write_timeout(&mut self, ms: i64) {
+        self.write_ms = ms
+    }
+
+    // Requêtes servies au plus par connexion (1000 par défaut), puis `Connection: close`.
+    fn requests_per_connection(&mut self, count: i64) {
+        self.max_requests = count
+    }
+}
+
+// ----- le serveur, côté exécution -----
+
+// Interface qui efface le type d'état `S` : c'est ce que le contexte (`aio::ctx_*`)
+// contient, sous forme de `Box<dyn ServerCore>`, et ce que les tâches racines
+// appellent.
+interface ServerCore {
+    // Sert la connexion `fd` jusqu'à sa fermeture ; rend le nombre de requêtes.
+    fn serve(&self, fd: i64) -> i64
+    // Répond 503 à `fd` puis la ferme.
+    fn reject(&self, fd: i64) -> i64
+    // Boucle d'acceptation, jusqu'à l'arrêt puis la fin des connexions.
+    fn accept_loop(&self) -> i64
+    // 0 connexions actives, 1 acceptées, 2 refusées (503), 3 requêtes servies,
+    // 4 pic de connexions simultanées.
+    fn counter(&self, which: i64) -> i64
+}
+
+struct AsyncCore<S> {
+    ctx: i64,
+    // jeton levé par `stop` : surveillé par toutes les attentes du serveur
+    stop: i64,
+    // jeton levé à chaque fin de connexion (et par `stop`) : réveille la boucle
+    // d'acceptation qui attend une place ou la fin du drainage
+    slot: i64,
+    listener: AsyncListener,
+    routes: Vec<Route<S>>,
+    befores: Vec<Before<S>>,
+    afters: Vec<After<S>>,
+    cors_cfg: Cors,
+    security_cfg: Security,
+    limiter: RateLimit,
+    log_on: bool,
+    state: S,
+    limits: ReadLimits,
+    idle_ms: i64,
+    write_ms: i64,
+    max_connections: i64,
+    queue_full: bool,
+    max_requests: i64,
+    active: AtomicI64,
+    accepted: AtomicI64,
+    rejected: AtomicI64,
+    requests: AtomicI64,
+    peak: AtomicI64,
+    rejecting: AtomicI64,
+}
+
+// Intergiciels d'avant l'aiguillage : limitation de débit, préflight CORS, puis
+// les `before` dans l'ordre. `Some` : la réponse à envoyer.
+fn run_before<S>(core: &AsyncCore<S>, request: &mut Request, peer: &str) -> Option<Response> {
+    if core.limiter.max > 0 {
+        let wait: i64 = core.limiter.check(peer, time::monotonic_nanos() / 1000000)
+        if wait > 0 {
+            let mut response = Response::text(429, "trop de requêtes")
+            let seconds: string = text::from_i64(wait)
+            response.set_header("Retry-After", &seconds)
+            return Some(response)
+        }
+    }
+    match guard::cors_preflight(&core.cors_cfg, &*request) {
+        Some(response) => { return Some(response) },
+        None => {},
+    }
+    let mut i: usize = 0
+    while i < core.befores.len() {
+        let hook: &Before<S> = core.befores.get(i)
+        let handler: fn(&S, &mut Request) -> Option<Response> = hook.handler
+        match handler(&core.state, request) {
+            Some(response) => { return Some(response) },
+            None => {},
+        }
+        i += 1
+    }
+    return None
+}
+
+// Intergiciels d'après l'aiguillage : CORS, en-têtes de sécurité, puis les `after`.
+fn run_after<S>(core: &AsyncCore<S>, request: &Request, response: &mut Response) {
+    guard::cors_apply(&core.cors_cfg, request, response)
+    guard::security_apply(&core.security_cfg, response)
+    let mut i: usize = 0
+    while i < core.afters.len() {
+        let hook: &After<S> = core.afters.get(i)
+        let handler: fn(&S, &Request, &mut Response) = hook.handler
+        handler(&core.state, request, response)
+        i += 1
+    }
+}
+
+fn dispatch<S>(core: &AsyncCore<S>, request: &mut Request) -> Response {
+    let mut allowed: Vec<string> = Vec::new()
+    let mut i: usize = 0
+    while i < core.routes.len() {
+        let route: &Route<S> = core.routes.get(i)
+        match http::match_pattern(&route.pattern, &request.path) {
+            Some(params) => {
+                let same: bool = route.method == request.method
+                let head: bool = request.method == "HEAD" && route.method == "GET"
+                if same || head {
+                    request.params = params
+                    let handler: fn(&S, &Request) -> Response = route.handler
+                    return handler(&core.state, &*request)
+                }
+                allowed.push(String.from(&route.method))
+            },
+            None => {},
+        }
+        i += 1
+    }
+    if allowed.len() > 0 {
+        let mut response = Response::text(405, "méthode non permise")
+        let list: string = join_strings(&allowed, ", ")
+        response.set_header("Allow", &list)
+        return response
+    }
+    return Response::text(404, "introuvable")
+}
+
+// Ligne du journal d'accès (si le journal est actif).
+fn log_access<S>(core: &AsyncCore<S>, peer: &str, request: &Request, status: u16, started: i64) {
+    if core.log_on {
+        let elapsed: i64 = (time::monotonic_nanos() - started) / 1000000
+        guard::log_request(peer, &request.method, &request.path, status, elapsed)
+    }
+}
+
+impl<S: Send> AsyncCore<S> {
+    // Fin d'une connexion : une de moins, et la boucle d'acceptation en est
+    // avertie. Le décompte est le DERNIER accès au cœur : dès qu'il atteint zéro
+    // l'arrêt peut libérer le serveur, d'où le jeton lu avant (un jeton libéré
+    // est ignoré par le réacteur).
+    fn finished(&self) {
+        let slot: i64 = self.slot
+        let before = self.active.fetch_add(-1)
+        aio::token_fire(slot)
+    }
+
+    fn stopping(&self) -> bool {
+        return aio::token_fired(self.stop)
+    }
+
+    // Traite les erreurs de lecture d'une requête : la réponse qui convient,
+    // puis la connexion se ferme (retourne toujours `false`).
+    fn answer_error(&self, conn: &mut AsyncStream, error: HttpError) -> bool {
+        match error {
+            HttpError::TooLarge => { send_error(conn, 413, "corps trop grand", self.write_ms) },
+            HttpError::HeaderTooLarge => { send_error(conn, 431, "en-têtes trop grands", self.write_ms) },
+            HttpError::Malformed => { send_error(conn, 400, "requête mal formée", self.write_ms) },
+            HttpError::Unsupported => { send_error(conn, 505, "version HTTP non supportée", self.write_ms) },
+            HttpError::Network(io) => {
+                // un client trop lent (échéance dépassée) reçoit un 408 ; une
+                // annulation ou une coupure ferme sans rien dire
+                if aio::is_timeout(&io) {
+                    send_error(conn, 408, "délai de requête dépassé", self.write_ms)
+                }
+            },
+            HttpError::Closed => {},
+            HttpError::BadUrl(u) => {},
+        }
+        return false
+    }
+
+    // Une requête lue : intergiciels, aiguillage, réponse écrite. Vrai si la
+    // connexion reste ouverte.
+    fn answer(&self, conn: &mut AsyncStream, received: Request, peer: &str, handled: i64) -> bool {
+        let mut request: Request = received
+        let started: i64 = time::monotonic_nanos()
+        let early: Option<Response> = run_before(self, &mut request, peer)
+        let mut response: Response = Response::new(500)
+        match early {
+            Some(r) => { response = r },
+            None => { response = dispatch(self, &mut request) },
+        }
+        run_after(self, &request, &mut response)
+        let mut keep: bool = request.keep_alive() && !self.stopping() && handled + 1 < self.max_requests
+        if http::has_token(&response.headers, "connection", "close") {
+            keep = false
+        }
+        let head_only: bool = request.method == "HEAD"
+        let wire: string = http::response_wire(&response, keep, -1, !head_only)
+        // compté avant l'envoi : un client qui interroge le serveur dès qu'il a
+        // reçu sa réponse doit déjà la voir comptée
+        let counted = self.requests.fetch_add(1)
+        conn.set_timeout(self.write_ms)
+        conn.set_deadline(self.write_ms)
+        let sent: bool = conn.write_all(&wire).is_ok()
+        conn.clear_deadline()
+        log_access(self, peer, &request, response.status, started)
+        return sent && keep
+    }
+}
+
+impl<S: Send> ServerCore for AsyncCore<S> {
+    fn serve(&self, fd: i64) -> i64 {
+        // la connexion (donc le descripteur) est fermée avant d'être décomptée
+        let handled: i64 = self.serve_stream(fd)
+        self.finished()
+        return handled
+    }
+
+    fn reject(&self, fd: i64) -> i64 {
+        self.reject_stream(fd)
+        let slot: i64 = self.slot
+        let before = self.rejecting.fetch_add(-1)
+        aio::token_fire(slot)
+        return 0
+    }
+
+    fn accept_loop(&self) -> i64 {
+        return self.run_accept()
+    }
+
+    fn counter(&self, which: i64) -> i64 {
+        return self.read_counter(which)
+    }
+}
+
+impl<S: Send> AsyncCore<S> {
+    fn serve_stream(&self, fd: i64) -> i64 {
+        let mut conn: AsyncStream = AsyncStream::adopt(fd)
+        conn.set_token(self.stop)
+        let peer: string = peer_ip(&conn)
+        let mut handled: i64 = 0
+        let mut open = true
+        while open {
+            // inactif entre deux requêtes : ni tampon, ni échéance, juste un délai
+            conn.release_buffer()
+            conn.clear_deadline()
+            conn.set_timeout(self.idle_ms)
+            match conn.wait_data() {
+                Ok(ready) => {},
+                Err(e) => { open = false },
+            }
+            if open {
+                conn.set_timeout(0)
+                match read_request(&mut conn, &self.limits) {
+                    Ok(Some(received)) => {
+                        open = self.answer(&mut conn, received, &peer, handled)
+                        handled += 1
+                    },
+                    Ok(None) => { open = false },
+                    Err(e) => { open = self.answer_error(&mut conn, e) },
+                }
+            }
+        }
+        return handled
+    }
+
+    // Répond 503 puis ferme (la connexion est fermée en quittant la fonction).
+    fn reject_stream(&self, fd: i64) {
+        let mut conn: AsyncStream = AsyncStream::adopt(fd)
+        let mut response = Response::text(503, "serveur saturé")
+        response.set_header("Retry-After", "1")
+        let wire: string = http::response_text(&response, false, false)
+        conn.set_timeout(1000)
+        conn.set_deadline(1000)
+        let sent = conn.write_all(&wire)
+        let closed = conn.shutdown_write()
+        linger(&mut conn)
+    }
+
+    fn run_accept(&self) -> i64 {
+        let mut accepted: i64 = 0
+        let mut running = true
+        while running {
+            if self.queue_full && self.max_connections > 0 {
+                // ne pas accepter au-delà de la limite : attendre qu'une place se libère
+                let mut waiting = true
+                while waiting {
+                    aio::token_reset(self.slot)
+                    if self.active.load() < self.max_connections || self.stopping() {
+                        waiting = false
+                    } else {
+                        let woken = aio::token_wait(self.slot, 1000)
+                    }
+                }
+            }
+            match self.listener.accept_fd() {
+                Ok(fd) => {
+                    accepted += 1
+                    self.accepted.fetch_add(1)
+                    let now: i64 = self.active.fetch_add(1) + 1
+                    if now > self.peak.load() {
+                        self.peak.store(now)
+                    }
+                    if self.max_connections > 0 && now > self.max_connections {
+                        // saturé : 503 par une courte tâche, elle-même bornée
+                        self.rejected.fetch_add(1)
+                        let before = self.active.fetch_add(-1)
+                        if self.rejecting.load() < 256 {
+                            let tally = self.rejecting.fetch_add(1)
+                            let task = spawn(connection_task(self.ctx, fd, 1))
+                        } else {
+                            AsyncStream::adopt(fd)
+                        }
+                    } else {
+                        let task = spawn(connection_task(self.ctx, fd, 0))
+                    }
+                },
+                Err(e) => {
+                    if aio::is_cancelled(&e) {
+                        running = false
+                    } else {
+                        // `EMFILE`, `ENOBUFS`… : ne pas tourner en boucle
+                        let slept = aio::pause_with(20, self.stop)
+                    }
+                },
+            }
+        }
+        // arrêt : attendre que les connexions se terminent (elles sont annulées)
+        let mut draining = true
+        while draining {
+            aio::token_reset(self.slot)
+            if self.active.load() <= 0 && self.rejecting.load() <= 0 {
+                draining = false
+            } else {
+                let woken = aio::token_wait(self.slot, 100)
+            }
+        }
+        return accepted
+    }
+
+    fn read_counter(&self, which: i64) -> i64 {
+        if which == 0 {
+            return self.active.load()
+        }
+        if which == 1 {
+            return self.accepted.load()
+        }
+        if which == 2 {
+            return self.rejected.load()
+        }
+        if which == 3 {
+            return self.requests.load()
+        }
+        return self.peak.load()
+    }
+}
+
+// ----- tâches racines : seuls des entiers les traversent -----
+
+// Accès au `Box<dyn ServerCore>` rangé dans le contexte `ctx` (la référence
+// rendue est liée au `CoreHandle`, comme `Shared::get`).
+struct CoreHandle {
+    ctx: i64,
+}
+
+impl CoreHandle {
+    fn core(&self) -> &Box<dyn ServerCore> {
+        unsafe {
+            let slot: *mut Box<dyn ServerCore> = mem.cast<Box<dyn ServerCore>>(aio::ctx_ptr(self.ctx))
+            return &*mem.addr<Box<dyn ServerCore>>(slot, 0)
+        }
+    }
+}
+
+// Une connexion (`mode` 0) ou un refus 503 (`mode` 1) ; rend les requêtes servies.
+async fn connection_task(ctx: i64, fd: i64, mode: i64) -> i64 {
+    let handle = CoreHandle { ctx: ctx }
+    let core: &Box<dyn ServerCore> = handle.core()
+    if mode == 1 {
+        return core.reject(fd)
+    }
+    return core.serve(fd)
+}
+
+// La boucle d'acceptation ; rend le nombre de connexions acceptées.
+async fn accept_task(ctx: i64) -> i64 {
+    let handle = CoreHandle { ctx: ctx }
+    let core: &Box<dyn ServerCore> = handle.core()
+    return core.accept_loop()
+}
+
+// ----- lancement -----
+
+// Serveur lancé : ses tâches tournent jusqu'à `stop`.
+struct AsyncRunning {
+    host: string,
+    port: u16,
+    ctx: i64,
+    stop: i64,
+    slot: i64,
+    done: Future<i64>,
+}
+
+impl<S: Send> AsyncServer<S> {
+    // Écoute sur `host:port` (port 0 : port libre, voir `AsyncRunning::port`) et
+    // rend la main aussitôt ; les tâches du serveur tournent sur les workers du
+    // runtime.
+    fn listen(self, host: &str, port: u16) -> Result<AsyncRunning, IoError> {
+        let mut listener: AsyncListener = AsyncListener::bind(host, port)?
+        let bound: u16 = listener.local_addr()?.port
+        let stop: i64 = aio::token_new()
+        let slot: i64 = aio::token_new()
+        listener.set_token(stop)
+        let ctx: i64 = aio::ctx_new(mem.size_of<Box<dyn ServerCore>>())
+        match self {
+            AsyncServer {
+                routes: routes,
+                befores: befores,
+                afters: afters,
+                cors_cfg: cors_cfg,
+                security_cfg: security_cfg,
+                limiter: limiter,
+                log_on: log_on,
+                state: state,
+                max_body: max_body,
+                max_head: max_head,
+                idle_ms: idle_ms,
+                header_ms: header_ms,
+                body_ms: body_ms,
+                write_ms: write_ms,
+                max_connections: max_connections,
+                queue_full: queue_full,
+                max_requests: max_requests,
+            } => {
+                let boxed: Box<dyn ServerCore> = Box::new(AsyncCore {
+                    ctx: ctx,
+                    stop: stop,
+                    slot: slot,
+                    listener: listener,
+                    routes: routes,
+                    befores: befores,
+                    afters: afters,
+                    cors_cfg: cors_cfg,
+                    security_cfg: security_cfg,
+                    limiter: limiter,
+                    log_on: log_on,
+                    state: state,
+                    limits: ReadLimits { max_body: max_body, max_head: max_head, header_ms: header_ms, body_ms: body_ms },
+                    idle_ms: idle_ms,
+                    write_ms: write_ms,
+                    max_connections: max_connections,
+                    queue_full: queue_full,
+                    max_requests: max_requests,
+                    active: AtomicI64::new(0),
+                    accepted: AtomicI64::new(0),
+                    rejected: AtomicI64::new(0),
+                    requests: AtomicI64::new(0),
+                    peak: AtomicI64::new(0),
+                    rejecting: AtomicI64::new(0),
+                })
+                unsafe {
+                    let cell: *mut Box<dyn ServerCore> = mem.cast<Box<dyn ServerCore>>(aio::ctx_ptr(ctx))
+                    mem.write(cell, 0, boxed)
+                }
+                let done = spawn(accept_task(ctx))
+                return Ok(AsyncRunning { host: String.from(host), port: bound, ctx: ctx, stop: stop, slot: slot, done: done })
+            },
+        }
+        return Err(IoError::Other(0))
+    }
+}
+
+impl AsyncRunning {
+    // Port d'écoute (utile avec le port 0).
+    fn port(&self) -> u16 {
+        return self.port
+    }
+
+    // Connexions ouvertes en ce moment.
+    fn active(&self) -> i64 {
+        let handle = CoreHandle { ctx: self.ctx }
+        return handle.core().counter(0)
+    }
+
+    // Connexions acceptées depuis le lancement (y compris les refusées).
+    fn accepted(&self) -> i64 {
+        let handle = CoreHandle { ctx: self.ctx }
+        return handle.core().counter(1)
+    }
+
+    // Connexions refusées par `503` (`max_connections`).
+    fn rejected(&self) -> i64 {
+        let handle = CoreHandle { ctx: self.ctx }
+        return handle.core().counter(2)
+    }
+
+    // Requêtes servies.
+    fn requests(&self) -> i64 {
+        let handle = CoreHandle { ctx: self.ctx }
+        return handle.core().counter(3)
+    }
+
+    // Plus grand nombre de connexions simultanées atteint.
+    fn peak(&self) -> i64 {
+        let handle = CoreHandle { ctx: self.ctx }
+        return handle.core().counter(4)
+    }
+
+    // Attend la fin du serveur (un `stop` fait ailleurs ; sinon pour toujours)
+    // sans occuper de CPU ; rend le nombre de connexions acceptées. Libère les
+    // ressources du serveur.
+    fn wait(self) -> i64 {
+        match self {
+            AsyncRunning { host: host, port: port, ctx: ctx, stop: stop, slot: slot, done: done } => {
+                let accepted: i64 = block_on(done)
+                release(ctx, stop, slot)
+                return accepted
+            },
+        }
+        return 0
+    }
+
+    // Arrête le serveur : les attentes sont annulées (connexions inactives
+    // fermées), les requêtes en cours finissent. Rend le nombre de requêtes
+    // servies.
+    fn stop(self) -> i64 {
+        aio::token_fire(self.stop)
+        aio::token_fire(self.slot)
+        let served: i64 = self.requests()
+        match self {
+            AsyncRunning { host: host, port: port, ctx: ctx, stop: stop, slot: slot, done: done } => {
+                let accepted: i64 = block_on(done)
+                let handle = CoreHandle { ctx: ctx }
+                let total: i64 = handle.core().counter(3)
+                release(ctx, stop, slot)
+                return total
+            },
+        }
+        return served
+    }
+}
+
+// Reprend le `Box<dyn ServerCore>` rangé dans le contexte (le contexte n'en est
+// plus propriétaire : voir `release`).
+fn take_core(ctx: i64) -> Box<dyn ServerCore> {
+    unsafe {
+        let cell: *mut Box<dyn ServerCore> = mem.cast<Box<dyn ServerCore>>(aio::ctx_ptr(ctx))
+        return mem.read<Box<dyn ServerCore>>(cell, 0)
+    }
+}
+
+// Détruit le contexte du serveur (et avec lui l'état `S`) et ses jetons. Le
+// `Box` est repris dans une liaison ordinaire plutôt que détruit par
+// `mem.drop_in_place` : le compilateur n'instancie pas le destructeur d'un
+// `Box<dyn I>` pour un simple `drop_in_place` (voir RAPPORT.md).
+fn release(ctx: i64, stop: i64, slot: i64) {
+    let owned: Box<dyn ServerCore> = take_core(ctx)
+    aio::ctx_free(ctx)
+    aio::token_free(stop)
+    aio::token_free(slot)
+}

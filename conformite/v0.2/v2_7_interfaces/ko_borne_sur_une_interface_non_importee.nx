@@ -1,0 +1,15 @@
+// §23.31 — une borne dont l'interface n'est ni déclarée ni importée est
+// signalée à sa déclaration (ici `Send` sans `use std::threading::Send;`),
+// et non plus seulement aux appels.
+// erreur: interface 'Send' inconnue
+use std::threading;
+
+fn confier<S: Send>(valeur: S) -> i64 {
+    return 1
+}
+
+fn main() -> i32 {
+    let n: i64 = 3
+    print(confier(n))
+    return 0
+}

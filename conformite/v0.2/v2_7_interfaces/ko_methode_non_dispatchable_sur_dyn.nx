@@ -1,0 +1,23 @@
+// V2.7 — une méthode qui retourne `Self` n'est pas appelable sur `dyn`.
+// erreur: la méthode 'copie' n'est pas appelable sur 'dyn Copie'
+interface Copie {
+    fn copie(&self) -> Self
+}
+
+struct C {
+    x: i64,
+}
+
+impl Copie for C {
+    fn copie(&self) -> C {
+        return C { x: self.x }
+    }
+}
+
+fn f(d: &dyn Copie) {
+    let e = d.copie()
+}
+
+fn main() -> i32 {
+    return 0
+}

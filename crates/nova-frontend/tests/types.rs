@@ -4,7 +4,7 @@ use nova_frontend::source::SourceFile;
 use nova_frontend::types;
 
 fn check(source: &str) -> Vec<String> {
-    let file = SourceFile::new("test.nova", source.to_string());
+    let file = SourceFile::new("test.nx", source.to_string());
     let output = parse(&file);
     assert!(
         output.diagnostics.is_empty(),
@@ -477,7 +477,7 @@ fn main() -> i32 { return 0 }
 #[test]
 fn align_doit_etre_une_puissance_de_deux() {
     let file = SourceFile::new(
-        "test.nova",
+        "test.nx",
         "@align(3)\nstruct Packet { code: i32 }\n".to_string(),
     );
     let output = parse(&file);
@@ -494,7 +494,7 @@ fn align_doit_etre_une_puissance_de_deux() {
 #[test]
 fn attributs_invalides_sont_rejetes() {
     let file = SourceFile::new(
-        "test.nova",
+        "test.nx",
         r#"
 @foo("C")
 fn a() -> i32 { return 1 }
@@ -512,6 +512,45 @@ fn c() -> i32 { return 2 }
     assert!(causes.iter().any(|c| c.contains("inconnu")), "{causes:?}");
     assert!(causes.iter().any(|c| c.contains("argument")), "{causes:?}");
     assert!(causes.iter().any(|c| c.contains("dupliqué")), "{causes:?}");
+}
+
+#[test]
+fn attribut_link_exige_un_nom_de_bibliotheque_et_extern() {
+    let file = SourceFile::new(
+        "test.nx",
+        r#"
+@extern("C")
+@link("m")
+fn cbrt(x: f64) -> f64
+@extern("C")
+@link("")
+fn a(x: f64) -> f64
+@extern("C")
+@link("../m -lc")
+fn b(x: f64) -> f64
+@extern("C")
+@link(m)
+fn c(x: f64) -> f64
+@link("m")
+fn d() -> i32 { return 1 }
+"#
+        .to_string(),
+    );
+    let output = parse(&file);
+    let (_program, diags) = resolve::collect(&output.file);
+    let causes: Vec<String> = diags.iter().map(|d| d.cause.clone()).collect();
+    let noms = causes
+        .iter()
+        .filter(|c| c.contains("@link attend le nom d'une bibliothèque"))
+        .count();
+    assert_eq!(noms, 3, "{causes:?}");
+    assert!(
+        causes
+            .iter()
+            .any(|c| c.contains("@link exige une fonction @extern")),
+        "{causes:?}"
+    );
+    assert_eq!(causes.len(), 4, "{causes:?}");
 }
 
 #[test]
@@ -1129,6 +1168,10 @@ impl Counter {
     fn into_n(self) -> i64 {
         return self.n
     }
+
+    fn peek(&self) -> &i64 {
+        return &self.n
+    }
 }
 
 struct Holder {
@@ -1187,12 +1230,13 @@ fn f() -> i64 {
 }
 
 #[test]
-fn methode_par_reference_sur_une_valeur_temporaire_est_refusee() {
-    // la référence prise sur le temporaire pendrait dès la fin du statement
+fn methode_rendant_une_reference_sur_une_valeur_temporaire_est_refusee() {
+    // la référence rendue pendrait vers la temporaire, détruite après l'appel
     let errors = check_with_counter(
         r#"
 fn f() -> i64 {
-    return make().get()
+    let r = make().peek()
+    return *r
 }
 "#,
     );
@@ -1200,6 +1244,20 @@ fn f() -> i64 {
         errors.iter().any(|e| e.contains("valeur temporaire")),
         "{errors:?}"
     );
+}
+
+#[test]
+fn methode_par_reference_sur_une_valeur_temporaire_sans_reference_rendue_est_acceptee() {
+    // `&self`/`&mut self` empruntent la temporaire le temps de l'appel
+    let errors = check_with_counter(
+        r#"
+fn f() -> i64 {
+    make().bump()
+    return make().get()
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[test]
@@ -1738,6 +1796,58 @@ fn generique_extern_async_unsafe_et_sans_corps_ne_sont_pas_des_valeurs() {
 }
 
 #[test]
+fn rappels_c_extern_fn_distincts_des_pointeurs_nova() {
+    let prelude = r#"
+@export("C")
+fn c_double(x: i32) -> i32 {
+    return x * 2
+}
+fn nova_double(x: i32) -> i32 {
+    return x * 2
+}
+@extern("C")
+fn c_apply(f: extern fn(i32) -> i32, x: i32) -> i32
+fn nova_apply(f: fn(i32) -> i32, x: i32) -> i32 {
+    return f(x)
+}
+"#;
+    // une fonction @export a pour valeur un `extern fn`, appelable en unsafe
+    let ok = check(&format!(
+        "{prelude}fn main() {{\n    let f = c_double\n    let mut r: i32 = 0\n    unsafe {{ r = f(2) + c_apply(f, 3) }}\n}}\n"
+    ));
+    assert!(ok.is_empty(), "{ok:?}");
+    // appel hors unsafe
+    let errors = check(&format!(
+        "{prelude}fn main() {{\n    let f = c_double\n    let r = f(2)\n}}\n"
+    ));
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("appel d'un pointeur de fonction C hors bloc unsafe")),
+        "{errors:?}"
+    );
+    // un pointeur NOVA ne remplace pas un rappel C, ni l'inverse
+    for body in [
+        "    let mut r: i32 = 0\n    unsafe { r = c_apply(nova_double, 3) }\n",
+        "    let r = nova_apply(c_double, 3)\n",
+    ] {
+        let errors = check(&format!("{prelude}fn main() {{\n{body}}}\n"));
+        assert!(
+            errors.iter().any(|e| e.contains("extern fn(i32) -> i32")),
+            "{body} : {errors:?}"
+        );
+    }
+    // l'ABI C refuse un `fn` NOVA et un rappel à composante non C
+    for decl in [
+        "@extern(\"C\")\nfn take(f: fn(i32) -> i32) -> i32\n",
+        "@extern(\"C\")\nfn take(f: extern fn(string) -> i32) -> i32\n",
+    ] {
+        let errors = check(&format!("{decl}fn main() {{\n}}\n"));
+        assert!(!errors.is_empty(), "{decl} : {errors:?}");
+    }
+}
+
+#[test]
 fn pointeurs_de_fonction_ne_se_comparent_ni_ne_se_hachent() {
     let errors = check_fns(
         r#"
@@ -1800,15 +1910,37 @@ fn f() {
 }
 
 #[test]
-fn motif_imbrique_dans_une_variante_est_refuse_avant_codegen() {
+fn motif_imbrique_dans_une_variante_est_accepte() {
     let errors = check(
         r#"
 enum Inner { A, B(i64) }
 enum Outer { Wrap(Inner) }
-fn f(o: Outer) {
+fn f(o: Outer) -> i64 {
     match o {
-        Wrap(B(x)) => {}
-        _ => {}
+        Wrap(B(0)) => {
+            return 0
+        }
+        Wrap(B(x)) => {
+            return x
+        }
+        Wrap(A) => {
+            return 1
+        }
+    }
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn motif_imbrique_non_exhaustif_nomme_le_cas_manquant() {
+    let errors = check(
+        r#"
+fn f(r: Result<Option<i64>, i64>) {
+    match r {
+        Ok(Some(x)) => print(x)
+        Err(e) => print(e)
     }
 }
 "#,
@@ -1816,7 +1948,637 @@ fn f(o: Outer) {
     assert!(
         errors
             .iter()
-            .any(|e| e.contains("motif imbriqué dans une variante")),
+            .any(|e| e.contains("match non exhaustif sur 'Result'")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn motif_imbrique_sur_un_champ_qui_n_est_pas_un_enum_est_refuse() {
+    let errors = check(
+        r#"
+fn f(o: Option<i64>) {
+    match o {
+        Some(Ok(x)) => print(x)
+        Some("a") => print(1)
+        _ => print(0)
+    }
+}
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("'Ok' n'est pas une variante du champ de type 'i64'")),
+        "{errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("motif littéral incompatible avec le champ de type 'i64'")),
+        "{errors:?}"
+    );
+    assert!(
+        !errors.iter().any(|e| e.contains("nom inconnu")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn motif_de_structure_cite_tous_les_champs_ou_finit_par_points() {
+    let errors = check(
+        r#"
+struct Point { x: i64, y: i64 }
+fn f(p: Point) {
+    match p {
+        Point { x } => print(x)
+        Point { x, z, .. } => print(x)
+    }
+}
+fn g(p: Point) -> i64 {
+    match p {
+        Point { x: 0, y } => {
+            return y
+        }
+        Point { x, .. } => {
+            return x
+        }
+    }
+}
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("motif de 'Point' sans les champs 'y'")),
+        "{errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("la structure 'Point' n'a pas de champ 'z'")),
+        "{errors:?}"
+    );
+    assert_eq!(errors.len(), 2, "{errors:?}");
+}
+
+#[test]
+fn bras_garde_ne_compte_pas_pour_l_exhaustivite() {
+    let errors = check(
+        r#"
+fn f(o: Option<i64>) {
+    match o {
+        Some(x) if x > 0 => print(x)
+        None => print(0)
+    }
+}
+fn g(o: Option<i64>) {
+    match o {
+        Some(x) if x => print(x)
+        _ => print(0)
+    }
+}
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("match non exhaustif sur 'Option'")),
+        "{errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("la garde d'un bras doit être un bool, pas 'i64'")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn decomposer_par_valeur_une_structure_avec_destructeur_est_refuse() {
+    let errors = check(
+        r#"
+struct Res { id: i64, nom: string }
+impl Res {
+    fn drop(&mut self) {
+        print(self.id)
+    }
+}
+fn f(r: Res) {
+    match r {
+        Res { id, nom } => print(id, nom)
+    }
+}
+fn g(r: &Res) {
+    match r {
+        Res { id: 3, nom } => print(*nom)
+        Res { .. } => print(0)
+    }
+}
+"#,
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].contains("impossible de décomposer par valeur 'Res'"),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn motif_traverse_un_champ_reference() {
+    let errors = check(
+        r#"
+struct Point { x: i64, y: i64 }
+fn f(o: Option<&Option<i64>>, p: Option<&Point>) -> i64 {
+    match o {
+        Some(Some(7)) => print(7)
+        Some(Some(n)) => print(*n)
+        Some(None) => print(0)
+        None => print(0)
+    }
+    match p {
+        Some(Point { x: 0, y }) => {
+            return *y
+        }
+        Some(Point { x, .. }) => {
+            return *x
+        }
+        None => {
+            return 0
+        }
+    }
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+fn check_full(source: &str) -> Vec<nova_frontend::diagnostic::Diagnostic> {
+    let file = SourceFile::new("test.nx", source.to_string());
+    let output = parse(&file);
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    let (program, _) = resolve::collect(&output.file);
+    types::check(&output.file, &program)
+}
+
+#[test]
+fn litteral_par_defaut_incompatible_explique_l_annotation() {
+    // §22.6 : `let s = 1` reste `i32` même si `s` sert plus loin comme
+    // `i64` ; le diagnostic doit expliquer pourquoi et comment corriger
+    let diags = check_full(
+        r#"
+fn pick(a: &i64) -> i64 {
+    return *a
+}
+fn main() {
+    let s = 1
+    let x = 2
+    let x = 5
+    let n = pick(&s) + pick(&x)
+}
+"#,
+    );
+    assert_eq!(diags.len(), 2, "{diags:?}");
+    let help0 = diags[0].help.as_deref().unwrap_or("");
+    assert!(
+        help0.contains("'s' a pris le type 'i32' par défaut"),
+        "{help0}"
+    );
+    assert!(help0.contains("let s: i64"), "{help0}");
+    // liaison masquée : le nom affiché est celui de la source
+    let help1 = diags[1].help.as_deref().unwrap_or("");
+    assert!(help1.contains("let x: i64"), "{help1}");
+}
+
+#[test]
+fn incompatibilite_sans_litteral_par_defaut_n_ajoute_pas_d_aide() {
+    let diags = check_full(
+        r#"
+fn pick(a: &i64) -> i64 {
+    return *a
+}
+fn main() {
+    let s: i32 = 1
+    let n = pick(&s)
+}
+"#,
+    );
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert!(diags[0].help.is_none(), "{diags:?}");
+}
+
+#[test]
+fn motif_emprunte_lie_des_references_vers_les_champs() {
+    // sujet `&E` : `n` est `&i64`, `s` est `&string` ; sujet `&mut E` : `&mut`
+    let errors = check(
+        r#"
+enum E {
+    Num(i64),
+    Name(string),
+}
+fn val(e: &E) -> i64 {
+    let mut r: i64 = 0
+    match e {
+        Num(n) => {
+            let x: &i64 = n
+            r = *x
+        }
+        Name(s) => {
+            let t: &string = s
+            r = 1
+        }
+    }
+    return r
+}
+fn bump(e: &mut E) {
+    match e {
+        Num(n) => {
+            let m: &mut i64 = n
+            *m = *m + 1
+        }
+        _ => {}
+    }
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn motif_emprunte_exhaustivite_verifiee_a_travers_la_reference() {
+    let errors = check(
+        r#"
+fn f(o: &Option<i64>) -> i64 {
+    match o {
+        Some(v) => { return *v }
+    }
+    return 0
+}
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("match non exhaustif sur 'Option'")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn mem_is_null_est_permis_hors_unsafe_sur_un_pointeur() {
+    let errs = check(
+        r#"
+fn f(p: *mut u8) -> bool {
+    return mem.is_null(p)
+}
+"#,
+    );
+    assert!(errs.is_empty(), "{errs:?}");
+}
+
+#[test]
+fn mem_is_null_refuse_ce_qui_n_est_pas_un_pointeur() {
+    let errs = check(
+        r#"
+fn f(x: i64) -> bool {
+    return mem.is_null(x)
+}
+"#,
+    );
+    assert!(!errs.is_empty(), "un entier n'est pas un pointeur");
+}
+
+#[test]
+fn longueur_d_une_reference_de_string_est_acceptee() {
+    let errs = check(
+        r#"
+fn f(s: &string) -> usize {
+    return mem.str_len(s)
+}
+"#,
+    );
+    assert!(errs.is_empty(), "{errs:?}");
+}
+
+// ----- texte : comparaison et vue `&string` → `&str` -----
+
+#[test]
+fn comparaison_de_textes_est_acceptee() {
+    let errors = check(
+        r#"
+fn f(a: string, b: &str, c: &string) -> bool {
+    return a == "x" && a != b && b < "y" && *c >= a && c == b && "a" <= "b"
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn comparaison_d_un_texte_et_d_un_entier_est_refusee() {
+    let errors = check(
+        r#"
+fn f(a: string) -> bool {
+    return a == 1
+}
+"#,
+    );
+    assert!(!errors.is_empty(), "un texte ne se compare pas à un entier");
+}
+
+#[test]
+fn reference_de_string_devient_une_vue_str() {
+    let errors = check(
+        r#"
+fn len(text: &str) -> usize {
+    return mem.str_len(text)
+}
+
+fn f(s: string, m: &mut string) -> usize {
+    let v: &str = &s
+    return len(&s) + len(v) + len(m)
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn vue_str_ne_devient_pas_une_reference_de_string() {
+    let errors = check(
+        r#"
+fn own(text: &string) -> usize {
+    return mem.str_len(text)
+}
+
+fn f(v: &str) -> usize {
+    return own(v)
+}
+"#,
+    );
+    assert!(!errors.is_empty(), "&str n'est pas une &string");
+}
+
+#[test]
+fn variante_inconnue_au_premier_niveau_d_un_match_est_une_erreur() {
+    // `Some(n)` sur un `Result` passait le typage et n'échouait qu'au codegen ;
+    // `Rien` (initiale majuscule) devenait une liaison attrape-tout
+    let errors = check(
+        r#"
+enum Res {
+    Bon(i64),
+    Mauvais(i64),
+}
+fn f() -> Res {
+    return Res::Bon(1)
+}
+fn main() {
+    match f() {
+        Some(n) => print(n)
+        Rien => print(0)
+    }
+}
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("'Some' n'est pas une variante de 'Res'")),
+        "{errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("'Rien' n'est pas une variante de 'Res'")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn fonction_generique_comme_valeur_instanciee_par_le_type_attendu() {
+    let prelude = r#"
+fn ident<T>(x: T) -> T {
+    return x
+}
+fn appliquer(f: fn(i64) -> i64, x: i64) -> i64 {
+    return f(x)
+}
+"#;
+    let ok = check(&format!(
+        "{prelude}fn main() {{\n    let f: fn(i64) -> i64 = ident\n    let r = appliquer(ident, f(2))\n}}\n"
+    ));
+    assert!(ok.is_empty(), "{ok:?}");
+    // sans type attendu, l'instance ne peut pas être choisie
+    let errors = check(&format!("{prelude}fn main() {{\n    let f = ident\n}}\n"));
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("son instance doit venir du type attendu")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn motif_de_plage_vide_ou_incompatible_est_une_erreur() {
+    let errors = check(
+        r#"
+fn f(n: i64, c: char, s: &str) {
+    match n {
+        5..5 => { return }
+        9..=2 => { return }
+        'a'..'z' => { return }
+        3..=3 => { return }
+        _ => { return }
+    }
+    match c {
+        1..3 => { return }
+        _ => { return }
+    }
+    match s {
+        1..3 => { return }
+        _ => { return }
+    }
+    match n {
+        1..=3 => { return }
+    }
+}
+"#,
+    );
+    assert_eq!(
+        errors,
+        vec![
+            "plage de motif vide",
+            "plage de motif vide",
+            "motif de plage incompatible avec le type 'i64'",
+            "motif de plage incompatible avec le type 'char'",
+            "motif de plage incompatible avec le type '&str'",
+            "match non exhaustif : clause '_' requise pour ce type",
+        ]
+    );
+}
+
+#[test]
+fn types_inconnus_refuses_sans_diagnostic_en_cascade() {
+    let errors = check(
+        r#"
+struct S<T> {
+    a: T,
+    b: Absent,
+}
+
+enum E {
+    A(Manque),
+}
+
+fn f<U>(x: Inconnu, u: U) -> Autre {
+    let z: Troisieme = 3
+    let ok: Option<U> = None
+    try {
+        print(1)
+    }
+    except Cinq as e {
+        print(2)
+    }
+    return x
+}
+"#,
+    );
+    assert_eq!(
+        errors,
+        vec![
+            "type inconnu 'Absent'",
+            "type inconnu 'Manque'",
+            "type inconnu 'Autre'",
+            "type inconnu 'Inconnu'",
+            "type inconnu 'Troisieme'",
+            "type inconnu 'Cinq'",
+        ]
+    );
+}
+
+// ----- inférence depuis les bornes (nova.md §23.47) -----
+
+#[test]
+fn parametre_libre_deduit_de_la_borne_d_un_argument() {
+    // `A` n'apparaît pas dans les arguments : l'unique `impl Source<i64> for
+    // Compteur` le donne
+    let errors = check(
+        r#"
+interface Source<T> {
+    fn next(&mut self) -> Option<T>
+}
+
+struct Compteur { n: i64 }
+
+impl Source<i64> for Compteur {
+    fn next(&mut self) -> Option<i64> {
+        return None
+    }
+}
+
+fn premier<I: Source<A>, A>(it: I) -> Option<A> {
+    let mut x = it
+    return x.next()
+}
+
+fn main() -> i32 {
+    let c = Compteur { n: 5 }
+    let r: Option<i64> = premier(c)
+    let s = premier(Compteur { n: 6 })
+    match s {
+        Some(v) => { let w: i64 = v },
+        None => {},
+    }
+    return 0
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn impl_d_interface_a_parametre_du_meme_nom_que_l_interface() {
+    // `impl<T> Source<&T> for Vue<T>` : le `T` de l'interface et celui de
+    // l'`impl` ne se confondent pas (les méthodes par défaut gardent `Vue<T>`)
+    let errors = check(
+        r#"
+interface Source<T> {
+    fn next(&mut self) -> Option<T>
+
+    fn compte(self) -> usize {
+        let mut it = self
+        let mut n: usize = 0
+        while true {
+            match it.next() {
+                Some(_) => { n += 1 },
+                None => { break },
+            }
+        }
+        return n
+    }
+}
+
+struct Vue<T> {
+    items: &Vec<T>,
+    pos: usize,
+}
+
+struct Vec<T> {
+    ptr: *mut T,
+    len: usize,
+}
+
+impl<T> Vec<T> {
+    fn get(&self, i: usize) -> &T {
+        return mem.read<T>(self.ptr, i)
+    }
+}
+
+impl<T> Source<&T> for Vue<T> {
+    fn next(&mut self) -> Option<&T> {
+        return None
+    }
+}
+"#,
+    );
+    // le type retourné par la méthode par défaut est `usize` : la conformité de
+    // l'`impl` ne doit produire aucune erreur de signature
+    assert!(
+        !errors
+            .iter()
+            .any(|e| e.contains("ne respecte pas l'interface")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn litteral_a_gauche_prend_le_type_de_l_operande_de_droite() {
+    // §23.53 : `48 + d` (d: u64) sans type attendu ne retombe plus sur `i32`
+    let errors = check(
+        r#"
+fn f(d: u64, b: u8, n: i64) -> u64 {
+    let e = 48 + d
+    let g = 1 + b
+    let h = 0 < n
+    return e
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn deux_operandes_de_types_differents_restent_refuses() {
+    let errors = check(
+        r#"
+fn f(d: u64, n: i64) -> u64 {
+    let e = d + n
+    return d
+}
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("même type numérique")),
         "{errors:?}"
     );
 }

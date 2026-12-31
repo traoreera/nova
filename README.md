@@ -9,11 +9,16 @@ ne sont pas encore conformes à toutes les garanties décrites dans
 
 ```sh
 cargo build -p nova-cli
-cargo run -p nova-cli -- check examples/hello.nova
-cargo run -p nova-cli -- build examples/hello.nova -o /tmp/hello
-cargo run -p nova-cli -- build examples/with_c.nova -o /tmp/with_c --link support.c
-cargo run -p nova-cli -- build examples/hello.nova -o /tmp/hello_arm --target aarch64-unknown-linux-gnu --cc aarch64-linux-gnu-gcc
-cargo run -p nova-cli -- header examples/library.nova -o library.h
+cargo run -p nova-cli -- check examples/hello.nx
+cargo run -p nova-cli -- build examples/hello.nx -o /tmp/hello
+cargo run -p nova-cli -- build examples/ffi/with_c.nx -o /tmp/with_c --link examples/ffi/support.c
+cargo run -p nova-cli -- build examples/hello.nx -o /tmp/hello_arm --target aarch64-unknown-linux-gnu --cc aarch64-linux-gnu-gcc
+cargo run -p nova-cli -- header examples/ffi/library.nx -o library.h
+cargo run -p nova-cli -- tokens examples/hello.nx
+cargo run -p nova-cli -- ast examples/hello.nx
+cargo run -p nova-cli -- resolve examples/hello.nx
+cargo run -p nova-cli -- parsed examples/interfaces.nx
+cargo run -p nova-cli -- project examples/hello.nx
 ```
 
 `check` exécute les phases lexicales, syntaxiques et sémantiques. `build` émet
@@ -24,7 +29,25 @@ C (`.c`), objets (`.o`) ou archives (`.a`). `header` vérifie la source et
 génère les déclarations C des fonctions `@export("C")` ainsi que les
 structures `@repr(C)` compatibles ; les structures `@align(N)` conservent leur
 alignement dans l'en-tête. Les types et champs non représentables en C sont
-rejetés avec un diagnostic.
+rejetés avec un diagnostic. Un rappel C se type `extern fn(A) -> R` : la
+valeur d'une fonction `@export("C")` (ou `@extern("C")`) en est un, qu'on
+passe au C (`qsort(base, n, 8, compare)`) ou qu'on appelle en `unsafe` ;
+l'en-tête l'écrit `R (*nom)(A)`. `@link("m")` sur une fonction `@extern`
+fait lier `-lm`. `tokens` imprime les tokens du lexer (un par
+ligne : genre, début et fin en octets) puis ses diagnostics ; c'est la
+référence du lexer écrit en NOVA (`selfhost/lexer.nx`, voir
+`docs/auto-hebergement.md`) ; `ast` imprime de même l'arbre syntaxique (un nœud par ligne,
+indenté, avec ses positions) puis les diagnostics, référence de
+`selfhost/parser.nx` ; `resolve` imprime la table des symboles du fichier
+(structures, enums, interfaces, `impl`, signatures), référence de
+`selfhost/resolve.nx` ; `parsed` imprime l'arbre après renommage des liaisons
+et recopie des méthodes par défaut (`selfhost/unique.nx`,
+`selfhost/interfaces.nx`) ; `project` charge le projet entier (modules, std)
+et imprime chaque fichier aux chemins qualifiés, ses interfaces visibles et
+les diagnostics de chargement et d'import (`selfhost/project.nx`) ; `decls`
+fusionne les tables de tous les fichiers du projet et imprime le programme
+obtenu puis les diagnostics de vérification des déclarations
+(`selfhost/types.nx`).
 
 ### Cibles
 
@@ -50,12 +73,15 @@ libres s'importent par `use std::<module>` ou chemin qualifié.
 ```
 std/
 ├── core/         option, result, prelude — types fondamentaux
-├── math/         abs, min, max, clamp, sqrt (Newton), powi — f64 pur
+├── math/         libm (sqrt, sin, exp, ln, pow, floor…) + abs, min, max, clamp, powi
 ├── collections/  vec (`Vec<T>`), vec_deque (`VecDeque<T>`), hash_map (`HashMap<K, V>`)
-├── filesystem/   vide — E/S fichier hors v0.1
-├── networking/   vide — sockets hors v0.1
-├── threading/    spawn/block_on sont des builtins ; Mutex/Channel hors v0.1
-├── crypto/       vide — primitives hors v0.1
+├── env/          args() — arguments de la ligne de commande
+├── io/           IoError, Done, read_line, read_all — entrée standard et erreurs
+├── filesystem/   exists, read_to_string, write, append, create_dir, read_dir… (POSIX)
+├── process/      Command (status, output, current_dir, env), exit — lancer des programmes
+├── networking/   TcpListener, TcpStream, UdpSocket, SocketAddr — sockets bloquants
+├── threading/    threads système : spawn/join, Send, Shared, Mutex, Condition, AtomicI64, Channel
+├── crypto/       SHA-224/256/384/512, HMAC-SHA-256/512, to_hex, equal — NOVA pur
 └── text/         StringBuilder — chaîne UTF-8 extensible
 ```
 
@@ -69,7 +95,11 @@ std/
 - `panic(msg)` / `panic()` est un builtin : abandon immédiat
   (`NOVA panic: <msg>` puis abort), les destructeurs du chemin sont
   exécutés et **aucun `except` ne peut l'intercepter**, même sans type.
-- `std::math` — `abs`, `min`, `max`, `clamp`, `sqrt`, `powi` sur `f64`
+- `std::math` — sur `f64` : `abs`, `min`, `max`, `clamp`, `powi`, et par la
+  libm (`@link("m")`) `sqrt`, `cbrt`, `pow`, `hypot`, `exp`, `exp2`, `ln`,
+  `log2`, `log10`, `sin`/`cos`/`tan` et leurs inverses et hyperboliques,
+  `floor`, `ceil`, `round`, `trunc`, `fmod` ; constantes `pi()`, `tau()`,
+  `e()` ; `is_nan`, `is_finite`
   (NOVA pur, pas de libm ; convertir `f32` via `as`).
 
 - `std::collections::vec::Vec<T>` — `new`, `with_capacity`, `reserve`,
@@ -77,14 +107,14 @@ std/
   `clear`. Le vecteur possède ses éléments (chaque destructeur s'exécute
   une fois) ; `get`/`get_mut`/`set` font `panic` hors bornes. `Vec::new()`
   infère `T` du type attendu : `let v: Vec<i64> = Vec::new()`.
-  Exemple : `examples/vec.nova` (`make demo-vec`).
+  Exemple : `examples/vec.nx` (`make demo-vec`).
 - Pointeurs de fonction `fn(A) -> R` : une fonction nommée est une valeur
   (`let f: fn(i64) -> i64 = double`), appelée par `f(x)`, `(s.op)(x)` ou
   `table[i](x)`. Sans capture ; pas de fonctions génériques, async, extern ni
   unsafe comme valeurs ; pas de callbacks vers C. `Option`/`Result` :
   `map`, `and_then`, `filter`, `map_err`, `unwrap_or_else`, `ok_or` ;
   `Vec` : `for_each`, `map`, `fold`, `any`, `all`, `position`, `retain`,
-  `sort_by` (tri stable). Exemple : `examples/fnptr.nova` (`make demo-fnptr`).
+  `sort_by` (tri stable). Exemple : `examples/fnptr.nx` (`make demo-fnptr`).
 - Interfaces (V2.7) : `interface Shape { fn area(&self) -> f64 }`,
   `impl Shape for Circle { … }` et bornes `fn f<T: Shape + Autre>(x: &T)`.
   Dispatch **statique** (monomorphisation, pas de vtable ni de `dyn`) ; une
@@ -94,7 +124,7 @@ std/
   Pair<T>`). `std::cmp::Ord` (`less` + `greater`, `less_eq`, `greater_eq`,
   `min`, `max` par défaut) est implémentée pour les entiers, flottants et
   `char` ; `Vec<T: Ord>` gagne `sort`, `min`, `max`. Exemple :
-  `examples/interfaces.nova` (`make demo-interfaces`).
+  `examples/interfaces.nx` (`make demo-interfaces`).
 - Objets-interface (`dyn`) : `&dyn I`, `&mut dyn I`, `Box<dyn I>` (dispatch par
   vtable). `&c` devient `&dyn Shape` là où le type est attendu ; `Box::new(c)`
   devient `Box<dyn Shape>` ; `b.area()` appelle la méthode de l'objet. Seules les
@@ -102,24 +132,25 @@ std/
   sont appelables (objet-sûreté) ; un `dyn I` nu (sans `&` ni `Box`) n'a pas de
   taille. `std::boxed::Box<T>` : `new`, `as_ref`, `as_mut`, destructeur ;
   `Vec<Box<dyn Shape>>` range des types différents. Exemple :
-  `examples/dyn.nova` (`make demo-dyn`).
+  `examples/dyn.nx` (`make demo-dyn`).
 - Clause `where` : `fn f<T>(x: &T) where T: A + B`, `impl<T> I for P<T> where T: A`
   (sucre pour les bornes `T: A + B`).
 - `std::collections::vec_deque::VecDeque<T>` — file à double entrée (tampon
   circulaire) : `push_back`/`push_front`, `pop_back`/`pop_front`, `get`,
   `get_mut`, `set`, `front`/`back` (+ `_mut`), `clear`, `len`, `capacity`.
-  Exemple : `examples/deque.nova` (`make demo-deque`, BFS).
+  Exemple : `examples/deque.nx` (`make demo-deque`, BFS).
 - `std::collections::hash_map::HashMap<K, V>` — `new`, `with_capacity`,
   `insert`, `get`, `get_mut`, `get_or_insert`, `contains_key`, `remove`,
   `clear`, `len`, parcours par cases (`slots`/`occupied`/`key_at`/
   `value_at`). Clés : entiers, bool, char, chaînes (par contenu) et
   structs/enums/tableaux de ces types — hachage et égalité structurels du
   compilateur (`mem.hash<K>`, `mem.equal<K>`), flottants refusés. Exemple :
-  `examples/hashmap.nova` (`make demo-hashmap`).
+  `examples/hashmap.nx` (`make demo-hashmap`).
 - `std::text::StringBuilder` — `new`, `with_capacity`, `from`, `push_str`,
   `push_code_point` (UTF-8), `len`, `is_empty`, `clear`, `as_str` (vue
-  `&str`), `to_string` (copie). Exemple : `examples/text.nova`
-  (`make demo-text`).
+  `&str`), `to_string` (copie), `push_byte` ; fonctions `byte_at` (octet
+  d'un texte, panique hors limites) et `substring` (copie d'une plage
+  d'octets). Exemple : `examples/text.nx` (`make demo-text`).
 - Mémoire brute : `mem.alloc/realloc/free/cast/read/write/addr/
   drop_in_place/size_of/align_of` (`unsafe`, index en éléments), et les
   ponts de chaînes `mem.str_ptr/str_len/str_from_raw/string_from_raw`, plus
@@ -129,7 +160,7 @@ Les méthodes d'`Option`/`Result` consomment `self` (en v0.1, `match` ne
 peut pas inspecter une valeur derrière `&`) ; `map`/`and_then` sont
 sans capture (pointeurs de fonction seulement). Une méthode s'appelle sur une liaison, un
 champ (`s.items.push(x)`), un indice ou un résultat d'appel
-(`v.pop().unwrap_or(0)`). Exemple : `examples/std.nova` (`make demo-std`).
+(`v.pop().unwrap_or(0)`). Exemple : `examples/std.nx` (`make demo-std`).
 Une référence rendue par une collection (`v.get(0)`, `m.get(&k)`) l'emprunte :
 la modifier est refusé tant que la référence est utilisée.
 
@@ -143,9 +174,15 @@ la modifier est refusé tant que la référence est utilisée.
   boucle et les références à provenance opaque prolongent les emprunts
   jusqu'à la fin du scope. Les résumés d'appels sont approximatifs et
   ce n'est pas une preuve de sûreté mémoire complète — ne pas utiliser
-  le compilateur comme telle.
-- `match` est une instruction (pas une expression), sans motifs imbriqués ni
-  motifs empruntés ; les types récursifs par valeur sont rejetés.
+  le compilateur comme telle. Une liaison `&mut T` passée en argument est
+  réempruntée et reste utilisable après l'appel quand le résultat ne peut
+  pas contenir de référence (nova.md §23.9).
+- `match` est une instruction (pas une expression). Les motifs s'imbriquent
+  dans les champs de variante (`Ok(Some(x))`, `Some(0)`), filtrent les
+  structures (`Point { x, .. }`) et traversent les références ; un sujet
+  `&Enum` lie ses champs par référence ; les bras acceptent une garde
+  (`Some(x) if x > 0 =>`).
+  Les types récursifs par valeur sont rejetés.
 - Les génériques utilisateur (`struct Box<T>`, `impl<T>`, `f<T>`) sont
   monomorphisés. Un paramètre de type n'a de méthodes que par ses bornes
   (`T: Interface`) ; sans borne, un `&self` ne peut ni lire ni déplacer un
@@ -164,6 +201,13 @@ la modifier est refusé tant que la référence est utilisée.
 - `async`/`await`/`spawn`/`block_on` et les exceptions (`try`/`except`/`raise`)
   sont implémentés via un runtime de fibres ; les fonctions `async` génériques
   sont rejetées (§1650).
+
+## Corpus de conformité
+
+[`conformite/`](conformite/README.md) rassemble un programme accepté ou rejeté
+par fichier, pour chaque chantier de la v0.2 (`cargo test -p nova-cli --test
+conformite`) ; le compilateur auto-hébergé est comparé au compilateur Rust
+sur les mêmes sources.
 
 ## Reportés (§22.9)
 

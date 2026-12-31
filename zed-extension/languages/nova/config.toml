@@ -1,0 +1,9 @@
+name = "Nova"
+grammar = "nova"
+path_suffixes = ["nx"]
+line_comments = ["//"]
+brackets = [
+    { start = "{", end = "}", close = true, newline = true },
+    { start = "[", end = "]", close = true, newline = true },
+    { start = "(", end = ")", close = true, newline = true },
+]

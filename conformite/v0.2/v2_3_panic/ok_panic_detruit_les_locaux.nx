@@ -1,0 +1,32 @@
+// V2.3 — `panic` termine le programme (code non nul) après avoir exécuté
+// les destructeurs des locaux vivants ; aucun `except` ne l'intercepte (abandon, signal 6).
+// sortie: avant
+// sortie: local
+// sortie: NOVA panic: arrêt voulu
+// code: 134
+struct Trace {
+    nom: string,
+}
+
+impl Trace {
+    fn drop(&mut self) {
+        print(self.nom)
+    }
+}
+
+fn echouer() {
+    panic("arrêt voulu")
+}
+
+fn main() -> i32 {
+    let t = Trace { nom: String.from("local") }
+    print("avant")
+    try {
+        echouer()
+    }
+    except i64 as e {
+        print("intercepté")
+    }
+    print("jamais")
+    return 0
+}

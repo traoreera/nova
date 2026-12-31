@@ -1,0 +1,12 @@
+// V2.1 — une valeur non `Copy` déplacée ne peut plus être lue.
+// erreur: après son déplacement
+fn prendre(s: string) {
+    print(s)
+}
+
+fn main() -> i32 {
+    let s = String.from("a")
+    prendre(s)
+    print(s)
+    return 0
+}

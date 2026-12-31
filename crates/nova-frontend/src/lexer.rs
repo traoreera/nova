@@ -398,7 +398,88 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Chiffres de base `radix` (`_` admis s'il précède un chiffre) ; rend
+    /// leur nombre (séparateurs exclus).
+    fn consume_radix_digits(&mut self, radix: u32) -> usize {
+        let mut count = 0;
+        while let Some(ch) = self.peek_char() {
+            if ch.is_digit(radix) {
+                self.bump_char();
+                count += 1;
+            } else if ch == '_' {
+                let next = self.text()[self.pos + 1..].chars().next();
+                if next.map(|c| c.is_digit(radix)).unwrap_or(false) {
+                    self.bump_char();
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        count
+    }
+
+    /// Littéral entier préfixé (nova.md §23.22) : `0x` hexadécimal, `0o`
+    /// octal, `0b` binaire, puis un suffixe entier éventuel. `pos` est sur
+    /// le `0`.
+    fn lex_prefixed_integer(
+        &mut self,
+        start: usize,
+        prefix: char,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Token {
+        let (radix, name, digits_help) = match prefix {
+            'x' | 'X' => (16, "hexadécimal", "chiffres 0-9, a-f ou A-F"),
+            'o' | 'O' => (8, "octal", "chiffres 0 à 7"),
+            _ => (2, "binaire", "chiffres 0 et 1"),
+        };
+        self.bump_char();
+        self.bump_char();
+        let count = self.consume_radix_digits(radix);
+        // un chiffre décimal hors base (`0b102`, `0o8`), ou une lettre juste
+        // après le préfixe (`0xZ`) : tout le mot forme un littéral invalide
+        let next = self.peek_char();
+        let stray = next.map(|c| c.is_ascii_digit()).unwrap_or(false)
+            || (count == 0 && next.map(|c| c.is_ascii_alphabetic()).unwrap_or(false));
+        if stray {
+            while let Some(c) = self.peek_char() {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    self.bump_char();
+                } else {
+                    break;
+                }
+            }
+            return self.error_token(
+                start,
+                format!("chiffre invalide dans un littéral {name}"),
+                diagnostics,
+                Some(digits_help),
+                Some(self.text()[start..self.pos].to_string()),
+                Some("retirer les chiffres hors de la base, ou changer de préfixe"),
+            );
+        }
+        if count == 0 {
+            return self.error_token(
+                start,
+                format!("littéral {name} sans chiffre"),
+                diagnostics,
+                Some(digits_help),
+                Some(self.text()[start..self.pos].to_string()),
+                Some("écrire au moins un chiffre après le préfixe, par exemple 0x1F"),
+            );
+        }
+        self.finish_number(start, false, diagnostics)
+    }
+
     fn lex_number(&mut self, start: usize, diagnostics: &mut Vec<Diagnostic>) -> Token {
+        if self.peek_char() == Some('0') {
+            if let Some(prefix @ ('x' | 'X' | 'o' | 'O' | 'b' | 'B')) =
+                self.peek_byte(1).map(|b| b as char)
+            {
+                return self.lex_prefixed_integer(start, prefix, diagnostics);
+            }
+        }
         self.consume_decimal_digits();
 
         let mut is_float = false;
@@ -436,7 +517,16 @@ impl<'a> Lexer<'a> {
             }
             self.consume_decimal_digits();
         }
+        self.finish_number(start, is_float, diagnostics)
+    }
 
+    /// Suffixe de type éventuel, puis le jeton du littéral.
+    fn finish_number(
+        &mut self,
+        start: usize,
+        is_float: bool,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Token {
         let suffix_start = self.pos;
         if let Some(ch) = self.peek_char() {
             if is_ident_start(ch) || ch == '_' {

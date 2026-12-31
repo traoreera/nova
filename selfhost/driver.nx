@@ -1,0 +1,236 @@
+// Pilote `build` du compilateur NOVA en NOVA (amorçage, étape 6 de
+// `docs/auto-hebergement.md`) : le même enchaînement que `nova build`
+// (`crates/nova-cli/src/main.rs`, `LinkPlan`) sans ses options.
+//
+//   IR (`codegen::compile`) → `main.ll` → llvm-as → `main.bc`
+//   → llc (PIC, objet) → `main.o` ; chaque unité C compagnon d'un fichier
+//   du projet (nova.md §23.20, dont le runtime `std/mod.c`) → `linkN.o`
+//   par cc ; puis `cc -pthread` lie le tout avec les bibliothèques `@link`.
+//
+// Les fichiers intermédiaires vivent dans un répertoire privé
+// `<sortie>.nova.d`, supprimé ensuite, et portent le nom du source
+// (`main.nx` → `main.ll`) : llvm-as inscrit ce nom dans l'objet, le binaire ne
+// dépend donc pas du nom de la sortie, ce qui permet de comparer deux
+// générations du compilateur. Le compilateur C est `cc`, ou celui de `NOVA_CC`.
+
+use std::collections::vec::Vec;
+use std::env;
+use std::filesystem;
+use std::process::Command;
+use std::text;
+use std::text::StringBuilder;
+use codegen::Compiled;
+
+// Lance `program args…` ; message d'erreur si l'outil manque ou échoue.
+fn run(program: &str, args: &Vec<string>) -> Result<i32, string> {
+    let mut command = Command::new(program)
+    let mut i: usize = 0
+    while i < args.len() {
+        command.arg(args.get(i))
+        i += 1
+    }
+    match command.status() {
+        Ok(code) => {
+            if code != 0 {
+                let mut message = StringBuilder::from(program)
+                message.push_str(" a échoué (code ")
+                let shown = codegen::inum(code as i64)
+                message.push_str(&shown)
+                message.push_str(")")
+                return Err(message.to_string())
+            }
+            return Ok(0)
+        }
+        Err(e) => {
+            let mut message = StringBuilder::from(program)
+            message.push_str(" introuvable : ")
+            message.push_str(e.message())
+            return Err(message.to_string())
+        }
+    }
+}
+
+fn with_suffix(base: &str, suffix: &str) -> string {
+    let mut out = StringBuilder::from(base)
+    out.push_str(suffix)
+    return out.to_string()
+}
+
+// `chemin.nx` → `chemin.c`, s'il existe (`project::c_companion`).
+fn c_companion(path: &string) -> Option<string> {
+    let len = mem.str_len(path)
+    if len < 3 || text::substring(path, len - 3, len) != ".nx" {
+        return None
+    }
+    let stem = text::substring(path, 0, len - 3)
+    let companion = with_suffix(&stem, ".c")
+    if filesystem::is_file(&companion) {
+        return Some(companion)
+    }
+    return None
+}
+
+// Nom du fichier sans répertoire ni dernière extension
+// (`Path::file_stem` : `selfhost/main.nx` → `main`).
+fn file_stem(path: &str) -> string {
+    let n = mem.str_len(path)
+    let mut start: usize = 0
+    let mut i: usize = 0
+    while i < n {
+        if text::byte_at(path, i) == 47 {
+            start = i + 1
+        }
+        i += 1
+    }
+    let mut end = n
+    let mut j = n
+    while j > start + 1 {
+        j -= 1
+        if text::byte_at(path, j) == 46 {
+            end = j
+            break
+        }
+    }
+    return text::substring(path, start, end)
+}
+
+fn cc_program() -> string {
+    match env::var("NOVA_CC") {
+        Some(cc) => {
+            return cc
+        }
+        None => {
+            return String.from("cc")
+        }
+    }
+}
+
+// Assemble, compile et lie ; `temporaries` reçoit chaque fichier écrit.
+fn link(compiled: &Compiled, root: &str, out: &str, temporaries: &mut Vec<string>) -> Result<i32, string> {
+    let dir = with_suffix(out, ".nova.d")
+    match filesystem::create_dir(&dir) {
+        Ok(_) => {
+        }
+        Err(e) => {
+            let mut message = StringBuilder::from("création de ")
+            message.push_str(&dir)
+            message.push_str(" : ")
+            message.push_str(e.message())
+            return Err(message.to_string())
+        }
+    }
+    let mut base = StringBuilder::from(&dir)
+    base.push_str("/")
+    let stem = file_stem(root)
+    base.push_str(&stem)
+    let tmp = base.to_string()
+    let ll = with_suffix(&tmp, ".ll")
+    let bc = with_suffix(&tmp, ".bc")
+    let obj = with_suffix(&tmp, ".o")
+    temporaries.push(String.from(&ll))
+    match filesystem::write(&ll, &compiled.text) {
+        Ok(_) => {
+        }
+        Err(e) => {
+            let mut message = StringBuilder::from("écriture de ")
+            message.push_str(&ll)
+            message.push_str(" : ")
+            message.push_str(e.message())
+            return Err(message.to_string())
+        }
+    }
+    let mut as_args: Vec<string> = Vec::new()
+    as_args.push(String.from(&ll))
+    as_args.push(String.from("-o"))
+    as_args.push(String.from(&bc))
+    temporaries.push(String.from(&bc))
+    run("llvm-as", &as_args)?
+    let mut llc_args: Vec<string> = Vec::new()
+    llc_args.push(String.from("-relocation-model=pic"))
+    llc_args.push(String.from("-filetype=obj"))
+    llc_args.push(String.from(&bc))
+    llc_args.push(String.from("-o"))
+    llc_args.push(String.from(&obj))
+    temporaries.push(String.from(&obj))
+    run("llc", &llc_args)?
+    let cc = cc_program()
+    let mut link_args: Vec<string> = Vec::new()
+    link_args.push(String.from("-pthread"))
+    link_args.push(String.from(&obj))
+    let mut i: usize = 0
+    while i < compiled.paths.len() {
+        match c_companion(compiled.paths.get(i)) {
+            Some(source) => {
+                let mut name = StringBuilder::from(&dir)
+                name.push_str("/link")
+                let index = codegen::num(i)
+                name.push_str(&index)
+                name.push_str(".o")
+                let mut cc_args: Vec<string> = Vec::new()
+                cc_args.push(String.from("-pthread"))
+                cc_args.push(String.from("-c"))
+                cc_args.push(source)
+                cc_args.push(String.from("-o"))
+                cc_args.push(name.to_string())
+                temporaries.push(name.to_string())
+                link_args.push(name.to_string())
+                run(&cc, &cc_args)?
+            }
+            None => {
+            }
+        }
+        i += 1
+    }
+    let mut l: usize = 0
+    while l < compiled.libraries.len() {
+        link_args.push(with_suffix("-l", compiled.libraries.get(l)))
+        l += 1
+    }
+    link_args.push(String.from("-o"))
+    link_args.push(String.from(out))
+    return run(&cc, &link_args)
+}
+
+// `selfhost build <racine.nx> <sortie>` : 0 si le binaire est produit.
+fn build(root: &str, out: &str) -> i32 {
+    match codegen::compile(root) {
+        Ok(compiled) => {
+            if !compiled.ok {
+                print(compiled.text)
+                return 1
+            }
+            let mut temporaries: Vec<string> = Vec::new()
+            let result = link(&compiled, root, out, &mut temporaries)
+            let mut i: usize = 0
+            while i < temporaries.len() {
+                match filesystem::remove_file(temporaries.get(i)) {
+                    Ok(_) => {
+                    }
+                    Err(_) => {
+                    }
+                }
+                i += 1
+            }
+            let dir = with_suffix(out, ".nova.d")
+            match filesystem::remove_dir(&dir) {
+                Ok(_) => {
+                }
+                Err(_) => {
+                }
+            }
+            match result {
+                Ok(_) => {
+                    return 0
+                }
+                Err(message) => {
+                    print("liaison impossible :", message)
+                    return 1
+                }
+            }
+        }
+        Err(message) => {
+            print(message)
+            return 1
+        }
+    }
+}

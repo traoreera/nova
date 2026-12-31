@@ -1,0 +1,18 @@
+// §23.24 — un nom de type doit désigner une structure, un enum ou un
+// paramètre de type : champs, charges d'enum.
+// erreur: 8:8: semantic error: type inconnu 'Absent'
+// erreur: 12:10: semantic error: type inconnu 'Manque'
+// erreur: déclarer la structure ou l'enum, ou l'importer avec `use`
+struct Boite<T> {
+    v: T,
+    w: Absent,
+}
+
+enum E<T> {
+    A(T, Manque),
+    B,
+}
+
+fn main() -> i32 {
+    return 0
+}

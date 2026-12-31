@@ -2,7 +2,7 @@ use nova_frontend::parser::parse;
 use nova_frontend::source::SourceFile;
 
 fn check(source: &str) -> Vec<String> {
-    let file = SourceFile::new("corpus.nova", source);
+    let file = SourceFile::new("corpus.nx", source);
     let output = parse(&file);
     output.diagnostics.iter().map(|d| d.render(&file)).collect()
 }
@@ -218,7 +218,7 @@ fn main() -> i32 {
 #[test]
 fn r01_invalid_escape_is_lexical_error() {
     let file = SourceFile::new(
-        "corpus.nova",
+        "corpus.nx",
         "fn invalid_escape() {\n    let text = \"\\q\"\n}\n",
     );
     let output = parse(&file);
@@ -417,5 +417,252 @@ fn match_trailing_comma() {
     assert_accepted(
         "match virgule",
         "fn f(x: i32) {\n    match x {\n        0 => { return },\n        _ => { return },\n    }\n}\n",
+    );
+}
+
+#[test]
+fn motifs_de_plage_et_litteraux_negatifs_acceptes() {
+    assert_accepted(
+        "plages",
+        r#"fn f(n: i64, c: char) {
+    match n {
+        -10..0 => { return }
+        0 => { return }
+        1..=9 => { return }
+        -1 => { return }
+        _ => { return }
+    }
+    match c {
+        'a'..='z' => { return }
+        _ => { return }
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn bornes_de_plage_invalides_rejetees() {
+    assert_rejected(
+        "plage flottante",
+        r#"fn f(x: f64) {
+    match x {
+        1.5..3 => { return }
+        _ => { return }
+    }
+}
+"#,
+    );
+    assert_rejected(
+        "bornes de natures différentes",
+        r#"fn f(n: i64) {
+    match n {
+        1..'c' => { return }
+        _ => { return }
+    }
+}
+"#,
+    );
+    assert_rejected(
+        "borne de fin manquante",
+        r#"fn f(n: i64) {
+    match n {
+        1.. => { return }
+        _ => { return }
+    }
+}
+"#,
+    );
+    assert_rejected(
+        "signe sans littéral",
+        r#"fn f(n: i64) {
+    match n {
+        -x => { return }
+        _ => { return }
+    }
+}
+"#,
+    );
+}
+
+// ----- littéraux entiers préfixés (nova.md §23.22) -----
+
+#[test]
+fn litteraux_hexadecimaux_octaux_binaires() {
+    assert_accepted(
+        "préfixes, séparateurs, suffixes, plage",
+        r#"fn f(n: u8) -> u64 {
+    let a = 0x428a2f98
+    let b = 0XFF_ffu8
+    let c = 0o777i64
+    let d = 0b1010_1010
+    let e = -0x10
+    match n {
+        0x00..0x80 => { return 0x1 }
+        0b1000_0000..=0xff => { return 0o2 }
+    }
+}
+"#,
+    );
+    for (nom, source, cause) in [
+        (
+            "préfixe seul",
+            "fn f() { let a = 0x }",
+            "littéral hexadécimal sans chiffre",
+        ),
+        (
+            "binaire hors base",
+            "fn f() { let a = 0b102 }",
+            "chiffre invalide dans un littéral binaire",
+        ),
+        (
+            "octal hors base",
+            "fn f() { let a = 0o8 }",
+            "chiffre invalide dans un littéral octal",
+        ),
+        (
+            "lettre après le préfixe",
+            "fn f() { let a = 0xZ }",
+            "chiffre invalide dans un littéral hexadécimal",
+        ),
+        (
+            "suffixe inconnu",
+            "fn f() { let a = 0x1G }",
+            "suffixe de littéral numérique invalide 'G'",
+        ),
+        (
+            "pas de flottant hexadécimal",
+            "fn f() { let a = 0x1.5 }",
+            "attendu",
+        ),
+    ] {
+        let diagnostics = check(source);
+        assert!(
+            diagnostics.iter().any(|d| d.contains(cause)),
+            "{nom} : « {cause} » attendu, diagnostics :\n{}",
+            diagnostics.join("\n")
+        );
+    }
+}
+
+// ----- boucle sur un itérateur (nova.md §23.47) -----
+
+#[test]
+fn for_sur_une_expression_sans_intervalle_est_accepte() {
+    assert_accepted(
+        "for-in",
+        r#"fn f(it: i64) {
+    for x in it {
+        print(x)
+    }
+    for i in 0..3 {
+        print(i)
+    }
+}"#,
+    );
+}
+
+#[test]
+fn for_sans_accolade_apres_l_iterable_est_rejete() {
+    assert_rejected("for-in sans corps", "fn f(it: i64) {\n    for x in it\n}");
+}
+
+// ----- format (nova.md §23.48) : réécrit par le parseur -----
+
+#[test]
+fn format_avec_pieces_est_accepte() {
+    assert_accepted(
+        "format",
+        r#"fn f(x: i64, nom: string) -> string {
+    return format("a{}b{:>5}{nom}{0}{{z}}", x, 5)
+}"#,
+    );
+}
+
+#[test]
+fn format_mal_forme_est_rejete() {
+    for (nom, source) in [
+        ("accolade ouvrante", "fn f(x: i64) { format(\"{\", x) }"),
+        ("accolade fermante", "fn f(x: i64) { format(\"}\", x) }"),
+        ("argument absent", "fn f(x: i64) { format(\"{} {}\", x) }"),
+        ("argument inutilisé", "fn f(x: i64) { format(\"rien\", x) }"),
+        ("nom invalide", "fn f(x: i64) { format(\"{a-b}\", x) }"),
+        ("lu deux fois", "fn f(x: i64) { format(\"{0}{0}\", x + 1) }"),
+    ] {
+        assert_rejected(nom, source);
+    }
+}
+
+#[test]
+fn format_sans_chaine_litterale_reste_un_appel_ordinaire() {
+    // `format` n'est réécrit que si le premier argument est un littéral texte
+    assert_accepted("format ordinaire", "fn f(x: i64) { format(x) }");
+}
+
+// ----- `format` déclaré ou importé par l'utilisateur (nova.md §23.48) -----
+
+#[test]
+fn format_avec_chaine_malformee_est_refuse_sans_declaration_utilisateur() {
+    // témoin : sans `fn format` dans le fichier, `{` seul est une erreur de syntaxe
+    assert_rejected(
+        "format malformé",
+        r#"fn main() -> i32 {
+    let s = format("{", 1)
+    return 0
+}
+"#,
+    );
+}
+
+#[test]
+fn format_libre_de_l_utilisateur_n_est_pas_reecrit() {
+    assert_accepted(
+        "fn format libre",
+        r#"fn format(modele: &str, n: i64) -> i64 {
+    return n
+}
+
+fn main() -> i32 {
+    let r: i64 = format("{", 1)
+    return 0
+}
+"#,
+    );
+}
+
+#[test]
+fn format_importe_n_est_pas_reecrit() {
+    assert_accepted(
+        "use …::format",
+        r#"use util::format;
+
+fn main() -> i32 {
+    let r = format("{", 1)
+    return 0
+}
+"#,
+    );
+}
+
+#[test]
+fn methode_nommee_format_ne_desactive_pas_la_reecriture() {
+    // `fn format(&self)` est une méthode : le `format("{", …)` libre reste réécrit
+    assert_rejected(
+        "méthode format",
+        r#"struct S {
+    n: i64,
+}
+
+impl S {
+    fn format(&self) -> i64 {
+        return self.n
+    }
+}
+
+fn main() -> i32 {
+    let s = format("{", 1)
+    return 0
+}
+"#,
     );
 }

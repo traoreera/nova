@@ -1,0 +1,373 @@
+// Transport des messages HTTP et WebSocket : TCP en clair ou TLS (section
+// « HTTPS et WSS » de nova.md).
+//
+// Toute la lecture du protocole (`http::read_request`, `read_response`,
+// `sse::send`, `websocket::accept`…) est écrite pour une interface `Stream`
+// (dispatch statique, une instance par type concret) : un `&mut TcpStream` y
+// passe tel quel, comme un `&mut TlsStream` ou un `&mut Conn`. `Conn` est le
+// transport que le serveur et le client gardent en mémoire : une connexion
+// `Plain` (TCP) ou `Secure` (TLS). Aucune des opérations de l'interface ne perd
+// d'octets : les lectures passent par le tampon interne du flux.
+//
+// Les erreurs d'un flux TLS sont ramenées à `IoError` : un incident du socket
+// reste lui-même, toute autre erreur TLS (certificat refusé, alerte, coupure
+// sans `close_notify`…) devient `Other(code)` avec un code de la plage
+// `tls_base() + 1 ..= tls_base() + 15` (voir `tls_code`, `tls_kind`) ; le
+// code `tls_base() + 10` est celui de la redirection de https vers http
+// refusée (`std::http`).
+
+use std::collections::vec::Vec;
+use std::io::Done;
+use std::io::IoError;
+use std::networking::SocketAddr;
+use std::networking::TcpStream;
+use std::tls::TlsError;
+use std::tls::TlsStream;
+
+// Premier code `IoError::Other` réservé aux erreurs TLS (« TLS\0 » en ASCII :
+// bien au-delà de tout `errno`).
+fn tls_base() -> i32 {
+    return 1414090496
+}
+
+// Numéro (1 à 9) des variantes de `TlsError` : `Io` 1, `Handshake` 2,
+// `Certificate` 3, `Config` 4, `Protocol` 5, `Closed` 6, `PendingData` 7,
+// `LineTooLong` 8, `TooLarge` 9.
+fn tls_number(e: &TlsError) -> i32 {
+    match e {
+        Io(_) => { return 1 },
+        Handshake(_) => { return 2 },
+        Certificate(_) => { return 3 },
+        Config(_) => { return 4 },
+        Protocol(_) => { return 5 },
+        Closed => { return 6 },
+        PendingData => { return 7 },
+        LineTooLong => { return 8 },
+        TooLarge => { return 9 },
+    }
+}
+
+// Code `IoError::Other` d'une erreur TLS.
+fn tls_code(e: &TlsError) -> i32 {
+    return tls_base() + tls_number(e)
+}
+
+// Variante TLS (1 à 9, voir `tls_number`) d'un `IoError`, 0 s'il n'en vient pas.
+fn tls_kind(e: &IoError) -> i32 {
+    match e {
+        Other(code) => {
+            let value: i32 = *code
+            if value > tls_base() && value <= tls_base() + 15 {
+                return value - tls_base()
+            }
+            return 0
+        },
+        _ => { return 0 },
+    }
+}
+
+// `TlsError` vue comme `IoError` (voir l'en-tête du fichier).
+fn tls_io(e: TlsError) -> IoError {
+    match e {
+        Io(inner) => { return inner },
+        other => { return IoError::Other(tls_code(&other)) },
+    }
+}
+
+// Ce qu'il faut à un flux pour porter un message HTTP ou WebSocket.
+interface Stream {
+    // Reçoit au plus `max` octets de plus dans le tampon ; 0 en fin de flux.
+    fn fill(&mut self, max: usize) -> Result<usize, IoError>
+    // Rend (copie) les `count` prochains octets du tampon.
+    fn take(&mut self, count: usize) -> string
+    // Octets du tampon pas encore rendus.
+    fn buffered(&self) -> usize
+    // Octet `index` du tampon (0 : le prochain à rendre) ; `index < buffered()`.
+    fn byte_at(&self, index: usize) -> u8
+    // Octets disponibles, au plus `max` (attend s'il n'y en a aucun) ; chaîne
+    // vide en fin de flux.
+    fn read(&mut self, max: usize) -> Result<string, IoError>
+    // Écrit tout `data`.
+    fn write(&mut self, data: &str) -> Result<Done, IoError>
+    // Plus d'écriture : le pair lit la fin du flux (pour TLS, après `close_notify`).
+    fn shutdown_write(&mut self) -> Result<Done, IoError>
+    fn set_read_timeout(&self, ms: i64) -> Result<Done, IoError>
+    fn set_write_timeout(&self, ms: i64) -> Result<Done, IoError>
+    fn peer_addr(&self) -> Result<SocketAddr, IoError>
+    // Le flux est-il chiffré ?
+    fn is_secure(&self) -> bool
+}
+
+impl Stream for TcpStream {
+    fn fill(&mut self, max: usize) -> Result<usize, IoError> {
+        return self.fill(max)
+    }
+
+    fn take(&mut self, count: usize) -> string {
+        return self.take(count)
+    }
+
+    fn buffered(&self) -> usize {
+        return self.pending.len() - self.start
+    }
+
+    fn byte_at(&self, index: usize) -> u8 {
+        return *self.pending.get(self.start + index)
+    }
+
+    fn read(&mut self, max: usize) -> Result<string, IoError> {
+        return self.read(max)
+    }
+
+    fn write(&mut self, data: &str) -> Result<Done, IoError> {
+        return self.write(data)
+    }
+
+    fn shutdown_write(&mut self) -> Result<Done, IoError> {
+        return self.shutdown_write()
+    }
+
+    fn set_read_timeout(&self, ms: i64) -> Result<Done, IoError> {
+        return self.set_read_timeout(ms)
+    }
+
+    fn set_write_timeout(&self, ms: i64) -> Result<Done, IoError> {
+        return self.set_write_timeout(ms)
+    }
+
+    fn peer_addr(&self) -> Result<SocketAddr, IoError> {
+        return self.peer_addr()
+    }
+
+    fn is_secure(&self) -> bool {
+        return false
+    }
+}
+
+impl Stream for TlsStream {
+    fn fill(&mut self, max: usize) -> Result<usize, IoError> {
+        return self.fill(max).map_err(tls_io)
+    }
+
+    fn take(&mut self, count: usize) -> string {
+        return self.take(count)
+    }
+
+    fn buffered(&self) -> usize {
+        return self.pending.len() - self.start
+    }
+
+    fn byte_at(&self, index: usize) -> u8 {
+        return *self.pending.get(self.start + index)
+    }
+
+    fn read(&mut self, max: usize) -> Result<string, IoError> {
+        return self.read(max).map_err(tls_io)
+    }
+
+    fn write(&mut self, data: &str) -> Result<Done, IoError> {
+        return self.write(data).map_err(tls_io)
+    }
+
+    fn shutdown_write(&mut self) -> Result<Done, IoError> {
+        return self.shutdown().map_err(tls_io)
+    }
+
+    fn set_read_timeout(&self, ms: i64) -> Result<Done, IoError> {
+        return self.set_read_timeout(ms).map_err(tls_io)
+    }
+
+    fn set_write_timeout(&self, ms: i64) -> Result<Done, IoError> {
+        return self.set_write_timeout(ms).map_err(tls_io)
+    }
+
+    fn peer_addr(&self) -> Result<SocketAddr, IoError> {
+        return self.peer_addr().map_err(tls_io)
+    }
+
+    fn is_secure(&self) -> bool {
+        return true
+    }
+}
+
+// Connexion TCP en clair ou TLS, selon le schéma (`http`/`ws` ou
+// `https`/`wss`) ou le serveur qui l'a acceptée.
+enum Conn {
+    Plain(TcpStream),
+    Secure(TlsStream),
+}
+
+// Les mêmes opérations que `TcpStream`, sans avoir à importer `Stream`
+// (`ws.stream.write(..)` marche pour une `WebSocket` en clair ou chiffrée).
+impl Conn {
+    // Reçoit au plus `max` octets de plus dans le tampon ; 0 en fin de flux.
+    fn fill(&mut self, max: usize) -> Result<usize, IoError> {
+        match self {
+            Plain(stream) => { return stream.fill(max) },
+            Secure(stream) => { return stream.fill(max).map_err(tls_io) },
+        }
+    }
+
+    // Rend (copie) les `count` prochains octets du tampon.
+    fn take(&mut self, count: usize) -> string {
+        match self {
+            Plain(stream) => { return stream.take(count) },
+            Secure(stream) => { return stream.take(count) },
+        }
+    }
+
+    // Octets du tampon pas encore rendus.
+    fn buffered(&self) -> usize {
+        match self {
+            Plain(stream) => { return stream.pending.len() - stream.start },
+            Secure(stream) => { return stream.pending.len() - stream.start },
+        }
+    }
+
+    // Octet `index` du tampon (0 : le prochain à rendre) ; `index < buffered()`.
+    fn byte_at(&self, index: usize) -> u8 {
+        match self {
+            Plain(stream) => { return *stream.pending.get(stream.start + index) },
+            Secure(stream) => { return *stream.pending.get(stream.start + index) },
+        }
+    }
+
+    // Octets disponibles, au plus `max` (attend s'il n'y en a aucun) ; chaîne
+    // vide en fin de flux.
+    fn read(&mut self, max: usize) -> Result<string, IoError> {
+        match self {
+            Plain(stream) => { return stream.read(max) },
+            Secure(stream) => { return stream.read(max).map_err(tls_io) },
+        }
+    }
+
+    // Ligne suivante sans `\n` (ni `\r\n`) ; `None` en fin de flux.
+    fn read_line(&mut self) -> Result<Option<string>, IoError> {
+        match self {
+            Plain(stream) => { return stream.read_line() },
+            Secure(stream) => { return stream.read_line().map_err(tls_io) },
+        }
+    }
+
+    // Écrit tout `data`.
+    fn write(&mut self, data: &str) -> Result<Done, IoError> {
+        match self {
+            Plain(stream) => { return stream.write(data) },
+            Secure(stream) => { return stream.write(data).map_err(tls_io) },
+        }
+    }
+
+    // Plus d'écriture : le pair lit la fin du flux (pour TLS, après `close_notify`).
+    fn shutdown_write(&mut self) -> Result<Done, IoError> {
+        match self {
+            Plain(stream) => { return stream.shutdown_write() },
+            Secure(stream) => { return stream.shutdown().map_err(tls_io) },
+        }
+    }
+
+    fn set_read_timeout(&self, ms: i64) -> Result<Done, IoError> {
+        match self {
+            Plain(stream) => { return stream.set_read_timeout(ms) },
+            Secure(stream) => { return stream.set_read_timeout(ms).map_err(tls_io) },
+        }
+    }
+
+    fn set_write_timeout(&self, ms: i64) -> Result<Done, IoError> {
+        match self {
+            Plain(stream) => { return stream.set_write_timeout(ms) },
+            Secure(stream) => { return stream.set_write_timeout(ms).map_err(tls_io) },
+        }
+    }
+
+    fn local_addr(&self) -> Result<SocketAddr, IoError> {
+        match self {
+            Plain(stream) => { return stream.local_addr() },
+            Secure(stream) => { return stream.local_addr().map_err(tls_io) },
+        }
+    }
+
+    fn peer_addr(&self) -> Result<SocketAddr, IoError> {
+        match self {
+            Plain(stream) => { return stream.peer_addr() },
+            Secure(stream) => { return stream.peer_addr().map_err(tls_io) },
+        }
+    }
+
+    // La connexion est-elle chiffrée ?
+    fn is_secure(&self) -> bool {
+        match self {
+            Plain(stream) => { return false },
+            Secure(stream) => { return true },
+        }
+    }
+}
+
+impl Stream for Conn {
+    fn fill(&mut self, max: usize) -> Result<usize, IoError> {
+        return self.fill(max)
+    }
+
+    fn take(&mut self, count: usize) -> string {
+        return self.take(count)
+    }
+
+    fn buffered(&self) -> usize {
+        return self.buffered()
+    }
+
+    fn byte_at(&self, index: usize) -> u8 {
+        return self.byte_at(index)
+    }
+
+    fn read(&mut self, max: usize) -> Result<string, IoError> {
+        return self.read(max)
+    }
+
+    fn write(&mut self, data: &str) -> Result<Done, IoError> {
+        return self.write(data)
+    }
+
+    fn shutdown_write(&mut self) -> Result<Done, IoError> {
+        return self.shutdown_write()
+    }
+
+    fn set_read_timeout(&self, ms: i64) -> Result<Done, IoError> {
+        return self.set_read_timeout(ms)
+    }
+
+    fn set_write_timeout(&self, ms: i64) -> Result<Done, IoError> {
+        return self.set_write_timeout(ms)
+    }
+
+    fn peer_addr(&self) -> Result<SocketAddr, IoError> {
+        return self.peer_addr()
+    }
+
+    fn is_secure(&self) -> bool {
+        return self.is_secure()
+    }
+}
+
+// Ce qui peut devenir une `Conn` : `websocket::accept` prend un `TcpStream`
+// (comme avant), un `TlsStream` ou une `Conn`.
+interface IntoConn {
+    fn into_conn(self) -> Conn
+}
+
+impl IntoConn for TcpStream {
+    fn into_conn(self) -> Conn {
+        return Conn::Plain(self)
+    }
+}
+
+impl IntoConn for TlsStream {
+    fn into_conn(self) -> Conn {
+        return Conn::Secure(self)
+    }
+}
+
+impl IntoConn for Conn {
+    fn into_conn(self) -> Conn {
+        return self
+    }
+}

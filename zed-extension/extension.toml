@@ -1,0 +1,23 @@
+id = "nova"
+name = "Nova"
+description = "Langage NOVA (.nx) : coloration syntaxique et serveur de langage (diagnostics, survol, définition, complétion)"
+version = "0.1.0"
+schema_version = 1
+authors = ["traoreera"]
+repository = "https://github.com/traoreera/nova"
+
+# La grammaire tree-sitter vit dans ce même dépôt, sous grammars/nova.
+# Zed clone le dépôt à la révision `rev` dans zed-extension/grammars/nova/
+# (répertoire géré, gitignoré) : `rev` doit être le SHA d'un commit
+# contenant grammars/nova/src/parser.c (à mettre à jour quand la grammaire
+# change). Pour un développement local avant publication, remplacer
+# `repository` par "file:///chemin/absolu/vers/nova".
+[grammars.nova]
+repository = "https://github.com/traoreera/nova"
+rev = "9d8c35d43f2c6b9b23dc76356311efdf8c0dcc54"
+path = "grammars/nova"
+
+# Le binaire `novalsp` (crate crates/nova-lsp) doit être dans le PATH.
+[language_servers.nova-lsp]
+name = "Nova LSP"
+languages = ["Nova"]

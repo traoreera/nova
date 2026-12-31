@@ -53,7 +53,7 @@ fn compiler_et_executer(source: &str) -> Execution {
         .as_nanos();
     let numero = COMPTEUR.fetch_add(1, Ordering::SeqCst);
     let base = std::env::temp_dir().join(format!("nova_coll_{nonce}_{numero}"));
-    let fichier = base.with_extension("nova");
+    let fichier = base.with_extension("nx");
     let binaire = base.clone();
     let _nettoyage = Nettoyage(vec![
         fichier.clone(),
@@ -92,7 +92,7 @@ fn doit_etre_refuse(source: &str) -> String {
         .expect("horloge postérieure à l'epoch")
         .as_nanos();
     let numero = COMPTEUR.fetch_add(1, Ordering::SeqCst);
-    let fichier = std::env::temp_dir().join(format!("nova_coll_refus_{nonce}_{numero}.nova"));
+    let fichier = std::env::temp_dir().join(format!("nova_coll_refus_{nonce}_{numero}.nx"));
     let _nettoyage = Nettoyage(vec![fichier.clone()]);
     fs::write(&fichier, source).expect("écriture de la source de test");
     let check = Command::new(env!("CARGO_BIN_EXE_nova"))
@@ -449,16 +449,17 @@ fn main() -> i32 {{
 "#
     ));
     assert_eq!(run.code, Some(0), "{}", run.sortie());
-    // 3 est rejeté (détruit dans `filter`) ; 30 est conservé puis détruit par
-    // `is_some` (qui consomme `kept`), une seule fois
+    // 3 est rejeté (détruit dans `filter`) ; 30 est conservé, `is_some`
+    // l'emprunte sans le consommer, et il est détruit une seule fois, à la
+    // fin de `main`
     assert_eq!(
         run.lignes(),
         vec![
             "filtering small",
             "drop 3",
             "filtered",
-            "drop 30",
-            "kept true"
+            "kept true",
+            "drop 30"
         ]
     );
 }
@@ -723,15 +724,11 @@ fn main() -> i32 {
 // ----------------------------------------------------------------------
 
 #[test]
-fn fonction_generique_externe_async_ou_unsafe_ne_sont_pas_des_valeurs() {
+fn fonction_generique_async_ou_unsafe_ne_sont_pas_des_valeurs() {
     let cas = [
         (
             "fn ident<T>(x: T) -> T {\n    return x\n}\nfn main() -> i32 {\n    let f = ident\n    return 0\n}\n",
             "fonction générique",
-        ),
-        (
-            "@extern(\"C\")\nfn abs(x: i32) -> i32\nfn main() -> i32 {\n    let f = abs\n    return 0\n}\n",
-            "extern/export",
         ),
         (
             "async fn job() -> i32 {\n    return 1\n}\nfn main() -> i32 {\n    let f = job\n    return 0\n}\n",
@@ -749,6 +746,16 @@ fn fonction_generique_externe_async_ou_unsafe_ne_sont_pas_des_valeurs() {
             "{raison} : {erreur}"
         );
     }
+}
+
+#[test]
+fn fonction_extern_est_un_rappel_c_pas_un_pointeur_nova() {
+    // la valeur d'une fonction `@extern`/`@export` est un `extern fn`
+    // (ABI C, nova.md §23.15), incompatible avec un `fn` NOVA
+    let erreur = doit_etre_refuse(
+        "@extern(\"C\")\nfn abs(x: i32) -> i32\nfn main() -> i32 {\n    let f: fn(i32) -> i32 = abs\n    return 0\n}\n",
+    );
+    assert!(erreur.contains("extern fn(i32) -> i32"), "{erreur}");
 }
 
 #[test]

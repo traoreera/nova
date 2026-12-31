@@ -1,0 +1,31 @@
+// V2.7 — deux interfaces fournissent `mesure` : l'appel direct est ambigu.
+// erreur: méthode 'mesure' ambiguë sur 'P'
+interface A {
+    fn mesure(&self) -> i64
+}
+
+interface B {
+    fn mesure(&self) -> i64
+}
+
+struct P {
+    x: i64,
+}
+
+impl A for P {
+    fn mesure(&self) -> i64 {
+        return 1
+    }
+}
+
+impl B for P {
+    fn mesure(&self) -> i64 {
+        return 2
+    }
+}
+
+fn main() -> i32 {
+    let p = P { x: 0 }
+    print(p.mesure())
+    return 0
+}

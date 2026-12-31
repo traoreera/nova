@@ -1,0 +1,61 @@
+// §23.47 — `for x in expr { … }` parcourt n'importe quel type qui implémente
+// `std::iter::Iterator<T>` : `iter()` (éléments `&T`), `iter_mut()` (`&mut T`),
+// `into_iter()` (éléments possédés), les sources de `std::iter`. `break` et
+// `continue` du corps agissent sur cette boucle ; `for i in a..b` garde sa
+// forme d'intervalle.
+// sortie: 21
+// sortie: 0 2 6
+// sortie: 10 20 30 40 50 60
+// sortie: 11 21 31 41 51 61
+// sortie: 0
+// sortie: 1
+// sortie: 2
+use std::collections::vec::Vec;
+use std::iter;
+use std::iter::Iterator;
+
+fn est_pair(x: &i64) -> bool {
+    return *x % 2 == 0
+}
+
+fn main() -> i32 {
+    let mut v: Vec<i64> = Vec::new()
+    let mut i: i64 = 1
+    while i <= 6 {
+        v.push(i)
+        i += 1
+    }
+    let mut total: i64 = 0
+    for x in v.iter() {
+        total += *x
+    }
+    print(total)
+    let mut vus: Vec<i64> = Vec::new()
+    for x in iter::range(0, 10).filter(est_pair) {
+        if x == 4 {
+            continue
+        }
+        if x == 8 {
+            break
+        }
+        vus.push(x)
+    }
+    print(*vus.get(0), *vus.get(1), *vus.get(2))
+    for x in v.iter_mut() {
+        *x = *x * 10
+    }
+    let mut dizaines: Vec<i64> = Vec::new()
+    for x in v.iter() {
+        dizaines.push(*x)
+    }
+    print(*dizaines.get(0), *dizaines.get(1), *dizaines.get(2), *dizaines.get(3), *dizaines.get(4), *dizaines.get(5))
+    let mut suivants: Vec<i64> = Vec::new()
+    for x in v.into_iter() {
+        suivants.push(x + 1)
+    }
+    print(*suivants.get(0), *suivants.get(1), *suivants.get(2), *suivants.get(3), *suivants.get(4), *suivants.get(5))
+    for k in 0..3 {
+        print(k)
+    }
+    return 0
+}

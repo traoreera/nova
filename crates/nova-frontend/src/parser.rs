@@ -1,9 +1,9 @@
 use crate::ast::{
     AssignmentOp, AstFile, Attribute, AttributeArg, BinaryOp, Block, ElseBranch, EnumDecl,
-    EnumVariant, ExceptClause, Expr, ExprKind, FunctionDecl, Identifier, ImplDecl, InterfaceDecl,
-    Lifetime, Literal, MatchArm, MatchArmBody, ModDecl, Param, ParamKind, Path, PathSegment,
-    Pattern, Receiver, ReceiverKind, Statement, StatementKind, StructDecl, StructField,
-    StructLiteralField, TopLevelItem, Type, TypeArg, TypeParam, UnaryOp, UseDecl,
+    EnumVariant, ExceptClause, Expr, ExprKind, FieldPattern, FunctionDecl, Identifier, ImplDecl,
+    InterfaceDecl, Lifetime, Literal, MatchArm, MatchArmBody, ModDecl, Param, ParamKind, Path,
+    PathSegment, Pattern, Receiver, ReceiverKind, Statement, StatementKind, StructDecl,
+    StructField, StructLiteralField, TopLevelItem, Type, TypeArg, TypeParam, UnaryOp, UseDecl,
 };
 use crate::diagnostic::{Diagnostic, DiagnosticPhase};
 use crate::lexer::{lex, Keyword, Punctuation, Token, TokenKind};
@@ -34,13 +34,24 @@ pub fn parse(source: &SourceFile) -> ParseOutput {
 /// (`project::resolve_imports`), quand le nom d'une interface est qualifié
 /// (`std::cmp::Ord`) et que celles des autres fichiers sont connues.
 pub fn parse_unexpanded(source: &SourceFile) -> ParseOutput {
-    let (tokens, mut diagnostics) = lex(source);
-    let mut parser = Parser::new(source, tokens);
-    let mut file = parser.parse_file();
-    diagnostics.append(&mut parser.diagnostics);
+    let ParseOutput {
+        mut file,
+        diagnostics,
+    } = parse_raw(source);
     // noms de liaisons uniques par fonction : le TypeEnv, l'ownership et le
     // codegen les indexent par nom (voir `unique`)
     crate::unique::uniquify_file(&mut file);
+    ParseOutput { file, diagnostics }
+}
+
+/// Sortie brute du parseur, avant tout renommage (`unique`) ni expansion :
+/// c'est ce qu'écrit `nova ast` (`ast_dump`) et ce que reproduit le parseur
+/// écrit en NOVA (`selfhost/parser.nx`).
+pub fn parse_raw(source: &SourceFile) -> ParseOutput {
+    let (tokens, mut diagnostics) = lex(source);
+    let mut parser = Parser::new(source, tokens);
+    let file = parser.parse_file();
+    diagnostics.append(&mut parser.diagnostics);
     ParseOutput { file, diagnostics }
 }
 
@@ -61,10 +72,55 @@ struct Parser<'a> {
     /// paramètres de type de l'`impl` en cours d'analyse (pour expliquer
     /// qu'une clause `where` de méthode ne peut pas les borner)
     impl_params: Vec<String>,
+    /// le fichier déclare ou importe sa propre fonction `format` : l'appel
+    /// `format("…", …)` n'est alors pas réécrit en chaîne de `std::fmt`
+    format_shadowed: bool,
+}
+
+/// `true` si les jetons déclarent une fonction libre `fn format` ou importent
+/// un nom `format` par `use` (nova.md §23.48). Une méthode (`fn format(&self…)`,
+/// `fn format(self…)`) ne compte pas : elle s'appelle avec un receveur.
+fn shadows_format(tokens: &[Token]) -> bool {
+    let named_format = |token: Option<&Token>| {
+        token.is_some_and(|t| t.kind == TokenKind::Identifier && t.lexeme == "format")
+    };
+    let mut i = 0;
+    while i < tokens.len() {
+        match tokens[i].kind {
+            TokenKind::Keyword(Keyword::Fn) if named_format(tokens.get(i + 1)) => {
+                let method = tokens
+                    .get(i + 2)
+                    .is_some_and(|t| t.kind == TokenKind::Punctuation(Punctuation::LeftParen))
+                    && tokens.get(i + 3).is_some_and(|t| {
+                        t.kind == TokenKind::Punctuation(Punctuation::Ampersand)
+                            || t.kind == TokenKind::Keyword(Keyword::SelfValue)
+                    });
+                if !method {
+                    return true;
+                }
+            }
+            TokenKind::Keyword(Keyword::Use) => {
+                let mut j = i + 1;
+                while j < tokens.len()
+                    && tokens[j].kind != TokenKind::Punctuation(Punctuation::Semicolon)
+                {
+                    if named_format(tokens.get(j)) {
+                        return true;
+                    }
+                    j += 1;
+                }
+                i = j;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 impl<'a> Parser<'a> {
     fn new(source: &'a SourceFile, tokens: Vec<Token>) -> Self {
+        let format_shadowed = shadows_format(&tokens);
         Self {
             source,
             tokens,
@@ -73,6 +129,7 @@ impl<'a> Parser<'a> {
             splits: Vec::new(),
             last_end: 0,
             impl_params: Vec::new(),
+            format_shadowed,
         }
     }
 
@@ -997,35 +1054,18 @@ impl<'a> Parser<'a> {
                 })
             }
             // `fn(A, B) -> R` : pointeur de fonction (sans capture)
-            TokenKind::Keyword(Keyword::Fn) => {
+            TokenKind::Keyword(Keyword::Fn) => self.parse_fn_ptr_type(start, false),
+            // `extern fn(A) -> R` : pointeur de fonction C (`extern` n'est un
+            // mot réservé que devant `fn`, en position de type)
+            TokenKind::Identifier
+                if self.cur().lexeme == "extern"
+                    && self
+                        .tokens
+                        .get(self.pos + 1)
+                        .is_some_and(|t| t.kind == TokenKind::Keyword(Keyword::Fn)) =>
+            {
                 self.bump();
-                self.expect_punct(Punctuation::LeftParen, "'('")?;
-                let mut params = Vec::new();
-                if !self.at_punct(Punctuation::RightParen) {
-                    loop {
-                        params.push(self.parse_type()?);
-                        if self.at_punct(Punctuation::Comma) {
-                            self.bump();
-                            if self.at_punct(Punctuation::RightParen) {
-                                break;
-                            }
-                            continue;
-                        }
-                        break;
-                    }
-                }
-                self.expect_punct(Punctuation::RightParen, "')'")?;
-                let ret = if self.at_punct(Punctuation::Arrow) {
-                    self.bump();
-                    Some(Box::new(self.parse_type()?))
-                } else {
-                    None
-                };
-                Ok(Type::FnPtr {
-                    params,
-                    ret,
-                    span: self.node_span(start),
-                })
+                self.parse_fn_ptr_type(start, true)
             }
             // `&&T` : le lexeur produit `&&` ; c'est une référence vers une
             // référence, on coupe en deux `&`
@@ -1069,57 +1109,98 @@ impl<'a> Parser<'a> {
                     span: self.node_span(start),
                 })
             }
-            TokenKind::Punctuation(Punctuation::LeftBracket) => {
-                self.bump();
-                let elem = self.parse_type()?;
-                self.expect_punct(Punctuation::Semicolon, "';'")?;
-                let len_token = if self.at_kind(TokenKind::IntegerLiteral) {
-                    self.bump()
-                } else {
-                    self.expected_error("taille de tableau");
-                    return Err(());
-                };
-                self.expect_punct(Punctuation::RightBracket, "']'")?;
-                Ok(Type::Array {
-                    elem: Box::new(elem),
-                    len: len_token.lexeme.clone(),
-                    len_span: len_token.span,
-                    span: self.node_span(start),
-                })
-            }
-            TokenKind::Identifier => {
-                let name = self.cur().lexeme.clone();
-                match name.as_str() {
-                    "i8" | "i16" | "i32" | "i64" | "i128" | "u8" | "u16" | "u32" | "u64"
-                    | "u128" | "isize" | "usize" => {
-                        let token = self.bump();
-                        Ok(Type::Int {
-                            name: token.lexeme.clone(),
-                            span: token.span,
-                        })
-                    }
-                    "f32" | "f64" => {
-                        let token = self.bump();
-                        Ok(Type::Float {
-                            name: token.lexeme.clone(),
-                            span: token.span,
-                        })
-                    }
-                    "string" => {
-                        let token = self.bump();
-                        Ok(Type::String { span: token.span })
-                    }
-                    "str" => {
-                        let token = self.bump();
-                        Ok(Type::Str { span: token.span })
-                    }
-                    _ => self.parse_path_type(),
-                }
-            }
+            TokenKind::Punctuation(Punctuation::LeftBracket) => self.parse_array_type(start),
+            TokenKind::Identifier => self.parse_named_type(),
             _ => {
                 self.expected_error("type");
                 Err(())
             }
+        }
+    }
+
+    /// `fn(A, B) -> R` : type pointeur de fonction (le mot-clé `fn` est le
+    /// jeton courant ; `c_abi` : précédé de `extern`).
+    fn parse_fn_ptr_type(&mut self, start: usize, c_abi: bool) -> Result<Type, ()> {
+        self.bump();
+        self.expect_punct(Punctuation::LeftParen, "'('")?;
+        let mut params = Vec::new();
+        if !self.at_punct(Punctuation::RightParen) {
+            loop {
+                params.push(self.parse_type()?);
+                if self.at_punct(Punctuation::Comma) {
+                    self.bump();
+                    if self.at_punct(Punctuation::RightParen) {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+        self.expect_punct(Punctuation::RightParen, "')'")?;
+        let ret = if self.at_punct(Punctuation::Arrow) {
+            self.bump();
+            Some(Box::new(self.parse_type()?))
+        } else {
+            None
+        };
+        Ok(Type::FnPtr {
+            params,
+            ret,
+            c_abi,
+            span: self.node_span(start),
+        })
+    }
+
+    /// `[T; N]` : type tableau de taille fixe (le `[` est le jeton courant).
+    fn parse_array_type(&mut self, start: usize) -> Result<Type, ()> {
+        self.bump();
+        let elem = self.parse_type()?;
+        self.expect_punct(Punctuation::Semicolon, "';'")?;
+        let len_token = if self.at_kind(TokenKind::IntegerLiteral) {
+            self.bump()
+        } else {
+            self.expected_error("taille de tableau");
+            return Err(());
+        };
+        self.expect_punct(Punctuation::RightBracket, "']'")?;
+        Ok(Type::Array {
+            elem: Box::new(elem),
+            len: len_token.lexeme.clone(),
+            len_span: len_token.span,
+            span: self.node_span(start),
+        })
+    }
+
+    /// Type désigné par un identifiant : primitif numérique ou textuel, sinon
+    /// chemin de type.
+    fn parse_named_type(&mut self) -> Result<Type, ()> {
+        let name = self.cur().lexeme.clone();
+        match name.as_str() {
+            "i8" | "i16" | "i32" | "i64" | "i128" | "u8" | "u16" | "u32" | "u64" | "u128"
+            | "isize" | "usize" => {
+                let token = self.bump();
+                Ok(Type::Int {
+                    name: token.lexeme.clone(),
+                    span: token.span,
+                })
+            }
+            "f32" | "f64" => {
+                let token = self.bump();
+                Ok(Type::Float {
+                    name: token.lexeme.clone(),
+                    span: token.span,
+                })
+            }
+            "string" => {
+                let token = self.bump();
+                Ok(Type::String { span: token.span })
+            }
+            "str" => {
+                let token = self.bump();
+                Ok(Type::Str { span: token.span })
+            }
+            _ => self.parse_path_type(),
         }
     }
 
@@ -1304,10 +1385,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_for_stmt(&mut self) -> Result<StatementKind, ()> {
+        let for_start = self.cur().span.start;
         self.expect_keyword(Keyword::For, "'for'")?;
         let name = self.expect_identifier("variable de boucle")?;
         self.expect_keyword(Keyword::In, "'in'")?;
         let iterable = self.parse_expression(0, true)?;
+        // `for x in expr { … }` (pas de `..`) : boucle sur un itérateur
+        if !self.at_punct(Punctuation::DotDot) {
+            let body = self.parse_block()?;
+            return Ok(self.iterator_loop(for_start, name, iterable, body));
+        }
         self.expect_punct(Punctuation::DotDot, "'..'")?;
         let end = self.parse_expression(0, true)?;
         let body = self.parse_block()?;
@@ -1317,6 +1404,139 @@ impl<'a> Parser<'a> {
             end,
             body,
         })
+    }
+
+    /// `for x in it { corps }` (nova.md §23.47) devient
+    ///
+    /// ```text
+    /// if true {
+    ///     let mut __nova_it_N = it
+    ///     while true {
+    ///         match __nova_it_N.next@std.iter.Iterator() {
+    ///             Some(x) => { corps }
+    ///             None => { break }
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// L'`if true` borne la durée de vie de l'itérateur à la boucle (il est
+    /// détruit à sa sortie) sans nouvelle forme de bloc ; `break`/`continue` du
+    /// corps agissent sur le `while`. Les étendues sont synthétiques et fixées
+    /// pour que `selfhost/parser.nx` produise exactement les mêmes nœuds :
+    /// instruction `let` = `for`…fin de l'itérable ; `if`/`while`/`match`/bras de
+    /// `Some` = tout le `for` ; le reste = l'itérable (ou son début / sa fin).
+    fn iterator_loop(
+        &self,
+        for_start: usize,
+        name: Identifier,
+        iterable: Expr,
+        body: Block,
+    ) -> StatementKind {
+        let it_start = iterable.span.start;
+        let it_end = iterable.span.end;
+        let whole = self.span_from(for_start, body.span.end);
+        let head = self.span_from(for_start, it_end);
+        let at_start = self.span_from(it_start, it_start);
+        let at_end = self.span_from(it_end, it_end);
+        let iterable_span = iterable.span;
+        let hidden = format!("__nova_it_{for_start}");
+        let path_to = |span: Span, text: &str| Path {
+            span,
+            segments: vec![PathSegment {
+                name: text.to_string(),
+                span,
+            }],
+        };
+        let hidden_path = |span: Span| Expr {
+            span,
+            kind: ExprKind::Path(path_to(span, &hidden)),
+        };
+        let true_literal = |span: Span| Expr {
+            span,
+            kind: ExprKind::Literal(Literal::Bool { value: true, span }),
+        };
+        let next_call = Expr {
+            span: iterable_span,
+            kind: ExprKind::Call {
+                callee: Box::new(Expr {
+                    span: iterable_span,
+                    kind: ExprKind::FieldAccess {
+                        base: Box::new(hidden_path(at_start)),
+                        field: Identifier {
+                            name: "next@std.iter.Iterator".to_string(),
+                            span: at_end,
+                        },
+                    },
+                }),
+                type_args: Vec::new(),
+                args: Vec::new(),
+            },
+        };
+        let some_arm = MatchArm {
+            span: whole,
+            pattern: Pattern::TupleVariant {
+                path: path_to(at_start, "Some"),
+                args: vec![Pattern::Binding { name: name.clone() }],
+                span: name.span,
+            },
+            guard: None,
+            body: MatchArmBody::Block(body),
+        };
+        let none_arm = MatchArm {
+            span: iterable_span,
+            pattern: Pattern::Binding {
+                name: Identifier {
+                    name: "None".to_string(),
+                    span: at_end,
+                },
+            },
+            guard: None,
+            body: MatchArmBody::Block(Block {
+                span: iterable_span,
+                statements: vec![Statement {
+                    span: at_end,
+                    kind: StatementKind::Break,
+                }],
+            }),
+        };
+        let matching = Statement {
+            span: whole,
+            kind: StatementKind::Match {
+                scrutinee: next_call,
+                arms: vec![some_arm, none_arm],
+            },
+        };
+        let looping = Statement {
+            span: whole,
+            kind: StatementKind::While {
+                condition: true_literal(at_start),
+                body: Block {
+                    span: whole,
+                    statements: vec![matching],
+                },
+            },
+        };
+        let binding = Statement {
+            span: head,
+            kind: StatementKind::Let {
+                mutable: true,
+                name: Identifier {
+                    name: hidden.clone(),
+                    span: iterable_span,
+                },
+                ty: None,
+                value: iterable,
+            },
+        };
+        StatementKind::If {
+            condition: true_literal(at_start),
+            then_branch: Block {
+                span: whole,
+                statements: vec![binding, looping],
+            },
+            else_branch: None,
+        }
     }
 
     fn parse_match_stmt(&mut self) -> Result<StatementKind, ()> {
@@ -1354,6 +1574,12 @@ impl<'a> Parser<'a> {
     fn parse_match_arm(&mut self) -> Result<MatchArm, ()> {
         let start = self.cur().span.start;
         let pattern = self.parse_pattern()?;
+        let guard = if self.at_kw(Keyword::If) {
+            self.bump();
+            Some(self.parse_expression(0, false)?)
+        } else {
+            None
+        };
         self.expect_punct(Punctuation::FatArrow, "'=>'")?;
         let body = if self.at_punct(Punctuation::LeftBrace) {
             MatchArmBody::Block(self.parse_block()?)
@@ -1363,7 +1589,123 @@ impl<'a> Parser<'a> {
         Ok(MatchArm {
             span: self.node_span(start),
             pattern,
+            guard,
             body,
+        })
+    }
+
+    /// `{ a, b: motif, .. }` après le chemin d'un motif de structure.
+    fn parse_struct_pattern(&mut self, path: Path) -> Result<Pattern, ()> {
+        let start = path.span.start;
+        self.expect_punct(Punctuation::LeftBrace, "'{'")?;
+        self.skip_newlines();
+        let mut fields = Vec::new();
+        let mut rest = false;
+        while !self.at_punct(Punctuation::RightBrace) && !self.at_kind(TokenKind::Eof) {
+            if self.at_punct(Punctuation::DotDot) {
+                self.bump();
+                rest = true;
+                self.skip_newlines();
+                break;
+            }
+            let name = self.expect_identifier("nom de champ")?;
+            let pattern = if self.at_punct(Punctuation::Colon) {
+                self.bump();
+                self.parse_pattern()?
+            } else {
+                Pattern::Binding { name: name.clone() }
+            };
+            fields.push(FieldPattern { name, pattern });
+            self.skip_newlines();
+            if self.at_punct(Punctuation::Comma) {
+                self.bump();
+                self.skip_newlines();
+                continue;
+            }
+            break;
+        }
+        self.expect_punct(Punctuation::RightBrace, "'}'")?;
+        Ok(Pattern::Struct {
+            span: self.node_span(start),
+            path,
+            fields,
+            rest,
+        })
+    }
+
+    /// Littéral d'un motif, éventuellement négatif (`-1`, `-2.5`) : le
+    /// signe est collé au texte du littéral, son étendue couvre les deux.
+    fn parse_pattern_literal(&mut self) -> Result<Literal, ()> {
+        if self.at_punct(Punctuation::Minus) {
+            let minus = self.bump();
+            let token = self.cur().clone();
+            if !matches!(
+                token.kind,
+                TokenKind::IntegerLiteral | TokenKind::FloatLiteral
+            ) {
+                self.expected_error("littéral numérique");
+                return Err(());
+            }
+            self.bump();
+            let span = self.span_from(minus.span.start, token.span.end);
+            let text = format!("-{}", token.lexeme);
+            return Ok(if token.kind == TokenKind::IntegerLiteral {
+                Literal::Integer { text, span }
+            } else {
+                Literal::Float { text, span }
+            });
+        }
+        let token = self.bump();
+        Ok(literal_from_token(&token))
+    }
+
+    /// `début..fin` ou `début..=fin` (nova.md §23.18) : bornes entières ou
+    /// `char`, de même nature ; `..=` est lu comme `..` suivi d'un `=` collé.
+    fn parse_range_pattern(&mut self, start: Literal) -> Result<Pattern, ()> {
+        let first = literal_span(&start).start;
+        if !matches!(start, Literal::Integer { .. } | Literal::Char { .. }) {
+            let span = literal_span(&start);
+            self.error(
+                span,
+                "une plage de motif exige des bornes entières ou char",
+                Some("borne entière ou char"),
+            );
+            return Err(());
+        }
+        let dots = self.bump();
+        let mut inclusive = false;
+        if self.at_punct(Punctuation::Assign) && self.cur().span.start == dots.span.end {
+            self.bump();
+            inclusive = true;
+        }
+        let integer = matches!(start, Literal::Integer { .. });
+        let fits = match self.kind() {
+            TokenKind::IntegerLiteral | TokenKind::Punctuation(Punctuation::Minus) => integer,
+            TokenKind::CharLiteral => !integer,
+            _ => false,
+        };
+        if !fits {
+            self.expected_error(if integer {
+                "borne entière"
+            } else {
+                "borne char"
+            });
+            return Err(());
+        }
+        let end = self.parse_pattern_literal()?;
+        if !matches!(end, Literal::Integer { .. } | Literal::Char { .. }) {
+            self.error(
+                literal_span(&end),
+                "une plage de motif exige des bornes entières ou char",
+                Some("borne entière ou char"),
+            );
+            return Err(());
+        }
+        Ok(Pattern::Range {
+            span: self.node_span(first),
+            start,
+            end,
+            inclusive,
         })
     }
 
@@ -1378,11 +1720,15 @@ impl<'a> Parser<'a> {
             | TokenKind::FloatLiteral
             | TokenKind::StringLiteral
             | TokenKind::CStringLiteral
-            | TokenKind::CharLiteral => {
-                self.bump();
+            | TokenKind::CharLiteral
+            | TokenKind::Punctuation(Punctuation::Minus) => {
+                let literal = self.parse_pattern_literal()?;
+                if self.at_punct(Punctuation::DotDot) {
+                    return self.parse_range_pattern(literal);
+                }
                 Ok(Pattern::Literal {
-                    literal: literal_from_token(&token),
-                    span: token.span,
+                    span: literal_span(&literal),
+                    literal,
                 })
             }
             TokenKind::Keyword(Keyword::True) | TokenKind::Keyword(Keyword::False) => {
@@ -1397,6 +1743,9 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Identifier => {
                 let path = self.parse_path()?;
+                if self.at_punct(Punctuation::LeftBrace) {
+                    return self.parse_struct_pattern(path);
+                }
                 if self.at_punct(Punctuation::LeftParen) {
                     self.bump();
                     let mut args = Vec::new();
@@ -1860,17 +2209,181 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let args = self.parse_argument_list()?;
                 self.expect_punct(Punctuation::RightParen, "')'")?;
-                Ok(Expr {
+                let call = Expr {
                     span: self.node_span(lhs.span.start),
                     kind: ExprKind::Call {
                         callee: Box::new(lhs),
                         type_args: Vec::new(),
                         args,
                     },
-                })
+                };
+                Ok(self.expand_format(call))
             }
             _ => unreachable!("postfix_kind garde parse_postfix"),
         }
+    }
+
+    /// `format("a{}b{:>5}", x, y)` (nova.md §23.48) : réécrit l'appel en une
+    /// chaîne de `std::fmt::Formatter`. Chaque argument devient le receveur d'un
+    /// appel `fmt_to` (ou `debug_to` pour `{:?}`) qui prolonge la chaîne :
+    ///   `y.fmt_to@std.fmt.Display(x.fmt_to@std.fmt.Display(Formatter::new().lit("a"), "").lit("b"), ">5").finish()`
+    /// Un appel de méthode déréférence son receveur (`&str`, `&i64`) ; la
+    /// chaîne passe en argument, donc le texte produit suit l'ordre du format.
+    /// Les expressions des arguments, elles, sont évaluées du dernier au premier
+    /// (un receveur se calcule avant les arguments) : `nova.md` §23.48.
+    /// Les noms `{nom}` sont des variables visibles lues à cet endroit.
+    fn expand_format(&mut self, call: Expr) -> Expr {
+        if self.format_shadowed {
+            return call;
+        }
+        let is_format = match &call.kind {
+            ExprKind::Call {
+                callee,
+                type_args,
+                args,
+            } => {
+                type_args.is_empty()
+                    && matches!(&callee.kind, ExprKind::Path(path)
+                        if path.segments.len() == 1 && path.segments[0].name == "format")
+                    && matches!(
+                        args.first(),
+                        Some(Expr {
+                            kind: ExprKind::Literal(Literal::String { .. }),
+                            ..
+                        })
+                    )
+            }
+            _ => false,
+        };
+        if !is_format {
+            return call;
+        }
+        let whole = call.span;
+        let ExprKind::Call { args, .. } = call.kind.clone() else {
+            return call;
+        };
+        let Some(Expr {
+            kind:
+                ExprKind::Literal(Literal::String {
+                    text,
+                    span: literal_span,
+                }),
+            ..
+        }) = args.first().cloned()
+        else {
+            return call;
+        };
+        let arguments: Vec<Expr> = args[1..].to_vec();
+        let pieces = match parse_format_string(&text, arguments.len()) {
+            Ok(pieces) => pieces,
+            Err(message) => {
+                self.diagnostics.push(Diagnostic::new(
+                    DiagnosticPhase::Syntax,
+                    literal_span,
+                    message,
+                ));
+                return call;
+            }
+        };
+        // lectures de chaque argument : une expression qui n'est pas un simple
+        // chemin ou accès de champ ne peut être lue qu'une fois
+        let mut reads = vec![0usize; arguments.len()];
+        for piece in &pieces {
+            if let FormatPiece::Argument {
+                source: FormatSource::Index(index),
+                ..
+            } = piece
+            {
+                reads[*index] += 1;
+            }
+        }
+        let mut problems = false;
+        for (index, argument) in arguments.iter().enumerate() {
+            if reads[index] == 0 {
+                self.diagnostics.push(Diagnostic::new(
+                    DiagnosticPhase::Syntax,
+                    argument.span,
+                    format!("format : argument {index} inutilisé"),
+                ));
+                problems = true;
+            } else if reads[index] > 1 && !is_simple_place(argument) {
+                self.diagnostics.push(Diagnostic::new(
+                    DiagnosticPhase::Syntax,
+                    argument.span,
+                    format!("format : argument {index} lu plusieurs fois, le lier d'abord à une variable"),
+                ));
+                problems = true;
+            }
+        }
+        if problems {
+            return call;
+        }
+        let path_expr = |span: Span, names: &[&str]| Expr {
+            span,
+            kind: ExprKind::Path(Path {
+                span,
+                segments: names
+                    .iter()
+                    .map(|name| PathSegment {
+                        name: (*name).to_string(),
+                        span,
+                    })
+                    .collect(),
+            }),
+        };
+        let text_literal = |value: String| Expr {
+            span: literal_span,
+            kind: ExprKind::Literal(Literal::String {
+                text: value,
+                span: literal_span,
+            }),
+        };
+        let method = |base: Expr, name: &str, arguments: Vec<Expr>, span: Span| Expr {
+            span,
+            kind: ExprKind::Call {
+                callee: Box::new(Expr {
+                    span,
+                    kind: ExprKind::FieldAccess {
+                        base: Box::new(base),
+                        field: Identifier {
+                            name: name.to_string(),
+                            span,
+                        },
+                    },
+                }),
+                type_args: Vec::new(),
+                args: arguments,
+            },
+        };
+        let mut chain = Expr {
+            span: whole,
+            kind: ExprKind::Call {
+                callee: Box::new(path_expr(whole, &["std", "fmt", "Formatter", "new"])),
+                type_args: Vec::new(),
+                args: Vec::new(),
+            },
+        };
+        for piece in pieces {
+            match piece {
+                FormatPiece::Text(value) => {
+                    chain = method(chain, "lit", vec![text_literal(value)], whole);
+                }
+                FormatPiece::Argument { source, spec } => {
+                    let receiver = match source {
+                        FormatSource::Index(index) => arguments[index].clone(),
+                        FormatSource::Name(name) => path_expr(literal_span, &[name.as_str()]),
+                    };
+                    let name = if spec.ends_with('?') {
+                        "debug_to@std.fmt.Debug"
+                    } else {
+                        "fmt_to@std.fmt.Display"
+                    };
+                    let span = receiver.span;
+                    chain = method(receiver, name, vec![chain, text_literal(spec)], span);
+                }
+            }
+        }
+        method(chain, "finish", Vec::new(), whole)
     }
 
     fn try_generic_call(&mut self, lhs: Expr) -> Result<Option<Expr>, ()> {
@@ -1955,6 +2468,17 @@ fn is_place(expr: &Expr) -> bool {
     )
 }
 
+fn literal_span(literal: &Literal) -> Span {
+    match literal {
+        Literal::Integer { span, .. }
+        | Literal::Float { span, .. }
+        | Literal::String { span, .. }
+        | Literal::CString { span, .. }
+        | Literal::Char { span, .. }
+        | Literal::Bool { span, .. } => *span,
+    }
+}
+
 fn literal_from_token(token: &Token) -> Literal {
     let span = token.span;
     match token.kind {
@@ -1979,6 +2503,98 @@ fn literal_from_token(token: &Token) -> Literal {
             span,
         },
         _ => unreachable!("literal_from_token sur un non-littéral"),
+    }
+}
+
+/// Pièce d'une chaîne de format : texte littéral ou argument à écrire.
+enum FormatPiece {
+    Text(String),
+    Argument { source: FormatSource, spec: String },
+}
+
+enum FormatSource {
+    Index(usize),
+    Name(String),
+}
+
+/// Découpe une chaîne de format (`nova.md` §23.48) : `{{` et `}}` donnent une
+/// accolade, `{arg:spec}` un argument (`arg` : vide, indice ou nom de variable).
+/// `Err` porte le message de diagnostic.
+fn parse_format_string(text: &str, count: usize) -> Result<Vec<FormatPiece>, String> {
+    let mut pieces = Vec::new();
+    let mut current = String::new();
+    let mut next_implicit = 0usize;
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '{' {
+            if chars.get(i + 1) == Some(&'{') {
+                current.push('{');
+                i += 2;
+                continue;
+            }
+            let Some(close) = chars[i + 1..].iter().position(|ch| *ch == '}') else {
+                return Err("format : accolade ouvrante '{' non fermée (écrire '{{')".to_string());
+            };
+            let inner: String = chars[i + 1..i + 1 + close].iter().collect();
+            if !current.is_empty() {
+                pieces.push(FormatPiece::Text(std::mem::take(&mut current)));
+            }
+            let (head, spec) = match inner.find(':') {
+                Some(colon) => (inner[..colon].to_string(), inner[colon + 1..].to_string()),
+                None => (inner.clone(), String::new()),
+            };
+            let source = if head.is_empty() {
+                let index = next_implicit;
+                next_implicit += 1;
+                FormatSource::Index(index)
+            } else if head.chars().all(|ch| ch.is_ascii_digit()) {
+                FormatSource::Index(head.parse().unwrap_or(usize::MAX))
+            } else if head
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+                && head
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            {
+                FormatSource::Name(head)
+            } else {
+                return Err(format!("format : nom d'argument invalide '{head}'"));
+            };
+            if let FormatSource::Index(index) = &source {
+                if *index >= count {
+                    return Err(format!("format : argument {index} absent"));
+                }
+            }
+            pieces.push(FormatPiece::Argument { source, spec });
+            i += close + 2;
+        } else if c == '}' {
+            if chars.get(i + 1) == Some(&'}') {
+                current.push('}');
+                i += 2;
+            } else {
+                return Err("format : accolade fermante '}' isolée (écrire '}}')".to_string());
+            }
+        } else {
+            current.push(c);
+            i += 1;
+        }
+    }
+    if !current.is_empty() {
+        pieces.push(FormatPiece::Text(current));
+    }
+    Ok(pieces)
+}
+
+/// Chemin ou accès de champ : relire cette expression ne change rien.
+fn is_simple_place(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Path(_) => true,
+        ExprKind::FieldAccess { base, .. } => is_simple_place(base),
+        ExprKind::Paren(inner) => is_simple_place(inner),
+        _ => false,
     }
 }
 

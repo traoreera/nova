@@ -10,11 +10,27 @@ use crate::diagnostic::{Diagnostic, DiagnosticPhase};
 use crate::parser;
 use crate::source::{SourceFile, Span};
 
+/// Extension des fichiers source NOVA : `mod foo;` charge `foo.nx` ou
+/// `foo/mod.nx`, et la bibliothèque standard commence à `std/mod.nx`.
+pub const SOURCE_EXTENSION: &str = "nx";
+
+/// Ancienne extension (`.nova`) : plus chargée, seulement signalée pour
+/// guider la migration d'un projet existant.
+const LEGACY_EXTENSION: &str = "nova";
+
+/// `mod.nx` : fichier racine d'un module répertoire.
+fn module_index() -> String {
+    format!("mod.{SOURCE_EXTENSION}")
+}
+
 #[derive(Clone, Debug)]
 pub struct ProjectFile {
     pub source: SourceFile,
     pub ast: AstFile,
     pub module_path: Vec<String>,
+    /// Unité C compagnon (`nova.md` §23.20) : `x.c` à côté de `x.nx`
+    /// (`foo/mod.c` pour `foo/mod.nx`), compilée et liée par `nova build`.
+    pub c_companion: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -48,10 +64,30 @@ struct Catalog {
     locals: std::cell::RefCell<HashSet<String>>,
     /// noms qualifiés des interfaces déclarées dans le projet
     interfaces: HashSet<String>,
+    /// variantes nues visibles dans le module qui déclare leur enum :
+    /// `module::Variante` → `module::Enum::Variante`. Une variante nommée
+    /// par deux enums du même module n'y figure pas (elle reste ambiguë).
+    local_variants: HashMap<String, String>,
 }
 
 pub fn load(root: &Path) -> Result<LoadedProject, String> {
-    let text = fs::read_to_string(root)
+    let mut project = load_with_overrides(root, &HashMap::new())?;
+    prune_std(&mut project);
+    Ok(project)
+}
+
+/// `load` avec des textes qui remplacent ceux du disque, indexés par le
+/// chemin canonique du fichier : utilisé par le serveur de langage pour
+/// analyser les tampons non enregistrés. Un fichier sans `mod` déclaré
+/// est quand même chargé ; les textes des fichiers non surchargés sont
+/// lus normalement. Contrairement à `load`, toute la std reste chargée
+/// (complétion de `use std::…`, survol) : `prune_std` ne sert qu'à la
+/// compilation.
+pub fn load_with_overrides(
+    root: &Path,
+    overrides: &HashMap<PathBuf, String>,
+) -> Result<LoadedProject, String> {
+    let text = read_source(root, overrides)
         .map_err(|error| format!("lecture de {} : {error}", root.display()))?;
     let root_dir = root
         .parent()
@@ -69,11 +105,128 @@ pub fn load(root: &Path) -> Result<LoadedProject, String> {
         Vec::new(),
         root_dir,
         None,
+        overrides,
         &mut visited,
         &mut project,
     );
-    load_std(&mut visited, &mut project);
+    load_std(overrides, &mut visited, &mut project);
     Ok(project)
+}
+
+/// Modules de la std chargés pour tout programme : ceux que le compilateur
+/// nomme lui-même (`Option`/`Result`, `Ord`, `Box`, `Vec`, `Iterator` pour `for x in it`, les erreurs d'E/S,
+/// `StringBuilder`). Les autres ne le sont que si le programme les cite.
+const STD_BASE_MODULES: [&str; 7] = ["core", "cmp", "boxed", "collections", "iter", "io", "text"];
+
+/// Les `m` des occurrences `std::m` d'un texte source (commentaires et
+/// chaînes comprises : une sur-approximation charge un module de trop, jamais
+/// un de moins).
+fn std_references(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i + 5 <= bytes.len() {
+        if &bytes[i..i + 5] == b"std::" {
+            let mut j = i + 5;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if j > i + 5 {
+                found.push(text[i + 5..j].to_string());
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    // `format(…)` est réécrit par le parseur en appels à `std::fmt` (§23.48)
+    if text.contains("format(") {
+        found.push("fmt".to_string());
+    }
+    found
+}
+
+/// Retire du projet les modules de la std que ni le programme ni un module
+/// retenu ne cite (`std::nom`, transitivement) : leur IR, leurs unités C
+/// compagnons et leurs bibliothèques `@link` ne pèsent alors pas sur un
+/// programme qui ne s'en sert pas (`nova.md` §23.46). `std/mod.nx` reste.
+fn prune_std(project: &mut LoadedProject) {
+    let top = |file: &ProjectFile| -> Option<String> {
+        match file.module_path.as_slice() {
+            [root, name, ..] if root == "std" => Some(name.clone()),
+            _ => None,
+        }
+    };
+    let declared: HashSet<String> = project
+        .files
+        .iter()
+        .filter_map(|file| match file.module_path.as_slice() {
+            [root, name] if root == "std" => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut kept: HashSet<String> = STD_BASE_MODULES
+        .iter()
+        .filter(|name| declared.contains(**name))
+        .map(|name| name.to_string())
+        .collect();
+    loop {
+        let mut grew = false;
+        for file in &project.files {
+            let reads = match top(file) {
+                Some(name) => kept.contains(&name),
+                None => file.module_path.first().map(String::as_str) != Some("std"),
+            };
+            if !reads {
+                continue;
+            }
+            for name in std_references(file.source.text()) {
+                if declared.contains(&name) && kept.insert(name) {
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let mut removed: HashSet<PathBuf> = HashSet::new();
+    project.files.retain(|file| match top(file) {
+        Some(name) if !kept.contains(&name) => {
+            removed.insert(file.source.path().to_path_buf());
+            false
+        }
+        _ => true,
+    });
+    project
+        .diagnostics
+        .retain(|located| !removed.contains(located.source.path()));
+}
+
+/// Texte d'un fichier source : surcharge du tampon si présente, sinon
+/// le disque. La clé est le chemin canonique (comme `visited`).
+fn read_source(path: &Path, overrides: &HashMap<PathBuf, String>) -> std::io::Result<String> {
+    let identity = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(text) = overrides.get(&identity) {
+        return Ok(text.clone());
+    }
+    fs::read_to_string(path)
+}
+
+/// Unité C compagnon d'un fichier de module : même chemin, extension `.c`,
+/// si ce fichier existe (`nova.md` §23.20).
+pub fn c_companion(path: &Path) -> Option<PathBuf> {
+    let companion = path.with_extension("c");
+    companion.is_file().then_some(companion)
+}
+
+/// Unités C compagnons du projet, dans l'ordre de chargement des modules.
+pub fn c_companions(project: &LoadedProject) -> Vec<PathBuf> {
+    project
+        .files
+        .iter()
+        .filter_map(|file| file.c_companion.clone())
+        .collect()
 }
 
 /// Répertoire de la bibliothèque standard : variable `NOVA_STDLIB`,
@@ -82,7 +235,7 @@ pub fn load(root: &Path) -> Result<LoadedProject, String> {
 fn std_dir() -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("NOVA_STDLIB") {
         let path = PathBuf::from(dir);
-        if path.join("mod.nova").is_file() {
+        if path.join(module_index()).is_file() {
             return Some(path);
         }
     }
@@ -96,20 +249,24 @@ fn std_dir() -> Option<PathBuf> {
     }
     candidates
         .into_iter()
-        .find(|dir| dir.join("mod.nova").is_file())
+        .find(|dir| dir.join(module_index()).is_file())
 }
 
-/// Charge `std/mod.nova` comme module `std` : ses déclarations `mod`
+/// Charge `std/mod.nx` comme module `std` : ses déclarations `mod`
 /// tirent le reste de la bibliothèque. Les `impl` de la std sont
 /// enregistrés globalement — leurs méthodes sont disponibles dans tout
 /// programme sans `use` (effet prélude) ; les fonctions et types libres
 /// s'importent par `use std::<module>` ou chemins qualifiés.
-fn load_std(visited: &mut HashSet<PathBuf>, project: &mut LoadedProject) {
+fn load_std(
+    overrides: &HashMap<PathBuf, String>,
+    visited: &mut HashSet<PathBuf>,
+    project: &mut LoadedProject,
+) {
     let Some(std) = std_dir() else {
         return;
     };
-    let entry = std.join("mod.nova");
-    let Ok(text) = fs::read_to_string(&entry) else {
+    let entry = std.join(module_index());
+    let Ok(text) = read_source(&entry, overrides) else {
         return;
     };
     load_file(
@@ -118,17 +275,20 @@ fn load_std(visited: &mut HashSet<PathBuf>, project: &mut LoadedProject) {
         vec!["std".to_string()],
         std,
         None,
+        overrides,
         visited,
         project,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_file(
     path: PathBuf,
     text: String,
     module_path: Vec<String>,
     module_dir: PathBuf,
     declared_at: Option<(SourceFile, Span, String)>,
+    overrides: &HashMap<PathBuf, String>,
     visited: &mut HashSet<PathBuf>,
     project: &mut LoadedProject,
 ) {
@@ -173,6 +333,7 @@ fn load_file(
         source: source.clone(),
         ast: parsed.file,
         module_path: module_path.clone(),
+        c_companion: c_companion(&path),
     });
 
     let mut declared_names = HashSet::new();
@@ -189,47 +350,17 @@ fn load_file(
             continue;
         }
 
-        let flat_path = module_dir.join(format!("{}.nova", declaration.name.name));
-        let directory_path = module_dir.join(&declaration.name.name).join("mod.nova");
-        let flat_exists = flat_path.is_file();
-        let directory_exists = directory_path.is_file();
-        let child_path = match (flat_exists, directory_exists) {
-            (true, true) => {
+        let child_path = match module_file(&module_dir, &declaration) {
+            Ok(path) => path,
+            Err(diagnostic) => {
                 project.diagnostics.push(LocatedDiagnostic {
                     source: source.clone(),
-                    diagnostic: Diagnostic::new(
-                        DiagnosticPhase::Semantic,
-                        declaration.span,
-                        format!(
-                            "module '{}' est ambigu : {} et {} existent",
-                            declaration.name.name,
-                            flat_path.display(),
-                            directory_path.display()
-                        ),
-                    ),
-                });
-                continue;
-            }
-            (true, false) => flat_path,
-            (false, true) => directory_path,
-            (false, false) => {
-                project.diagnostics.push(LocatedDiagnostic {
-                    source: source.clone(),
-                    diagnostic: Diagnostic::new(
-                        DiagnosticPhase::Semantic,
-                        declaration.span,
-                        format!(
-                            "fichier du module '{}' introuvable (attendu {} ou {})",
-                            declaration.name.name,
-                            flat_path.display(),
-                            directory_path.display()
-                        ),
-                    ),
+                    diagnostic: *diagnostic,
                 });
                 continue;
             }
         };
-        let child_text = match fs::read_to_string(&child_path) {
+        let child_text = match read_source(&child_path, overrides) {
             Ok(text) => text,
             Err(error) => {
                 project.diagnostics.push(LocatedDiagnostic {
@@ -252,9 +383,56 @@ fn load_file(
             child_module_path,
             child_module_dir,
             Some((source.clone(), declaration.span, declaration.name.name)),
+            overrides,
             visited,
             project,
         );
+    }
+}
+
+/// Fichier d'un module déclaré par `mod foo;` dans `module_dir` :
+/// `foo.nx` ou `foo/mod.nx`, l'un des deux exactement. Sinon, le diagnostic
+/// (ambiguïté, ou fichier introuvable avec une aide si un `foo.nova` de
+/// l'ancienne extension existe).
+fn module_file(module_dir: &Path, declaration: &ModDecl) -> Result<PathBuf, Box<Diagnostic>> {
+    let name = &declaration.name.name;
+    let flat_path = module_dir.join(format!("{name}.{SOURCE_EXTENSION}"));
+    let directory_path = module_dir.join(name).join(module_index());
+    match (flat_path.is_file(), directory_path.is_file()) {
+        (true, true) => Err(Box::new(Diagnostic::new(
+            DiagnosticPhase::Semantic,
+            declaration.span,
+            format!(
+                "module '{name}' est ambigu : {} et {} existent",
+                flat_path.display(),
+                directory_path.display()
+            ),
+        ))),
+        (true, false) => Ok(flat_path),
+        (false, true) => Ok(directory_path),
+        (false, false) => {
+            let mut diagnostic = Diagnostic::new(
+                DiagnosticPhase::Semantic,
+                declaration.span,
+                format!(
+                    "fichier du module '{name}' introuvable (attendu {} ou {})",
+                    flat_path.display(),
+                    directory_path.display()
+                ),
+            );
+            // un fichier à l'ancienne extension : indiquer le renommage
+            let legacy = [
+                flat_path.with_extension(LEGACY_EXTENSION),
+                directory_path.with_extension(LEGACY_EXTENSION),
+            ];
+            if let Some(old) = legacy.iter().find(|p| p.is_file()) {
+                diagnostic = diagnostic.with_help(format!(
+                    "{} existe : les sources NOVA portent désormais l'extension .{SOURCE_EXTENSION}",
+                    old.display()
+                ));
+            }
+            Err(Box::new(diagnostic))
+        }
     }
 }
 
@@ -427,6 +605,7 @@ fn build_catalog(files: &[ProjectFile]) -> Catalog {
             .insert(format!("core::ffi::{name}"), SymbolKind::Type);
     }
 
+    let mut ambiguous_locals: HashSet<String> = HashSet::new();
     for file in files {
         let module = join_path(&file.module_path);
         catalog.modules.insert(module.clone());
@@ -442,10 +621,17 @@ fn build_catalog(files: &[ProjectFile]) -> Catalog {
                     let enum_path = qualify(&file.module_path, &decl.name.name);
                     catalog.symbols.insert(enum_path.clone(), SymbolKind::Type);
                     for variant in &decl.variants {
-                        catalog.symbols.insert(
-                            format!("{enum_path}::{}", variant.name.name),
-                            SymbolKind::Variant,
-                        );
+                        let full = format!("{enum_path}::{}", variant.name.name);
+                        catalog.symbols.insert(full.clone(), SymbolKind::Variant);
+                        let local = qualify(&file.module_path, &variant.name.name);
+                        match catalog.local_variants.entry(local) {
+                            std::collections::hash_map::Entry::Occupied(taken) => {
+                                ambiguous_locals.insert(taken.key().clone());
+                            }
+                            std::collections::hash_map::Entry::Vacant(free) => {
+                                free.insert(full);
+                            }
+                        }
                     }
                 }
                 TopLevelItem::Interface(decl) => {
@@ -471,6 +657,9 @@ fn build_catalog(files: &[ProjectFile]) -> Catalog {
                 _ => {}
             }
         }
+    }
+    for name in ambiguous_locals {
+        catalog.local_variants.remove(&name);
     }
     catalog
 }
@@ -535,6 +724,14 @@ fn resolve_reference(
                 (local, &segments[1..])
             } else if catalog.kind(first).is_some() || catalog.modules.contains(first) {
                 (first.clone(), &segments[1..])
+            } else if let Some(variant) = catalog
+                .local_variants
+                .get(&local)
+                .filter(|_| segments.len() == 1)
+            {
+                // variante nue d'un enum du module courant : elle prime sur
+                // celle, de même nom, d'un autre module (`Other` et `std::io`)
+                return Some((variant.clone(), SymbolKind::Variant));
             } else {
                 return None;
             }
@@ -794,6 +991,9 @@ fn normalize_statement(
             normalize_expr(scrutinee, current, aliases, catalog);
             for arm in arms {
                 normalize_pattern(&mut arm.pattern, current, aliases, catalog);
+                if let Some(guard) = &mut arm.guard {
+                    normalize_expr(guard, current, aliases, catalog);
+                }
                 match &mut arm.body {
                     MatchArmBody::Block(block) => normalize_block(block, current, aliases, catalog),
                     MatchArmBody::Expr(expr) => normalize_expr(expr, current, aliases, catalog),
@@ -884,12 +1084,27 @@ fn normalize_expr(
     }
 }
 
+/// `x.m(..)` arrive comme le chemin `[x, m]`, que rien ne distingue de
+/// `x::m(..)` dans l'AST. Quand `x` est une liaison locale (ou `self`) et que
+/// les deux segments sont séparés par un seul caractère (le `.`, pas `::`),
+/// c'est un appel de méthode : le requalifier en fonction libre de même nom
+/// (`self.int(5)` → `int(5)`) changerait le programme sans le dire.
+fn is_receiver_call_path(path: &crate::ast::Path, catalog: &Catalog) -> bool {
+    let [first, second] = path.segments.as_slice() else {
+        return false;
+    };
+    second.span.start == first.span.end + 1 && catalog.locals.borrow().contains(&first.name)
+}
+
 fn normalize_call_path(
     path: &mut crate::ast::Path,
     current: &[String],
     aliases: &HashMap<String, String>,
     catalog: &Catalog,
 ) {
+    if is_receiver_call_path(path, catalog) {
+        return;
+    }
     let Some((resolved, kind)) = resolve_reference(path, current, aliases, catalog) else {
         return;
     };
@@ -960,7 +1175,20 @@ fn normalize_pattern(
                 normalize_pattern(arg, current, aliases, catalog);
             }
         }
-        Pattern::Wildcard { .. } | Pattern::Literal { .. } | Pattern::Binding { .. } => {}
+        Pattern::Struct { path, fields, .. } => {
+            if let Some((resolved, SymbolKind::Type)) =
+                resolve_reference(path, current, aliases, catalog)
+            {
+                replace_path(path, &[resolved]);
+            }
+            for field in fields {
+                normalize_pattern(&mut field.pattern, current, aliases, catalog);
+            }
+        }
+        Pattern::Wildcard { .. }
+        | Pattern::Literal { .. }
+        | Pattern::Range { .. }
+        | Pattern::Binding { .. } => {}
     }
 }
 

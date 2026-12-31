@@ -1,0 +1,38 @@
+// V2.4 — `std::filesystem` : écrire, compléter, relire, lister, supprimer
+// (le lanceur exécute le programme dans un répertoire temporaire vide).
+// sortie: 8 true
+// sortie: un
+// sortie: deux
+// sortie:
+// sortie: 1 false
+// sortie: introuvable
+use std::filesystem;
+use std::collections::vec::Vec;
+
+fn principal() -> Result<i32, std::io::IoError> {
+    filesystem::create_dir("rep")?
+    let n = filesystem::write("rep/f.txt", "un\n")?
+    let m = filesystem::append("rep/f.txt", "deux\n")?
+    print(n + m, filesystem::is_file("rep/f.txt"))
+    let texte = filesystem::read_to_string("rep/f.txt")?
+    print(texte)
+    let noms = filesystem::read_dir("rep")?
+    filesystem::remove_file("rep/f.txt")?
+    filesystem::remove_dir("rep")?
+    print(noms.len(), filesystem::exists("rep"))
+    match filesystem::read_to_string("rep/f.txt") {
+        Ok(t) => print(t)
+        Err(e) => print("introuvable")
+    }
+    return Ok(0)
+}
+
+fn main() -> i32 {
+    match principal() {
+        Ok(c) => { return c }
+        Err(e) => {
+            print(e.message())
+            return 1
+        }
+    }
+}

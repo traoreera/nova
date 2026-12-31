@@ -1,0 +1,229 @@
+// Processus (POSIX, testé sur Linux) : lancer une commande, attendre sa
+// fin, capturer ses sorties, quitter le programme.
+//
+//   use std::process::Command;
+//   let mut cc = Command::new("cc")
+//   cc.arg("-c")
+//   cc.arg("main.c")
+//   cc.current_dir("build")
+//   cc.env("LANG", "C")
+//   match cc.output() {
+//       Ok(out) => { if !out.success() { print(out.stderr) } },
+//       Err(e) => { print("lancement impossible :", e.message()) },
+//   }
+//
+// Le programme est cherché dans `PATH` (celui du programme, pas celui
+// modifié par `env`). Le répertoire courant, l'environnement et l'entrée
+// standard sont hérités, sauf `current_dir`/`env`/`env_remove`/`env_clear`.
+// Sans capture (`status`), les sorties du processus vont directement sur
+// celles du programme. Une commande sans effet de bord se lance aussi sans
+// liaison : `Command::new("true").status()`.
+
+mod sys;
+
+use std::collections::vec::Vec;
+use std::io;
+use std::io::IoError;
+
+// ----- fonctions C de l'unité compagnon `mod.c` (nova.md §23.20) -----
+
+@extern("C")
+fn nova_rt_process_spawn(
+    argv: *mut *mut u8,
+    argc: i64,
+    capture: i32,
+    cwd: *mut u8,
+    env_changes: *mut *mut u8,
+    env_count: i64,
+    env_clear: i32,
+) -> *mut u8
+
+@extern("C")
+fn nova_rt_process_wait(process: *mut u8) -> i32
+
+@extern("C")
+fn nova_rt_process_stdout(process: *mut u8) -> *mut u8
+
+@extern("C")
+fn nova_rt_process_stdout_len(process: *mut u8) -> i64
+
+@extern("C")
+fn nova_rt_process_stderr(process: *mut u8) -> *mut u8
+
+@extern("C")
+fn nova_rt_process_stderr_len(process: *mut u8) -> i64
+
+@extern("C")
+fn nova_rt_process_free(process: *mut u8)
+
+// Résultat d'une commande dont les sorties ont été capturées.
+struct Output {
+    // code de sortie ; 128 + n si le processus a été tué par le signal n
+    code: i32,
+    stdout: string,
+    stderr: string,
+}
+
+impl Output {
+    // Vrai si le code de sortie est 0.
+    fn success(&self) -> bool {
+        return self.code == 0
+    }
+}
+
+// Commande à lancer : programme puis arguments, gardés en chaînes C, avec
+// le répertoire (`""` : celui du programme) et les modifications de
+// l'environnement (`CLÉ=valeur` définit, `CLÉ` seule retire), dans l'ordre.
+struct Command {
+    words: Vec<Vec<u8>>,
+    dir: Vec<u8>,
+    env_changes: Vec<Vec<u8>>,
+    env_clear: bool,
+}
+
+// Copie NUL-terminée de `key`, suivie de `=` et `value` si `value` est
+// fournie.
+fn env_entry(key: &str, value: Option<&str>) -> Vec<u8> {
+    let mut entry = io::c_string(key)
+    let nul = entry.pop()
+    match value {
+        Some(text) => {
+            entry.push(61)
+            let tail = io::c_string(text)
+            let mut i: usize = 0
+            while i < tail.len() {
+                entry.push(*tail.get(i))
+                i += 1
+            }
+        },
+        None => { entry.push(0) },
+    }
+    return entry
+}
+
+impl Command {
+    // Commande qui lancera `program` sans argument.
+    fn new(program: &str) -> Command {
+        let mut words: Vec<Vec<u8>> = Vec::new()
+        words.push(io::c_string(program))
+        return Command {
+            words: words,
+            dir: io::c_string(""),
+            env_changes: Vec::new(),
+            env_clear: false,
+        }
+    }
+
+    // Lance le processus dans le répertoire `dir` (introuvable :
+    // `IoError::NotFound` au lancement).
+    fn current_dir(&mut self, dir: &str) {
+        self.dir = io::c_string(dir)
+    }
+
+    // Définit la variable d'environnement `key` pour le processus.
+    fn env(&mut self, key: &str, value: &str) {
+        let changes = &mut self.env_changes
+        changes.push(env_entry(key, Some(value)))
+    }
+
+    // Retire la variable d'environnement `key` pour le processus.
+    fn env_remove(&mut self, key: &str) {
+        let changes = &mut self.env_changes
+        changes.push(env_entry(key, None))
+    }
+
+    // Part d'un environnement vide au lieu de celui du programme (les
+    // `env` déjà ou ensuite donnés s'appliquent quand même).
+    fn env_clear(&mut self) {
+        self.env_clear = true
+    }
+
+    // Ajoute un argument (transmis tel quel, sans interprétation par un shell).
+    fn arg(&mut self, value: &str) {
+        let words = &mut self.words
+        words.push(io::c_string(value))
+    }
+
+    // Lance la commande, sorties héritées, et attend sa fin ; rend son code
+    // de sortie (`IoError::NotFound` si le programme est introuvable).
+    fn status(&self) -> Result<i32, IoError> {
+        let process = self.spawn(0)?
+        let mut code: i32 = 0
+        unsafe {
+            code = nova_rt_process_wait(process)
+            nova_rt_process_free(process)
+        }
+        if code < 0 {
+            return Err(io::last_error())
+        }
+        return Ok(code)
+    }
+
+    // Lance la commande en capturant ses sorties standard et d'erreur, et
+    // attend sa fin.
+    fn output(&self) -> Result<Output, IoError> {
+        let process = self.spawn(1)?
+        let mut code: i32 = 0
+        let mut out: string = String.from("")
+        let mut err: string = String.from("")
+        unsafe {
+            code = nova_rt_process_wait(process)
+            let out_len: i64 = nova_rt_process_stdout_len(process)
+            if out_len > 0 {
+                out = mem.string_from_raw(nova_rt_process_stdout(process), out_len)
+            }
+            let err_len: i64 = nova_rt_process_stderr_len(process)
+            if err_len > 0 {
+                err = mem.string_from_raw(nova_rt_process_stderr(process), err_len)
+            }
+            nova_rt_process_free(process)
+        }
+        if code < 0 {
+            return Err(io::last_error())
+        }
+        return Ok(Output { code: code, stdout: out, stderr: err })
+    }
+
+    // Démarre le processus ; `capture` non nul redirige ses sorties.
+    fn spawn(&self, capture: i32) -> Result<*mut u8, IoError> {
+        let words = &self.words
+        let count: usize = words.len()
+        let mut pointers: Vec<*mut u8> = Vec::with_capacity(count)
+        let mut i: usize = 0
+        while i < count {
+            let word: &Vec<u8> = words.get(i)
+            pointers.push(word.ptr)
+            i += 1
+        }
+        let changes = &self.env_changes
+        let change_count: usize = changes.len()
+        let mut entries: Vec<*mut u8> = Vec::with_capacity(change_count + 1)
+        let mut j: usize = 0
+        while j < change_count {
+            let change: &Vec<u8> = changes.get(j)
+            entries.push(change.ptr)
+            j += 1
+        }
+        let dir = &self.dir
+        let mut clear: i32 = 0
+        if self.env_clear {
+            clear = 1
+        }
+        let mut process: *mut u8 = *pointers.get(0)
+        unsafe {
+            let argc: i64 = try_as<i64>(count).unwrap()
+            let envc: i64 = try_as<i64>(change_count).unwrap()
+            process = nova_rt_process_spawn(pointers.ptr, argc, capture, dir.ptr, entries.ptr, envc, clear)
+        }
+        if mem.is_null(process) {
+            return Err(io::last_error())
+        }
+        return Ok(process)
+    }
+}
+
+// Termine immédiatement le programme avec le code `code`. Les sorties de
+// `print` sont vidées, mais aucun destructeur ne s'exécute.
+fn exit(code: i32) {
+    unsafe { sys::exit(code) }
+}

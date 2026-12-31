@@ -1,0 +1,22 @@
+// §22.4 — une variante nue se résout d'abord dans les enums du module qui la
+// nomme : `Other` du programme n'est pas ambigu avec `std::io::IoError::Other`,
+// que la std emploie elle-même sans qualification.
+// sortie: 1 4 0
+enum Genre {
+    Other,
+    Autre(i64),
+}
+
+fn valeur(g: Genre) -> i64 {
+    match g {
+        Other => { return 1 }
+        Autre(n) => { return n }
+    }
+}
+
+fn main() -> i32 {
+    let a = Other
+    let b = Autre(4)
+    print(valeur(a), valeur(b), 0)
+    return 0
+}

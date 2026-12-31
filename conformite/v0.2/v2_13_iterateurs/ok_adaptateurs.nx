@@ -1,0 +1,98 @@
+// §23.47 — adaptateurs et consommateurs de `Iterator<T>` : `map`, `filter`,
+// `filter_map`, `enumerate`, `zip`, `take`, `skip`, `step_by`, `chain`, `peekable`,
+// `take_while`, `skip_while`, `inspect`, puis `collect`, `count`, `fold`, `last`,
+// `nth`, `any`, `all`, `find`, `position`, `sum_i64`, `min_of`, `max_of`. Les
+// rappels sont des pointeurs de fonction (pas de fermetures).
+// sortie: 0 2 4 6 8
+// sortie: 10 55
+// sortie: 2 12
+// sortie: 2 3 5
+// sortie: 4 10
+// sortie: 0
+// sortie: 0
+// sortie: 3 1 9
+// sortie: 0 0 true 6
+// sortie: 6 9 42
+use std::collections::vec::Vec;
+use std::iter;
+use std::iter::Iterator;
+use std::text::StringBuilder;
+
+fn double(x: i64) -> i64 {
+    return x * 2
+}
+
+fn est_pair(x: &i64) -> bool {
+    return *x % 2 == 0
+}
+
+fn petit(x: &i64) -> bool {
+    return *x < 4
+}
+
+fn plus_de_dix(x: &i64) -> bool {
+    return *x > 10
+}
+
+fn somme(a: i64, b: i64) -> i64 {
+    return a + b
+}
+
+fn impair_au_carre(x: i64) -> Option<i64> {
+    if x % 2 == 1 {
+        return Some(x * x)
+    }
+    return None
+}
+
+fn oui(b: bool) -> i64 {
+    if b {
+        return 1
+    }
+    return 0
+}
+
+fn montrer(vec: &Vec<i64>) {
+    let mut sortie = StringBuilder::new()
+    let mut i: usize = 0
+    while i < vec.len() {
+        if i > 0 {
+            sortie.push_str(" ")
+        }
+        let chiffres: string = std::text::from_i64(*vec.get(i))
+        sortie.push_str(&chiffres)
+        i += 1
+    }
+    print(sortie.to_string())
+}
+
+fn main() -> i32 {
+    let d: Vec<i64> = iter::range(0, 5).map(double).collect()
+    montrer(&d)
+    let n: usize = iter::range(0, 20).filter(est_pair).count()
+    let total: i64 = iter::range(1, 11).fold(0, somme)
+    print(n, total)
+    let numerotes: Vec<iter::Indexed<i64>> = iter::range(10, 13).enumerate().collect()
+    print(numerotes.get(2).index, numerotes.get(2).value)
+    let t: Vec<i64> = iter::range(0, 100).skip(3).take(4).step_by(2).collect()
+    print(t.len(), *t.get(0), *t.get(1))
+    let c: Vec<i64> = iter::range(0, 2).chain(iter::range(10, 12)).collect()
+    print(c.len(), *c.get(2))
+    let mut p = iter::range(0, 3).peekable()
+    match p.peek() {
+        Some(x) => { print(*x) },
+        None => { print(-1) },
+    }
+    print(p.next().unwrap())
+    let carres: Vec<i64> = iter::range(0, 6).filter_map(impair_au_carre).collect()
+    print(carres.len(), *carres.get(0), *carres.get(1))
+    let mut it = iter::range(0, 10)
+    let mut autre = iter::range(0, 5)
+    let mut troisieme = iter::range(5, 9)
+    print(oui(it.any(plus_de_dix)), oui(autre.all(petit)), iter::range(0, 5).position(plus_de_dix).is_none(), troisieme.nth(1).unwrap())
+    let m: i64 = iter::sum_i64(iter::range(1, 4))
+    let grand: i64 = iter::max_of(iter::range(0, 10)).unwrap()
+    let dernier: i64 = iter::range(40, 43).last().unwrap()
+    print(m, grand, dernier)
+    return 0
+}

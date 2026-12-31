@@ -1,0 +1,28 @@
+// §23.53 — une méthode appelée sur `&&Vec<_>` lit le vecteur, pas l'adresse de
+// la référence ; une vue `&str` appelle les méthodes de `string`.
+// sortie: 2
+// sortie: 3
+use std::collections::vec::Vec;
+use std::fmt::Display;
+use std::fmt::Formatter;
+
+fn longueur(v: &&Vec<i64>) -> usize {
+    return v.len()
+}
+
+fn mesure(texte: &str) -> usize {
+    let vide = Formatter::new()
+    let rempli = texte.fmt_to(vide, "")
+    let sortie: string = rempli.finish()
+    return mem.str_len(&sortie)
+}
+
+fn main() -> i32 {
+    let mut a: Vec<i64> = Vec::new()
+    a.push(1)
+    a.push(2)
+    let r = &a
+    print(longueur(&r))
+    print(mesure("abc"))
+    return 0
+}

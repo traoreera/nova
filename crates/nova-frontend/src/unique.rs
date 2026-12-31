@@ -52,6 +52,7 @@ pub fn declared_names(function: &FunctionDecl) -> std::collections::HashSet<Stri
                 out.insert(name.name.clone());
             }
             Pattern::TupleVariant { args, .. } => args.iter().for_each(|a| pattern(a, out)),
+            Pattern::Struct { fields, .. } => fields.iter().for_each(|f| pattern(&f.pattern, out)),
             _ => {}
         }
     }
@@ -251,6 +252,9 @@ impl Renamer {
                 for arm in arms {
                     self.scoped(|this| {
                         this.pattern(&mut arm.pattern);
+                        if let Some(guard) = &mut arm.guard {
+                            this.expr(guard);
+                        }
                         match &mut arm.body {
                             MatchArmBody::Block(block) => this.block(block),
                             MatchArmBody::Expr(expr) => this.expr(expr),
@@ -290,7 +294,15 @@ impl Renamer {
                     self.pattern(arg);
                 }
             }
-            Pattern::Wildcard { .. } | Pattern::Literal { .. } | Pattern::Path(_) => {}
+            Pattern::Struct { fields, .. } => {
+                for field in fields {
+                    self.pattern(&mut field.pattern);
+                }
+            }
+            Pattern::Wildcard { .. }
+            | Pattern::Literal { .. }
+            | Pattern::Range { .. }
+            | Pattern::Path(_) => {}
         }
     }
 

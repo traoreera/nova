@@ -1,0 +1,199 @@
+// Poly1305 (RFC 8439 §2.5, nova.md §23.44) : authentificateur à usage unique.
+//
+// Arithmétique modulo 2^130 - 5 sur cinq limbes de 26 bits dans des `u64`
+// (les produits de deux limbes restent sous 2^58, leur somme sous 2^61) ;
+// pas de `u128`. Le calcul n'a ni branche ni accès mémoire dépendants des
+// données secrètes, mais il n'a pas été audité. La clé de 32 octets ne doit
+// servir qu'une fois (c'est ChaCha20 qui la dérive, voir `crypto::chacha`).
+//
+// Usage :
+//   use std::crypto::poly1305;
+//   let etiquette = poly1305::mac(&cle, &message)?   // 16 octets
+
+use std::collections::vec::Vec;
+use std::crypto;
+use std::crypto::CryptoError;
+
+// Mot de 32 bits petit-boutiste de `block` à l'octet `at`, élargi en `u64`.
+fn word(block: [u8; 16], at: usize) -> u64 {
+    return (block[at] as u64) | ((block[at + 1] as u64) << 8) | ((block[at + 2] as u64) << 16) | ((block[at + 3] as u64) << 24)
+}
+
+// Cinq limbes de 26 bits d'un bloc de 128 bits (plus `high` au bit 128).
+fn limbs(block: [u8; 16], high: u64) -> [u64; 5] {
+    let t0 = word(block, 0)
+    let t1 = word(block, 4)
+    let t2 = word(block, 8)
+    let t3 = word(block, 12)
+    return [
+        t0 & 0x3ffffff,
+        ((t0 >> 26) | (t1 << 6)) & 0x3ffffff,
+        ((t1 >> 20) | (t2 << 12)) & 0x3ffffff,
+        ((t2 >> 14) | (t3 << 18)) & 0x3ffffff,
+        (t3 >> 8) | high,
+    ]
+}
+
+// Propage les retenues des limbes de `h` (la retenue du dernier rentre
+// multipliée par 5, car 2^130 = 5 modulo p).
+fn carry(h: [u64; 5]) -> [u64; 5] {
+    let mut o = h
+    let mut c = o[1] >> 26
+    o[1] = o[1] & 0x3ffffff
+    o[2] = o[2] + c
+    c = o[2] >> 26
+    o[2] = o[2] & 0x3ffffff
+    o[3] = o[3] + c
+    c = o[3] >> 26
+    o[3] = o[3] & 0x3ffffff
+    o[4] = o[4] + c
+    c = o[4] >> 26
+    o[4] = o[4] & 0x3ffffff
+    o[0] = o[0] + c * 5
+    c = o[0] >> 26
+    o[0] = o[0] & 0x3ffffff
+    o[1] = o[1] + c
+    return o
+}
+
+// Étiquette de 16 octets de `message` sous la clé de 32 octets `key` (r puis
+// s, RFC 8439 §2.5). `InvalidKeyLength` si la clé n'a pas 32 octets.
+fn mac(key: &Vec<u8>, message: &Vec<u8>) -> Result<Vec<u8>, CryptoError> {
+    if key.len() != 32 {
+        return Err(CryptoError::InvalidKeyLength)
+    }
+    // r : les 16 premiers octets, « bridés » (§2.5.1)
+    let mut rb: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let mut i: usize = 0
+    while i < 16 {
+        rb[i] = *key.get(i)
+        i += 1
+    }
+    rb[3] = rb[3] & 15
+    rb[7] = rb[7] & 15
+    rb[11] = rb[11] & 15
+    rb[15] = rb[15] & 15
+    rb[4] = rb[4] & 252
+    rb[8] = rb[8] & 252
+    rb[12] = rb[12] & 252
+    let r = limbs(rb, 0)
+    let r0 = r[0]
+    let r1 = r[1]
+    let r2 = r[2]
+    let r3 = r[3]
+    let r4 = r[4]
+    let s1 = r1 * 5
+    let s2 = r2 * 5
+    let s3 = r3 * 5
+    let s4 = r4 * 5
+    let mut h0: u64 = 0
+    let mut h1: u64 = 0
+    let mut h2: u64 = 0
+    let mut h3: u64 = 0
+    let mut h4: u64 = 0
+    let mut pos: usize = 0
+    while pos < message.len() {
+        let mut block: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let mut n: usize = message.len() - pos
+        let mut high: u64 = 0x1000000
+        if n >= 16 {
+            n = 16
+        } else {
+            // dernier bloc partiel : un octet 1 puis des zéros, sans bit 128
+            block[n] = 1
+            high = 0
+        }
+        i = 0
+        while i < n {
+            block[i] = *message.get(pos + i)
+            i += 1
+        }
+        let m = limbs(block, high)
+        h0 = h0 + m[0]
+        h1 = h1 + m[1]
+        h2 = h2 + m[2]
+        h3 = h3 + m[3]
+        h4 = h4 + m[4]
+        let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1
+        let mut d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2
+        let mut d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3
+        let mut d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4
+        let mut d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0
+        let mut c = d0 >> 26
+        h0 = d0 & 0x3ffffff
+        d1 = d1 + c
+        c = d1 >> 26
+        h1 = d1 & 0x3ffffff
+        d2 = d2 + c
+        c = d2 >> 26
+        h2 = d2 & 0x3ffffff
+        d3 = d3 + c
+        c = d3 >> 26
+        h3 = d3 & 0x3ffffff
+        d4 = d4 + c
+        c = d4 >> 26
+        h4 = d4 & 0x3ffffff
+        h0 = h0 + c * 5
+        c = h0 >> 26
+        h0 = h0 & 0x3ffffff
+        h1 = h1 + c
+        pos += 16
+    }
+    // réduction complète : deux passes de retenues, puis h ou h - p
+    let h = carry(carry([h0, h1, h2, h3, h4]))
+    let mut g0 = h[0] + 5
+    let mut c = g0 >> 26
+    g0 = g0 & 0x3ffffff
+    let mut g1 = h[1] + c
+    c = g1 >> 26
+    g1 = g1 & 0x3ffffff
+    let mut g2 = h[2] + c
+    c = g2 >> 26
+    g2 = g2 & 0x3ffffff
+    let mut g3 = h[3] + c
+    c = g3 >> 26
+    g3 = g3 & 0x3ffffff
+    let g4 = h[4] + c
+    // g4 a le bit 26 si h + 5 >= 2^130, c'est-à-dire h >= p
+    let take = (g4 >> 26) & 1
+    let zero: u64 = 0
+    let mask = zero - take
+    let keep = ~mask
+    let f0 = (h[0] & keep) | (g0 & mask)
+    let f1 = (h[1] & keep) | (g1 & mask)
+    let f2 = (h[2] & keep) | (g2 & mask)
+    let f3 = (h[3] & keep) | (g3 & mask)
+    let f4 = (h[4] & keep) | ((g4 & 0x3ffffff) & mask)
+    // 128 bits bas de h, puis + s modulo 2^128
+    let low = f0 | (f1 << 26) | (f2 << 52)
+    let high = (f2 >> 12) | (f3 << 14) | (f4 << 40)
+    let mut s_low: u64 = 0
+    let mut s_high: u64 = 0
+    let mut out: Vec<u8> = Vec::with_capacity(16)
+    let mut k: u64 = 0
+    while k < 8 {
+        let at: usize = 16 + (try_as<usize>(k).unwrap())
+        let lo_byte: u8 = *key.get(at)
+        let hi_byte: u8 = *key.get(at + 8)
+        s_low = s_low | ((lo_byte as u64) << (8 * k))
+        s_high = s_high | ((hi_byte as u64) << (8 * k))
+        k += 1
+    }
+    let sum_low = low + s_low
+    let mut carry_out: u64 = 0
+    if sum_low < low {
+        carry_out = 1
+    }
+    let sum_high = high + s_high + carry_out
+    k = 0
+    while k < 8 {
+        out.push(crypto::low_byte_u64(sum_low >> (8 * k)))
+        k += 1
+    }
+    k = 0
+    while k < 8 {
+        out.push(crypto::low_byte_u64(sum_high >> (8 * k)))
+        k += 1
+    }
+    return Ok(out)
+}

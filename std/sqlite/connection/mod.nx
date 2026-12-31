@@ -1,0 +1,216 @@
+// Ouverture, exécution et transactions.
+use std::io;
+use std::io::Done;
+use std::sqlite::sys;
+use std::sqlite::SqliteError;
+use std::sqlite::Options;
+use std::sqlite::Connection;
+use std::sqlite::Statement;
+use std::sqlite::failure;
+use std::sqlite::null_ptr;
+use std::sqlite::nova_rt_sqlite_open;
+use std::sqlite::nova_rt_sqlite_exec;
+use std::sqlite::nova_rt_sqlite_prepare;
+use std::sqlite::err::error_from;
+use std::sqlite::err::check;
+
+impl Options {
+    // Réglages par défaut : lecture-écriture, base créée si absente, clés
+    // étrangères actives, attente de 15 s sur une base verrouillée, journal WAL.
+    fn new(path: &str) -> Options {
+        return Options {
+            path: String.from(path),
+            readonly: false,
+            create_if_missing: true,
+            timeout_ms: 15000,
+            foreign_keys: true,
+            wal: true,
+        }
+    }
+}
+
+impl Connection {
+    fn open(path: &str) -> Result<Connection, SqliteError> {
+        return Connection::open_with(Options::new(path))
+    }
+
+    fn open_with(options: Options) -> Result<Connection, SqliteError> {
+        let mut flags: i32 = 6 // lecture-écriture + création
+        if options.readonly {
+            flags = 1
+        } else if !options.create_if_missing {
+            flags = 2
+        }
+        let path_c = io::c_string(&options.path)
+        let mut db: *mut u8 = null_ptr()
+        let mut rc: i32 = 0
+        unsafe {
+            rc = nova_rt_sqlite_open(path_c.ptr, try_as<i64>(mem.str_len(&options.path)).unwrap(), &mut db, flags)
+        }
+        if rc == -1 {
+            return Err(failure(21, "chemin contenant un octet NUL"))
+        }
+        // à partir d'ici, tout retour d'erreur ferme la base (drop)
+        let mut conn = Connection { handle: db }
+        if rc != 0 {
+            return Err(error_from(db, rc))
+        }
+        unsafe { sys::sqlite3_busy_timeout(db, options.timeout_ms) }
+        if options.foreign_keys {
+            conn.execute("PRAGMA foreign_keys = ON")?
+        }
+        if options.wal && !options.readonly {
+            conn.execute("PRAGMA journal_mode = WAL")?
+            conn.execute("PRAGMA synchronous = NORMAL")?
+        }
+        return Ok(conn)
+    }
+
+    fn check_open(&self) -> Result<Done, SqliteError> {
+        if mem.is_null(self.handle) {
+            return Err(failure(21, "connexion fermée"))
+        }
+        return Ok(Done { })
+    }
+
+    fn is_open(&self) -> bool {
+        return !mem.is_null(self.handle)
+    }
+
+    // Exécute une ou plusieurs instructions sans paramètres ni résultat.
+    // Ne jamais y coller des données : utiliser prepare + bind_*. Un octet NUL
+    // dans le texte est refusé (code 21) plutôt que de tronquer le SQL.
+    fn execute(&mut self, sql: &str) -> Result<Done, SqliteError> {
+        self.check_open()?
+        let sql_c = io::c_string(sql)
+        let mut rc: i32 = 0
+        unsafe { rc = nova_rt_sqlite_exec(self.handle, sql_c.ptr, try_as<i64>(mem.str_len(sql)).unwrap()) }
+        if rc == -1 {
+            return Err(failure(21, "SQL contenant un octet NUL"))
+        }
+        return check(self.handle, rc)
+    }
+
+    // Compile une instruction, à réutiliser autant de fois que voulu.
+    fn prepare(&mut self, sql: &str) -> Result<Statement, SqliteError> {
+        self.check_open()?
+        let mut stmt: *mut u8 = null_ptr()
+        let mut rc: i32 = 0
+        unsafe {
+            rc = nova_rt_sqlite_prepare(self.handle, mem.cast<u8>(mem.str_ptr(sql)), try_as<i64>(mem.str_len(sql)).unwrap(), &mut stmt)
+        }
+        if rc == -1 {
+            return Err(failure(21, "SQL contenant un octet NUL"))
+        }
+        if rc == 21 {
+            return Err(failure(21, "prepare attend exactement une instruction SQL"))
+        }
+        if rc != 0 {
+            return Err(error_from(self.handle, rc))
+        }
+        return Ok(Statement { handle: stmt })
+    }
+
+    // Lignes modifiées par le dernier INSERT/UPDATE/DELETE terminé.
+    fn changes(&self) -> i32 {
+        if mem.is_null(self.handle) {
+            return 0
+        }
+        unsafe { return sys::sqlite3_changes(self.handle) }
+    }
+
+    // Lignes modifiées depuis l'ouverture de la connexion.
+    fn total_changes(&self) -> i32 {
+        if mem.is_null(self.handle) {
+            return 0
+        }
+        unsafe { return sys::sqlite3_total_changes(self.handle) }
+    }
+
+    fn last_insert_rowid(&self) -> i64 {
+        if mem.is_null(self.handle) {
+            return 0
+        }
+        unsafe { return sys::sqlite3_last_insert_rowid(self.handle) }
+    }
+
+    // Attente (en ms) quand la base est verrouillée par une autre connexion ;
+    // 0 désactive l'attente (erreur `Busy` immédiate).
+    fn busy_timeout(&mut self, ms: i32) -> Result<Done, SqliteError> {
+        self.check_open()?
+        let mut rc: i32 = 0
+        unsafe { rc = sys::sqlite3_busy_timeout(self.handle, ms) }
+        return check(self.handle, rc)
+    }
+
+    fn in_transaction(&self) -> bool {
+        if mem.is_null(self.handle) {
+            return false
+        }
+        unsafe { return sys::sqlite3_get_autocommit(self.handle) == 0 }
+    }
+
+    // BEGIN IMMEDIATE : prend tout de suite le verrou d'écriture.
+    fn begin(&mut self) -> Result<Done, SqliteError> {
+        return self.execute("BEGIN IMMEDIATE")
+    }
+
+    fn commit(&mut self) -> Result<Done, SqliteError> {
+        return self.execute("COMMIT")
+    }
+
+    fn rollback(&mut self) -> Result<Done, SqliteError> {
+        return self.execute("ROLLBACK")
+    }
+
+    // Annule la transaction en cours s'il y en a une, sans masquer l'erreur
+    // qui a provoqué l'annulation.
+    fn abort(&mut self) {
+        if self.in_transaction() {
+            match self.rollback() {
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+    }
+
+    // Tout ou rien : COMMIT si `work` réussit, ROLLBACK sinon.
+    // NOVA n'ayant pas de fermetures, les données passent par `context`.
+    fn transaction<T>(&mut self, context: &T, work: fn(&mut Connection, &T) -> Result<Done, SqliteError>) -> Result<Done, SqliteError> {
+        self.begin()?
+        match work(&mut *self, context) {
+            Ok(_) => {}
+            Err(e) => {
+                self.abort()
+                return Err(e)
+            }
+        }
+        match self.commit() {
+            Ok(_) => {}
+            Err(e) => {
+                self.abort()
+                return Err(e)
+            }
+        }
+        return Ok(Done { })
+    }
+
+    // Ferme la base ; sans effet si elle est déjà fermée. Les requêtes encore
+    // vivantes restent utilisables jusqu'à leur destruction (`sqlite3_close_v2`).
+    fn close(&mut self) -> Result<Done, SqliteError> {
+        if mem.is_null(self.handle) {
+            return Ok(Done { })
+        }
+        let mut rc: i32 = 0
+        unsafe { rc = sys::sqlite3_close_v2(self.handle) }
+        check(self.handle, rc)?
+        self.handle = null_ptr()
+        return Ok(Done { })
+    }
+
+    fn drop(&mut self) {
+        if !mem.is_null(self.handle) {
+            unsafe { sys::sqlite3_close_v2(self.handle) }
+        }
+    }
+}

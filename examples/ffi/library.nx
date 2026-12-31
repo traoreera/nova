@@ -1,0 +1,21 @@
+// Bibliothèque NOVA exposée à C : `nova header` en tire les déclarations
+// des fonctions `@export("C")` et des structures `@repr(C)`.
+//   nova header examples/ffi/library.nova -o library.h
+
+@repr(C)
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+@export("C")
+fn nova_double(value: i32) -> i32 {
+    return value * 2
+}
+
+@export("C")
+fn point_sum(p: *const Point) -> i32 {
+    let mut total: i32 = 0
+    unsafe { total = (*p).x + (*p).y }
+    return total
+}

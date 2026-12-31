@@ -1,0 +1,736 @@
+// Expressions rationnelles à temps linéaire (nova.md §23.NN) : sous-ensemble
+// de RE2 / `regex` de Rust, sans référence arrière ni anticipation.
+//
+//   use std::regex::Regex;
+//   match Regex::new("(?P<annee>\\d{4})-(?P<mois>\\d{2})") {
+//       Ok(re) => {
+//           match re.captures("date: 2024-05-17") {
+//               Some(caps) => {
+//                   print(caps.text(1).unwrap(), caps.name("mois").unwrap().start)  // 2024 ...
+//               },
+//               None => { },
+//           }
+//           print(re.replace_all("2024-05 et 1999-12", "$mois/$annee"))     // 05/2024 et 12/1999
+//       },
+//       Err(e) => { print(e.describe()) },
+//   }
+//
+// La recherche est une machine de Pike : UN passage sur le texte, en temps
+// O(texte × programme) pour tout motif (`(a+)+b`, `(a*)*c`, `(x+x+)+y`…), avec
+// une mémoire de travail qui ne dépend que du programme et du nombre de
+// captures. Un `Regex` est immuable une fois construit : il se partage entre
+// threads en lecture (`Shared<Regex>`), chaque recherche alloue sa propre
+// mémoire de travail.
+//
+// Le texte et le motif sont de l'UTF-8 lu point de code par point de code ; un
+// octet invalide ne correspond à rien (ni `.`, ni classe niée) et n'est jamais
+// lu hors borne. Les positions rendues sont des indices d'octets.
+
+use std::collections::vec::Vec;
+use std::text;
+use std::text::StringBuilder;
+use std::regex::syntax::Syntax;
+use std::regex::program::Program;
+use std::regex::vm::Machine;
+
+mod utf8;
+mod tables;
+mod syntax;
+mod program;
+mod vm;
+
+// ----- erreurs -----
+
+struct Failure {
+    message: string,
+    position: usize,
+}
+
+// Erreur de construction : le motif est refusé, avec l'indice de l'octet du
+// motif en cause (`position`) et un message en français.
+//   Syntax            motif mal formé
+//   Unsupported       construction qui exige un retour arrière (références
+//                     arrière, anticipation) ou hors périmètre (script `\p{Greek}` ou propriété inconnue,
+//                     classes imbriquées, intersections de classes)
+//   InvalidUtf8       le motif n'est pas de l'UTF-8
+//   PatternTooLarge   plus de `Options::max_pattern_bytes` octets
+//   TooDeep           plus de `Options::max_nesting` niveaux d'imbrication
+//   RepeatTooLarge    `{n,m}` au-delà de `Options::max_repeat` (1000 au plus)
+//   ProgramTooLarge   plus de `Options::max_program` instructions, ou mémoire de
+//                     travail au-delà de `Options::max_memory`
+//   DuplicateName     deux groupes portent le même nom
+enum RegexError {
+    Syntax(Failure),
+    Unsupported(Failure),
+    InvalidUtf8(Failure),
+    PatternTooLarge(Failure),
+    TooDeep(Failure),
+    RepeatTooLarge(Failure),
+    ProgramTooLarge(Failure),
+    DuplicateName(Failure),
+}
+
+fn failure(message: &str, position: usize) -> Failure {
+    return Failure { message: String.from(message), position: position }
+}
+
+impl RegexError {
+    fn syntax(message: &str, position: usize) -> RegexError {
+        return RegexError::Syntax(failure(message, position))
+    }
+
+    fn unsupported(message: &str, position: usize) -> RegexError {
+        return RegexError::Unsupported(failure(message, position))
+    }
+
+    fn invalid_utf8(message: &str, position: usize) -> RegexError {
+        return RegexError::InvalidUtf8(failure(message, position))
+    }
+
+    fn pattern_too_large(message: &str, position: usize) -> RegexError {
+        return RegexError::PatternTooLarge(failure(message, position))
+    }
+
+    fn too_deep(message: &str, position: usize) -> RegexError {
+        return RegexError::TooDeep(failure(message, position))
+    }
+
+    fn repeat_too_large(message: &str, position: usize) -> RegexError {
+        return RegexError::RepeatTooLarge(failure(message, position))
+    }
+
+    fn program_too_large(message: &str, position: usize) -> RegexError {
+        return RegexError::ProgramTooLarge(failure(message, position))
+    }
+
+    fn duplicate_name(message: &str, position: usize) -> RegexError {
+        return RegexError::DuplicateName(failure(message, position))
+    }
+
+    fn details(&self) -> &Failure {
+        match self {
+            Syntax(f) => { return f },
+            Unsupported(f) => { return f },
+            InvalidUtf8(f) => { return f },
+            PatternTooLarge(f) => { return f },
+            TooDeep(f) => { return f },
+            RepeatTooLarge(f) => { return f },
+            ProgramTooLarge(f) => { return f },
+            DuplicateName(f) => { return f },
+        }
+    }
+
+    // Message de l'erreur (copie).
+    fn message(&self) -> string {
+        let f: &Failure = self.details()
+        return String.from(&f.message)
+    }
+
+    // Indice de l'octet du motif en cause (la limite dépassée pour
+    // `PatternTooLarge`).
+    fn position(&self) -> usize {
+        let f: &Failure = self.details()
+        return f.position
+    }
+
+    // Nom du genre d'erreur : `syntax`, `unsupported`, `invalid_utf8`,
+    // `pattern_too_large`, `too_deep`, `repeat_too_large`, `program_too_large`,
+    // `duplicate_name`.
+    fn kind(&self) -> string {
+        match self {
+            Syntax(f) => { return String.from("syntax") },
+            Unsupported(f) => { return String.from("unsupported") },
+            InvalidUtf8(f) => { return String.from("invalid_utf8") },
+            PatternTooLarge(f) => { return String.from("pattern_too_large") },
+            TooDeep(f) => { return String.from("too_deep") },
+            RepeatTooLarge(f) => { return String.from("repeat_too_large") },
+            ProgramTooLarge(f) => { return String.from("program_too_large") },
+            DuplicateName(f) => { return String.from("duplicate_name") },
+        }
+    }
+
+    fn is_unsupported(&self) -> bool {
+        match self {
+            Unsupported(f) => { return true },
+            Syntax(f) => { return false },
+            InvalidUtf8(f) => { return false },
+            PatternTooLarge(f) => { return false },
+            TooDeep(f) => { return false },
+            RepeatTooLarge(f) => { return false },
+            ProgramTooLarge(f) => { return false },
+            DuplicateName(f) => { return false },
+        }
+    }
+
+    // `message (octet N)`
+    fn describe(&self) -> string {
+        let f: &Failure = self.details()
+        let mut out = StringBuilder::new()
+        out.push_str(&f.message)
+        out.push_str(" (octet ")
+        let at: string = text::from_i64(try_as<i64>(f.position).unwrap())
+        out.push_str(&at)
+        out.push_byte(41)
+        return out.to_string()
+    }
+}
+
+// ----- options -----
+
+// Réglages de construction. Les drapeaux sont ceux de `(?i)`, `(?m)`, `(?s)`,
+// `(?x)`, `(?u)` placés en tête du motif ; les limites protègent contre les
+// motifs hostiles.
+//   max_pattern_bytes   taille du motif en octets             (défaut 262144)
+//   max_nesting         profondeur de groupes imbriqués et de
+//                       répétitions empilées                  (défaut 250, au plus 500)
+//   max_program         nombre d'instructions compilées       (défaut 100000)
+//   max_repeat          borne de `{n,m}`                      (défaut 1000, au plus 1000)
+//   max_memory          octets de travail d'une recherche avec toutes les
+//                       captures                              (défaut 67108864)
+struct Options {
+    case_insensitive: bool,
+    multi_line: bool,
+    dot_all: bool,
+    extended: bool,
+    unicode: bool,
+    max_pattern_bytes: usize,
+    max_nesting: usize,
+    max_program: usize,
+    max_repeat: usize,
+    max_memory: usize,
+}
+
+impl Options {
+    fn new() -> Options {
+        return Options {
+            case_insensitive: false,
+            multi_line: false,
+            dot_all: false,
+            extended: false,
+            unicode: false,
+            max_pattern_bytes: 262144,
+            max_nesting: 250,
+            max_program: 100000,
+            max_repeat: 1000,
+            max_memory: 67108864,
+        }
+    }
+}
+
+// ----- résultats -----
+
+// Intervalle d'octets `start..end` du texte parcouru.
+struct Match {
+    start: usize,
+    end: usize,
+}
+
+impl Match {
+    fn len(&self) -> usize {
+        return self.end - self.start
+    }
+
+    fn is_empty(&self) -> bool {
+        return self.start == self.end
+    }
+
+    // Copie du morceau de `text` désigné (`text` doit être le texte parcouru :
+    // `panic` si l'intervalle en sort).
+    fn as_str(&self, source: &str) -> string {
+        return text::substring(source, self.start, self.end)
+    }
+}
+
+// Correspondance et groupes. Le texte de la correspondance entière est
+// copié (jamais le texte parcouru en entier : lister `n` correspondances
+// reste linéaire) ; `get`/`name` donnent des positions dans le texte parcouru.
+struct Captures {
+    slots: Vec<usize>,
+    names: Vec<string>,
+    base: usize,
+    region: string,
+}
+
+impl Captures {
+    // Nombre de groupes, le groupe 0 (correspondance entière) compris.
+    fn len(&self) -> usize {
+        return self.names.len()
+    }
+
+    // Groupe `index` : `None` s'il n'existe pas ou n'a pas participé.
+    fn get(&self, index: usize) -> Option<Match> {
+        if index >= self.names.len() {
+            return None
+        }
+        let start: usize = *self.slots.get(index * 2)
+        let end: usize = *self.slots.get(index * 2 + 1)
+        if start == vm::unset() || end == vm::unset() {
+            return None
+        }
+        return Some(Match { start: start, end: end })
+    }
+
+    // Numéro du groupe nommé `name`.
+    fn index_of(&self, name: &str) -> Option<usize> {
+        let mut i: usize = 1
+        while i < self.names.len() {
+            if self.names.get(i) == name {
+                return Some(i)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    // Groupe nommé `name` (`(?P<name>…)`).
+    fn name(&self, name: &str) -> Option<Match> {
+        match self.index_of(name) {
+            Some(i) => { return self.get(i) },
+            None => { return None },
+        }
+    }
+
+    // Texte du groupe `index` (copie).
+    fn text(&self, index: usize) -> Option<string> {
+        match self.get(index) {
+            Some(m) => {
+                return Some(text::substring(&self.region, m.start - self.base, m.end - self.base))
+            },
+            None => { return None },
+        }
+    }
+
+    // Texte du groupe nommé `name` (copie).
+    fn text_named(&self, name: &str) -> Option<string> {
+        match self.index_of(name) {
+            Some(i) => { return self.text(i) },
+            None => { return None },
+        }
+    }
+}
+
+// ----- l'expression rationnelle -----
+
+struct Regex {
+    pattern: string,
+    prog: Program,
+}
+
+fn captures_from(prog: &Program, m: &Machine, source: &str) -> Captures {
+    let groups: usize = prog.ngroups
+    let mut slots: Vec<usize> = Vec::with_capacity(groups * 2)
+    let mut names: Vec<string> = Vec::with_capacity(groups)
+    let mut i: usize = 0
+    while i < groups {
+        slots.push(m.slot(i * 2))
+        slots.push(m.slot(i * 2 + 1))
+        names.push(String.from(prog.names.get(i)))
+        i += 1
+    }
+    let start: usize = m.slot(0)
+    let end: usize = m.slot(1)
+    return Captures { slots: slots, names: names, base: start, region: text::substring(source, start, end) }
+}
+
+// Largeur en octets du point de code à `pos` (1 si octet invalide ou fin).
+fn width_at(source: &str, pos: usize) -> usize {
+    let len: usize = mem.str_len(source)
+    if pos >= len {
+        return 1
+    }
+    let packed: usize = utf8::decode(mem.str_ptr(source), len, pos)
+    return utf8::packed_width(packed)
+}
+
+// Prochaine correspondance à partir de `pos`, comme `find_iter` de Rust : une
+// correspondance vide qui touche la fin de la précédente (`last_end`) est
+// ignorée et la recherche reprend un point de code plus loin.
+fn next_match(prog: &Program, m: &mut Machine, source: &str, pos: usize, last_end: usize) -> bool {
+    if !vm::search(prog, m, source, pos, false) {
+        return false
+    }
+    if m.slot(0) == m.slot(1) && m.slot(1) == last_end {
+        if pos >= mem.str_len(source) {
+            return false
+        }
+        return vm::search(prog, m, source, pos + width_at(source, pos), false)
+    }
+    return true
+}
+
+fn push_span(out: &mut StringBuilder, source: &str, start: usize, end: usize) {
+    unsafe {
+        let src: *const u8 = mem.str_ptr(source)
+        let mut i: usize = start
+        while i < end {
+            out.push_byte(mem.read<u8>(src, i))
+            i += 1
+        }
+    }
+}
+
+fn is_name_char(c: u8) -> bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+// Ajoute à `out` le groupe désigné par `name` (numéro décimal ou nom).
+fn push_reference(out: &mut StringBuilder, prog: &Program, m: &Machine, source: &str, name: &str) {
+    let mut index: usize = prog.ngroups
+    let mut all_digits = true
+    let mut value: usize = 0
+    let count: usize = mem.str_len(name)
+    let mut i: usize = 0
+    while i < count {
+        let c: u8 = text::byte_at(name, i)
+        if c < 48 || c > 57 {
+            all_digits = false
+        } else if value < 100000000 {
+            value = value * 10 + ((c as usize) - 48)
+        }
+        i += 1
+    }
+    if all_digits {
+        index = value
+    } else {
+        let mut g: usize = 1
+        while g < prog.ngroups {
+            if prog.names.get(g) == name {
+                index = g
+            }
+            g += 1
+        }
+    }
+    if index >= prog.ngroups {
+        return
+    }
+    let start: usize = m.slot(index * 2)
+    let end: usize = m.slot(index * 2 + 1)
+    if start == vm::unset() || end == vm::unset() {
+        return
+    }
+    push_span(out, source, start, end)
+}
+
+// Développe le modèle `template` (`$1`, `${1}`, `$nom`, `${nom}`, `$$`) pour
+// la correspondance courante de `m`. Un groupe inexistant ou absent donne le
+// texte vide ; `$nom` prend le plus long nom de lettres, chiffres et `_`.
+fn expand(out: &mut StringBuilder, template: &str, prog: &Program, m: &Machine, source: &str) {
+    let count: usize = mem.str_len(template)
+    let mut i: usize = 0
+    while i < count {
+        let c: u8 = text::byte_at(template, i)
+        if c != 36 {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        if i + 1 >= count {
+            out.push_byte(36)
+            i += 1
+            continue
+        }
+        let next: u8 = text::byte_at(template, i + 1)
+        if next == 36 {
+            out.push_byte(36)
+            i += 2
+            continue
+        }
+        let mut start: usize = i + 1
+        let mut end: usize = start
+        let mut braced = false
+        if next == 123 {
+            start = i + 2
+            end = start
+            while end < count && is_name_char(text::byte_at(template, end)) {
+                end += 1
+            }
+            braced = end < count && end > start && text::byte_at(template, end) == 125
+        } else {
+            while end < count && is_name_char(text::byte_at(template, end)) {
+                end += 1
+            }
+        }
+        if end == start || (next == 123 && !braced) {
+            out.push_byte(36)
+            i += 1
+            continue
+        }
+        let name: string = text::substring(template, start, end)
+        push_reference(out, prog, m, source, &name)
+        i = end
+        if braced {
+            i += 1
+        }
+    }
+}
+
+fn has_reference(template: &str) -> bool {
+    return text::contains(template, "$")
+}
+
+impl Regex {
+    // Compile `pattern` avec les options par défaut.
+    fn new(pattern: &str) -> Result<Regex, RegexError> {
+        let opts: Options = Options::new()
+        return Regex::with_options(pattern, &opts)
+    }
+
+    // Compile `pattern` selon `opts`.
+    fn with_options(pattern: &str, opts: &Options) -> Result<Regex, RegexError> {
+        let parsed: Syntax = syntax::parse(pattern, opts)?
+        let compiled: Program = program::compile(parsed, opts)?
+        return Ok(Regex { pattern: String.from(pattern), prog: compiled })
+    }
+
+    // Texte du motif.
+    fn as_str(&self) -> &str {
+        return &self.pattern
+    }
+
+    // Nombre de groupes, le groupe 0 compris.
+    fn captures_len(&self) -> usize {
+        return self.prog.ngroups
+    }
+
+    // Noms des groupes (indice = numéro ; texte vide pour un groupe sans nom).
+    fn capture_names(&self) -> Vec<string> {
+        let mut out: Vec<string> = Vec::new()
+        let mut i: usize = 0
+        while i < self.prog.ngroups {
+            out.push(String.from(self.prog.names.get(i)))
+            i += 1
+        }
+        return out
+    }
+
+    // Vrai si le motif correspond quelque part dans `source`.
+    fn is_match(&self, source: &str) -> bool {
+        let mut m = Machine::new(&self.prog, 0)
+        return vm::search(&self.prog, &mut m, source, 0, true)
+    }
+
+    // Première correspondance (gauche, puis priorité des opérateurs).
+    fn find(&self, source: &str) -> Option<Match> {
+        return self.find_at(source, 0)
+    }
+
+    // Première correspondance qui commence à l'octet `start` ou après (`start`
+    // doit tomber sur une frontière de point de code ; le contexte des
+    // assertions `^`, `\b`… regarde le texte avant `start`).
+    fn find_at(&self, source: &str, start: usize) -> Option<Match> {
+        let mut m = Machine::new(&self.prog, 2)
+        if vm::search(&self.prog, &mut m, source, start, false) {
+            return Some(Match { start: m.slot(0), end: m.slot(1) })
+        }
+        return None
+    }
+
+    // Toutes les correspondances successives, sans chevauchement ; une
+    // correspondance vide collée à la précédente est ignorée, puis la
+    // recherche avance d'un point de code (comme la crate `regex`).
+    fn find_all(&self, source: &str) -> Vec<Match> {
+        let mut out: Vec<Match> = Vec::new()
+        let mut m = Machine::new(&self.prog, 2)
+        let mut pos: usize = 0
+        let mut last: usize = vm::unset()
+        while next_match(&self.prog, &mut m, source, pos, last) {
+            let end: usize = m.slot(1)
+            out.push(Match { start: m.slot(0), end: end })
+            pos = end
+            last = end
+        }
+        return out
+    }
+
+    // Première correspondance avec ses groupes.
+    fn captures(&self, source: &str) -> Option<Captures> {
+        let mut m = Machine::new(&self.prog, self.prog.ngroups * 2)
+        if vm::search(&self.prog, &mut m, source, 0, false) {
+            return Some(captures_from(&self.prog, &m, source))
+        }
+        return None
+    }
+
+    // Toutes les correspondances avec leurs groupes.
+    fn captures_all(&self, source: &str) -> Vec<Captures> {
+        let mut out: Vec<Captures> = Vec::new()
+        let mut m = Machine::new(&self.prog, self.prog.ngroups * 2)
+        let mut pos: usize = 0
+        let mut last: usize = vm::unset()
+        while next_match(&self.prog, &mut m, source, pos, last) {
+            let end: usize = m.slot(1)
+            out.push(captures_from(&self.prog, &m, source))
+            pos = end
+            last = end
+        }
+        return out
+    }
+
+    // Remplace les `limit` premières correspondances (0 = toutes) par le
+    // modèle `rep` (`$1`, `${1}`, `$nom`, `${nom}`, `$$`).
+    fn replacen(&self, source: &str, limit: usize, rep: &str) -> string {
+        let mut slots: usize = 2
+        if has_reference(rep) {
+            slots = self.prog.ngroups * 2
+        }
+        let mut m = Machine::new(&self.prog, slots)
+        let mut out = StringBuilder::new()
+        let mut pos: usize = 0
+        let mut last: usize = vm::unset()
+        let mut copied: usize = 0
+        let mut done: usize = 0
+        while (limit == 0 || done < limit) && next_match(&self.prog, &mut m, source, pos, last) {
+            let start: usize = m.slot(0)
+            let end: usize = m.slot(1)
+            push_span(&mut out, source, copied, start)
+            expand(&mut out, rep, &self.prog, &m, source)
+            copied = end
+            pos = end
+            last = end
+            done += 1
+        }
+        push_span(&mut out, source, copied, mem.str_len(source))
+        return out.to_string()
+    }
+
+    // Remplace la première correspondance.
+    fn replace(&self, source: &str, rep: &str) -> string {
+        return self.replacen(source, 1, rep)
+    }
+
+    // Remplace toutes les correspondances.
+    fn replace_all(&self, source: &str, rep: &str) -> string {
+        return self.replacen(source, 0, rep)
+    }
+
+    // Remplace toutes les correspondances par le texte que rend `f` appelée
+    // avec les groupes de chacune (pas de fermetures : `f` est une fonction).
+    fn replace_with(&self, source: &str, f: fn(&Captures) -> string) -> string {
+        return self.replacen_with(source, 0, f)
+    }
+
+    // Comme `replace_with`, pour les `limit` premières correspondances (0 = toutes).
+    fn replacen_with(&self, source: &str, limit: usize, f: fn(&Captures) -> string) -> string {
+        let mut m = Machine::new(&self.prog, self.prog.ngroups * 2)
+        let mut out = StringBuilder::new()
+        let mut pos: usize = 0
+        let mut last: usize = vm::unset()
+        let mut copied: usize = 0
+        let mut done: usize = 0
+        while (limit == 0 || done < limit) && next_match(&self.prog, &mut m, source, pos, last) {
+            let start: usize = m.slot(0)
+            let end: usize = m.slot(1)
+            push_span(&mut out, source, copied, start)
+            let caps: Captures = captures_from(&self.prog, &m, source)
+            let piece: string = f(&caps)
+            out.push_str(&piece)
+            copied = end
+            pos = end
+            last = end
+            done += 1
+        }
+        push_span(&mut out, source, copied, mem.str_len(source))
+        return out.to_string()
+    }
+
+    // Morceaux de `source` entre les correspondances (copies ; un morceau vide
+    // reste présent, comme dans `"a,,b".split(",")`).
+    fn split(&self, source: &str) -> Vec<string> {
+        return self.splitn(source, 0)
+    }
+
+    // Comme `split`, avec au plus `limit` morceaux (0 = sans limite) : le dernier
+    // contient le reste du texte.
+    fn splitn(&self, source: &str, limit: usize) -> Vec<string> {
+        let mut out: Vec<string> = Vec::new()
+        let total: usize = mem.str_len(source)
+        let mut m = Machine::new(&self.prog, 2)
+        let mut pos: usize = 0
+        let mut last: usize = vm::unset()
+        let mut copied: usize = 0
+        while (limit == 0 || out.len() + 1 < limit) && next_match(&self.prog, &mut m, source, pos, last) {
+            let start: usize = m.slot(0)
+            let end: usize = m.slot(1)
+            out.push(text::substring(source, copied, start))
+            copied = end
+            pos = end
+            last = end
+        }
+        out.push(text::substring(source, copied, total))
+        return out
+    }
+
+    // Motif qui reconnaît `literal` tel quel (les métacaractères sont protégés
+    // par un antislash).
+    fn escape(literal: &str) -> string {
+        let mut out = StringBuilder::new()
+        let count: usize = mem.str_len(literal)
+        let mut i: usize = 0
+        while i < count {
+            let c: u8 = text::byte_at(literal, i)
+            let meta: bool = c == 92 || c == 46 || c == 43 || c == 42 || c == 63 || c == 40 || c == 41 || c == 124 || c == 91 || c == 93 || c == 123 || c == 125 || c == 94 || c == 36 || c == 35 || c == 38 || c == 45 || c == 126
+            if meta {
+                out.push_byte(92)
+            }
+            out.push_byte(c)
+            i += 1
+        }
+        return out.to_string()
+    }
+}
+
+// ----- ensemble de motifs -----
+
+// Plusieurs motifs testés ensemble : `matches` rend les numéros de ceux qui
+// correspondent (ordre croissant). Chaque motif est un automate propre ; le
+// coût est la somme de leurs recherches, chacune linéaire.
+struct RegexSet {
+    regexes: Vec<Regex>,
+}
+
+impl RegexSet {
+    fn new(patterns: &Vec<string>) -> Result<RegexSet, RegexError> {
+        let opts: Options = Options::new()
+        return RegexSet::with_options(patterns, &opts)
+    }
+
+    fn with_options(patterns: &Vec<string>, opts: &Options) -> Result<RegexSet, RegexError> {
+        let mut regexes: Vec<Regex> = Vec::new()
+        let mut i: usize = 0
+        while i < patterns.len() {
+            let compiled: Regex = Regex::with_options(patterns.get(i), opts)?
+            regexes.push(compiled)
+            i += 1
+        }
+        return Ok(RegexSet { regexes: regexes })
+    }
+
+    fn len(&self) -> usize {
+        return self.regexes.len()
+    }
+
+    // Vrai si au moins un motif correspond.
+    fn is_match(&self, source: &str) -> bool {
+        let mut i: usize = 0
+        while i < self.regexes.len() {
+            if self.regexes.get(i).is_match(source) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    // Numéros (dans l'ordre de construction) des motifs qui correspondent.
+    fn matches(&self, source: &str) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new()
+        let mut i: usize = 0
+        while i < self.regexes.len() {
+            if self.regexes.get(i).is_match(source) {
+                out.push(i)
+            }
+            i += 1
+        }
+        return out
+    }
+}

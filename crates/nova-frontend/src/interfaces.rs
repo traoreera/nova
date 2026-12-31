@@ -194,6 +194,9 @@ fn substitute_in_statement(statement: &mut Statement, map: &HashMap<String, Type
         StatementKind::Match { scrutinee, arms } => {
             substitute_in_expr(scrutinee, map);
             for arm in arms {
+                if let Some(guard) = &mut arm.guard {
+                    substitute_in_expr(guard, map);
+                }
                 match &mut arm.body {
                     MatchArmBody::Block(block) => substitute_in_block(block, map),
                     MatchArmBody::Expr(expr) => substitute_in_expr(expr, map),
@@ -321,6 +324,9 @@ fn visit_statement(statement: &mut Statement, f: &mut dyn FnMut(&mut Expr)) {
         StatementKind::Match { scrutinee, arms } => {
             visit_expr(scrutinee, f);
             for arm in arms {
+                if let Some(guard) = &mut arm.guard {
+                    visit_expr(guard, f);
+                }
                 match &mut arm.body {
                     MatchArmBody::Block(block) => visit_block(block, f),
                     MatchArmBody::Expr(expr) => visit_expr(expr, f),

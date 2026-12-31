@@ -1,0 +1,22 @@
+// §22.6 — `for i in 0..n` : un début littéral sans suffixe prend le type de la
+// borne de fin (`i64`, `usize`), et non `i32` par défaut ; deux bornes
+// littérales restent `i32`.
+// sortie: 10 6 3
+fn main() -> i32 {
+    let n: i64 = 5
+    let mut s: i64 = 0
+    for i in 0..n {
+        s += i
+    }
+    let m: usize = 4
+    let mut t: usize = 0
+    for j in 0..m {
+        t += j
+    }
+    let mut u: i32 = 0
+    for k in 0..3 {
+        u += 1
+    }
+    print(s, t, u)
+    return 0
+}

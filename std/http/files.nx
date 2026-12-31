@@ -1,0 +1,840 @@
+// Fichiers statiques de `std::http::Server::serve_dir` (nova.md §23.37).
+//
+// Une requête `GET`/`HEAD` sous le préfixe devient un chemin relatif sûr,
+// résolu sous la racine par `filesystem::canonicalize` (les liens symboliques
+// sont suivis, puis le résultat doit rester sous la racine canonique), puis un
+// fichier envoyé par blocs de 64 Kio : un fichier n'est jamais chargé en
+// mémoire, quelle que soit sa taille. Les validateurs (`ETag`, `Last-Modified`)
+// viennent d'un `fstat` sur le descripteur déjà ouvert (`std/http/mod.c`).
+
+use std::collections::vec::Vec;
+use std::encoding;
+use std::filesystem;
+use std::http;
+use std::http::Header;
+use std::http::Reply;
+use std::http::Request;
+use std::http::Response;
+use std::io;
+use std::io::IoError;
+use std::http::conn::Stream;
+use std::text;
+use std::text::StringBuilder;
+use std::time;
+use std::time::DateTime;
+
+// ----- configuration -----
+
+// Réglages d'un point de montage (`Server::serve_dir_with`).
+struct StaticOptions {
+    // fichier servi pour un répertoire (`index.html` ; vide : pas d'index, 404)
+    index: string,
+    // servir les segments qui commencent par `.` (`.git`, `.env`) : refusés
+    // (404) par défaut
+    dotfiles: bool,
+    // `Cache-Control: public, max-age=N` (`no-cache` pour 0) ; négatif : aucun
+    max_age: i64,
+}
+
+impl StaticOptions {
+    fn new() -> StaticOptions {
+        return StaticOptions { index: String.from("index.html"), dotfiles: false, max_age: -1 }
+    }
+}
+
+struct StaticMount {
+    // `/static` (sans `/` final) ; vide pour la racine
+    prefix: string,
+    dir: string,
+    index: string,
+    dotfiles: bool,
+    max_age: i64,
+}
+
+// `/static/`, ` static `, `static` → `/static` ; `/` ou vide → vide.
+fn normalize_prefix(prefix: &str) -> string {
+    let trimmed: string = text::trim(prefix)
+    let mut out: string = String.from(&trimmed)
+    while mem.str_len(&out) > 0 && text::ends_with(&out, "/") {
+        out = slice_to(&out, mem.str_len(&out) - 1)
+    }
+    if mem.str_len(&out) > 0 && !text::starts_with(&out, "/") {
+        let mut with_slash = StringBuilder::new()
+        with_slash.push_byte(47)
+        with_slash.push_str(&out)
+        out = with_slash.to_string()
+    }
+    return out
+}
+
+fn slice_to(text: &str, end: usize) -> string {
+    return http::slice(text, 0, end)
+}
+
+fn new_mount(prefix: &str, dir: &str, options: &StaticOptions) -> StaticMount {
+    return StaticMount {
+        prefix: normalize_prefix(prefix),
+        dir: String.from(dir),
+        index: String.from(&options.index),
+        dotfiles: options.dotfiles,
+        max_age: options.max_age,
+    }
+}
+
+// Le chemin `path` (de la requête, encore pourcent-encodé) est-il sous le
+// préfixe du montage ?
+fn under_prefix(mount: &StaticMount, path: &str) -> bool {
+    if mem.str_len(&mount.prefix) == 0 {
+        return true
+    }
+    if path == mount.prefix {
+        return true
+    }
+    let mut with_slash = StringBuilder::new()
+    with_slash.push_str(&mount.prefix)
+    with_slash.push_byte(47)
+    let needle: string = with_slash.to_string()
+    return text::starts_with(path, &needle)
+}
+
+// ----- chemins sûrs -----
+
+fn has_byte(value: &str, wanted: u8) -> bool {
+    let count: usize = mem.str_len(value)
+    let mut i: usize = 0
+    while i < count {
+        if text::byte_at(value, i) == wanted {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn has_control(value: &str) -> bool {
+    let count: usize = mem.str_len(value)
+    let mut i: usize = 0
+    while i < count {
+        let byte: u8 = text::byte_at(value, i)
+        if byte < 32 || byte == 127 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// Chemin relatif sûr (sans `/` initial ni final, segments joints par `/`) à
+// partir de la partie encodée de l'URL après le préfixe. Le texte est décodé
+// une seule fois ; sont refusés : un `%` mal formé ou un octet NUL ou de
+// contrôle (400), un segment `..` ou une `\` (403, que `..` soit écrit
+// `%2e%2e`, `..%2f` ou `%2E.`), un segment caché `.xxx` sans `dotfiles` (404).
+// Les segments vides et `.` sont ignorés : `//etc/passwd` désigne `etc/passwd`
+// sous la racine, jamais le chemin absolu.
+fn clean_relative(raw: &str, dotfiles: bool) -> Result<string, u16> {
+    let mut decoded: string = String.from("")
+    match encoding::percent_decode(raw) {
+        Some(value) => { decoded = value },
+        None => { return Err(400) },
+    }
+    if has_control(&decoded) {
+        return Err(400)
+    }
+    if has_byte(&decoded, 92) {
+        return Err(403)
+    }
+    let segments: Vec<string> = text::split(&decoded, "/")
+    let mut kept: Vec<string> = Vec::new()
+    let mut i: usize = 0
+    while i < segments.len() {
+        let segment: &string = segments.get(i)
+        if *segment == ".." {
+            return Err(403)
+        }
+        if mem.str_len(segment) > 0 && *segment != "." {
+            if !dotfiles && text::starts_with(segment, ".") {
+                return Err(404)
+            }
+            kept.push(String.from(segment))
+        }
+        i += 1
+    }
+    return Ok(http::join_strings(&kept, "/"))
+}
+
+// `real` est la racine canonique ou en dépend.
+fn inside(root: &str, real: &str) -> bool {
+    if real == root {
+        return true
+    }
+    let mut base = StringBuilder::new()
+    base.push_str(root)
+    if !text::ends_with(root, "/") {
+        base.push_byte(47)
+    }
+    let prefix: string = base.to_string()
+    return text::starts_with(real, &prefix)
+}
+
+fn join_path(root: &str, relative: &str) -> string {
+    if mem.str_len(relative) == 0 {
+        return String.from(root)
+    }
+    let mut out = StringBuilder::new()
+    out.push_str(root)
+    if !text::ends_with(root, "/") {
+        out.push_byte(47)
+    }
+    out.push_str(relative)
+    return out.to_string()
+}
+
+// ----- types de contenu -----
+
+// Extension en minuscules du dernier segment d'un nom (vide s'il n'y en a pas).
+fn extension_of(name: &str) -> string {
+    let count: usize = mem.str_len(name)
+    let mut dot: usize = count
+    let mut i: usize = 0
+    while i < count {
+        let byte: u8 = text::byte_at(name, i)
+        if byte == 47 {
+            dot = count
+        } else if byte == 46 {
+            dot = i
+        }
+        i += 1
+    }
+    if dot >= count {
+        return String.from("")
+    }
+    let raw: string = http::slice(name, dot + 1, count)
+    return text::to_lowercase(&raw)
+}
+
+// Type MIME d'après l'extension du nom (`application/octet-stream` sinon) ;
+// les types textuels portent `charset=utf-8`.
+fn mime_for(name: &str) -> string {
+    let extension: string = extension_of(name)
+    let e: &str = &extension
+    if e == "html" || e == "htm" { return String.from("text/html; charset=utf-8") }
+    if e == "css" { return String.from("text/css; charset=utf-8") }
+    if e == "js" || e == "mjs" { return String.from("text/javascript; charset=utf-8") }
+    if e == "json" || e == "map" { return String.from("application/json") }
+    if e == "txt" || e == "log" { return String.from("text/plain; charset=utf-8") }
+    if e == "md" { return String.from("text/markdown; charset=utf-8") }
+    if e == "csv" { return String.from("text/csv; charset=utf-8") }
+    if e == "xml" { return String.from("application/xml") }
+    if e == "svg" { return String.from("image/svg+xml") }
+    if e == "png" { return String.from("image/png") }
+    if e == "jpg" || e == "jpeg" { return String.from("image/jpeg") }
+    if e == "gif" { return String.from("image/gif") }
+    if e == "webp" { return String.from("image/webp") }
+    if e == "avif" { return String.from("image/avif") }
+    if e == "bmp" { return String.from("image/bmp") }
+    if e == "ico" { return String.from("image/x-icon") }
+    if e == "wasm" { return String.from("application/wasm") }
+    if e == "pdf" { return String.from("application/pdf") }
+    if e == "woff" { return String.from("font/woff") }
+    if e == "woff2" { return String.from("font/woff2") }
+    if e == "ttf" { return String.from("font/ttf") }
+    if e == "otf" { return String.from("font/otf") }
+    if e == "eot" { return String.from("application/vnd.ms-fontobject") }
+    if e == "mp3" { return String.from("audio/mpeg") }
+    if e == "wav" { return String.from("audio/wav") }
+    if e == "ogg" { return String.from("audio/ogg") }
+    if e == "mp4" { return String.from("video/mp4") }
+    if e == "webm" { return String.from("video/webm") }
+    if e == "zip" { return String.from("application/zip") }
+    if e == "gz" { return String.from("application/gzip") }
+    if e == "tar" { return String.from("application/x-tar") }
+    return String.from("application/octet-stream")
+}
+
+// ----- dates et validateurs -----
+
+fn month_number(name: &str) -> i64 {
+    if name == "Jan" { return 1 }
+    if name == "Feb" { return 2 }
+    if name == "Mar" { return 3 }
+    if name == "Apr" { return 4 }
+    if name == "May" { return 5 }
+    if name == "Jun" { return 6 }
+    if name == "Jul" { return 7 }
+    if name == "Aug" { return 8 }
+    if name == "Sep" { return 9 }
+    if name == "Oct" { return 10 }
+    if name == "Nov" { return 11 }
+    if name == "Dec" { return 12 }
+    return 0
+}
+
+fn digits(value: &str, start: usize, width: usize) -> Option<i64> {
+    if start + width > mem.str_len(value) {
+        return None
+    }
+    let mut total: i64 = 0
+    let mut i: usize = 0
+    while i < width {
+        let byte: u8 = text::byte_at(value, start + i)
+        if byte < 48 || byte > 57 {
+            return None
+        }
+        total = total * 10 + ((byte as i64) - 48)
+        i += 1
+    }
+    return Some(total)
+}
+
+fn byte_is(value: &str, index: usize, wanted: u8) -> bool {
+    return index < mem.str_len(value) && text::byte_at(value, index) == wanted
+}
+
+// Secondes Unix d'une date HTTP au format IMF (`Tue, 29 Dec 2026 23:18:43
+// GMT`) ; `None` pour tout autre texte (les formats obsolètes RFC 850 et
+// asctime ne sont pas lus) ou une date qui n'existe pas.
+fn parse_http_date(value: &str) -> Option<i64> {
+    if mem.str_len(value) != 29 {
+        return None
+    }
+    if !byte_is(value, 3, 44) || !byte_is(value, 4, 32) || !byte_is(value, 7, 32) || !byte_is(value, 11, 32) || !byte_is(value, 16, 32) || !byte_is(value, 19, 58) || !byte_is(value, 22, 58) {
+        return None
+    }
+    let tail: string = http::slice(value, 25, 29)
+    if tail != " GMT" {
+        return None
+    }
+    let day = digits(value, 5, 2)?
+    let month_name: string = http::slice(value, 8, 11)
+    let month: i64 = month_number(&month_name)
+    let year = digits(value, 12, 4)?
+    let hour = digits(value, 17, 2)?
+    let minute = digits(value, 20, 2)?
+    let second = digits(value, 23, 2)?
+    if month < 1 || day < 1 || day > time::days_in_month(year, month) || hour > 23 || minute > 59 || second > 60 {
+        return None
+    }
+    return Some(time::days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second)
+}
+
+// Écriture hexadécimale en minuscules d'un entier positif ou nul.
+fn hex_of(value: i64) -> string {
+    if value <= 0 {
+        return String.from("0")
+    }
+    let mut digits_rev: Vec<u8> = Vec::new()
+    let mut rest: i64 = value
+    while rest > 0 {
+        let digit: i64 = rest % 16
+        let mut code: i64 = digit + 48
+        if digit >= 10 {
+            code = digit + 87
+        }
+        digits_rev.push(try_as<u8>(code).unwrap())
+        rest = rest / 16
+    }
+    let mut out = StringBuilder::new()
+    let mut i: usize = digits_rev.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(*digits_rev.get(i))
+    }
+    return out.to_string()
+}
+
+// `"<taille en hexa>-<mtime en ns en hexa>"` (entre guillemets).
+fn etag_of(size: i64, mtime_ns: i64) -> string {
+    let mut out = StringBuilder::new()
+    let left: string = hex_of(size)
+    let right: string = hex_of(mtime_ns)
+    out.push_byte(34)
+    out.push_str(&left)
+    out.push_byte(45)
+    out.push_str(&right)
+    out.push_byte(34)
+    return out.to_string()
+}
+
+// Retire le `W/` d'un validateur faible.
+fn strip_weak(tag: &str) -> string {
+    if text::starts_with(tag, "W/") {
+        return http::slice(tag, 2, mem.str_len(tag))
+    }
+    return String.from(tag)
+}
+
+// `list` (valeur de `If-Match`/`If-None-Match` : `*` ou validateurs séparés
+// par des virgules) contient-elle `etag` ? Comparaison faible (`weak`, pour
+// `If-None-Match`) ou forte (un `W/` ne correspond jamais).
+fn etag_matches(list: &str, etag: &str, weak: bool) -> bool {
+    let trimmed: string = text::trim(list)
+    if trimmed == "*" {
+        return true
+    }
+    let items: Vec<string> = text::split(&trimmed, ",")
+    let mut i: usize = 0
+    while i < items.len() {
+        let item: string = text::trim(items.get(i))
+        if weak {
+            let left: string = strip_weak(&item)
+            if left == etag {
+                return true
+            }
+        } else if item == etag {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// ----- intervalles (RFC 9110 §14) -----
+
+// Résultat de l'analyse d'un `Range` : `kind` 0 = à ignorer (autre unité que
+// `bytes`, plusieurs intervalles : on répond en entier), 1 = intervalle
+// `start..=end`, 2 = non satisfaisable ou mal formé (416).
+struct ByteRange {
+    kind: i32,
+    start: i64,
+    end: i64,
+}
+
+fn range_of(kind: i32, start: i64, end: i64) -> ByteRange {
+    return ByteRange { kind: kind, start: start, end: end }
+}
+
+// Analyse `bytes=a-b`, `bytes=a-` (jusqu'à la fin) ou `bytes=-n` (les `n`
+// derniers octets) pour un fichier de `size` octets. `b` au-delà de la fin est
+// ramené à la fin ; `a` au-delà de la fin, `a` > `b`, `-0`, un texte qui n'est
+// pas numérique ou un fichier vide donnent `kind` 2.
+fn parse_range(header: &str, size: i64) -> ByteRange {
+    let value: string = text::trim(header)
+    if mem.str_len(&value) < 6 {
+        return range_of(0, 0, 0)
+    }
+    let unit: string = http::slice(&value, 0, 6)
+    if !text::equals_ignore_case(&unit, "bytes=") {
+        return range_of(0, 0, 0)
+    }
+    let spec_raw: string = http::slice(&value, 6, mem.str_len(&value))
+    let spec: string = text::trim(&spec_raw)
+    if text::contains(&spec, ",") {
+        return range_of(0, 0, 0)
+    }
+    let dash: usize = match_dash(&spec)
+    if dash == mem.str_len(&spec) {
+        return range_of(2, 0, 0)
+    }
+    let first_text: string = http::slice(&spec, 0, dash)
+    let last_text: string = http::slice(&spec, dash + 1, mem.str_len(&spec))
+    if mem.str_len(&first_text) == 0 {
+        // suffixe : les `n` derniers octets
+        match http::parse_length(&last_text) {
+            Some(count) => {
+                if count == 0 || size == 0 {
+                    return range_of(2, 0, 0)
+                }
+                let mut start: i64 = size - count
+                if start < 0 {
+                    start = 0
+                }
+                return range_of(1, start, size - 1)
+            },
+            None => { return range_of(2, 0, 0) },
+        }
+    }
+    let mut start: i64 = 0
+    match http::parse_length(&first_text) {
+        Some(number) => { start = number },
+        None => { return range_of(2, 0, 0) },
+    }
+    if start >= size {
+        return range_of(2, 0, 0)
+    }
+    if mem.str_len(&last_text) == 0 {
+        return range_of(1, start, size - 1)
+    }
+    match http::parse_length(&last_text) {
+        Some(number) => {
+            if number < start {
+                return range_of(2, 0, 0)
+            }
+            let mut end: i64 = number
+            if end > size - 1 {
+                end = size - 1
+            }
+            return range_of(1, start, end)
+        },
+        None => { return range_of(2, 0, 0) },
+    }
+    return range_of(2, 0, 0)
+}
+
+// Indice du premier `-` (la longueur du texte s'il n'y en a pas).
+fn match_dash(spec: &str) -> usize {
+    match text::find(spec, "-") {
+        Some(at) => { return at },
+        None => { return mem.str_len(spec) },
+    }
+    return mem.str_len(spec)
+}
+
+// ----- décision -----
+
+// Ce que la requête obtient : `status` 200 (tout, `start` 0), 206
+// (`start`, `length`), 304, 412 ou 416.
+struct Plan {
+    status: u16,
+    start: i64,
+    length: i64,
+}
+
+fn plan_of(status: u16, start: i64, length: i64) -> Plan {
+    return Plan { status: status, start: start, length: length }
+}
+
+// `If-Range` : l'intervalle ne vaut que si le validateur donné est celui du
+// fichier (`ETag` fort identique, ou date `Last-Modified` identique).
+fn range_applies(headers: &Vec<Header>, etag: &str, last_modified: &str) -> bool {
+    match http::find_header(headers, "if-range") {
+        Some(value) => {
+            let trimmed: string = text::trim(&value)
+            if text::starts_with(&trimmed, "\"") {
+                return trimmed == etag
+            }
+            return trimmed == last_modified
+        },
+        None => { return true },
+    }
+    return true
+}
+
+// Conditions et intervalle de la requête (RFC 9110 §13 et §14) pour un fichier
+// de `size` octets, validateur `etag`, modifié à `mtime` (secondes Unix) :
+// `If-Match`/`If-Unmodified-Since` (412), `If-None-Match`/`If-Modified-Since`
+// (304 ; la date n'est lue qu'en l'absence de `If-None-Match`), `Range` avec
+// `If-Range` (206, ou 416).
+fn evaluate(headers: &Vec<Header>, etag: &str, last_modified: &str, mtime: i64, size: i64) -> Plan {
+    match http::find_header(headers, "if-match") {
+        Some(value) => {
+            if !etag_matches(&value, etag, false) {
+                return plan_of(412, 0, 0)
+            }
+        },
+        None => {
+            match http::find_header(headers, "if-unmodified-since") {
+                Some(value) => {
+                    match parse_http_date(&value) {
+                        Some(moment) => {
+                            if mtime > moment {
+                                return plan_of(412, 0, 0)
+                            }
+                        },
+                        None => {},
+                    }
+                },
+                None => {},
+            }
+        },
+    }
+    match http::find_header(headers, "if-none-match") {
+        Some(value) => {
+            if etag_matches(&value, etag, true) {
+                return plan_of(304, 0, 0)
+            }
+        },
+        None => {
+            match http::find_header(headers, "if-modified-since") {
+                Some(value) => {
+                    match parse_http_date(&value) {
+                        Some(moment) => {
+                            if mtime <= moment {
+                                return plan_of(304, 0, 0)
+                            }
+                        },
+                        None => {},
+                    }
+                },
+                None => {},
+            }
+        },
+    }
+    match http::find_header(headers, "range") {
+        Some(value) => {
+            if range_applies(headers, etag, last_modified) {
+                let range: ByteRange = parse_range(&value, size)
+                if range.kind == 1 {
+                    return plan_of(206, range.start, range.end - range.start + 1)
+                }
+                if range.kind == 2 {
+                    return plan_of(416, 0, 0)
+                }
+            }
+        },
+        None => {},
+    }
+    return plan_of(200, 0, size)
+}
+
+// ----- fichier ouvert et envoi -----
+
+// Descripteur d'un fichier ouvert ; fermé à la destruction.
+struct OpenFile {
+    fd: i32,
+}
+
+impl OpenFile {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            unsafe { http::nova_rt_http_close(self.fd) }
+        }
+    }
+}
+
+// Fichier à envoyer après l'en-tête : `length` octets à partir de `offset` ;
+// `length` négatif : rien à envoyer (la réponse a son propre corps).
+struct FileSend {
+    file: OpenFile,
+    offset: i64,
+    length: i64,
+}
+
+impl FileSend {
+    fn none() -> FileSend {
+        return FileSend { file: OpenFile { fd: -1 }, offset: 0, length: -1 }
+    }
+}
+
+// Ouvre `path` (déjà canonique) ; `Err` avec le statut HTTP à rendre.
+fn open_file(path: &str) -> Result<OpenFile, u16> {
+    let name = io::c_string(path)
+    let mut fd: i32 = -1
+    unsafe { fd = http::nova_rt_http_open(name.ptr) }
+    if fd < 0 {
+        match io::last_error() {
+            PermissionDenied => { return Err(403) },
+            _ => { return Err(404) },
+        }
+    }
+    return Ok(OpenFile { fd: fd })
+}
+
+// Bloc de `length` octets lu à `offset` (vide : fin ou erreur).
+fn read_block(file: &OpenFile, buffer: *mut u8, offset: i64, length: i64) -> string {
+    let mut got: i64 = 0
+    let mut out: string = String.from("")
+    unsafe {
+        got = http::nova_rt_http_read(file.fd, buffer, offset, length)
+        if got > 0 {
+            out = mem.string_from_raw(buffer, got)
+        }
+    }
+    return out
+}
+
+// Envoie le fichier de `send` sur `conn`, par blocs de 64 Kio. Faux si la
+// connexion est perdue ou si le fichier a raccourci (la longueur annoncée
+// n'est plus tenue : l'appelant ferme).
+fn send_file<S: Stream>(conn: &mut S, send: &FileSend) -> bool {
+    let mut position: i64 = send.offset
+    let mut remaining: i64 = send.length
+    let mut ok = true
+    let placeholder = io::c_string("")
+    let mut buffer: *mut u8 = placeholder.ptr
+    unsafe { buffer = mem.cast<u8>(mem.alloc(65536)) }
+    while remaining > 0 && ok {
+        let mut ask: i64 = remaining
+        if ask > 65536 {
+            ask = 65536
+        }
+        let block: string = read_block(&send.file, buffer, position, ask)
+        let got: i64 = try_as<i64>(mem.str_len(&block)).unwrap()
+        if got == 0 {
+            ok = false
+        } else {
+            match conn.write(&block) {
+                Ok(done) => {},
+                Err(e) => { ok = false },
+            }
+            position += got
+            remaining -= got
+        }
+    }
+    unsafe { mem.free(buffer) }
+    return ok
+}
+
+// ----- service -----
+
+fn error_reply(status: u16) -> Reply {
+    if status == 400 {
+        return Reply::of(Response::text(400, "chemin invalide"))
+    }
+    if status == 403 {
+        return Reply::of(Response::text(403, "accès refusé"))
+    }
+    return Reply::of(Response::text(404, "introuvable"))
+}
+
+fn io_status(error: &IoError) -> u16 {
+    match error {
+        PermissionDenied => { return 403 },
+        _ => { return 404 },
+    }
+}
+
+// Sert `request` depuis le montage : méthode, chemin sûr, fichier ou
+// répertoire, validateurs et intervalle.
+fn serve(mount: &StaticMount, request: &Request) -> Reply {
+    if request.method == "OPTIONS" {
+        let mut response = Response::new(204)
+        response.set_header("Allow", "GET, HEAD, OPTIONS")
+        return Reply::of(response)
+    }
+    if request.method != "GET" && request.method != "HEAD" {
+        let mut response = Response::text(405, "méthode non permise")
+        response.set_header("Allow", "GET, HEAD, OPTIONS")
+        return Reply::of(response)
+    }
+    let raw: string = http::slice(&request.path, mem.str_len(&mount.prefix), mem.str_len(&request.path))
+    let mut relative: string = String.from("")
+    match clean_relative(&raw, mount.dotfiles) {
+        Ok(value) => { relative = value },
+        Err(status) => { return error_reply(status) },
+    }
+    let mut root: string = String.from("")
+    match filesystem::canonicalize(&mount.dir) {
+        Ok(value) => { root = value },
+        Err(e) => { return error_reply(404) },
+    }
+    let candidate: string = join_path(&root, &relative)
+    let mut real: string = String.from("")
+    match filesystem::canonicalize(&candidate) {
+        Ok(value) => { real = value },
+        Err(e) => { return error_reply(io_status(&e)) },
+    }
+    if !inside(&root, &real) {
+        return error_reply(403)
+    }
+    let kind: i32 = filesystem::path_kind(&real)
+    if kind == 2 {
+        if !text::ends_with(&request.path, "/") {
+            return directory_redirect(mount, &relative, &request.query)
+        }
+        if mem.str_len(&mount.index) == 0 {
+            return error_reply(404)
+        }
+        let index_path: string = join_path(&real, &mount.index)
+        let mut index_real: string = String.from("")
+        match filesystem::canonicalize(&index_path) {
+            Ok(value) => { index_real = value },
+            Err(e) => { return error_reply(404) },
+        }
+        if !inside(&root, &index_real) {
+            return error_reply(403)
+        }
+        return serve_file(mount, request, &index_real)
+    }
+    if kind != 1 {
+        return error_reply(404)
+    }
+    return serve_file(mount, request, &real)
+}
+
+// 301 vers l'adresse du répertoire avec `/` final (reconstruite à partir du
+// chemin nettoyé : jamais de `//hôte` recopié de la requête).
+fn directory_redirect(mount: &StaticMount, relative: &str, query: &str) -> Reply {
+    let mut location = StringBuilder::new()
+    location.push_str(&mount.prefix)
+    location.push_byte(47)
+    if mem.str_len(relative) > 0 {
+        let segments: Vec<string> = text::split(relative, "/")
+        let mut i: usize = 0
+        while i < segments.len() {
+            let encoded: string = encoding::percent_encode(segments.get(i))
+            location.push_str(&encoded)
+            location.push_byte(47)
+            i += 1
+        }
+    }
+    if mem.str_len(query) > 0 {
+        location.push_byte(63)
+        location.push_str(query)
+    }
+    let target: string = location.to_string()
+    return Reply::of(Response::redirect(301, &target))
+}
+
+fn serve_file(mount: &StaticMount, request: &Request, real: &str) -> Reply {
+    let mut file: OpenFile = OpenFile { fd: -1 }
+    match open_file(real) {
+        Ok(opened) => { file = opened },
+        Err(status) => { return error_reply(status) },
+    }
+    let mut kind: i32 = 0
+    let mut size: i64 = -1
+    let mut mtime_ns: i64 = -1
+    unsafe {
+        kind = http::nova_rt_http_kind(file.fd)
+        size = http::nova_rt_http_size(file.fd)
+        mtime_ns = http::nova_rt_http_mtime_ns(file.fd)
+    }
+    if kind != 1 || size < 0 || mtime_ns < 0 {
+        return error_reply(404)
+    }
+    let mtime: i64 = mtime_ns / 1000000000
+    let etag: string = etag_of(size, mtime_ns)
+    let moment = DateTime::from_unix(mtime)
+    let last_modified: string = moment.to_http_date()
+    let plan: Plan = evaluate(&request.headers, &etag, &last_modified, mtime, size)
+
+    let mut response = Response::new(plan.status)
+    if plan.status == 412 {
+        response = Response::text(412, "condition préalable non satisfaite")
+        return Reply::of(response)
+    }
+    if plan.status == 416 {
+        response = Response::text(416, "intervalle non satisfaisable")
+        let mut total = StringBuilder::new()
+        let digits_text: string = text::from_i64(size)
+        total.push_str("bytes */")
+        total.push_str(&digits_text)
+        let value: string = total.to_string()
+        response.set_header("Content-Range", &value)
+        return Reply::of(response)
+    }
+    response.set_header("ETag", &etag)
+    response.set_header("Last-Modified", &last_modified)
+    if mount.max_age == 0 {
+        response.set_header("Cache-Control", "no-cache")
+    } else if mount.max_age > 0 {
+        let mut control = StringBuilder::new()
+        let seconds: string = text::from_i64(mount.max_age)
+        control.push_str("public, max-age=")
+        control.push_str(&seconds)
+        let value: string = control.to_string()
+        response.set_header("Cache-Control", &value)
+    }
+    if plan.status == 304 {
+        return Reply::of(response)
+    }
+    let content_type: string = mime_for(real)
+    response.set_header("Content-Type", &content_type)
+    response.set_header("Accept-Ranges", "bytes")
+    response.set_header("X-Content-Type-Options", "nosniff")
+    if plan.status == 206 {
+        let mut range = StringBuilder::new()
+        let first: string = text::from_i64(plan.start)
+        let last: string = text::from_i64(plan.start + plan.length - 1)
+        let total: string = text::from_i64(size)
+        range.push_str("bytes ")
+        range.push_str(&first)
+        range.push_byte(45)
+        range.push_str(&last)
+        range.push_byte(47)
+        range.push_str(&total)
+        let value: string = range.to_string()
+        response.set_header("Content-Range", &value)
+    }
+    return Reply { response: response, file: FileSend { file: file, offset: plan.start, length: plan.length } }
+}

@@ -1,0 +1,48 @@
+// §23.48 — `format("…{}…", args)` écrit des valeurs dans un `string` : `{}` (Display),
+// `{:?}` (Debug), largeur, alignement, remplissage, signe, bases, précision, `{nom}`
+// (variable visible), `{0}` (indice) et `{{`/`}}`.
+// sortie: x = 42, y = 3.14, nom =    Eve|
+// sortie: 0xff 0b101 00042 +7
+// sortie: 42 3.14159 {ok} Eve
+// sortie: Some(5) [1, 2] "a\"b"
+// sortie: <(3, 4)>
+use std::collections::vec::Vec;
+use std::fmt::Display;
+use std::fmt::Formatter;
+
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+impl Display for Point {
+    fn fmt(&self, f: &mut Formatter) {
+        f.write_str("(")
+        f.write(&self.x)
+        f.write_str(", ")
+        f.write(&self.y)
+        f.write_str(")")
+    }
+}
+
+fn entoure<T: Display>(valeur: &T) -> string {
+    return format("<{}>", valeur)
+}
+
+fn main() -> i32 {
+    let x: i64 = 42
+    let y: f64 = 3.14159
+    let nom: string = String.from("Eve")
+    print(format("x = {}, y = {:.2}, nom = {:>6}|", x, y, nom))
+    let sept: i64 = 7
+    print(format("{:#x} {:#b} {:05} {:+}", 255, 5, x, sept))
+    print(format("{0} {1} {{ok}} {nom}", x, y))
+    let quelque: Option<i64> = Some(5)
+    let mut liste: Vec<i64> = Vec::new()
+    liste.push(1)
+    liste.push(2)
+    print(format("{:?} {:?} {:?}", quelque, liste, "a\"b"))
+    let p: Point = Point { x: 3, y: 4 }
+    print(entoure(&p))
+    return 0
+}

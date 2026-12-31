@@ -1,0 +1,824 @@
+// MySQL / MariaDB : client sûr au-dessus de `libmariadb` (nova.md §23.45).
+//
+//   use std::mysql;
+//   use std::mysql::Connection;
+//   use std::mysql::Params;
+//   let mut db = Connection::open("127.0.0.1", 3306, "awa", "secret", "app")?
+//   db.execute("CREATE TABLE IF NOT EXISTS u(id INT AUTO_INCREMENT PRIMARY KEY, nom VARCHAR(80), age INT)")?
+//   let mut p = Params::new()
+//   p.text("Awa")                       // premier `?`
+//   p.int(31)                           // second `?`
+//   let ajoutes = db.execute_params("INSERT INTO u(nom, age) VALUES(?, ?)", &p)?
+//   let mut q = Params::new()
+//   q.int(18)
+//   let lignes = db.query("SELECT id, nom FROM u WHERE age >= ? ORDER BY id", &q)?
+//   let mut i: i64 = 0
+//   while i < lignes.row_count() {
+//       print(lignes.get_i64(i, 0).unwrap(), lignes.get_string(i, 1).unwrap())
+//       i += 1
+//   }
+//
+// Les valeurs passent TOUJOURS par `Params` (requêtes préparées `mysql_stmt_*`,
+// valeurs liées avec leur type : le SQL et les données voyagent séparément),
+// jamais collées dans le texte SQL. Une `Connection` se ferme (`mysql_close`) et
+// un `Rows` libère ses lignes à leur destruction. Le code est rangé à côté :
+//   mod.c    compagnon C : tout le maniement des `MYSQL_BIND`, qui dépend de la
+//            version de la bibliothèque (`@link("mariadb")` ; avec la
+//            bibliothèque d'Oracle, remplacer par `@link("mysqlclient")`)
+//   sys.nx   libc
+
+mod sys;
+
+use std::collections::vec::Vec;
+use std::io;
+use std::io::Done;
+use std::text;
+use std::text::StringBuilder;
+
+// ----- fonctions C de l'unité compagnon `mod.c` (nova.md §23.20) -----
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_null() -> *mut u8
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_connect(host: *mut u8, port: i32, user: *mut u8, password: *mut u8, database: *mut u8, socket: *mut u8, connect_timeout: i32, read_timeout: i32, write_timeout: i32) -> *mut u8
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_close(conn: *mut u8)
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_ok(conn: *mut u8) -> i32
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_errno(conn: *mut u8) -> i32
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_error(conn: *mut u8) -> *mut u8
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_sqlstate(conn: *mut u8) -> *mut u8
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_server_version(conn: *mut u8) -> i64
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_client_version() -> i64
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_ping(conn: *mut u8) -> i32
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_in_transaction(conn: *mut u8) -> i32
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_exec(conn: *mut u8, sql: *mut u8, len: i64) -> i32
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_insert_id(conn: *mut u8) -> i64
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_affected(conn: *mut u8) -> i64
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_escape(conn: *mut u8, text: *mut u8, len: i64) -> *mut u8
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_free_text(text: *mut u8)
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_params_new() -> *mut u8
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_params_free(params: *mut u8)
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_params_count(params: *mut u8) -> i64
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_params_poison(params: *mut u8)
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_params_bad(params: *mut u8) -> i32
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_copy(dst: *mut u8, src: *mut u8, len: i64)
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_params_push_null(params: *mut u8)
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_params_push_int(params: *mut u8, value: i64)
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_params_push_double(params: *mut u8, value: f64)
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_params_push_bytes(params: *mut u8, data: *mut u8, len: i64, blob: i32)
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_query(conn: *mut u8, sql: *mut u8, len: i64, params: *mut u8) -> *mut u8
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_result_free(result: *mut u8)
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_result_err(result: *mut u8) -> i32
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_result_state(result: *mut u8) -> *mut u8
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_result_message(result: *mut u8) -> *mut u8
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_result_rows(result: *mut u8) -> i64
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_result_cols(result: *mut u8) -> i64
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_result_affected(result: *mut u8) -> i64
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_result_insert_id(result: *mut u8) -> i64
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_result_name(result: *mut u8, col: i64) -> *mut u8
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_result_type(result: *mut u8, col: i64) -> i32
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_result_cell(result: *mut u8, row: i64, col: i64) -> *mut u8
+
+@link("mariadb")
+@extern("C")
+fn nova_rt_my_result_cell_len(result: *mut u8, row: i64, col: i64) -> i64
+
+// ----- erreurs -----
+
+// Erreur MySQL : numéro d'erreur du serveur (1062 = doublon, 1045 = accès
+// refusé…, 2002/2003 = serveur injoignable ; -1 pour une erreur détectée par le
+// client sans numéro), message, SQLSTATE (`23000`…, `HY000` par défaut).
+struct MysqlError {
+    code: i32,
+    message: string,
+    sqlstate: string,
+    client: bool,
+}
+
+// Famille d'une erreur, d'après son numéro.
+enum MysqlErrorKind {
+    Disconnected,
+    Misuse,
+    Auth,
+    Syntax,
+    UndefinedObject,
+    UniqueViolation,
+    ForeignKeyViolation,
+    NotNullViolation,
+    CheckViolation,
+    Conflict,
+    Unknown,
+}
+
+impl MysqlError {
+    fn code(&self) -> i32 {
+        return self.code
+    }
+
+    fn message(&self) -> &str {
+        return &self.message
+    }
+
+    fn sqlstate(&self) -> &str {
+        return &self.sqlstate
+    }
+
+    fn kind(&self) -> MysqlErrorKind {
+        if self.client {
+            return MysqlErrorKind::Misuse
+        }
+        let code: i32 = self.code
+        // 2000-2999 : erreurs de la bibliothèque cliente (CR_*) : serveur injoignable,
+        // hôte inconnu, connexion perdue… ; 1053 arrêt en cours, 1927 connexion tuée
+        if (code >= 2000 && code < 3000) || code == 1053 || code == 1927 {
+            return MysqlErrorKind::Disconnected
+        }
+        if code == 1044 || code == 1045 || code == 1698 || code == 1227 {
+            return MysqlErrorKind::Auth
+        }
+        if code == 1064 {
+            return MysqlErrorKind::Syntax
+        }
+        if code == 1146 || code == 1054 || code == 1049 || code == 1305 || code == 1051 {
+            return MysqlErrorKind::UndefinedObject
+        }
+        if code == 1062 || code == 1586 {
+            return MysqlErrorKind::UniqueViolation
+        }
+        if code == 1451 || code == 1452 {
+            return MysqlErrorKind::ForeignKeyViolation
+        }
+        if code == 1048 || code == 1364 || code == 1263 {
+            return MysqlErrorKind::NotNullViolation
+        }
+        if code == 3819 || code == 4025 {
+            return MysqlErrorKind::CheckViolation
+        }
+        if code == 1213 || code == 1205 {
+            return MysqlErrorKind::Conflict
+        }
+        return MysqlErrorKind::Unknown
+    }
+}
+
+// Erreur détectée avant d'atteindre le serveur.
+fn client_error(message: &str) -> MysqlError {
+    return MysqlError {
+        code: -1,
+        message: String.from(message),
+        sqlstate: String.from("HY000"),
+        client: true,
+    }
+}
+
+fn null_ptr() -> *mut u8 {
+    unsafe { return nova_rt_my_null() }
+}
+
+// Copie une chaîne C (terminée par NUL) dans une string NOVA.
+fn c_text(ptr: *mut u8) -> string {
+    if mem.is_null(ptr) {
+        return String.from("")
+    }
+    unsafe { return mem.string_from_raw(ptr, sys::strlen(ptr)) }
+}
+
+// Vrai si `value` contient un octet NUL (que les fonctions C à chaîne
+// terminée par NUL tronqueraient en silence).
+fn has_nul(value: &str) -> bool {
+    let count: usize = mem.str_len(value)
+    let mut i: usize = 0
+    while i < count {
+        if text::byte_at(value, i) == 0 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// Dernière erreur de la connexion.
+fn connection_error(conn: *mut u8) -> MysqlError {
+    if mem.is_null(conn) {
+        return client_error("connexion fermée")
+    }
+    let mut code: i32 = 0
+    let mut message: string = String.from("")
+    let mut sqlstate: string = String.from("")
+    unsafe {
+        code = nova_rt_my_errno(conn)
+        message = c_text(nova_rt_my_error(conn))
+        sqlstate = c_text(nova_rt_my_sqlstate(conn))
+    }
+    if code == 0 {
+        code = -1
+    }
+    return MysqlError { code: code, message: message, sqlstate: sqlstate, client: false }
+}
+
+// ----- paramètres -----
+
+// Valeurs des `?` d'une requête, dans l'ordre où elles sont ajoutées, avec leur
+// type (entier 64 bits, double, texte, octets, NULL) : aucune conversion en
+// texte SQL. Le nombre de valeurs doit égaler le nombre de `?`.
+struct Params {
+    handle: *mut u8,
+}
+
+impl Params {
+    fn new() -> Params {
+        unsafe { return Params { handle: nova_rt_my_params_new() } }
+    }
+
+    // Nombre de valeurs ajoutées.
+    fn len(&self) -> i64 {
+        unsafe { return nova_rt_my_params_count(self.handle) }
+    }
+
+    fn text(&mut self, value: &str) {
+        unsafe {
+            nova_rt_my_params_push_bytes(self.handle, mem.cast<u8>(mem.str_ptr(value)), try_as<i64>(mem.str_len(value)).unwrap(), 0)
+        }
+    }
+
+    fn int(&mut self, value: i64) {
+        unsafe { nova_rt_my_params_push_int(self.handle, value) }
+    }
+
+    // MySQL ne stocke ni NaN ni l'infini : la requête échouera (Misuse).
+    fn float(&mut self, value: f64) {
+        if !text::is_finite_f64(value) {
+            unsafe { nova_rt_my_params_poison(self.handle) }
+        }
+        unsafe { nova_rt_my_params_push_double(self.handle, value) }
+    }
+
+    fn boolean(&mut self, value: bool) {
+        if value {
+            self.int(1)
+        } else {
+            self.int(0)
+        }
+    }
+
+    // Paramètre SQL NULL.
+    fn null(&mut self) {
+        unsafe { nova_rt_my_params_push_null(self.handle) }
+    }
+
+    // Octets (colonne BLOB, BINARY, VARBINARY).
+    fn bytes(&mut self, value: &Vec<u8>) {
+        unsafe { nova_rt_my_params_push_bytes(self.handle, value.ptr, try_as<i64>(value.len()).unwrap(), 1) }
+    }
+
+    fn drop(&mut self) {
+        unsafe { nova_rt_my_params_free(self.handle) }
+    }
+}
+
+// ----- résultats -----
+
+// Résultat d'une requête, lu en entier : lignes et colonnes numérotées à partir
+// de 0. Tout est lu en texte (les entiers, décimaux, dates et heures arrivent
+// en texte exact ; `FLOAT` et `DOUBLE` en plus court texte qui se relit à
+// l'identique) puis converti (`get_i64`…) ; une cellule NULL, hors des bornes
+// ou inconvertible donne `None`.
+struct Rows {
+    handle: *mut u8,
+}
+
+impl Rows {
+    fn row_count(&self) -> i64 {
+        unsafe { return nova_rt_my_result_rows(self.handle) }
+    }
+
+    fn column_count(&self) -> i64 {
+        unsafe { return nova_rt_my_result_cols(self.handle) }
+    }
+
+    // Lignes touchées par un INSERT/UPDATE/DELETE (0 pour un SELECT).
+    fn affected(&self) -> i64 {
+        unsafe { return nova_rt_my_result_affected(self.handle) }
+    }
+
+    // Valeur AUTO_INCREMENT générée par un INSERT (0 sinon).
+    fn insert_id(&self) -> i64 {
+        unsafe { return nova_rt_my_result_insert_id(self.handle) }
+    }
+
+    // Nom de la colonne `col`, "" hors des bornes.
+    fn column_name(&self, col: i64) -> string {
+        if col < 0 || col >= self.column_count() {
+            return String.from("")
+        }
+        unsafe { return c_text(nova_rt_my_result_name(self.handle, col)) }
+    }
+
+    // Indice de la première colonne portant exactement ce nom, -1 sinon.
+    fn column_index(&self, name: &str) -> i64 {
+        let mut col: i64 = 0
+        while col < self.column_count() {
+            let found: string = self.column_name(col)
+            if found == name {
+                return col
+            }
+            col += 1
+        }
+        return -1
+    }
+
+    // Code de type de la colonne (`enum_field_types` : 3 = LONG, 8 =
+    // LONGLONG, 5 = DOUBLE, 253 = VAR_STRING, 252 = BLOB…), -1 hors des bornes.
+    fn column_type_code(&self, col: i64) -> i64 {
+        if col < 0 || col >= self.column_count() {
+            return -1
+        }
+        unsafe { return try_as<i64>(nova_rt_my_result_type(self.handle, col)).unwrap() }
+    }
+
+    fn in_range(&self, row: i64, col: i64) -> bool {
+        return row >= 0 && col >= 0 && row < self.row_count() && col < self.column_count()
+    }
+
+    // Vrai si la cellule est NULL (ou n'existe pas).
+    fn is_null(&self, row: i64, col: i64) -> bool {
+        if !self.in_range(row, col) {
+            return true
+        }
+        unsafe { return mem.is_null(nova_rt_my_result_cell(self.handle, row, col)) }
+    }
+
+    fn get_string(&self, row: i64, col: i64) -> Option<string> {
+        if self.is_null(row, col) {
+            return None
+        }
+        unsafe {
+            let length: i64 = nova_rt_my_result_cell_len(self.handle, row, col)
+            return Some(mem.string_from_raw(nova_rt_my_result_cell(self.handle, row, col), try_as<usize>(length).unwrap()))
+        }
+    }
+
+    fn get_i64(&self, row: i64, col: i64) -> Option<i64> {
+        match self.get_string(row, col) {
+            Some(value) => { return text::parse_i64(&value) }
+            None => { return None }
+        }
+    }
+
+    // `NaN`, `Infinity` et `-Infinity` sont reconnus ; un `DECIMAL` se lit en
+    // flottant (arrondi), `get_string` donne sa valeur exacte.
+    fn get_f64(&self, row: i64, col: i64) -> Option<f64> {
+        match self.get_string(row, col) {
+            Some(value) => {
+                let zero: f64 = 0.0
+                if value == "NaN" {
+                    return Some(zero / zero)
+                }
+                if value == "Infinity" {
+                    return Some(1.0 / zero)
+                }
+                if value == "-Infinity" {
+                    return Some(-1.0 / zero)
+                }
+                return text::parse_f64(&value)
+            }
+            None => { return None }
+        }
+    }
+
+    // `1`/`0` (BOOLEAN = TINYINT(1)) ou `true`/`false`.
+    fn get_bool(&self, row: i64, col: i64) -> Option<bool> {
+        match self.get_string(row, col) {
+            Some(value) => {
+                if value == "1" || value == "true" {
+                    return Some(true)
+                }
+                if value == "0" || value == "false" {
+                    return Some(false)
+                }
+                return None
+            }
+            None => { return None }
+        }
+    }
+
+    // Octets de la cellule, tels que le serveur les a envoyés.
+    fn get_bytes(&self, row: i64, col: i64) -> Option<Vec<u8>> {
+        if self.is_null(row, col) {
+            return None
+        }
+        unsafe {
+            let length: i64 = nova_rt_my_result_cell_len(self.handle, row, col)
+            let count: usize = try_as<usize>(length).unwrap()
+            let mut out: Vec<u8> = Vec::with_capacity(count)
+            if count > 0 {
+                nova_rt_my_copy(out.ptr, nova_rt_my_result_cell(self.handle, row, col), length)
+                out.len = count
+            }
+            return Some(out)
+        }
+    }
+
+    fn drop(&mut self) {
+        if !mem.is_null(self.handle) {
+            unsafe { nova_rt_my_result_free(self.handle) }
+        }
+    }
+}
+
+// ----- connexion -----
+
+// Réglages d'une connexion. `host` vide : socket Unix local ; `socket` : chemin
+// du socket Unix (sinon celui par défaut) ; délais en secondes, 0 = sans limite.
+struct Config {
+    host: string,
+    port: i32,
+    user: string,
+    password: string,
+    database: string,
+    socket: string,
+    connect_timeout: i32,
+    read_timeout: i32,
+    write_timeout: i32,
+}
+
+impl Config {
+    // 127.0.0.1:3306, sans base, délai de connexion de 10 s.
+    fn new() -> Config {
+        return Config {
+            host: String.from("127.0.0.1"),
+            port: 3306,
+            user: String.from(""),
+            password: String.from(""),
+            database: String.from(""),
+            socket: String.from(""),
+            connect_timeout: 10,
+            read_timeout: 0,
+            write_timeout: 0,
+        }
+    }
+}
+
+// Version de la bibliothèque cliente (`30412` pour 3.4.12).
+fn client_version() -> i64 {
+    unsafe { return nova_rt_my_client_version() }
+}
+
+// Connexion à un serveur ; fermée à sa destruction. Un seul fil à la fois.
+struct Connection {
+    handle: *mut u8,
+}
+
+impl Connection {
+    // Connexion TCP ; `database` peut être vide.
+    fn open(host: &str, port: i32, user: &str, password: &str, database: &str) -> Result<Connection, MysqlError> {
+        let mut config = Config::new()
+        config.host = String.from(host)
+        config.port = port
+        config.user = String.from(user)
+        config.password = String.from(password)
+        config.database = String.from(database)
+        return Connection::open_config(&config)
+    }
+
+    fn open_config(config: &Config) -> Result<Connection, MysqlError> {
+        if has_nul(&config.host) || has_nul(&config.user) || has_nul(&config.password) || has_nul(&config.database) || has_nul(&config.socket) {
+            return Err(client_error("option de connexion contenant un octet NUL"))
+        }
+        let host = io::c_string(&config.host)
+        let user = io::c_string(&config.user)
+        let password = io::c_string(&config.password)
+        let database = io::c_string(&config.database)
+        let socket = io::c_string(&config.socket)
+        let mut handle: *mut u8 = null_ptr()
+        unsafe {
+            handle = nova_rt_my_connect(host.ptr, config.port, user.ptr, password.ptr, database.ptr, socket.ptr, config.connect_timeout, config.read_timeout, config.write_timeout)
+        }
+        // `Connection` ferme la connexion par `drop`, même si elle a échoué
+        let conn = Connection { handle: handle }
+        let mut ok: i32 = 0
+        unsafe { ok = nova_rt_my_ok(handle) }
+        if ok == 0 {
+            return Err(connection_error(handle))
+        }
+        return Ok(conn)
+    }
+
+    // Vrai si la connexion n'est pas fermée.
+    fn is_open(&self) -> bool {
+        return !mem.is_null(self.handle)
+    }
+
+    fn check_open(&self) -> Result<Done, MysqlError> {
+        if mem.is_null(self.handle) {
+            return Err(client_error("connexion fermée"))
+        }
+        return Ok(Done { })
+    }
+
+    // Version du serveur (`110402` pour 11.4.2), 0 si la connexion est fermée.
+    fn server_version(&self) -> i64 {
+        if mem.is_null(self.handle) {
+            return 0
+        }
+        unsafe { return nova_rt_my_server_version(self.handle) }
+    }
+
+    // Vérifie que le serveur répond.
+    fn ping(&mut self) -> Result<Done, MysqlError> {
+        self.check_open()?
+        let mut code: i32 = 0
+        unsafe { code = nova_rt_my_ping(self.handle) }
+        if code != 0 {
+            return Err(connection_error(self.handle))
+        }
+        return Ok(Done { })
+    }
+
+    // Exécute UNE instruction SQL sans paramètres (protocole texte) : DDL,
+    // `START TRANSACTION`, `SET`… Plusieurs instructions séparées par `;` sont
+    // refusées par le serveur. Ne jamais y coller des données : `query` et
+    // `execute_params` envoient les valeurs à part.
+    fn execute(&mut self, sql: &str) -> Result<Done, MysqlError> {
+        self.check_open()?
+        let mut code: i32 = 0
+        unsafe {
+            code = nova_rt_my_exec(self.handle, mem.cast<u8>(mem.str_ptr(sql)), try_as<i64>(mem.str_len(sql)).unwrap())
+        }
+        if code != 0 {
+            return Err(connection_error(self.handle))
+        }
+        return Ok(Done { })
+    }
+
+    // Lignes touchées par la dernière commande de `execute`.
+    fn affected(&self) -> i64 {
+        if mem.is_null(self.handle) {
+            return 0
+        }
+        unsafe { return nova_rt_my_affected(self.handle) }
+    }
+
+    // Dernier AUTO_INCREMENT généré sur cette connexion.
+    fn insert_id(&self) -> i64 {
+        if mem.is_null(self.handle) {
+            return 0
+        }
+        unsafe { return nova_rt_my_insert_id(self.handle) }
+    }
+
+    // Une instruction avec ses paramètres (`?`), préparée puis exécutée ; rend
+    // les lignes lues.
+    fn query(&mut self, sql: &str, params: &Params) -> Result<Rows, MysqlError> {
+        self.check_open()?
+        let mut bad: i32 = 0
+        unsafe { bad = nova_rt_my_params_bad(params.handle) }
+        if bad != 0 {
+            return Err(client_error("paramètre non représentable (NaN ou infini)"))
+        }
+        let mut result: *mut u8 = null_ptr()
+        unsafe {
+            result = nova_rt_my_query(self.handle, mem.cast<u8>(mem.str_ptr(sql)), try_as<i64>(mem.str_len(sql)).unwrap(), params.handle)
+        }
+        // le `drop` de `Rows` libère le résultat, même quand c'est une erreur
+        let rows = Rows { handle: result }
+        let mut code: i32 = 0
+        unsafe { code = nova_rt_my_result_err(result) }
+        if code != 0 {
+            let mut state: string = String.from("")
+            let mut message: string = String.from("")
+            unsafe {
+                state = c_text(nova_rt_my_result_state(result))
+                message = c_text(nova_rt_my_result_message(result))
+            }
+            return Err(MysqlError { code: code, message: message, sqlstate: state, client: code == -1 })
+        }
+        return Ok(rows)
+    }
+
+    // Comme `query` pour une commande (INSERT, UPDATE, DELETE) : rend le
+    // nombre de lignes touchées.
+    fn execute_params(&mut self, sql: &str, params: &Params) -> Result<i64, MysqlError> {
+        let rows = self.query(sql, params)?
+        return Ok(rows.affected())
+    }
+
+    // `'…'` prêt à être collé dans du SQL (apostrophes et antislashs échappés
+    // selon le jeu de caractères de la connexion, utf8mb4). Préférer `Params` :
+    // ceci ne sert qu'aux rares endroits où un paramètre est impossible. Faux si
+    // le serveur utilise `NO_BACKSLASH_ESCAPES`.
+    fn escape_literal(&self, value: &str) -> Result<string, MysqlError> {
+        self.check_open()?
+        let count: usize = mem.str_len(value)
+        unsafe {
+            let escaped: *mut u8 = nova_rt_my_escape(self.handle, mem.cast<u8>(mem.str_ptr(value)), try_as<i64>(count).unwrap())
+            if mem.is_null(escaped) {
+                return Err(client_error("texte invalide pour le jeu de caractères de la connexion"))
+            }
+            let inside: string = c_text(escaped)
+            nova_rt_my_free_text(escaped)
+            let mut out = StringBuilder::new()
+            out.push_str("'")
+            out.push_str(&inside)
+            out.push_str("'")
+            return Ok(out.to_string())
+        }
+    }
+
+    // `` `…` `` pour un nom de table ou de colonne (accents graves doublés).
+    fn escape_identifier(&self, value: &str) -> Result<string, MysqlError> {
+        if has_nul(value) {
+            return Err(client_error("identifiant contenant un octet NUL"))
+        }
+        let mut out = StringBuilder::new()
+        out.push_byte(96)
+        let count: usize = mem.str_len(value)
+        let mut i: usize = 0
+        while i < count {
+            let byte: u8 = text::byte_at(value, i)
+            if byte == 96 {
+                out.push_byte(96)
+            }
+            out.push_byte(byte)
+            i += 1
+        }
+        out.push_byte(96)
+        return Ok(out.to_string())
+    }
+
+    // Vrai si une transaction est ouverte (bibliothèque MariaDB seulement).
+    fn in_transaction(&self) -> bool {
+        if mem.is_null(self.handle) {
+            return false
+        }
+        unsafe { return nova_rt_my_in_transaction(self.handle) == 1 }
+    }
+
+    fn begin(&mut self) -> Result<Done, MysqlError> {
+        return self.execute("START TRANSACTION")
+    }
+
+    fn commit(&mut self) -> Result<Done, MysqlError> {
+        return self.execute("COMMIT")
+    }
+
+    fn rollback(&mut self) -> Result<Done, MysqlError> {
+        return self.execute("ROLLBACK")
+    }
+
+    // Annule la transaction en cours s'il y en a une, sans masquer l'erreur
+    // qui a provoqué l'annulation.
+    fn abort(&mut self) {
+        if self.in_transaction() {
+            match self.rollback() {
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+    }
+
+    // Tout ou rien : COMMIT si `work` réussit, ROLLBACK sinon. NOVA n'ayant
+    // pas de fermetures, les données passent par `context`.
+    fn transaction<T>(&mut self, context: &T, work: fn(&mut Connection, &T) -> Result<Done, MysqlError>) -> Result<Done, MysqlError> {
+        self.begin()?
+        match work(&mut *self, context) {
+            Ok(_) => {}
+            Err(e) => {
+                self.abort()
+                return Err(e)
+            }
+        }
+        match self.commit() {
+            Ok(_) => {}
+            Err(e) => {
+                self.abort()
+                return Err(e)
+            }
+        }
+        return Ok(Done { })
+    }
+
+    // Ferme la connexion ; sans effet si elle est déjà fermée.
+    fn close(&mut self) {
+        if !mem.is_null(self.handle) {
+            unsafe { nova_rt_my_close(self.handle) }
+            self.handle = null_ptr()
+        }
+    }
+
+    fn drop(&mut self) {
+        if !mem.is_null(self.handle) {
+            unsafe { nova_rt_my_close(self.handle) }
+        }
+    }
+}

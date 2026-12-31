@@ -1,0 +1,289 @@
+// Temps : horloges, mesure de durées et dates civiles UTC (nova.md §23.26).
+//
+//   use std::time;
+//   use std::time::Instant;
+//   use std::time::DateTime;
+//   let debut = Instant::now()
+//   ...
+//   print(debut.elapsed_ms())
+//   let date = DateTime::from_unix(time::unix_seconds())
+//   print(date.to_iso8601())       // 2026-12-29T23:18:43Z
+//   print(date.to_http_date())     // Tue, 29 Dec 2026 23:18:43 GMT
+//
+// Toutes les dates sont en UTC, calendrier grégorien proleptique ; pas de
+// fuseaux ni de secondes intercalaires. `std::threading::sleep_ms` attend.
+
+use std::text;
+use std::text::StringBuilder;
+
+@extern("C")
+fn nova_rt_time_realtime_ns() -> i64
+
+@extern("C")
+fn nova_rt_time_monotonic_ns() -> i64
+
+// Nanosecondes depuis le 1er janvier 1970 UTC.
+fn unix_nanos() -> i64 {
+    let mut now: i64 = 0
+    unsafe { now = nova_rt_time_realtime_ns() }
+    return now
+}
+
+// Millisecondes depuis le 1er janvier 1970 UTC.
+fn unix_millis() -> i64 {
+    return unix_nanos() / 1000000
+}
+
+// Secondes depuis le 1er janvier 1970 UTC.
+fn unix_seconds() -> i64 {
+    return unix_nanos() / 1000000000
+}
+
+// Nanosecondes d'une horloge qui ne recule jamais ; seule la différence entre
+// deux lectures a un sens.
+fn monotonic_nanos() -> i64 {
+    let mut now: i64 = 0
+    unsafe { now = nova_rt_time_monotonic_ns() }
+    return now
+}
+
+// Point de départ d'une mesure.
+struct Instant {
+    start: i64,
+}
+
+impl Instant {
+    fn now() -> Instant {
+        return Instant { start: monotonic_nanos() }
+    }
+
+    fn elapsed_nanos(&self) -> i64 {
+        return monotonic_nanos() - self.start
+    }
+
+    fn elapsed_ms(&self) -> i64 {
+        return self.elapsed_nanos() / 1000000
+    }
+
+    fn elapsed_seconds(&self) -> i64 {
+        return self.elapsed_nanos() / 1000000000
+    }
+}
+
+// Division entière arrondie vers le bas (`/` arrondit vers zéro).
+fn floor_div(a: i64, b: i64) -> i64 {
+    let quotient: i64 = a / b
+    if a % b != 0 && ((a < 0) != (b < 0)) {
+        return quotient - 1
+    }
+    return quotient
+}
+
+// Nombre de jours entre le 1er janvier 1970 et `year-month-day` (négatif
+// avant). `month` va de 1 à 12, `day` de 1 à 31.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let mut y: i64 = year
+    if month <= 2 {
+        y -= 1
+    }
+    let era: i64 = floor_div(y, 400)
+    let year_of_era: i64 = y - era * 400
+    let shifted: i64 = (month + 9) % 12
+    let day_of_year: i64 = (153 * shifted + 2) / 5 + day - 1
+    let day_of_era: i64 = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year
+    return era * 146097 + day_of_era - 719468
+}
+
+// Année civile (de `days`, jours depuis 1970) : année, mois, jour.
+fn civil_from_days(days: i64) -> Civil {
+    let z: i64 = days + 719468
+    let era: i64 = floor_div(z, 146097)
+    let day_of_era: i64 = z - era * 146097
+    let year_of_era: i64 = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365
+    let day_of_year: i64 = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let shifted: i64 = (5 * day_of_year + 2) / 153
+    let day: i64 = day_of_year - (153 * shifted + 2) / 5 + 1
+    let mut month: i64 = shifted - 9
+    if shifted < 10 {
+        month = shifted + 3
+    }
+    let mut year: i64 = year_of_era + era * 400
+    if month <= 2 {
+        year += 1
+    }
+    return Civil { year: year, month: month, day: day }
+}
+
+struct Civil {
+    year: i64,
+    month: i64,
+    day: i64,
+}
+
+fn is_leap_year(year: i64) -> bool {
+    return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+// Nombre de jours du mois (`month` de 1 à 12) ; 0 si le mois est invalide.
+fn days_in_month(year: i64, month: i64) -> i64 {
+    if month == 2 {
+        if is_leap_year(year) {
+            return 29
+        }
+        return 28
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        return 30
+    }
+    if month >= 1 && month <= 12 {
+        return 31
+    }
+    return 0
+}
+
+// Date et heure civiles UTC. `weekday` : 0 = dimanche … 6 = samedi.
+struct DateTime {
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+    weekday: i64,
+}
+
+fn pad(out: &mut StringBuilder, value: i64, width: usize) {
+    let digits: string = text::from_i64(value)
+    let mut missing: usize = 0
+    if mem.str_len(&digits) < width {
+        missing = width - mem.str_len(&digits)
+    }
+    while missing > 0 {
+        out.push_byte(48)
+        missing -= 1
+    }
+    out.push_str(&digits)
+}
+
+fn name_at(names: &str, index: i64) -> string {
+    let start: usize = try_as<usize>(index * 3).unwrap()
+    return text::substring(names, start, start + 3)
+}
+
+impl DateTime {
+    // Date correspondant à `seconds` depuis le 1er janvier 1970 UTC.
+    fn from_unix(seconds: i64) -> DateTime {
+        let days: i64 = floor_div(seconds, 86400)
+        let in_day: i64 = seconds - days * 86400
+        let civil = civil_from_days(days)
+        let mut weekday: i64 = (days + 4) % 7
+        if weekday < 0 {
+            weekday += 7
+        }
+        return DateTime {
+            year: civil.year,
+            month: civil.month,
+            day: civil.day,
+            hour: in_day / 3600,
+            minute: (in_day % 3600) / 60,
+            second: in_day % 60,
+            weekday: weekday,
+        }
+    }
+
+    // Secondes depuis le 1er janvier 1970 UTC.
+    fn to_unix(&self) -> i64 {
+        return days_from_civil(self.year, self.month, self.day) * 86400 + self.hour * 3600 + self.minute * 60 + self.second
+    }
+
+    // `2026-12-29T23:18:43Z`
+    fn to_iso8601(&self) -> string {
+        let mut out = StringBuilder::new()
+        pad(&mut out, self.year, 4)
+        out.push_byte(45)
+        pad(&mut out, self.month, 2)
+        out.push_byte(45)
+        pad(&mut out, self.day, 2)
+        out.push_byte(84)
+        pad(&mut out, self.hour, 2)
+        out.push_byte(58)
+        pad(&mut out, self.minute, 2)
+        out.push_byte(58)
+        pad(&mut out, self.second, 2)
+        out.push_byte(90)
+        return out.to_string()
+    }
+
+    // `Tue, 29 Dec 2026 23:18:43 GMT` (en-têtes HTTP, RFC 9110).
+    fn to_http_date(&self) -> string {
+        let mut out = StringBuilder::new()
+        let day_name: string = name_at("SunMonTueWedThuFriSat", self.weekday)
+        out.push_str(&day_name)
+        out.push_str(", ")
+        pad(&mut out, self.day, 2)
+        out.push_byte(32)
+        let month_name: string = name_at("JanFebMarAprMayJunJulAugSepOctNovDec", self.month - 1)
+        out.push_str(&month_name)
+        out.push_byte(32)
+        pad(&mut out, self.year, 4)
+        out.push_byte(32)
+        pad(&mut out, self.hour, 2)
+        out.push_byte(58)
+        pad(&mut out, self.minute, 2)
+        out.push_byte(58)
+        pad(&mut out, self.second, 2)
+        out.push_str(" GMT")
+        return out.to_string()
+    }
+}
+
+// Entier de `width` chiffres lu dans `text` à `start`.
+fn digits_at(text: &str, start: usize, width: usize) -> Option<i64> {
+    if start + width > mem.str_len(text) {
+        return None
+    }
+    let mut value: i64 = 0
+    let mut i: usize = 0
+    while i < width {
+        let byte: u8 = std::text::byte_at(text, start + i)
+        if byte < 48 || byte > 57 {
+            return None
+        }
+        value = value * 10 + ((byte as i64) - 48)
+        i += 1
+    }
+    return Some(value)
+}
+
+fn byte_is(text: &str, index: usize, expected: u8) -> bool {
+    return index < mem.str_len(text) && std::text::byte_at(text, index) == expected
+}
+
+// Lit `2026-12-29T23:18:43Z` (le `Z` final est obligatoire, pas de fractions) ;
+// `None` si le texte est autre ou si la date n'existe pas.
+fn parse_iso8601(text: &str) -> Option<DateTime> {
+    if mem.str_len(text) != 20 {
+        return None
+    }
+    if !byte_is(text, 4, 45) || !byte_is(text, 7, 45) || !byte_is(text, 10, 84) || !byte_is(text, 13, 58) || !byte_is(text, 16, 58) || !byte_is(text, 19, 90) {
+        return None
+    }
+    let year = digits_at(text, 0, 4)?
+    let month = digits_at(text, 5, 2)?
+    let day = digits_at(text, 8, 2)?
+    let hour = digits_at(text, 11, 2)?
+    let minute = digits_at(text, 14, 2)?
+    let second = digits_at(text, 17, 2)?
+    if month < 1 || month > 12 || day < 1 || day > days_in_month(year, month) {
+        return None
+    }
+    if hour > 23 || minute > 59 || second > 59 {
+        return None
+    }
+    let days: i64 = days_from_civil(year, month, day)
+    let mut weekday: i64 = (days + 4) % 7
+    if weekday < 0 {
+        weekday += 7
+    }
+    return Some(DateTime { year: year, month: month, day: day, hour: hour, minute: minute, second: second, weekday: weekday })
+}

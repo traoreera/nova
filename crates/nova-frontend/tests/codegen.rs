@@ -7,7 +7,7 @@ use nova_frontend::source::SourceFile;
 use nova_frontend::types;
 
 fn generate(source: &str) -> Result<String, String> {
-    let file = SourceFile::new("test.nova", source.to_string());
+    let file = SourceFile::new("test.nx", source.to_string());
     let output = parse(&file);
     assert!(
         output.diagnostics.is_empty(),
@@ -38,14 +38,14 @@ fn main() -> i64 {
     )
     .expect("codegen");
     assert!(
-        ir.contains("define i64 @add(i64 %a, i64 %b, ptr %nova_exc_out)"),
+        ir.contains("define i64 @nova.add(i64 %a, i64 %b, ptr %nova_exc_out)"),
         "{ir}"
     );
     assert!(
         ir.contains("define i64 @nova_main(ptr %nova_exc_out)"),
         "{ir}"
     );
-    assert!(ir.contains("call i64 @add"), "{ir}");
+    assert!(ir.contains("call i64 @nova.add"), "{ir}");
     assert!(ir.contains("ret i64"), "{ir}");
 }
 
@@ -231,7 +231,7 @@ fn main() -> i64 {
     )
     .expect("codegen");
     let caller = ir
-        .split("define void @caller(ptr %nova_exc_out) {")
+        .split("define void @nova.caller(ptr %nova_exc_out) {")
         .nth(1)
         .expect("caller function")
         .split("\n}\n")
@@ -269,9 +269,9 @@ fn f() -> i64 {
 "#,
     )
     .expect("codegen");
-    assert!(ir.contains("define i64 @f(ptr %nova_exc_out)"), "{ir}");
-    assert!(ir.contains("@Counter_new"), "{ir}");
-    assert!(ir.contains("@Counter_inc"), "{ir}");
+    assert!(ir.contains("define i64 @nova.f(ptr %nova_exc_out)"), "{ir}");
+    assert!(ir.contains("@nova.Counter_new"), "{ir}");
+    assert!(ir.contains("@nova.Counter_inc"), "{ir}");
 }
 
 #[test]
@@ -299,7 +299,10 @@ fn main() -> void {
         ir.contains("define void @nova_main(ptr %nova_exc_out)"),
         "{ir}"
     );
-    assert!(ir.contains("define i32 @main()"), "{ir}");
+    assert!(
+        ir.contains("define i32 @main(i32 %argc, ptr %argv)"),
+        "{ir}"
+    );
 }
 
 #[test]
@@ -359,7 +362,7 @@ fn f() -> string {
     assert!(ir.contains("extractvalue { ptr, i64 }"), "{ir}");
     assert!(ir.contains("call ptr @memcpy"), "{ir}");
     assert!(
-        ir.contains("define { ptr, i64 } @f(ptr %nova_exc_out)"),
+        ir.contains("define { ptr, i64 } @nova.f(ptr %nova_exc_out)"),
         "{ir}"
     );
 }
@@ -500,8 +503,8 @@ fn main() -> i64 {
     )
     .expect("codegen");
     assert!(ir.contains("load ptr, ptr"), "{ir}");
-    assert!(ir.contains("define i64 @bump(ptr"), "{ir}");
-    assert!(ir.contains("define i64 @read(ptr"), "{ir}");
+    assert!(ir.contains("define i64 @nova.bump(ptr"), "{ir}");
+    assert!(ir.contains("define i64 @nova.read(ptr"), "{ir}");
 }
 
 #[test]
@@ -526,8 +529,8 @@ fn main() -> i64 {
 "#,
     )
     .expect("codegen");
-    assert!(ir.contains("define i64 @P_sum(ptr"), "{ir}");
-    assert!(ir.contains("define void @P_scale(ptr"), "{ir}");
+    assert!(ir.contains("define i64 @nova.P_sum(ptr"), "{ir}");
+    assert!(ir.contains("define void @nova.P_scale(ptr"), "{ir}");
 }
 
 #[test]
@@ -587,7 +590,7 @@ fn main() -> i64 {
 "#,
     )
     .expect("codegen");
-    assert!(ir.contains("define i64 @read(ptr"), "{ir}");
+    assert!(ir.contains("define i64 @nova.read(ptr"), "{ir}");
     assert!(ir.contains("load i64, ptr"), "{ir}");
 }
 
@@ -608,7 +611,7 @@ fn main() -> i32 {
     )
     .expect("codegen async");
 
-    assert!(ir.contains("define ptr @answer()"), "{ir}");
+    assert!(ir.contains("define ptr @nova.answer()"), "{ir}");
     assert!(
         ir.contains("define internal i1 @nova_async_poll_answer"),
         "{ir}"
@@ -758,11 +761,11 @@ fn main() -> i64 {
     )
     .expect("codegen générique");
     // une définition par combinaison de types, pas de gabarit générique
-    assert!(ir.contains("define i64 @identity_i64("), "{ir}");
-    assert!(ir.contains("define i32 @identity_i32("), "{ir}");
-    assert!(!ir.contains("define i64 @identity("), "{ir}");
-    assert!(ir.contains("call i64 @identity_i64"), "{ir}");
-    assert!(ir.contains("call i32 @identity_i32"), "{ir}");
+    assert!(ir.contains("define i64 @nova.identity_i64("), "{ir}");
+    assert!(ir.contains("define i32 @nova.identity_i32("), "{ir}");
+    assert!(!ir.contains("define i64 @nova.identity("), "{ir}");
+    assert!(ir.contains("call i64 @nova.identity_i64"), "{ir}");
+    assert!(ir.contains("call i32 @nova.identity_i32"), "{ir}");
 }
 
 #[test]
@@ -790,14 +793,14 @@ fn main() -> i64 {
 "#,
     )
     .expect("codegen struct générique");
-    assert!(ir.contains("define { i64 } @Box_new_i64("), "{ir}");
+    assert!(ir.contains("define { i64 } @nova.Box_new_i64("), "{ir}");
     assert!(
-        ir.contains("define { { ptr, i64 } } @Box_new_string("),
+        ir.contains("define { { ptr, i64 } } @nova.Box_new_string("),
         "{ir}"
     );
-    assert!(ir.contains("define ptr @Box_get_i64("), "{ir}");
-    assert!(ir.contains("define ptr @Box_get_string("), "{ir}");
-    assert!(ir.contains("call { i64 } @Box_new_i64"), "{ir}");
+    assert!(ir.contains("define ptr @nova.Box_get_i64("), "{ir}");
+    assert!(ir.contains("define ptr @nova.Box_get_string("), "{ir}");
+    assert!(ir.contains("call { i64 } @nova.Box_new_i64"), "{ir}");
 }
 
 #[test]
@@ -820,7 +823,7 @@ fn main() -> i64 {
     )
     .expect("codegen méthode générique");
     // impl param T=i64 + méthode param U=i64
-    assert!(ir.contains("define i64 @Box_pick_i64_i64("), "{ir}");
+    assert!(ir.contains("define i64 @nova.Box_pick_i64_i64("), "{ir}");
 }
 
 #[test]
@@ -847,8 +850,8 @@ fn main() -> i64 {
 "#,
     )
     .expect("codegen");
-    assert!(ir.contains("@Point_new"), "{ir}");
-    assert!(ir.contains("@Point_dup"), "{ir}");
+    assert!(ir.contains("@nova.Point_new"), "{ir}");
+    assert!(ir.contains("@nova.Point_dup"), "{ir}");
     assert!(ir.contains("call"), "{ir}");
 }
 
@@ -907,4 +910,70 @@ fn main() -> void { }
     assert!(ir.contains("icmp uge i64"), "{ir}");
     // les signés gardent les prédicats signés
     assert!(ir.contains("icmp slt i32"), "{ir}");
+}
+
+#[test]
+fn guillemets_et_antislash_d_un_litteral_sont_echappes_en_hexadecimal() {
+    let ir = generate(
+        r#"
+fn main() -> i32 {
+    print("a \"b\" \\ c")
+    return 0
+}
+"#,
+    )
+    .expect("génération");
+    // LLVM ne connaît que `\XX` : un `\"` fermerait la constante
+    assert!(ir.contains(r#"c"a \22b\22 \5C c\00""#), "{ir}");
+}
+
+/// Un `alloca` émis dans une boucle réserverait de la pile à chaque tour
+/// (débordement sur une longue boucle) : tous sont remontés dans le bloc
+/// d'entrée, avant la première instruction de branchement.
+#[test]
+fn allocas_remontes_dans_le_bloc_d_entree() {
+    let ir = generate(
+        r#"
+struct Pair {
+    a: i64,
+    b: i64,
+}
+fn make(n: i64) -> Pair {
+    return Pair { a: n, b: n + 1 }
+}
+fn main() -> i64 {
+    let mut total: i64 = 0
+    let mut i: i64 = 0
+    while i < 1000 {
+        let p = make(i)
+        let q = p.a + p.b
+        total = total + q
+        i = i + 1
+    }
+    return total
+}
+"#,
+    )
+    .expect("codegen");
+    let mut in_function = false;
+    let mut branched = false;
+    let mut checked = 0;
+    for line in ir.lines() {
+        if line.starts_with("define ") {
+            in_function = true;
+            branched = false;
+        } else if line.starts_with('}') {
+            in_function = false;
+        } else if in_function {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("br ") || trimmed.starts_with("switch ") {
+                branched = true;
+            }
+            if line.contains(" = alloca ") {
+                checked += 1;
+                assert!(!branched, "alloca hors du bloc d'entrée : {line}\n{ir}");
+            }
+        }
+    }
+    assert!(checked > 0, "aucun alloca vu :\n{ir}");
 }

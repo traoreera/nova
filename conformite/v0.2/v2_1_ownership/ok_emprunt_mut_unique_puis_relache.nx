@@ -1,0 +1,15 @@
+// V2.1 — deux `&mut` successifs sont acceptés quand le premier est mort.
+// sortie: 3
+fn incr(p: &mut i64) {
+    *p = *p + 1
+}
+
+fn main() -> i32 {
+    let mut x: i64 = 1
+    let a = &mut x
+    incr(a)
+    let b = &mut x
+    incr(b)
+    print(x)
+    return 0
+}

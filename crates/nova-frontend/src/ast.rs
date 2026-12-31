@@ -266,6 +266,8 @@ pub struct ExceptClause {
 pub struct MatchArm {
     pub span: Span,
     pub pattern: Pattern,
+    /// garde `motif if condition =>` (nova.md §23.8)
+    pub guard: Option<Expr>,
     pub body: MatchArmBody,
 }
 
@@ -293,6 +295,29 @@ pub enum Pattern {
         args: Vec<Pattern>,
         span: Span,
     },
+    /// `Nom { a, b: motif, .. }` : champs nommés d'une structure ; `rest`
+    /// vaut vrai si `..` ignore les champs non cités.
+    Struct {
+        path: Path,
+        fields: Vec<FieldPattern>,
+        rest: bool,
+        span: Span,
+    },
+    /// `a..b` (fin exclue) ou `a..=b` (fin incluse) : bornes littérales
+    /// entières ou `char` (nova.md §23.18).
+    Range {
+        start: Literal,
+        end: Literal,
+        inclusive: bool,
+        span: Span,
+    },
+}
+
+/// Champ d'un motif de structure : `a` (abrégé de `a: a`) ou `a: motif`.
+#[derive(Clone, Debug)]
+pub struct FieldPattern {
+    pub name: Identifier,
+    pub pattern: Pattern,
 }
 
 impl Pattern {
@@ -303,6 +328,8 @@ impl Pattern {
             Self::Binding { name } => name.span,
             Self::Path(path) => path.span,
             Self::TupleVariant { span, .. } => *span,
+            Self::Struct { span, .. } => *span,
+            Self::Range { span, .. } => *span,
         }
     }
 }
@@ -488,10 +515,12 @@ pub enum Type {
         len_span: Span,
         span: Span,
     },
-    /// pointeur de fonction `fn(A, B) -> R` (sans capture)
+    /// pointeur de fonction `fn(A, B) -> R` (sans capture) ; `extern fn(A) -> R`
+    /// (`c_abi`) : pointeur vers une fonction d'ABI C (rappel C, nova.md §23.15)
     FnPtr {
         params: Vec<Type>,
         ret: Option<Box<Type>>,
+        c_abi: bool,
         span: Span,
     },
     /// objet-interface `dyn Interface<A>` : toujours derrière une référence

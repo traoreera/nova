@@ -1,0 +1,471 @@
+// Aiguillages `match` (littéraux, chaînes de comparaison, enums) et
+// `except` (`SwitchType`) : port de `codegen/switch.rs`.
+
+use std::collections::vec::Vec;
+use std::collections::hash_map::HashMap;
+use std::text::StringBuilder;
+use codegen::Gen;
+use codegen::Var;
+use codegen::cp;
+use codegen::num;
+use codegen::s1;
+use codegen::s2;
+use codegen::s3;
+use codegen::s4;
+use codegen::s5;
+use codegen::fmt;
+use codegen::no_ty;
+use codegen::l_ptr;
+use codegen::l_exc;
+
+// ligne `fmt(template, args)` ajoutée à un bloc différé
+fn dl(d: &mut StringBuilder, template: &str, args: Vec<string>) {
+    let line = fmt(template, args)
+    d.push_str(&line)
+    d.push_str("\n")
+}
+
+// borne de plage en décimal
+fn bound_text(b: &check::Bound) -> string {
+    if b.negative {
+        let tmp4 = codegen::num64(b.magnitude)
+        return resolve::quoted("-", &tmp4, "")
+    }
+    return codegen::num64(b.magnitude)
+}
+
+impl Gen {
+    // `emit_switch`
+    fn emit_switch(&mut self, subject: &str, arms: &Vec<usize>, targets: &Vec<usize>, otherwise: usize) {
+        let mut var = Var { alloca: String.from(""), lty: 0 }
+        match self.lookup(subject) {
+            Some(found) => {
+                var = found
+            },
+            None => {
+                self.fail(resolve::quoted("sujet de match '", subject, "' inconnu"))
+                return
+            },
+        }
+        let ty = var.lty
+        let t = self.fresh_var("sw")
+        self.wf("  {} = load {}, {} {}", s4(cp(&t), self.ll(ty), self.ptr_ty(ty), cp(&var.alloca)))
+        let sty = self.sem_ty(subject)
+        if sty != no_ty() {
+            if self.as_enum(sty) {
+                let ename = self.tname(sty)
+                let eargs = self.tkids(sty)
+                self.emit_switch_enum(&t, ty, &ename, &eargs, arms, targets, otherwise)
+                return
+            }
+            if self.kind(sty) == 7 {
+                let inner = self.tkid(sty, 0)
+                if self.as_enum(inner) {
+                    let enum_lt = self.ty_llvm(inner)
+                    if self.failed() {
+                        return
+                    }
+                    let whole = self.fresh_var("swref")
+                    self.wf("  {} = load {}, ptr {}", s3(cp(&whole), self.ll(enum_lt), t))
+                    let ename = self.tname(inner)
+                    let eargs = self.tkids(inner)
+                    self.emit_switch_enum(&whole, enum_lt, &ename, &eargs, arms, targets, otherwise)
+                    return
+                }
+            }
+        }
+        let mut a: usize = 0
+        while a < arms.len() {
+            if self.is(*arms.get(a), "PRange") {
+                self.emit_match_chain(subject, ty, arms, targets, otherwise)
+                return
+            }
+            a += 1
+        }
+        if self.l_is_int(ty) {
+            let mut cases: Vec<string> = Vec::new()
+            let mut case_targets: Vec<usize> = Vec::new()
+            let mut seen: HashMap<string, bool> = HashMap::new()
+            let mut default = otherwise
+            let mut default_set = false
+            let mut i: usize = 0
+            while i < arms.len() {
+                let p = *arms.get(i)
+                let target = *targets.get(i)
+                if self.is(p, "PLit") {
+                    let value = self.literal_case(self.kid(p, 0))
+                    if value == "" {
+                        self.fail(String.from("motif de match non supporté"))
+                        return
+                    }
+                    if !seen.contains_key(&value) {
+                        let ignored = seen.insert(cp(&value), true)
+                        cases.push(value)
+                        case_targets.push(target)
+                    }
+                } else if self.is(p, "PWild") || self.is(p, "PBind") {
+                    if !default_set {
+                        default = target
+                        default_set = true
+                    }
+                } else {
+                    self.fail(String.from("motif de match non supporté (variante/chemin)"))
+                    return
+                }
+                i += 1
+            }
+            self.wf("  switch {} {}, label %bb{} [", s3(self.ll(ty), t, num(default)))
+            let mut c: usize = 0
+            while c < cases.len() {
+                self.wf("    {} {}, label %bb{}", s3(self.ll(ty), cp(cases.get(c)), num(*case_targets.get(c))))
+                c += 1
+            }
+            self.w("  ]\n")
+            return
+        }
+        self.emit_match_chain(subject, ty, arms, targets, otherwise)
+    }
+
+    // `literal_case` : valeur d'un motif littéral (nœud LInt/LChar/LBool), "" sinon
+    fn literal_case(&self, lit: usize) -> string {
+        if self.is(lit, "LBool") {
+            if self.atoms_start(lit, " true") {
+                return String.from("1")
+            }
+            return String.from("0")
+        }
+        let value = self.text(lit)
+        if self.is(lit, "LInt") {
+            match codegen::arith::int_literal_decimal(&value) {
+                Some(d) => {
+                    return d
+                },
+                None => {
+                    return String.from("")
+                },
+            }
+        }
+        if self.is(lit, "LChar") {
+            if mem.str_len(&value) == 0 {
+                return String.from("")
+            }
+            return codegen::num64(check::first_code_point(&value))
+        }
+        return String.from("")
+    }
+
+    // `emit_match_chain`
+    fn emit_match_chain(&mut self, subject: &str, ty: usize, arms: &Vec<usize>, targets: &Vec<usize>, otherwise: usize) {
+        let mut alloca = String.from("")
+        match self.lookup(subject) {
+            Some(found) => {
+                alloca = cp(&found.alloca)
+            },
+            None => {
+                self.fail(resolve::quoted("sujet de match '", subject, "' inconnu"))
+                return
+            },
+        }
+        let n = arms.len()
+        let mut chk: Vec<string> = Vec::new()
+        let mut k: usize = 0
+        while k <= n {
+            chk.push(self.fresh_block("mtchk"))
+            k += 1
+        }
+        self.wf("  br label %{}", s1(cp(chk.get(0))))
+        let mut emitted: usize = 0
+        let mut i: usize = 0
+        while i < n {
+            let p = *arms.get(i)
+            let target = *targets.get(i)
+            let mut d = StringBuilder::new()
+            dl(&mut d, "{}:", s1(cp(chk.get(i))))
+            let mut next = cp(chk.get(n))
+            if i + 1 < n {
+                next = cp(chk.get(i + 1))
+            }
+            if self.is(p, "PLit") {
+                let index = self.fresh_id()
+                self.emit_chain_literal(&mut d, index, ty, target, &next, self.kid(p, 0), &alloca)
+                if self.failed() {
+                    return
+                }
+            } else if self.is(p, "PRange") {
+                let index = self.fresh_id()
+                let sty = self.sem_ty(subject)
+                let signed = sty != no_ty() && self.kind(sty) == 3 && self.tflag(sty)
+                let ignored = index
+                self.emit_chain_range(&mut d, ty, target, &next, p, signed, &alloca)
+                if self.failed() {
+                    return
+                }
+            } else if self.is(p, "PWild") || self.is(p, "PBind") {
+                dl(&mut d, "  br label %bb{}", s1(num(target)))
+                self.deferred.push(d.to_string())
+                emitted += 1
+                break
+            } else {
+                self.fail(String.from("motif de match non supporté (variante/chemin)"))
+                return
+            }
+            self.deferred.push(d.to_string())
+            emitted += 1
+            i += 1
+        }
+        if emitted == n {
+            let mut d = StringBuilder::new()
+            dl(&mut d, "{}:", s1(cp(chk.get(n))))
+            dl(&mut d, "  br label %bb{}", s1(num(otherwise)))
+            self.deferred.push(d.to_string())
+        }
+    }
+
+    // `emit_chain_literal`
+    fn emit_chain_literal(&mut self, d: &mut StringBuilder, i: usize, ty: usize, target: usize, next: &str, lit: usize, alloca: &str) {
+        let tmp3 = num(i)
+        let ld = resolve::quoted("%mld_", &tmp3, "")
+        dl(d, "  {} = load {}, {} {}", s4(cp(&ld), self.ll(ty), self.ptr_ty(ty), cp(alloca)))
+        if self.is(lit, "LFloat") && self.lkind(ty) == 3 {
+            let tmp2 = num(i)
+            let eq = resolve::quoted("%meq_", &tmp2, "")
+            let tmp1 = self.text(lit)
+            dl(d, "  {} = fcmp oeq {} {}, {}", s4(cp(&eq), self.ll(ty), cp(&ld), codegen::arith::float_literal(&tmp1)))
+            dl(d, "  br i1 {}, label %bb{}, label %{}", s3(eq, num(target), cp(next)))
+            return
+        }
+        if (self.is(lit, "LInt") || self.is(lit, "LChar") || self.is(lit, "LBool")) && self.l_is_int(ty) {
+            let value = self.literal_case(lit)
+            if value == "" {
+                self.fail(String.from("motif de match non supporté"))
+                return
+            }
+            let eq = self.fresh_var("meq")
+            dl(d, "  {} = icmp eq {} {}, {}", s4(cp(&eq), self.ll(ty), cp(&ld), value))
+            dl(d, "  br i1 {}, label %bb{}, label %{}", s3(eq, num(target), cp(next)))
+            return
+        }
+        if self.is(lit, "LStr") && (self.is_str_fat(ty) || ty == l_ptr()) {
+            let value = self.text(lit)
+            let glob = self.string_global(&value)
+            self.emit_chain_str_test(d, i, ty, target, next, &ld, &glob, mem.str_len(&value))
+            return
+        }
+        // `{:?}` de `std::mem::discriminant` : rang de la variante de `Literal`
+        let mut rank = "5"
+        if self.is(lit, "LBool") {
+            rank = "0"
+        } else if self.is(lit, "LInt") {
+            rank = "1"
+        } else if self.is(lit, "LFloat") {
+            rank = "2"
+        } else if self.is(lit, "LChar") {
+            rank = "3"
+        } else if self.is(lit, "LStr") {
+            rank = "4"
+        }
+        self.fail(fmt("motif de match Discriminant({}) non supporté sur {}", s2(cp(rank), self.ll(ty))))
+    }
+
+    // `emit_chain_range`
+    fn emit_chain_range(&mut self, d: &mut StringBuilder, ty: usize, target: usize, next: &str, p: usize, signed: bool, alloca: &str) {
+        let low = check::literal_bound(self.arenas.get(self.file), self.kid(p, 0))
+        let high = check::literal_bound(self.arenas.get(self.file), self.kid(p, 1))
+        if !low.ok || !high.ok {
+            self.fail(String.from("bornes de plage non supportées"))
+            return
+        }
+        if !self.l_is_int(ty) {
+            self.fail(fmt("motif de plage non supporté sur {}", s1(self.ll(ty))))
+            return
+        }
+        let mut sign = "u"
+        if signed {
+            sign = "s"
+        }
+        let mut upper = "lt"
+        if self.atoms_start(p, " incl") {
+            upper = "le"
+        }
+        let ld = self.fresh_var("mrld")
+        let ge = self.fresh_var("mrge")
+        let lt = self.fresh_var("mrlt")
+        let ok = self.fresh_var("mrok")
+        let llvm = self.ll(ty)
+        dl(d, "  {} = load {}, {} {}", s4(cp(&ld), cp(&llvm), self.ptr_ty(ty), cp(alloca)))
+        dl(d, "  {} = icmp {}ge {} {}, {}", s5(cp(&ge), cp(sign), cp(&llvm), cp(&ld), bound_text(&low)))
+        let mut cmp = StringBuilder::from(sign)
+        cmp.push_str(upper)
+        dl(d, "  {} = icmp {} {} {}, {}", s5(cp(&lt), cmp.to_string(), cp(&llvm), cp(&ld), bound_text(&high)))
+        dl(d, "  {} = and i1 {}, {}", s3(cp(&ok), ge, lt))
+        dl(d, "  br i1 {}, label %bb{}, label %{}", s3(ok, num(target), cp(next)))
+    }
+
+    // `emit_chain_str_test`
+    fn emit_chain_str_test(&mut self, d: &mut StringBuilder, i: usize, ty: usize, target: usize, next: &str, ld: &str, glob: &str, pat_len: usize) {
+        let id = num(i)
+        if self.is_str_fat(ty) {
+            let sp = resolve::quoted("%msp_", &id, "")
+            let sl = resolve::quoted("%msl_", &id, "")
+            dl(d, "  {} = extractvalue { ptr, i64 } {}, 0", s2(cp(&sp), cp(ld)))
+            dl(d, "  {} = extractvalue { ptr, i64 } {}, 1", s2(cp(&sl), cp(ld)))
+            let le = resolve::quoted("%mle_", &id, "")
+            dl(d, "  {} = icmp eq i64 {}, {}", s3(cp(&le), sl, num(pat_len)))
+            let mc = resolve::quoted("%mmc_", &id, "")
+            dl(d, "  {} = call i32 @memcmp(ptr {}, ptr {}, i64 {})", s4(cp(&mc), sp, cp(glob), num(pat_len)))
+            let me = resolve::quoted("%mme_", &id, "")
+            dl(d, "  {} = icmp eq i32 {}, 0", s2(cp(&me), mc))
+            let ok = resolve::quoted("%mok_", &id, "")
+            dl(d, "  {} = and i1 {}, {}", s3(cp(&ok), le, me))
+            dl(d, "  br i1 {}, label %bb{}, label %{}", s3(ok, num(target), cp(next)))
+            return
+        }
+        let sc = resolve::quoted("%msc_", &id, "")
+        let eq = resolve::quoted("%meq_", &id, "")
+        dl(d, "  {} = call i32 @strcmp(ptr {}, ptr {})", s3(cp(&sc), cp(ld), cp(glob)))
+        dl(d, "  {} = icmp eq i32 {}, 0", s2(cp(&eq), sc))
+        dl(d, "  br i1 {}, label %bb{}, label %{}", s3(eq, num(target), cp(next)))
+    }
+
+    // `emit_switch_enum`
+    fn emit_switch_enum(&mut self, whole: &str, ty: usize, ename: &str, eargs: &Vec<usize>, arms: &Vec<usize>, targets: &Vec<usize>, otherwise: usize) {
+        let layout = self.layout_or_fail(ename, eargs)
+        if self.failed() {
+            return
+        }
+        let tag = self.fresh_var("etag")
+        self.wf("  {} = extractvalue {} {}, 0", s3(cp(&tag), self.ll(ty), cp(whole)))
+        let n = arms.len()
+        let mut chk: Vec<string> = Vec::new()
+        let mut k: usize = 0
+        while k <= n {
+            chk.push(self.fresh_block("mvchk"))
+            k += 1
+        }
+        self.wf("  br label %{}", s1(cp(chk.get(0))))
+        let mut emitted: usize = 0
+        let mut i: usize = 0
+        while i < n {
+            let p = *arms.get(i)
+            let target = *targets.get(i)
+            let mut d = StringBuilder::new()
+            dl(&mut d, "{}:", s1(cp(chk.get(i))))
+            if self.is(p, "PTuple") {
+                let args = self.kids(self.kid(p, 1))
+                let mut a: usize = 0
+                while a < args.len() {
+                    let ap = *args.get(a)
+                    if !(self.is(ap, "PBind") || self.is(ap, "PWild")) {
+                        self.fail(String.from("motif imbriqué dans une variante non supporté (v0.1)"))
+                        return
+                    }
+                    a += 1
+                }
+                let parts = self.segs(self.kid(p, 0))
+                let mut vname = String.from("")
+                if parts.len() > 0 {
+                    vname = cp(parts.get(parts.len() - 1))
+                }
+                let vi = self.layout_variant(layout, &vname)
+                if vi == no_ty() {
+                    self.fail(fmt("variante '{}.{}' inconnue", s2(cp(ename), vname)))
+                    return
+                }
+                let tagval = self.variant_tag(layout, vi)
+                let cmp = self.fresh_var("mvcmp")
+                let mut next = cp(chk.get(n))
+                if i + 1 < n {
+                    next = cp(chk.get(i + 1))
+                }
+                dl(&mut d, "  {} = icmp eq i64 {}, {}", s3(cp(&cmp), cp(&tag), codegen::inum(tagval)))
+                dl(&mut d, "  br i1 {}, label %bb{}, label %{}", s3(cmp, num(target), next))
+            } else if self.is(p, "PWild") || self.is(p, "PBind") {
+                dl(&mut d, "  br label %bb{}", s1(num(target)))
+                self.deferred.push(d.to_string())
+                break
+            } else {
+                self.fail(String.from("motif de match non supporté sur un enum"))
+                return
+            }
+            self.deferred.push(d.to_string())
+            emitted += 1
+            i += 1
+        }
+        if emitted == n {
+            let mut d = StringBuilder::new()
+            dl(&mut d, "{}:", s1(cp(chk.get(n))))
+            dl(&mut d, "  br label %bb{}", s1(num(otherwise)))
+            self.deferred.push(d.to_string())
+        }
+    }
+
+    // `emit_switch_type` : `arms` types AST (0 = `except` sans type)
+    fn emit_switch_type(&mut self, subject: &str, arms: &Vec<usize>, targets: &Vec<usize>, otherwise: usize) {
+        let mut alloca = String.from("")
+        let mut ty = l_exc()
+        match self.lookup(subject) {
+            Some(found) => {
+                alloca = cp(&found.alloca)
+                ty = found.lty
+            },
+            None => {
+                alloca = self.fresh_var(subject)
+                self.wf("  {} = alloca { ptr, i64 }", s1(cp(&alloca)))
+                self.set_var(subject, &alloca, l_exc())
+            },
+        }
+        if ty != l_exc() {
+            self.fail(String.from("SwitchType sur une valeur non exception"))
+            return
+        }
+        let pair = self.fresh_var("exc")
+        self.wf("  {} = load { ptr, i64 }, { ptr, i64 }* {}", s2(cp(&pair), cp(&alloca)))
+        let tag = self.fresh_var("tag")
+        self.wf("  {} = extractvalue { ptr, i64 } {}, 0", s2(cp(&tag), pair))
+        let tag_alloca = self.fresh_var("taga")
+        self.wf("  {} = alloca ptr", s1(cp(&tag_alloca)))
+        self.wf("  store ptr {}, ptr {}", s2(tag, cp(&tag_alloca)))
+        let n = arms.len()
+        let mut chk: Vec<string> = Vec::new()
+        let mut k: usize = 0
+        while k <= n {
+            chk.push(self.fresh_block("excchk"))
+            k += 1
+        }
+        self.wf("  br label %{}", s1(cp(chk.get(0))))
+        let mut emitted: usize = 0
+        let mut i: usize = 0
+        while i < n {
+            let arm_ty = *arms.get(i)
+            let target = *targets.get(i)
+            let mut d = StringBuilder::new()
+            dl(&mut d, "{}:", s1(cp(chk.get(i))))
+            if arm_ty != 0 {
+                let t = self.ty_of(arm_ty)
+                let tag_str = self.show(t)
+                let glob = self.exc_tag_global(&tag_str)
+                let tagld = self.fresh_var("tagld")
+                let sc = self.fresh_var("sc")
+                let eq = self.fresh_var("eq")
+                dl(&mut d, "  {} = load ptr, ptr {}", s2(cp(&tagld), cp(&tag_alloca)))
+                dl(&mut d, "  {} = call i32 @strcmp(ptr {}, ptr {})", s3(cp(&sc), tagld, cp(&glob.name)))
+                dl(&mut d, "  {} = icmp eq i32 {}, 0", s2(cp(&eq), sc))
+                dl(&mut d, "  br i1 {}, label %bb{}, label %{}", s3(eq, num(target), cp(chk.get(i + 1))))
+            } else {
+                dl(&mut d, "  br label %bb{}", s1(num(target)))
+                self.deferred.push(d.to_string())
+                emitted += 1
+                break
+            }
+            self.deferred.push(d.to_string())
+            emitted += 1
+            i += 1
+        }
+        if emitted == n {
+            let mut d = StringBuilder::new()
+            dl(&mut d, "{}:", s1(cp(chk.get(n))))
+            dl(&mut d, "  br label %bb{}", s1(num(otherwise)))
+            self.deferred.push(d.to_string())
+        }
+    }
+}

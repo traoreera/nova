@@ -1,0 +1,11 @@
+[package]
+name = "nova-lsp"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "novalsp"
+path = "src/main.rs"
+
+[dependencies]
+nova-frontend = { path = "../nova-frontend" }

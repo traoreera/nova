@@ -91,6 +91,7 @@ pub enum HirElse {
 #[derive(Clone, Debug)]
 pub struct HirMatchArm {
     pub pattern: crate::ast::Pattern,
+    pub guard: Option<Expr>,
     pub body: HirArmBody,
 }
 
@@ -242,6 +243,7 @@ fn statement_hir(statement: &Statement, out: &mut Vec<HirStmt>) {
                 .iter()
                 .map(|arm| HirMatchArm {
                     pattern: arm.pattern.clone(),
+                    guard: arm.guard.clone(),
                     body: match &arm.body {
                         crate::ast::MatchArmBody::Block(block) => {
                             HirArmBody::Block(block_hir(block))

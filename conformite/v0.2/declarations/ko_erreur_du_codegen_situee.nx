@@ -1,0 +1,11 @@
+// §23.25 — une erreur du codegen est située à l'instruction qui la
+// provoque, dans le fichier de la fonction (pas en 1:1).
+// erreur: 6:5: semantic error: print ne supporte pas le type '[i32; 2]'
+
+fn main() {
+    print(paire())
+}
+
+fn paire() -> [i32; 2] {
+    return [1, 2]
+}

@@ -1,0 +1,11 @@
+// Déclarations de la libc pour `std::env` (POSIX, testé sur Linux). Module
+// interne, non destiné aux programmes : passer par `std::env`, qui
+// encapsule l'`unsafe`.
+// Tout pointeur C est un `*mut u8`, `const` compris (même ABI) : NOVA ne
+// convertit pas `*mut` en `*const`.
+
+@extern("C")
+fn strlen(text: *mut u8) -> u64
+
+@extern("C")
+fn getenv(name: *mut u8) -> *mut u8

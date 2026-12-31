@@ -1,0 +1,13 @@
+// V2.7 — `dyn I` n'a pas de taille : seulement derrière `&`, `*mut` ou `Box`.
+// erreur: le type 'dyn Forme' n'a pas de taille connue
+interface Forme {
+    fn aire(&self) -> i64
+}
+
+fn prendre(x: dyn Forme) -> i64 {
+    return 0
+}
+
+fn main() -> i32 {
+    return 0
+}

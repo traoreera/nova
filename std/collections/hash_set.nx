@@ -1,0 +1,236 @@
+// Ensemble de hachage `HashSet<T>` : une `HashMap<T, Marqueur>` dont on ne
+// garde que les clés. Même contrainte de clé que `HashMap` : le hachage et
+// l'égalité sont structurels (`mem.hash`, `mem.equal`) ; entiers, bool, char,
+// chaînes (par contenu) et structs/enums/tableaux de ces types. Les flottants,
+// références et pointeurs sont refusés à la compilation.
+//
+// Usage :
+//   use std::collections::hash_set::HashSet;
+//   let mut s: HashSet<i64> = HashSet::new()
+//   let neuf = s.insert(9)        // true ; un doublon rend false
+//   let la = s.contains(&9)
+//
+// Propriété : l'ensemble possède ses éléments ; `insert` d'un doublon détruit
+// l'argument, `remove` détruit l'élément stocké, `clear` et `drop` détruisent
+// chaque élément une fois.
+//
+// Parcours : pas d'itérateurs ; `slots`/`occupied`/`key_at` parcourent les cases
+// (l'ordre est celui de la table, il change quand elle grandit) ; `to_vec`
+// copie les éléments (`T: Clone`). Pour un parcours trié, utiliser
+// `std::collections::btree_set::BTreeSet`.
+//
+// Opérations d'ensemble : `is_subset`/`is_superset`/`is_disjoint` n'exigent
+// rien de plus ; `union`/`intersection`/`difference`/`symmetric_difference`
+// rendent de NOUVEAUX ensembles (les opérandes sont inchangés) et exigent
+// `T: Clone` (voir `std::collections::clone`).
+
+use std::collections::hash_map::HashMap;
+use std::collections::clone::Clone;
+use std::collections::vec::Vec;
+
+// Valeur associée aux clés : un type de taille nulle.
+struct Marker {
+}
+
+struct HashSet<T> {
+    map: HashMap<T, Marker>,
+}
+
+impl<T> HashSet<T> {
+    // Ensemble vide.
+    fn new() -> HashSet<T> {
+        return HashSet { map: HashMap::new() }
+    }
+
+    // Ensemble pouvant recevoir `capacity` éléments sans redimensionnement.
+    fn with_capacity(capacity: usize) -> HashSet<T> {
+        return HashSet { map: HashMap::with_capacity(capacity) }
+    }
+
+    fn len(&self) -> usize {
+        return self.map.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        return self.map.len() == 0
+    }
+
+    // Ajoute `value` ; `false` si un élément égal était déjà là (l'ensemble
+    // garde l'ancien, l'argument est détruit).
+    fn insert(&mut self, value: T) -> bool {
+        if self.map.contains_key(&value) {
+            return false
+        }
+        self.map.insert(value, Marker { })
+        return true
+    }
+
+    fn contains(&self, value: &T) -> bool {
+        return self.map.contains_key(value)
+    }
+
+    // Retire l'élément égal à `value` ; `false` s'il n'y en avait pas.
+    fn remove(&mut self, value: &T) -> bool {
+        match self.map.remove(value) {
+            Some(_) => {
+                return true
+            },
+            None => {
+                return false
+            },
+        }
+    }
+
+    // Détruit tous les éléments ; la capacité est conservée.
+    fn clear(&mut self) {
+        self.map.clear()
+    }
+
+    // ----- parcours par cases -----
+
+    // Nombre de cases à parcourir : `0..slots()`.
+    fn slots(&self) -> usize {
+        return self.map.slots()
+    }
+
+    // `true` si la case `slot` contient un élément.
+    fn occupied(&self, slot: usize) -> bool {
+        return self.map.occupied(slot)
+    }
+
+    // Élément de la case `slot` ; `panic` si elle n'est pas occupée.
+    fn key_at(&self, slot: usize) -> &T {
+        return self.map.key_at(slot)
+    }
+
+    // ----- relations (sans copie) -----
+
+    // Tous les éléments de `self` sont dans `other`.
+    fn is_subset(&self, other: &HashSet<T>) -> bool {
+        if self.map.len() > other.map.len() {
+            return false
+        }
+        let mut i: usize = 0
+        while i < self.map.slots() {
+            if self.map.occupied(i) {
+                if !other.map.contains_key(self.map.key_at(i)) {
+                    return false
+                }
+            }
+            i += 1
+        }
+        return true
+    }
+
+    // Tous les éléments de `other` sont dans `self`.
+    fn is_superset(&self, other: &HashSet<T>) -> bool {
+        return other.is_subset(self)
+    }
+
+    // Aucun élément en commun.
+    fn is_disjoint(&self, other: &HashSet<T>) -> bool {
+        let mut i: usize = 0
+        while i < self.map.slots() {
+            if self.map.occupied(i) {
+                if other.map.contains_key(self.map.key_at(i)) {
+                    return false
+                }
+            }
+            i += 1
+        }
+        return true
+    }
+}
+
+// Opérations qui construisent un nouvel ensemble : `T: Clone`.
+impl<T: Clone> HashSet<T> {
+    // Copie de l'ensemble.
+    fn clone_set(&self) -> HashSet<T> {
+        let mut out: HashSet<T> = HashSet::with_capacity(self.map.len())
+        let mut i: usize = 0
+        while i < self.map.slots() {
+            if self.map.occupied(i) {
+                let key: &T = self.map.key_at(i)
+                out.insert(key.clone())
+            }
+            i += 1
+        }
+        return out
+    }
+
+    // Éléments de `self` ou de `other`.
+    fn union(&self, other: &HashSet<T>) -> HashSet<T> {
+        let mut out: HashSet<T> = self.clone_set()
+        let mut i: usize = 0
+        while i < other.map.slots() {
+            if other.map.occupied(i) {
+                let key: &T = other.map.key_at(i)
+                out.insert(key.clone())
+            }
+            i += 1
+        }
+        return out
+    }
+
+    // Éléments de `self` qui sont aussi dans `other`.
+    fn intersection(&self, other: &HashSet<T>) -> HashSet<T> {
+        let mut out: HashSet<T> = HashSet::new()
+        let mut i: usize = 0
+        while i < self.map.slots() {
+            if self.map.occupied(i) {
+                let key: &T = self.map.key_at(i)
+                if other.map.contains_key(key) {
+                    out.insert(key.clone())
+                }
+            }
+            i += 1
+        }
+        return out
+    }
+
+    // Éléments de `self` qui ne sont pas dans `other`.
+    fn difference(&self, other: &HashSet<T>) -> HashSet<T> {
+        let mut out: HashSet<T> = HashSet::new()
+        let mut i: usize = 0
+        while i < self.map.slots() {
+            if self.map.occupied(i) {
+                let key: &T = self.map.key_at(i)
+                if !other.map.contains_key(key) {
+                    out.insert(key.clone())
+                }
+            }
+            i += 1
+        }
+        return out
+    }
+
+    // Éléments dans exactement un des deux ensembles.
+    fn symmetric_difference(&self, other: &HashSet<T>) -> HashSet<T> {
+        let mut out: HashSet<T> = self.difference(other)
+        let mut i: usize = 0
+        while i < other.map.slots() {
+            if other.map.occupied(i) {
+                let key: &T = other.map.key_at(i)
+                if !self.map.contains_key(key) {
+                    out.insert(key.clone())
+                }
+            }
+            i += 1
+        }
+        return out
+    }
+
+    // Les éléments, copiés dans un vecteur (ordre des cases).
+    fn to_vec(&self) -> Vec<T> {
+        let mut out: Vec<T> = Vec::with_capacity(self.map.len())
+        let mut i: usize = 0
+        while i < self.map.slots() {
+            if self.map.occupied(i) {
+                let key: &T = self.map.key_at(i)
+                out.push(key.clone())
+            }
+            i += 1
+        }
+        return out
+    }
+}

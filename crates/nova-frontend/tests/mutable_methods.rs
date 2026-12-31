@@ -7,7 +7,7 @@ use nova_frontend::types;
 #[test]
 fn mutable_method_receiver_and_field_assignment_pass_frontend_checks() {
     let src = "struct S { v: i64 }\nimpl S { fn set(&mut self, x: i64) { self.v = x } }\nfn f() {\n    let mut s = S { v: 1 }\n    s.set(2)\n}\n";
-    let file = SourceFile::new("test.nova", src.to_string());
+    let file = SourceFile::new("test.nx", src.to_string());
     let output = parse(&file);
     assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
     let (program, mut diags) = resolve::collect(&output.file);

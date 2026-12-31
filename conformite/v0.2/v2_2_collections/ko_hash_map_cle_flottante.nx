@@ -1,0 +1,9 @@
+// V2.2 — une clé de `HashMap` doit être hachable : pas de flottant.
+// erreur: le type 'f64' n'est pas hachable
+use std::collections::hash_map::HashMap;
+
+fn main() -> i32 {
+    let mut m: HashMap<f64, i64> = HashMap::new()
+    m.insert(1.5, 1)
+    return 0
+}

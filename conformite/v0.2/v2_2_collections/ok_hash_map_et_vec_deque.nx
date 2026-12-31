@@ -1,0 +1,31 @@
+// V2.2 — `HashMap<string, i64>` (clé texte comparée par contenu) et
+// `VecDeque<i64>` en file circulaire.
+// sortie: 2 3 true
+// sortie: 1 2 3
+use std::collections::hash_map::HashMap;
+use std::collections::vec_deque::VecDeque;
+
+fn main() -> i32 {
+    let mut m: HashMap<string, i64> = HashMap::new()
+    m.insert(String.from("un"), 1)
+    m.insert(String.from("deux"), 2)
+    m.insert(String.from("un"), 3)
+    let mut trouve: i64 = 0
+    let un = String.from("un")
+    let deux = String.from("deux")
+    match m.get(&un) {
+        Some(v) => { trouve = *v }
+        None => {}
+    }
+    print(m.len(), trouve, m.contains_key(&deux))
+
+    let mut q: VecDeque<i64> = VecDeque::new()
+    q.push_back(2)
+    q.push_back(3)
+    q.push_front(1)
+    let a = q.pop_front().unwrap()
+    let b = q.pop_front().unwrap()
+    let c = q.pop_front().unwrap()
+    print(a, b, c)
+    return 0
+}

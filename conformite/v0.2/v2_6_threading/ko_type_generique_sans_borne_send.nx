@@ -1,0 +1,23 @@
+// §23.16 — sans borne `Send`, un paramètre de type imbriqué ne passe pas à un
+// thread : `Tache<S>` n'est pas `Send`.
+// erreur: n'implémente pas l'interface 'std::threading::Send'
+use std::threading;
+use std::threading::Shared;
+use std::threading::Thread;
+
+struct Tache<S> {
+    valeur: S,
+}
+
+fn travail<S>(tache: Tache<S>) -> i64 {
+    return 1
+}
+
+fn lancer<S>(valeur: S) -> Thread<i64> {
+    let entree: fn(Tache<S>) -> i64 = travail
+    return threading::spawn(entree, Tache { valeur: valeur })
+}
+
+fn main() -> i32 {
+    return 0
+}

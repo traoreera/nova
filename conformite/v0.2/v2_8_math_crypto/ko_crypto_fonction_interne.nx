@@ -1,0 +1,8 @@
+// V2.8 — `crypto` n'expose pas de chiffrement (primitives de hachage seules).
+// erreur: fonction ou méthode 'crypto::aes' introuvable
+use std::crypto;
+
+fn main() -> i32 {
+    let c = crypto::aes("clé", "texte")
+    return 0
+}

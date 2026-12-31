@@ -1,0 +1,24 @@
+// V2.4 — `std::networking` : datagramme UDP envoyé à soi-même sur la
+// boucle locale IPv4.
+// sortie: 5 salut
+use std::networking::UdpSocket;
+use std::io::IoError;
+
+fn principal() -> Result<i32, IoError> {
+    let s = UdpSocket::bind("127.0.0.1", 0)?
+    let adresse = s.local_addr()?
+    let n = s.send_to("salut", "127.0.0.1", adresse.port)?
+    let recu = s.recv_from(64)?
+    print(n, recu.data)
+    return Ok(0)
+}
+
+fn main() -> i32 {
+    match principal() {
+        Ok(c) => { return c }
+        Err(e) => {
+            print(e.message())
+            return 1
+        }
+    }
+}

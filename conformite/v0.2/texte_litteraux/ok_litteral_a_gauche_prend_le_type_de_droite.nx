@@ -1,0 +1,23 @@
+// §23.53 — un littéral sans suffixe à gauche d'un opérateur prend le type
+// numérique de l'opérande de droite (`48 + d` avec `d: u64`, sans annotation).
+// sortie: 53 53 55
+// sortie: true
+// sortie: 1
+use std::collections::vec::Vec;
+
+fn main() -> i32 {
+    let d: u64 = 5
+    let b: u8 = 7
+    let a: u64 = 48 + d
+    let e = 48 + d
+    let f = 48 + b
+    print(a, e, f)
+    let n: i64 = 3
+    print(0 < n)
+    let mut w: Vec<u64> = Vec::new()
+    w.push(1)
+    w.push(2)
+    let c: usize = 1
+    print(*w.get(4 * c - 4))
+    return 0
+}

@@ -95,7 +95,7 @@ mod tests {
 
     #[test]
     fn maps_byte_offsets_to_line_and_unicode_column() {
-        let source = SourceFile::new("example.nova", "a\né\tb");
+        let source = SourceFile::new("example.nx", "a\né\tb");
 
         assert_eq!(source.position(0), Some(Position { line: 1, column: 1 }));
         assert_eq!(source.position(2), Some(Position { line: 2, column: 1 }));
@@ -106,8 +106,8 @@ mod tests {
 
     #[test]
     fn treats_lf_and_crlf_as_single_line_breaks() {
-        let lf = SourceFile::new("lf.nova", "first\nsecond");
-        let crlf = SourceFile::new("crlf.nova", "first\r\nsecond");
+        let lf = SourceFile::new("lf.nx", "first\nsecond");
+        let crlf = SourceFile::new("crlf.nx", "first\r\nsecond");
 
         assert_eq!(lf.position(6), Some(Position { line: 2, column: 1 }));
         assert_eq!(crlf.position(7), Some(Position { line: 2, column: 1 }));
@@ -119,7 +119,7 @@ mod tests {
 
     #[test]
     fn spans_use_byte_offsets_and_reject_invalid_ranges() {
-        let source = SourceFile::new("example.nova", "éx");
+        let source = SourceFile::new("example.nx", "éx");
         let span = source.span(0, 2).unwrap();
 
         assert_eq!(span.start, 0);

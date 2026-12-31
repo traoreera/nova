@@ -1,0 +1,275 @@
+// Aléa : octets du système et générateur pseudo-aléatoire (nova.md §23.NN).
+//
+//   use std::random;
+//   use std::random::Rng;
+//   let sel = random::bytes(16)?                  // 16 octets d'aléa du système
+//   let mut rng = Rng::from_seed(42)              // déterministe et reproductible
+//   let de = rng.range(1, 7)                      // 1..=6
+//   let mut os = Rng::from_os()?                  // graine tirée du système
+//   rng.shuffle(&mut cartes)
+//
+// `bytes` lit l'aléa du noyau (`getrandom(2)`, sinon `/dev/urandom`) : il convient
+// aux clés, jetons et sels. `Rng` est un générateur xoshiro256** (Blackman et
+// Vigna) : rapide, de bonne qualité statistique, MAIS prévisible dès qu'on
+// connaît quelques sorties — il ne sert ni aux secrets ni à la cryptographie.
+// Un `Rng` n'est pas partagé entre threads : en donner un à chacun.
+
+use std::collections::vec::Vec;
+use std::io;
+use std::io::IoError;
+
+// ----- fonctions C de l'unité compagnon `mod.c` (nova.md §23.20) -----
+
+@extern("C")
+fn nova_rt_random_fill(out: *mut u8, count: i64) -> i32
+
+@extern("C")
+fn nova_rt_random_fill_urandom(out: *mut u8, count: i64) -> i32
+
+// Plus grand nombre d'octets que `bytes` accepte en une fois (64 Mio).
+fn max_bytes() -> usize {
+    return 67108864
+}
+
+// `count` octets d'aléa du système. Au-delà de `max_bytes()` : `Err(Other(22))`
+// (`EINVAL`), sans rien allouer. Les lectures partielles et `EINTR` sont
+// reprises ; `count == 0` rend un vecteur vide.
+fn bytes(count: usize) -> Result<Vec<u8>, IoError> {
+    return gather(count, false)
+}
+
+// Comme `bytes` mais par `/dev/urandom` seulement (le repli de `bytes` quand
+// `getrandom` manque ; exposé pour pouvoir le tester).
+fn bytes_urandom(count: usize) -> Result<Vec<u8>, IoError> {
+    return gather(count, true)
+}
+
+fn gather(count: usize, urandom: bool) -> Result<Vec<u8>, IoError> {
+    if count > max_bytes() {
+        return Err(IoError::Other(22))
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(count)
+    if count == 0 {
+        return Ok(out)
+    }
+    let total: i64 = try_as<i64>(count).unwrap()
+    let mut status: i32 = 0
+    unsafe {
+        if urandom {
+            status = nova_rt_random_fill_urandom(out.ptr, total)
+        } else {
+            status = nova_rt_random_fill(out.ptr, total)
+        }
+    }
+    if status != 0 {
+        return Err(io::last_error())
+    }
+    unsafe { out.len = count }
+    return Ok(out)
+}
+
+// ----- conversions entre i64 et son image croissante dans u64 -----
+
+fn i64_min() -> i64 {
+    return 0 - 9223372036854775807 - 1
+}
+
+// `value + 2^63`, calculé sans débordement : l'ordre des i64 devient celui des u64.
+fn bias(value: i64) -> u64 {
+    if value >= 0 {
+        return 0x8000000000000000 + try_as<u64>(value).unwrap()
+    }
+    let shifted: i64 = value + 1
+    let below_zero: i64 = 0 - shifted
+    let magnitude: u64 = try_as<u64>(below_zero).unwrap() + 1
+    return 0x8000000000000000 - magnitude
+}
+
+// Réciproque de `bias`.
+fn unbias(image: u64) -> i64 {
+    if image >= 0x8000000000000000 {
+        return try_as<i64>(image - 0x8000000000000000).unwrap()
+    }
+    let magnitude: u64 = 0x8000000000000000 - image
+    let rest: i64 = try_as<i64>(magnitude - 1).unwrap()
+    return 0 - rest - 1
+}
+
+// ----- SplitMix64 : étire une graine de 64 bits en état xoshiro -----
+
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = *state + 0x9e3779b97f4a7c15
+    let mut z: u64 = *state
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    return z ^ (z >> 31)
+}
+
+fn rotl64(x: u64, n: u64) -> u64 {
+    return (x << n) | (x >> (64 - n))
+}
+
+// Générateur xoshiro256** : état de 256 bits, période 2^256 - 1, jamais tout
+// à zéro. Les mêmes graines donnent les mêmes suites, sur toutes les
+// plateformes.
+struct Rng {
+    s0: u64,
+    s1: u64,
+    s2: u64,
+    s3: u64,
+}
+
+impl Rng {
+    // Générateur déterministe : la graine est étirée en 4 mots par SplitMix64,
+    // comme le recommandent les auteurs (toute graine, 0 comprise, convient).
+    fn from_seed(seed: u64) -> Rng {
+        let mut state: u64 = seed
+        let a: u64 = splitmix64(&mut state)
+        let b: u64 = splitmix64(&mut state)
+        let c: u64 = splitmix64(&mut state)
+        let d: u64 = splitmix64(&mut state)
+        return Rng { s0: a, s1: b, s2: c, s3: d }
+    }
+
+    // Générateur d'état donné ; `None` si les quatre mots sont nuls (état
+    // interdit, qui ne produirait que des zéros).
+    fn from_state(s0: u64, s1: u64, s2: u64, s3: u64) -> Option<Rng> {
+        if s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 {
+            return None
+        }
+        return Some(Rng { s0: s0, s1: s1, s2: s2, s3: s3 })
+    }
+
+    // Générateur dont l'état vient de l'aléa du système ; seule la lecture
+    // de l'aléa peut échouer.
+    fn from_os() -> Result<Rng, IoError> {
+        let raw: Vec<u8> = bytes(32)?
+        let mut words: [u64; 4] = [0, 0, 0, 0]
+        let mut i: usize = 0
+        while i < 32 {
+            let byte: u8 = *raw.get(i)
+            words[i / 8] = (words[i / 8] << 8) | (byte as u64)
+            i += 1
+        }
+        match Rng::from_state(words[0], words[1], words[2], words[3]) {
+            Some(rng) => { return Ok(rng) },
+            None => { return Ok(Rng::from_seed(0)) },
+        }
+    }
+
+    // Mot de 64 bits suivant (tous les bits sont de bonne qualité).
+    fn next_u64(&mut self) -> u64 {
+        let result: u64 = rotl64(self.s1 * 5, 7) * 9
+        let t: u64 = self.s1 << 17
+        self.s2 = self.s2 ^ self.s0
+        self.s3 = self.s3 ^ self.s1
+        self.s1 = self.s1 ^ self.s2
+        self.s0 = self.s0 ^ self.s3
+        self.s2 = self.s2 ^ t
+        self.s3 = rotl64(self.s3, 45)
+        return result
+    }
+
+    // Mot de 32 bits : les poids forts d'un `next_u64`.
+    fn next_u32(&mut self) -> u32 {
+        return try_as<u32>(self.next_u64() >> 32).unwrap()
+    }
+
+    // Booléen équiprobable.
+    fn next_bool(&mut self) -> bool {
+        return (self.next_u64() >> 63) == 1
+    }
+
+    // Flottant dans [0, 1) : 53 bits aléatoires divisés par 2^53 (tous les
+    // multiples de 2^-53 sont équiprobables, 1.0 n'est jamais produit).
+    fn next_f64(&mut self) -> f64 {
+        let mantissa: u64 = self.next_u64() >> 11
+        let value: f64 = try_as<f64>(mantissa).unwrap()
+        return value / 9007199254740992.0
+    }
+
+    // Vrai avec la probabilité `p` (faux si `p <= 0`, vrai si `p >= 1`).
+    fn chance(&mut self, p: f64) -> bool {
+        return self.next_f64() < p
+    }
+
+    // Entier uniforme de [0, n) sans biais de modulo (rejet) ; 0 si `n <= 1`.
+    fn below(&mut self, n: u64) -> u64 {
+        if n <= 1 {
+            return 0
+        }
+        // 2^64 mod n : les tirages en dessous rendraient certains restes plus fréquents
+        let threshold: u64 = (0xffffffffffffffff - n + 1) % n
+        let mut x: u64 = self.next_u64()
+        while x < threshold {
+            x = self.next_u64()
+        }
+        return x % n
+    }
+
+    // Entier uniforme de [lo, hi) sans biais ; `None` si l'intervalle est vide
+    // (`hi <= lo`). Toute la plage de i64 est permise.
+    fn try_range(&mut self, lo: i64, hi: i64) -> Option<i64> {
+        if hi <= lo {
+            return None
+        }
+        let base: u64 = bias(lo)
+        let span: u64 = bias(hi) - base
+        let offset: u64 = self.below(span)
+        return Some(unbias(base + offset))
+    }
+
+    // Entier uniforme de [lo, hi) sans biais. Intervalle vide (`hi <= lo`,
+    // dont `range(5, 5)`) : rend `lo`, sans consommer de tirage.
+    fn range(&mut self, lo: i64, hi: i64) -> i64 {
+        match self.try_range(lo, hi) {
+            Some(value) => { return value },
+            None => { return lo },
+        }
+    }
+
+    // Remplace chaque octet de `out` par un octet aléatoire.
+    fn fill_bytes(&mut self, out: &mut Vec<u8>) {
+        let mut i: usize = 0
+        while i < out.len() {
+            let word: u64 = self.next_u64()
+            let mut k: u64 = 0
+            while k < 8 && i < out.len() {
+                out.set(i, try_as<u8>((word >> (k * 8)) & 0xff).unwrap())
+                i += 1
+                k += 1
+            }
+        }
+    }
+
+    // Mélange `items` en place (Fisher-Yates : toutes les permutations sont
+    // équiprobables).
+    fn shuffle<T>(&mut self, items: &mut Vec<T>) {
+        let n: usize = items.len()
+        if n < 2 {
+            return
+        }
+        let mut i: usize = n - 1
+        while i > 0 {
+            let j: usize = try_as<usize>(self.below(try_as<u64>(i + 1).unwrap())).unwrap()
+            if j != i {
+                unsafe {
+                    let a: T = mem.read<T>(items.ptr, i)
+                    let b: T = mem.read<T>(items.ptr, j)
+                    mem.write<T>(items.ptr, i, b)
+                    mem.write<T>(items.ptr, j, a)
+                }
+            }
+            i -= 1
+        }
+    }
+
+    // Un élément au hasard, ou `None` si `items` est vide.
+    fn choose<T>(&mut self, items: &Vec<T>) -> Option<&T> {
+        if items.len() == 0 {
+            return None
+        }
+        let index: usize = try_as<usize>(self.below(try_as<u64>(items.len()).unwrap())).unwrap()
+        return Some(items.get(index))
+    }
+}

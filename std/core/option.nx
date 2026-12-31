@@ -1,0 +1,154 @@
+// Méthodes utilitaires sur `Option<T>`.
+//
+// Les questions (`is_some`, `is_none`) et les vues (`as_ref`, `as_mut`)
+// empruntent l'option grâce aux motifs empruntés (§23.1) ; les autres
+// méthodes consomment `self`.
+
+impl<T> Option<T> {
+    // Vrai si la valeur est `Some`.
+    fn is_some(&self) -> bool {
+        match self {
+            Some(v) => { return true },
+            None => { return false },
+        }
+    }
+
+    // Vrai si la valeur est `None`.
+    fn is_none(&self) -> bool {
+        match self {
+            Some(v) => { return false },
+            None => { return true },
+        }
+    }
+
+    // Référence vers le contenu, sans consommer l'option.
+    fn as_ref(&self) -> Option<&T> {
+        match self {
+            Some(v) => { return Some(v) },
+            None => { return None },
+        }
+    }
+
+    // Référence mutable vers le contenu, sans consommer l'option.
+    fn as_mut(&mut self) -> Option<&mut T> {
+        match self {
+            Some(v) => { return Some(v) },
+            None => { return None },
+        }
+    }
+
+    // Retourne le contenu de `Some`, ou `default` pour `None`.
+    fn unwrap_or(self, default: T) -> T {
+        match self {
+            Some(v) => { return v },
+            None => { return default },
+        }
+    }
+
+    // Retourne `self` si `Some`, sinon `other`. Consomme les deux options.
+    fn or(self, other: Option<T>) -> Option<T> {
+        match self {
+            Some(v) => { return Some(v) },
+            None => { return other },
+        }
+    }
+
+    // Contenu de `Some` ; `panic` sur `None`.
+    fn unwrap(self) -> T {
+        match self {
+            Some(v) => { return v },
+            None => { panic("called `Option::unwrap()` on a `None` value") },
+        }
+    }
+
+    // Contenu de `Some` ; `panic(msg)` sur `None`.
+    fn expect(self, msg: &str) -> T {
+        match self {
+            Some(v) => { return v },
+            None => { panic(msg) },
+        }
+    }
+
+    // ----- combinateurs : `f` est un pointeur de fonction (sans capture) -----
+
+    // `Some(v)` devient `Some(f(v))` ; `None` reste `None`.
+    fn map<U>(self, f: fn(T) -> U) -> Option<U> {
+        match self {
+            Some(v) => { return Some(f(v)) },
+            None => { return None },
+        }
+    }
+
+    // `Some(v)` devient `f(v)` (déjà une option) ; `None` reste `None`.
+    fn and_then<U>(self, f: fn(T) -> Option<U>) -> Option<U> {
+        match self {
+            Some(v) => { return f(v) },
+            None => { return None },
+        }
+    }
+
+    // `Some(v)` si `pred(&v)` est vrai, sinon `None` (le contenu rejeté est
+    // détruit).
+    fn filter(self, pred: fn(&T) -> bool) -> Option<T> {
+        match self {
+            Some(v) => {
+                if pred(&v) {
+                    return Some(v)
+                }
+                return None
+            },
+            None => { return None },
+        }
+    }
+
+    // Contenu de `Some`, ou `f()` pour `None`.
+    fn unwrap_or_else(self, f: fn() -> T) -> T {
+        match self {
+            Some(v) => { return v },
+            None => { return f() },
+        }
+    }
+
+    // `f(v)` pour `Some(v)`, sinon `default`.
+    fn map_or<U>(self, default: U, f: fn(T) -> U) -> U {
+        match self {
+            Some(v) => { return f(v) },
+            None => { return default },
+        }
+    }
+
+    // `Some(v)` devient `Ok(v)` ; `None` devient `Err(err)`.
+    fn ok_or<E>(self, err: E) -> Result<T, E> {
+        match self {
+            Some(v) => { return Ok(v) },
+            None => { return Err(err) },
+        }
+    }
+}
+
+// `Some(x)` devient `x` ; `None` reste `None`. Aplati
+// `Option<Option<T>>` en `Option<T>`.
+// Usage : std::option::flatten(x) ou `use std::option::flatten`.
+fn flatten<T>(x: Option<Option<T>>) -> Option<T> {
+    match x {
+        Some(inner) => { return inner },
+        None => { return None },
+    }
+}
+
+// `Option<Result<T, E>>` devient `Result<Option<T>, E>` :
+// `Some(Ok(v))` → `Ok(Some(v))`, `Some(Err(e))` → `Err(e)`,
+// `None` → `Ok(None)`.
+impl<T, E> Option<Result<T, E>> {
+    fn transpose(self) -> Result<Option<T>, E> {
+        match self {
+            Some(r) => {
+                match r {
+                    Ok(v) => { return Ok(Some(v)) },
+                    Err(e) => { return Err(e) },
+                }
+            },
+            None => { return Ok(None) },
+        }
+    }
+}

@@ -1,0 +1,15 @@
+// V2.7 — l'instanciation doit satisfaire les bornes du paramètre.
+// erreur: le type 'i64' n'implémente pas l'interface 'Forme'
+interface Forme {
+    fn aire(&self) -> i64
+}
+
+fn aire_de<T: Forme>(x: &T) -> i64 {
+    return x.aire()
+}
+
+fn main() -> i32 {
+    let n: i64 = 3
+    print(aire_de(&n))
+    return 0
+}

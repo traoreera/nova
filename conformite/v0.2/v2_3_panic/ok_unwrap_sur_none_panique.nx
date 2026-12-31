@@ -1,0 +1,8 @@
+// V2.3 — `unwrap` sur `None` est une panique.
+// sortie: NOVA panic: called `Option::unwrap()` on a `None` value
+// code: 134
+fn main() -> i32 {
+    let a: Option<i64> = None
+    print(a.unwrap())
+    return 0
+}

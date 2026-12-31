@@ -1,0 +1,29 @@
+// V2.1 — `v.get_mut(i).champ.push(x)` : le receveur est le champ atteint à
+// travers la référence que rend l'appel, emprunté sur place. Il n'est ni copié
+// ni détruit : la mutation est vue, et `v.get(i).champ.len()` ne libère pas le
+// tampon de l'élément (double libération).
+// sortie: 3 3
+// sortie: 2 7
+use std::collections::vec::Vec;
+
+struct Sac {
+    items: Vec<i64>,
+}
+
+fn main() -> i32 {
+    let mut l: Vec<Sac> = Vec::new()
+    l.push(Sac { items: Vec::new() })
+    l.push(Sac { items: Vec::new() })
+    l.get_mut(0).items.push(1)
+    l.get_mut(0).items.push(2)
+    l.get_mut(0).items.push(3)
+    l.get_mut(1).items.push(7)
+    l.get_mut(1).items.push(7)
+    let a = l.get(0).items.len()
+    let b = l.get(0).items.len()
+    print(a, b)
+    let c = l.get(1).items.len()
+    let d = l.get(1).items.get(0)
+    print(c, *d)
+    return 0
+}

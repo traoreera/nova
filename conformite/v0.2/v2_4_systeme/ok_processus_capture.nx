@@ -1,0 +1,25 @@
+// V2.4 — `std::process::Command` : arguments, environnement, capture des
+// sorties et code de sortie.
+// sortie: 0 bonjour nova
+// sortie:
+// sortie: 3
+use std::process::Command;
+
+fn main() -> i32 {
+    let mut c = Command::new("sh")
+    c.arg("-c")
+    c.arg("echo bonjour $NOM")
+    c.env("NOM", "nova")
+    match c.output() {
+        Ok(o) => print(o.code, o.stdout)
+        Err(e) => print(e.message())
+    }
+    let mut d = Command::new("sh")
+    d.arg("-c")
+    d.arg("exit 3")
+    match d.status() {
+        Ok(code) => print(code)
+        Err(e) => print(e.message())
+    }
+    return 0
+}

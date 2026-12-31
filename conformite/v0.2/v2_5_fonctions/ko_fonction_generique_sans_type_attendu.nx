@@ -1,0 +1,10 @@
+// V2.5 — une fonction générique comme valeur exige un type `fn(..)` attendu.
+// erreur: la fonction 'identite' ne peut pas être utilisée comme valeur
+fn identite<T>(x: T) -> T {
+    return x
+}
+
+fn main() -> i32 {
+    let g = identite
+    return 0
+}

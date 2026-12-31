@@ -5,7 +5,7 @@ use nova_frontend::resolve;
 use nova_frontend::source::SourceFile;
 
 fn lower_fn(source: &str, name: &str) -> mir::MirFunction {
-    let file = SourceFile::new("test.nova", source.to_string());
+    let file = SourceFile::new("test.nx", source.to_string());
     let output = parse(&file);
     assert!(
         output.diagnostics.is_empty(),
@@ -338,4 +338,213 @@ fn main() -> i64 {
         all_drops.contains(&"a".to_string()),
         "Drop{{a}} manquant pour un receiver &self : {all_drops:?}"
     );
+}
+
+#[test]
+fn deplacement_conditionnel_pose_un_drop_flag() {
+    let f = lower_fn(
+        r#"
+fn make() -> string { return "" }
+fn eat(s: string) { }
+fn f(c: bool) {
+    let s = make()
+    let t = make()
+    if c {
+        eat(s)
+    }
+}
+"#,
+        "f",
+    );
+    // `s` n'est déplacée que sur un chemin : flag ; `t` jamais : pas de flag
+    assert_eq!(f.drop_flags, vec!["s".to_string()]);
+    let all: Vec<&MirStatement> = f.blocks.iter().flat_map(|b| &b.statements).collect();
+    assert!(all.iter().any(|s| matches!(
+        s,
+        MirStatement::SetDropFlag { name, value: false } if name == "s"
+    )));
+    assert!(all
+        .iter()
+        .any(|s| matches!(s, MirStatement::Drop { name } if name == "s")));
+}
+
+#[test]
+fn deplacement_inconditionnel_sans_drop_flag() {
+    let f = lower_fn(
+        r#"
+fn make() -> string { return "" }
+fn eat(s: string) { }
+fn f() {
+    let s = make()
+    eat(s)
+}
+"#,
+        "f",
+    );
+    assert!(f.drop_flags.is_empty());
+    let all: Vec<&MirStatement> = f.blocks.iter().flat_map(|b| &b.statements).collect();
+    assert!(!all
+        .iter()
+        .any(|s| matches!(s, MirStatement::SetDropFlag { .. })));
+    assert!(!all
+        .iter()
+        .any(|s| matches!(s, MirStatement::Drop { name } if name == "s")));
+}
+
+#[test]
+fn motif_emprunte_lie_par_adresse_sans_deplacer_le_sujet() {
+    let f = lower_fn(
+        r#"
+fn make() -> string { return "" }
+enum E {
+    Name(string),
+    Empty,
+}
+fn f(e: &E) {
+    match e {
+        Name(s) => { }
+        Empty => { }
+    }
+}
+"#,
+        "f",
+    );
+    let all: Vec<&MirStatement> = f.blocks.iter().flat_map(|b| &b.statements).collect();
+    // le champ est lié par référence : ni extraction par valeur, ni sujet vidé,
+    // ni destruction de la liaison (elle ne possède rien)
+    assert!(all.iter().any(|s| matches!(
+        s,
+        MirStatement::LetVariantRef { name, field: 0, .. } if name == "s"
+    )));
+    assert!(!all.iter().any(|s| matches!(
+        s,
+        MirStatement::LetVariant { .. } | MirStatement::ForgetVariant { .. }
+    )));
+    assert!(!all
+        .iter()
+        .any(|s| matches!(s, MirStatement::Drop { name } if name == "s")));
+}
+
+#[test]
+fn temporaire_passe_a_print_est_lie_puis_detruit() {
+    let f = lower_fn(
+        r#"
+fn make() -> string { return "" }
+fn f() {
+    print(make())
+}
+"#,
+        "f",
+    );
+    let all: Vec<&MirStatement> = f.blocks.iter().flat_map(|b| &b.statements).collect();
+    // `print` emprunte : la `string` temporaire est liée à une variable
+    // cachée, détruite à la sortie de la portée
+    let hidden = all
+        .iter()
+        .find_map(|s| match s {
+            MirStatement::Let { name, .. } if name.starts_with("__nova_tmp") => Some(name.clone()),
+            _ => None,
+        })
+        .expect("liaison cachée du temporaire");
+    assert!(all
+        .iter()
+        .any(|s| matches!(s, MirStatement::Drop { name } if *name == hidden)));
+}
+
+#[test]
+fn temporaire_scalaire_passe_a_print_n_est_pas_lie() {
+    let f = lower_fn(
+        r#"
+fn n() -> i64 { return 1 }
+fn f() {
+    print(n())
+}
+"#,
+        "f",
+    );
+    let all: Vec<&MirStatement> = f.blocks.iter().flat_map(|b| &b.statements).collect();
+    assert!(!all
+        .iter()
+        .any(|s| matches!(s, MirStatement::Let { name, .. } if name.starts_with("__nova_tmp"))));
+}
+
+#[test]
+fn longueur_d_une_chaine_ne_la_deplace_pas() {
+    let f = lower_fn(
+        r#"
+fn make() -> string { return "" }
+fn f() -> usize {
+    let s = make()
+    let n: usize = mem.str_len(s)
+    return n
+}
+"#,
+        "f",
+    );
+    // `mem.str_len` lit la chaîne sans la consommer : elle reste à détruire
+    let all: Vec<&MirStatement> = f.blocks.iter().flat_map(|b| &b.statements).collect();
+    assert!(all
+        .iter()
+        .any(|s| matches!(s, MirStatement::Drop { name } if name == "s")));
+}
+
+#[test]
+fn champ_d_un_temporaire_passe_a_print_lie_le_temporaire_entier() {
+    let f = lower_fn(
+        r#"
+struct Pair {
+    a: string,
+    b: string,
+}
+fn make() -> Pair { return Pair { a: "", b: "" } }
+fn f() {
+    print(make().a)
+}
+"#,
+        "f",
+    );
+    // la structure entière est liée puis détruite, pas seulement le champ lu
+    let all: Vec<&MirStatement> = f.blocks.iter().flat_map(|b| &b.statements).collect();
+    let hidden = all
+        .iter()
+        .find_map(|s| match s {
+            MirStatement::Let { name, .. } if name.starts_with("__nova_tmp") => Some(name.clone()),
+            _ => None,
+        })
+        .expect("liaison cachée du temporaire");
+    assert!(all
+        .iter()
+        .any(|s| matches!(s, MirStatement::Drop { name } if *name == hidden)));
+}
+
+#[test]
+fn valeur_du_return_calculee_avant_les_destructions() {
+    let f = lower_fn(
+        r#"
+fn make() -> string { return "" }
+fn len_of(s: &string) -> i64 { return 0 }
+fn f() -> i64 {
+    let s = make()
+    return len_of(&s) + 1
+}
+"#,
+        "f",
+    );
+    // `len_of(&s) + 1` lit `s` : la valeur est rangée (`LetReturn`) avant
+    // le `Drop` de `s`, sinon elle lirait une chaîne libérée
+    let ret = f
+        .blocks
+        .iter()
+        .find(|b| matches!(&b.terminator, Terminator::Return { value: Some(_) }))
+        .expect("bloc return avec valeur");
+    let order: Vec<&str> = ret
+        .statements
+        .iter()
+        .filter_map(|s| match s {
+            MirStatement::LetReturn { .. } => Some("valeur"),
+            MirStatement::Drop { name } if name == "s" => Some("drop"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, vec!["valeur", "drop"]);
 }

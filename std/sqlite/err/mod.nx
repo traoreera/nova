@@ -1,0 +1,53 @@
+// Erreurs SQLite.
+use std::io::Done;
+use std::sqlite::sys;
+use std::sqlite::SqliteError;
+use std::sqlite::ErrorKind;
+use std::sqlite::c_text;
+
+impl SqliteError {
+    // Code de résultat SQLite (`SQLITE_BUSY` = 5, `SQLITE_CONSTRAINT` = 19…).
+    fn code(&self) -> i32 {
+        return self.code
+    }
+
+    fn message(&self) -> &str {
+        return &self.message
+    }
+
+    fn kind(&self) -> ErrorKind {
+        let primary: i32 = self.code % 256
+
+        match primary {
+            1 => { return ErrorKind::Sql }
+            3 => { return ErrorKind::Permission }
+            5 => { return ErrorKind::Busy }
+            6 => { return ErrorKind::Locked }
+            8 => { return ErrorKind::ReadOnly }
+            9 => { return ErrorKind::Interrupted }
+            10 => { return ErrorKind::Io }
+            11 => { return ErrorKind::Corrupt }
+            13 => { return ErrorKind::Full }
+            14 => { return ErrorKind::CantOpen }
+            18 => { return ErrorKind::TooBig }
+            19 => { return ErrorKind::Constraint }
+            20 => { return ErrorKind::Mismatch }
+            21 => { return ErrorKind::Misuse }
+            25 => { return ErrorKind::Range }
+            26 => { return ErrorKind::NotADatabase }
+            _ => { return ErrorKind::Unknown }
+        }
+    }
+}
+
+// Dernière erreur de la base `db`.
+fn error_from(db: *mut u8, code: i32) -> SqliteError {
+    unsafe { return SqliteError { code: code, message: c_text(sys::sqlite3_errmsg(db)) } }
+}
+
+fn check(db: *mut u8, rc: i32) -> Result<Done, SqliteError> {
+    if rc != 0 {
+        return Err(error_from(db, rc))
+    }
+    return Ok(Done { })
+}

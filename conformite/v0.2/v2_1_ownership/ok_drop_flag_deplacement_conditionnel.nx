@@ -1,0 +1,26 @@
+// V2.1 — déplacement conditionnel : le drop flag détruit la valeur une
+// seule fois, sur le chemin où elle n'a pas été déplacée.
+// sortie: fin
+// sortie: garde
+struct Trace {
+    nom: string,
+}
+
+impl Trace {
+    fn drop(&mut self) {
+        print(self.nom)
+    }
+}
+
+fn consommer(t: Trace) {
+}
+
+fn main() -> i32 {
+    let t = Trace { nom: String.from("garde") }
+    let c = false
+    if c {
+        consommer(t)
+    }
+    print("fin")
+    return 0
+}

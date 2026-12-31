@@ -1,0 +1,1244 @@
+// Analyse déclarative des arguments de la ligne de commande (nova.md §23.36).
+//
+//   use std::cli;
+//   use std::cli::Command;
+//   let mut cmd = Command::new("copie", "Copie des fichiers")
+//   cmd.flag("v", "verbose", "Détaille chaque copie")
+//   cmd.option("o", "dest", "DOSSIER", "Dossier de destination")
+//   cmd.default(".")
+//   cmd.option("j", "jobs", "N", "Copies en parallèle")
+//   cmd.int()
+//   cmd.positional("source", "Fichiers à copier")
+//   cmd.variadic()
+//   cmd.required()
+//   let m = cli::parse_env_or_exit(&cmd)      // --help, erreurs : affichés puis `exit`
+//   if m.flag("verbose") { print("bavard") }
+//   print(m.value("dest").unwrap(), m.value_i64("jobs").unwrap_or(1))
+//   print(m.positionals().len())
+//
+// Les méthodes de `Command` sont des instructions (`&mut self`, sans chaînage) ;
+// `default`, `required`, `variadic`, `negatable`, `int` et `one_of` modifient le
+// dernier argument déclaré. Une déclaration invalide (nom en double, option courte
+// de plus d'un caractère…) est une erreur de programmation : `panic` au premier
+// appel de `Command`, jamais sur les arguments reçus.
+//
+// Formes reconnues : `--opt valeur`, `--opt=valeur`, `-o valeur`, `-ovaleur`,
+// `-o=valeur`, drapeaux courts groupés `-abc` (le dernier du groupe peut prendre
+// une valeur : `-vvo fichier`), `--no-x` pour un drapeau `negatable`, `--` qui
+// termine les options, `-` seul (argument ordinaire). Une option répétée
+// accumule ses valeurs (`value` rend la dernière, `values` toutes) ; un drapeau
+// répété se compte (`count`). La valeur d'une option est l'argument suivant,
+// sauf s'il ressemble à une option (commence par `-` avec autre chose qu'un
+// chiffre ensuite) : `--n -5` convient, `--sortie --verbose` est une valeur
+// manquante ; `--sortie=--verbose` donne toujours la valeur. `--help`, `-h`
+// (sauf si déclarés) rendent `CliError::HelpRequested(aide)`, `--version`, `-V`
+// `VersionRequested` quand `version` est posée.
+//
+// Sous-commandes : le premier argument ordinaire nomme la sous-commande (si la
+// commande en a et ne déclare aucun argument positionnel) ; tout ce qui suit est
+// analysé par elle, les options avant le nom par la commande parente.
+
+mod sys;
+
+use std::collections::vec::Vec;
+use std::env;
+use std::io;
+use std::io::Done;
+use std::process;
+use std::text;
+use std::text::StringBuilder;
+
+// ----- erreurs -----
+
+enum CliError {
+    // option inconnue, telle que saisie (`--frobnicate`, `-x`)
+    UnknownOption(string),
+    // option qui attend une valeur (`--sortie`)
+    MissingValue(string),
+    // drapeau avec une valeur (`--verbose=1`)
+    UnexpectedValue(string),
+    // option ou argument obligatoire absent
+    MissingRequired(string),
+    // (option, valeur reçue, ce qui était attendu)
+    InvalidValue(string, string, string),
+    // argument ordinaire en trop
+    UnexpectedArgument(string),
+    UnknownSubcommand(string),
+    // sous-commande exigée et absente
+    MissingSubcommand,
+    // `--help` / `-h` : le texte d'aide de la commande concernée
+    HelpRequested(string),
+    // `--version` / `-V` : `nom version`
+    VersionRequested(string),
+}
+
+impl CliError {
+    // Description en français ; pour `HelpRequested` et `VersionRequested`, le
+    // texte à afficher.
+    fn message(&self) -> string {
+        let mut out = StringBuilder::new()
+        match self {
+            UnknownOption(name) => {
+                out.push_str("option inconnue : ")
+                out.push_str(name)
+            },
+            MissingValue(name) => {
+                out.push_str("l'option ")
+                out.push_str(name)
+                out.push_str(" attend une valeur")
+            },
+            UnexpectedValue(name) => {
+                out.push_str("l'option ")
+                out.push_str(name)
+                out.push_str(" n'accepte pas de valeur")
+            },
+            MissingRequired(name) => {
+                out.push_str("argument obligatoire absent : ")
+                out.push_str(name)
+            },
+            InvalidValue(name, value, expected) => {
+                out.push_str("valeur invalide « ")
+                out.push_str(value)
+                out.push_str(" » pour ")
+                out.push_str(name)
+                out.push_str(" (attendu : ")
+                out.push_str(expected)
+                out.push_str(")")
+            },
+            UnexpectedArgument(value) => {
+                out.push_str("argument inattendu : ")
+                out.push_str(value)
+            },
+            UnknownSubcommand(name) => {
+                out.push_str("commande inconnue : ")
+                out.push_str(name)
+            },
+            MissingSubcommand => {
+                out.push_str("une commande est attendue")
+            },
+            HelpRequested(help) => {
+                out.push_str(help)
+            },
+            VersionRequested(version) => {
+                out.push_str(version)
+            },
+        }
+        return out.to_string()
+    }
+
+    // Vrai pour `HelpRequested` et `VersionRequested` (ce ne sont pas des
+    // fautes de l'utilisateur : code de sortie 0).
+    fn is_request(&self) -> bool {
+        match self {
+            HelpRequested(_) => { return true },
+            VersionRequested(_) => { return true },
+            _ => { return false },
+        }
+        return false
+    }
+}
+
+// ----- déclaration -----
+
+// Un drapeau, une option ou un argument positionnel.
+struct Arg {
+    // identifiant pour les accesseurs : le nom long, sinon le court
+    name: string,
+    short: string,
+    long: string,
+    value_name: string,
+    help: string,
+    takes_value: bool,
+    positional: bool,
+    required: bool,
+    variadic: bool,
+    negatable: bool,
+    has_default: bool,
+    default_value: string,
+    int_only: bool,
+    choices: Vec<string>,
+}
+
+// Nombre d'octets du caractère UTF-8 qui commence par `first` (1 si l'octet
+// n'est pas un début valide).
+fn char_len(first: u8) -> usize {
+    if first >= 240 {
+        return 4
+    }
+    if first >= 224 {
+        return 3
+    }
+    if first >= 192 {
+        return 2
+    }
+    return 1
+}
+
+// Nombre de caractères (pas d'octets de continuation) : largeur d'affichage.
+fn display_width(value: &str) -> usize {
+    let count: usize = mem.str_len(value)
+    let mut width: usize = 0
+    let mut i: usize = 0
+    while i < count {
+        let byte: u8 = text::byte_at(value, i)
+        if byte < 128 || byte >= 192 {
+            width += 1
+        }
+        i += 1
+    }
+    return width
+}
+
+// Vrai si `value` est exactement un caractère.
+fn is_one_char(value: &str) -> bool {
+    let count: usize = mem.str_len(value)
+    return count > 0 && char_len(text::byte_at(value, 0)) >= count
+}
+
+fn is_plain_name(value: &str) -> bool {
+    let count: usize = mem.str_len(value)
+    let mut i: usize = 0
+    while i < count {
+        let byte: u8 = text::byte_at(value, i)
+        if byte <= 32 || byte == 61 || byte == 127 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn new_arg(name: &str, short: &str, long: &str, value_name: &str, help: &str, takes_value: bool, positional: bool) -> Arg {
+    return Arg {
+        name: String.from(name),
+        short: String.from(short),
+        long: String.from(long),
+        value_name: String.from(value_name),
+        help: String.from(help),
+        takes_value: takes_value,
+        positional: positional,
+        required: false,
+        variadic: false,
+        negatable: false,
+        has_default: false,
+        default_value: String.from(""),
+        int_only: false,
+        choices: Vec::new(),
+    }
+}
+
+// Commande : nom, description, arguments déclarés et sous-commandes.
+struct Command {
+    name: string,
+    about: string,
+    version: string,
+    args: Vec<Arg>,
+    subs: Vec<Command>,
+    sub_required: bool,
+}
+
+impl Command {
+    fn new(name: &str, about: &str) -> Command {
+        return Command {
+            name: String.from(name),
+            about: String.from(about),
+            version: String.from(""),
+            args: Vec::new(),
+            subs: Vec::new(),
+            sub_required: false,
+        }
+    }
+
+    // Pose la version (`--version`, `-V`).
+    fn version(&mut self, version: &str) {
+        self.version = String.from(version)
+    }
+
+    // Ajoute un drapeau (booléen) ; `short` : un caractère ou `""`, `long` : un
+    // nom sans `--` ou `""` (l'un des deux au moins).
+    fn flag(&mut self, short: &str, long: &str, help: &str) {
+        let name: string = Command::arg_name(short, long)
+        self.declare(new_arg(&name, short, long, "", help, false, false))
+    }
+
+    // Ajoute une option qui prend une valeur ; `value_name` s'affiche dans
+    // l'aide (`--sortie <FICHIER>`).
+    fn option(&mut self, short: &str, long: &str, value_name: &str, help: &str) {
+        let name: string = Command::arg_name(short, long)
+        self.declare(new_arg(&name, short, long, value_name, help, true, false))
+    }
+
+    // Ajoute un argument positionnel, dans l'ordre de déclaration.
+    fn positional(&mut self, name: &str, help: &str) {
+        self.declare(new_arg(name, "", "", name, help, true, true))
+    }
+
+    // Ajoute une sous-commande.
+    fn subcommand(&mut self, command: Command) {
+        if self.positional_count() > 0 {
+            panic("std::cli : une commande a des arguments positionnels ou des sous-commandes, pas les deux")
+        }
+        let mut i: usize = 0
+        while i < self.subs.len() {
+            if self.subs.get(i).name == command.name {
+                panic("std::cli : sous-commande déclarée deux fois")
+            }
+            i += 1
+        }
+        self.subs.push(command)
+    }
+
+    // Exige une sous-commande (sinon `MissingSubcommand`).
+    fn require_subcommand(&mut self) {
+        self.sub_required = true
+    }
+
+    // ----- modificateurs du dernier argument -----
+
+    // Valeur prise si l'option (ou l'argument) est absente ; sur un drapeau,
+    // `"true"` le fait valoir par défaut (avec `negatable`, `--no-x` l'éteint).
+    fn default(&mut self, value: &str) {
+        let arg: &mut Arg = self.last_arg()
+        arg.has_default = true
+        arg.default_value = String.from(value)
+    }
+
+    // Rend le dernier argument obligatoire (option ou positionnel).
+    fn required(&mut self) {
+        let arg: &mut Arg = self.last_arg()
+        arg.required = true
+    }
+
+    // Le dernier positionnel recueille tous les arguments restants.
+    fn variadic(&mut self) {
+        let arg: &mut Arg = self.last_arg()
+        if !arg.positional {
+            panic("std::cli : variadic ne s'applique qu'à un argument positionnel")
+        }
+        arg.variadic = true
+    }
+
+    // Le dernier drapeau accepte aussi `--no-<nom>` (il vaut alors faux).
+    fn negatable(&mut self) {
+        let arg: &mut Arg = self.last_arg()
+        if arg.takes_value || arg.positional || mem.str_len(&arg.long) == 0 {
+            panic("std::cli : negatable ne s'applique qu'à un drapeau à nom long")
+        }
+        arg.negatable = true
+    }
+
+    // La valeur du dernier argument doit être un entier décimal.
+    fn int(&mut self) {
+        let arg: &mut Arg = self.last_arg()
+        arg.int_only = true
+    }
+
+    // La valeur du dernier argument doit être l'une de `choices` (séparées par
+    // des virgules : `"json,text"`).
+    fn one_of(&mut self, choices: &str) {
+        let arg: &mut Arg = self.last_arg()
+        arg.choices = text::split(choices, ",")
+    }
+
+    fn arg_name(short: &str, long: &str) -> string {
+        if mem.str_len(long) > 0 {
+            return String.from(long)
+        }
+        return String.from(short)
+    }
+
+    fn last_arg(&mut self) -> &mut Arg {
+        if self.args.len() == 0 {
+            panic("std::cli : aucun argument déclaré à modifier")
+        }
+        let last: usize = self.args.len() - 1
+        return self.args.get_mut(last)
+    }
+
+    // Ajoute `arg` après avoir vérifié la déclaration.
+    fn declare(&mut self, arg: Arg) {
+        if arg.positional {
+            if mem.str_len(&arg.name) == 0 || !is_plain_name(&arg.name) {
+                panic("std::cli : nom d'argument positionnel invalide")
+            }
+            if self.subs.len() > 0 {
+                panic("std::cli : déclarer les arguments avant les sous-commandes")
+            }
+            if self.args.len() > 0 {
+                let before: &Arg = self.args.get(self.args.len() - 1)
+                if before.positional && before.variadic {
+                    panic("std::cli : aucun positionnel après un positionnel variadique")
+                }
+            }
+        } else {
+            if mem.str_len(&arg.short) == 0 && mem.str_len(&arg.long) == 0 {
+                panic("std::cli : une option a besoin d'un nom court ou long")
+            }
+            if mem.str_len(&arg.short) > 0 && (!is_one_char(&arg.short) || text::byte_at(&arg.short, 0) == 45 || !is_plain_name(&arg.short)) {
+                panic("std::cli : un nom court est un seul caractère, sans `-`")
+            }
+            if mem.str_len(&arg.long) > 0 && (text::byte_at(&arg.long, 0) == 45 || !is_plain_name(&arg.long)) {
+                panic("std::cli : un nom long s'écrit sans `--`, sans espace ni `=`")
+            }
+        }
+        let mut i: usize = 0
+        while i < self.args.len() {
+            let other: &Arg = self.args.get(i)
+            let same_name: bool = other.name == &arg.name
+            let same_short: bool = mem.str_len(&arg.short) > 0 && other.short == &arg.short
+            let same_long: bool = mem.str_len(&arg.long) > 0 && other.long == &arg.long
+            if same_name || same_short || same_long {
+                panic("std::cli : argument déclaré deux fois")
+            }
+            i += 1
+        }
+        self.args.push(arg)
+    }
+
+    fn positional_count(&self) -> usize {
+        let mut count: usize = 0
+        let mut i: usize = 0
+        while i < self.args.len() {
+            if self.args.get(i).positional {
+                count += 1
+            }
+            i += 1
+        }
+        return count
+    }
+
+    fn find_long(&self, name: &str) -> Option<usize> {
+        if mem.str_len(name) == 0 {
+            return None
+        }
+        let mut i: usize = 0
+        while i < self.args.len() {
+            if self.args.get(i).long == name {
+                return Some(i)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    fn find_short(&self, name: &str) -> Option<usize> {
+        if mem.str_len(name) == 0 {
+            return None
+        }
+        let mut i: usize = 0
+        while i < self.args.len() {
+            if self.args.get(i).short == name {
+                return Some(i)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    fn find_sub(&self, name: &str) -> Option<usize> {
+        let mut i: usize = 0
+        while i < self.subs.len() {
+            if self.subs.get(i).name == name {
+                return Some(i)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    // Le `index`-ième argument positionnel déclaré (le dernier s'il est
+    // variadique et que `index` le dépasse).
+    fn positional_at(&self, index: usize) -> Option<usize> {
+        let mut seen: usize = 0
+        let mut last: Option<usize> = None
+        let mut i: usize = 0
+        while i < self.args.len() {
+            let arg: &Arg = self.args.get(i)
+            if arg.positional {
+                if seen == index {
+                    return Some(i)
+                }
+                seen += 1
+                if arg.variadic {
+                    last = Some(i)
+                } else {
+                    last = None
+                }
+            }
+            i += 1
+        }
+        return last
+    }
+
+    // ----- aide -----
+
+    // Ligne `Utilisation : …` de la commande appelée `path` (nom complet, par
+    // exemple `prog build`).
+    fn usage_for(&self, path: &str) -> string {
+        let mut out = StringBuilder::new()
+        out.push_str("Utilisation : ")
+        out.push_str(path)
+        out.push_str(" [OPTIONS]")
+        let mut i: usize = 0
+        while i < self.args.len() {
+            let arg: &Arg = self.args.get(i)
+            if arg.positional {
+                out.push_byte(32)
+                let label: string = positional_label(arg)
+                out.push_str(&label)
+            }
+            i += 1
+        }
+        if self.subs.len() > 0 {
+            if self.sub_required {
+                out.push_str(" <COMMANDE>")
+            } else {
+                out.push_str(" [COMMANDE]")
+            }
+        }
+        return out.to_string()
+    }
+
+    // Ligne `Utilisation : …` de la commande.
+    fn usage(&self) -> string {
+        return self.usage_for(&self.name)
+    }
+
+    // Aide complète : description, utilisation, arguments, options en colonnes
+    // alignées, commandes.
+    fn help(&self) -> string {
+        return self.help_for(&self.name)
+    }
+
+    fn help_for(&self, path: &str) -> string {
+        let mut positional_rows: Vec<Row> = Vec::new()
+        let mut option_rows: Vec<Row> = Vec::new()
+        let mut i: usize = 0
+        while i < self.args.len() {
+            let arg: &Arg = self.args.get(i)
+            if arg.positional {
+                positional_rows.push(Row { left: positional_label(arg), right: describe(arg) })
+            } else {
+                option_rows.push(Row { left: option_label(arg), right: describe(arg) })
+            }
+            i += 1
+        }
+        if self.find_short("h").is_none() && self.find_long("help").is_none() {
+            option_rows.push(Row { left: String.from("-h, --help"), right: String.from("Affiche cette aide") })
+        } else if self.find_long("help").is_none() {
+            option_rows.push(Row { left: String.from("    --help"), right: String.from("Affiche cette aide") })
+        }
+        if mem.str_len(&self.version) > 0 {
+            if self.find_short("V").is_none() && self.find_long("version").is_none() {
+                option_rows.push(Row { left: String.from("-V, --version"), right: String.from("Affiche la version") })
+            } else if self.find_long("version").is_none() {
+                option_rows.push(Row { left: String.from("    --version"), right: String.from("Affiche la version") })
+            }
+        }
+        let mut sub_rows: Vec<Row> = Vec::new()
+        let mut s: usize = 0
+        while s < self.subs.len() {
+            let sub: &Command = self.subs.get(s)
+            sub_rows.push(Row { left: String.from(&sub.name), right: String.from(&sub.about) })
+            s += 1
+        }
+        let mut width: usize = 0
+        width = widest(&positional_rows, width)
+        width = widest(&option_rows, width)
+        width = widest(&sub_rows, width)
+
+        let mut out = StringBuilder::new()
+        if mem.str_len(&self.about) > 0 {
+            out.push_str(&self.about)
+            out.push_str("\n\n")
+        }
+        let usage: string = self.usage_for(path)
+        out.push_str(&usage)
+        push_rows(&mut out, "Arguments :", &positional_rows, width)
+        push_rows(&mut out, "Options :", &option_rows, width)
+        push_rows(&mut out, "Commandes :", &sub_rows, width)
+        return out.to_string()
+    }
+
+    // ----- analyse -----
+
+    // Analyse `args` (sans le nom du programme).
+    fn parse(&self, args: &Vec<string>) -> Result<Matches, CliError> {
+        return self.parse_from(args, 0, &self.name)
+    }
+
+    // Analyse `args[start..]` pour la commande appelée `path`.
+    fn parse_from(&self, args: &Vec<string>, start: usize, path: &str) -> Result<Matches, CliError> {
+        let mut m = Matches::new(&self.name)
+        let mut only_positional = false
+        let mut i: usize = start
+        while i < args.len() {
+            let arg: &string = args.get(i)
+            let count: usize = mem.str_len(arg)
+            if only_positional || count < 2 || text::byte_at(arg, 0) != 45 {
+                // argument ordinaire (`-` seul et le texte vide aussi)
+                if self.subs.len() > 0 && m.positional_list.len() == 0 && mem.str_len(&m.sub_name) == 0 {
+                    match self.find_sub(arg) {
+                        Some(at) => {
+                            let sub: &Command = self.subs.get(at)
+                            let child_path: string = join_path(path, &sub.name)
+                            let child: Matches = sub.parse_from(args, i + 1, &child_path)?
+                            m.sub_name = String.from(&sub.name)
+                            m.subs.push(child)
+                            i = args.len()
+                        },
+                        None => {
+                            if self.positional_count() == 0 {
+                                return Err(CliError::UnknownSubcommand(String.from(arg)))
+                            }
+                            self.take_positional(&mut m, arg)?
+                            i += 1
+                        },
+                    }
+                } else {
+                    self.take_positional(&mut m, arg)?
+                    i += 1
+                }
+            } else if arg == "--" {
+                only_positional = true
+                i += 1
+            } else if text::byte_at(arg, 1) == 45 {
+                i = self.handle_long(&mut m, args, i, path)?
+            } else {
+                i = self.handle_short(&mut m, args, i, path)?
+            }
+        }
+        self.finish(&mut m)?
+        return Ok(m)
+    }
+
+    // Range un argument ordinaire sous le nom du prochain positionnel déclaré.
+    fn take_positional(&self, m: &mut Matches, value: &str) -> Result<Done, CliError> {
+        match self.positional_at(m.positional_list.len()) {
+            Some(at) => {
+                let def: &Arg = self.args.get(at)
+                check_value(def, value)?
+                m.values.push(Entry { name: String.from(&def.name), value: String.from(value) })
+                m.positional_list.push(String.from(value))
+            },
+            None => {
+                return Err(CliError::UnexpectedArgument(String.from(value)))
+            },
+        }
+        return Ok(Done { })
+    }
+
+    // `--nom`, `--nom=valeur`, `--no-nom` : rend l'indice du prochain argument.
+    fn handle_long(&self, m: &mut Matches, args: &Vec<string>, i: usize, path: &str) -> Result<usize, CliError> {
+        let raw: &string = args.get(i)
+        let body: string = text::substring(raw, 2, mem.str_len(raw))
+        let mut name: string = String.from(&body)
+        let mut inline: Option<string> = None
+        match text::find(&body, "=") {
+            Some(at) => {
+                name = text::substring(&body, 0, at)
+                inline = Some(text::substring(&body, at + 1, mem.str_len(&body)))
+            },
+            None => {},
+        }
+        let shown: string = join_text("--", &name)
+        match self.find_long(&name) {
+            Some(at) => {
+                return self.apply(m, args, i, at, &shown, inline, 1)
+            },
+            None => {},
+        }
+        if text::starts_with(&name, "no-") {
+            let positive: string = text::substring(&name, 3, mem.str_len(&name))
+            match self.find_long(&positive) {
+                Some(at) => {
+                    let def: &Arg = self.args.get(at)
+                    if def.negatable {
+                        if inline.is_some() {
+                            return Err(CliError::UnexpectedValue(shown))
+                        }
+                        m.set_flag(&def.name, false)
+                        return Ok(i + 1)
+                    }
+                },
+                None => {},
+            }
+        }
+        if name == "help" {
+            return Err(CliError::HelpRequested(self.help_for(path)))
+        }
+        if name == "version" && mem.str_len(&self.version) > 0 {
+            return Err(CliError::VersionRequested(self.version_text()))
+        }
+        if mem.str_len(&name) == 0 {
+            return Err(CliError::UnknownOption(String.from(raw)))
+        }
+        return Err(CliError::UnknownOption(shown))
+    }
+
+    // `-abc`, `-ovaleur`, `-o valeur` : rend l'indice du prochain argument.
+    fn handle_short(&self, m: &mut Matches, args: &Vec<string>, i: usize, path: &str) -> Result<usize, CliError> {
+        let raw: &string = args.get(i)
+        let total: usize = mem.str_len(raw)
+        let mut k: usize = 1
+        while k < total {
+            let width: usize = char_len(text::byte_at(raw, k))
+            let mut end: usize = k + width
+            if end > total {
+                end = total
+            }
+            let letter: string = text::substring(raw, k, end)
+            let shown: string = join_text("-", &letter)
+            match self.find_short(&letter) {
+                Some(at) => {
+                    let def: &Arg = self.args.get(at)
+                    if !def.takes_value {
+                        m.set_flag(&def.name, true)
+                        k = end
+                    } else {
+                        // le reste du groupe (après un `=` facultatif) est la valeur
+                        let mut from: usize = end
+                        if from < total && text::byte_at(raw, from) == 61 {
+                            from += 1
+                        }
+                        if end < total {
+                            let rest: string = text::substring(raw, from, total)
+                            return self.apply(m, args, i, at, &shown, Some(rest), 1)
+                        }
+                        return self.apply(m, args, i, at, &shown, None, 1)
+                    }
+                },
+                None => {
+                    if letter == "h" {
+                        return Err(CliError::HelpRequested(self.help_for(path)))
+                    }
+                    if letter == "V" && mem.str_len(&self.version) > 0 {
+                        return Err(CliError::VersionRequested(self.version_text()))
+                    }
+                    return Err(CliError::UnknownOption(shown))
+                },
+            }
+        }
+        return Ok(i + 1)
+    }
+
+    // Applique l'argument déclaré `at`, trouvé sous le nom `shown` ; `inline`
+    // est la valeur collée (`--nom=valeur`, `-ovaleur`). Rend l'indice suivant.
+    fn apply(&self, m: &mut Matches, args: &Vec<string>, i: usize, at: usize, shown: &str, inline: Option<string>, used: usize) -> Result<usize, CliError> {
+        let def: &Arg = self.args.get(at)
+        if !def.takes_value {
+            if inline.is_some() {
+                return Err(CliError::UnexpectedValue(String.from(shown)))
+            }
+            m.set_flag(&def.name, true)
+            return Ok(i + used)
+        }
+        match inline {
+            Some(value) => {
+                check_value(def, &value)?
+                m.values.push(Entry { name: String.from(&def.name), value: value })
+                return Ok(i + used)
+            },
+            None => {
+                if i + used < args.len() && !looks_like_option(args.get(i + used)) {
+                    let value: &string = args.get(i + used)
+                    check_value(def, value)?
+                    m.values.push(Entry { name: String.from(&def.name), value: String.from(value) })
+                    return Ok(i + used + 1)
+                }
+                return Err(CliError::MissingValue(String.from(shown)))
+            },
+        }
+        return Ok(i + used)
+    }
+
+    // Valeurs par défaut, puis arguments obligatoires et sous-commande exigée.
+    fn finish(&self, m: &mut Matches) -> Result<Done, CliError> {
+        let mut i: usize = 0
+        while i < self.args.len() {
+            let def: &Arg = self.args.get(i)
+            let present: bool = m.is_present(&def.name)
+            if !present && def.has_default {
+                if def.takes_value {
+                    m.values.push(Entry { name: String.from(&def.name), value: String.from(&def.default_value) })
+                } else if def.default_value == "true" {
+                    m.flags.push(FlagState { name: String.from(&def.name), on: true, count: 0 })
+                }
+            }
+            if !present && !def.has_default && def.required && (def.takes_value || def.positional) {
+                return Err(CliError::MissingRequired(display_name(def)))
+            }
+            i += 1
+        }
+        if self.sub_required && mem.str_len(&m.sub_name) == 0 {
+            return Err(CliError::MissingSubcommand)
+        }
+        return Ok(Done { })
+    }
+
+    fn version_text(&self) -> string {
+        let mut out = StringBuilder::new()
+        out.push_str(&self.name)
+        out.push_byte(32)
+        out.push_str(&self.version)
+        return out.to_string()
+    }
+}
+
+// ----- aides de mise en forme -----
+
+struct Row {
+    left: string,
+    right: string,
+}
+
+fn join_text(a: &str, b: &str) -> string {
+    let mut out = StringBuilder::new()
+    out.push_str(a)
+    out.push_str(b)
+    return out.to_string()
+}
+
+fn join_path(path: &str, name: &str) -> string {
+    let mut out = StringBuilder::new()
+    out.push_str(path)
+    out.push_byte(32)
+    out.push_str(name)
+    return out.to_string()
+}
+
+// `<NOM>` (obligatoire), `[NOM]` (facultatif), `...` si variadique.
+fn positional_label(arg: &Arg) -> string {
+    let mut out = StringBuilder::new()
+    if arg.required {
+        out.push_str("<")
+        out.push_str(&arg.name)
+        out.push_str(">")
+    } else {
+        out.push_str("[")
+        out.push_str(&arg.name)
+        out.push_str("]")
+    }
+    if arg.variadic {
+        out.push_str("...")
+    }
+    return out.to_string()
+}
+
+// `-o, --sortie <FICHIER>`, `    --couleur`, `-v`.
+fn option_label(arg: &Arg) -> string {
+    let mut out = StringBuilder::new()
+    let has_short: bool = mem.str_len(&arg.short) > 0
+    let has_long: bool = mem.str_len(&arg.long) > 0
+    if has_short {
+        out.push_byte(45)
+        out.push_str(&arg.short)
+        if has_long {
+            out.push_str(", ")
+        }
+    } else {
+        out.push_str("    ")
+    }
+    if has_long {
+        out.push_str("--")
+        if arg.negatable {
+            out.push_str("[no-]")
+        }
+        out.push_str(&arg.long)
+    }
+    if arg.takes_value {
+        out.push_str(" <")
+        if mem.str_len(&arg.value_name) > 0 {
+            out.push_str(&arg.value_name)
+        } else {
+            out.push_str("VALEUR")
+        }
+        out.push_str(">")
+    }
+    return out.to_string()
+}
+
+// Texte d'aide de l'argument, suivi de ses particularités.
+fn describe(arg: &Arg) -> string {
+    let mut out = StringBuilder::new()
+    out.push_str(&arg.help)
+    if arg.choices.len() > 0 {
+        push_note(&mut out, "valeurs : ")
+        let mut i: usize = 0
+        while i < arg.choices.len() {
+            if i > 0 {
+                out.push_str(", ")
+            }
+            out.push_str(arg.choices.get(i))
+            i += 1
+        }
+        out.push_byte(93)
+    }
+    if arg.int_only {
+        push_note(&mut out, "entier]")
+    }
+    if arg.has_default {
+        push_note(&mut out, "défaut : ")
+        out.push_str(&arg.default_value)
+        out.push_byte(93)
+    }
+    if arg.required && !arg.positional {
+        push_note(&mut out, "obligatoire]")
+    }
+    return out.to_string()
+}
+
+// Début d'une remarque entre crochets, séparée du texte par une espace.
+fn push_note(out: &mut StringBuilder, note: &str) {
+    if !out.is_empty() {
+        out.push_byte(32)
+    }
+    out.push_byte(91)
+    out.push_str(note)
+}
+
+fn widest(rows: &Vec<Row>, from: usize) -> usize {
+    let mut width: usize = from
+    let mut i: usize = 0
+    while i < rows.len() {
+        let row: &Row = rows.get(i)
+        let size: usize = display_width(&row.left)
+        if size > width {
+            width = size
+        }
+        i += 1
+    }
+    return width
+}
+
+// Écrit une section : titre, puis une ligne par entrée, alignée sur `width`.
+fn push_rows(out: &mut StringBuilder, title: &str, rows: &Vec<Row>, width: usize) {
+    if rows.len() == 0 {
+        return
+    }
+    out.push_str("\n\n")
+    out.push_str(title)
+    let mut i: usize = 0
+    while i < rows.len() {
+        let row: &Row = rows.get(i)
+        out.push_str("\n  ")
+        out.push_str(&row.left)
+        if mem.str_len(&row.right) > 0 {
+            let mut pad: usize = width - display_width(&row.left) + 2
+            while pad > 0 {
+                out.push_byte(32)
+                pad -= 1
+            }
+            out.push_str(&row.right)
+        }
+        i += 1
+    }
+}
+
+// `--nom` ou `-o` ou `<nom>`, pour les messages.
+fn display_name(arg: &Arg) -> string {
+    if arg.positional {
+        let closed: string = join_text(&arg.name, ">")
+        return join_text("<", &closed)
+    }
+    if mem.str_len(&arg.long) > 0 {
+        return join_text("--", &arg.long)
+    }
+    return join_text("-", &arg.short)
+}
+
+// Vrai si `value` ressemble à une option : `-` suivi d'autre chose qu'un
+// chiffre (`-5` et `-` sont des valeurs), ou `--`.
+fn looks_like_option(value: &str) -> bool {
+    let count: usize = mem.str_len(value)
+    if count < 2 || text::byte_at(value, 0) != 45 {
+        return false
+    }
+    let second: u8 = text::byte_at(value, 1)
+    return !(second >= 48 && second <= 57)
+}
+
+// Vérifie `value` contre les contraintes de `def` (`int`, `one_of`).
+fn check_value(def: &Arg, value: &str) -> Result<Done, CliError> {
+    if def.int_only && text::parse_i64(value).is_none() {
+        return Err(CliError::InvalidValue(display_name(def), String.from(value), String.from("un entier")))
+    }
+    if def.choices.len() > 0 {
+        let mut i: usize = 0
+        while i < def.choices.len() {
+            if def.choices.get(i) == value {
+                return Ok(Done { })
+            }
+            i += 1
+        }
+        let mut expected = StringBuilder::new()
+        expected.push_str("l'une de : ")
+        let mut j: usize = 0
+        while j < def.choices.len() {
+            if j > 0 {
+                expected.push_str(", ")
+            }
+            expected.push_str(def.choices.get(j))
+            j += 1
+        }
+        return Err(CliError::InvalidValue(display_name(def), String.from(value), expected.to_string()))
+    }
+    return Ok(Done { })
+}
+
+// ----- résultat -----
+
+// Valeur reçue pour un argument (dans l'ordre d'arrivée).
+struct Entry {
+    name: string,
+    value: string,
+}
+
+// État d'un drapeau : dernière valeur (`--x` / `--no-x`) et nombre d'apparitions.
+struct FlagState {
+    name: string,
+    on: bool,
+    count: i64,
+}
+
+// Ce que `Command::parse` a reconnu.
+struct Matches {
+    command: string,
+    flags: Vec<FlagState>,
+    values: Vec<Entry>,
+    positional_list: Vec<string>,
+    sub_name: string,
+    subs: Vec<Matches>,
+}
+
+impl Matches {
+    fn new(command: &str) -> Matches {
+        return Matches {
+            command: String.from(command),
+            flags: Vec::new(),
+            values: Vec::new(),
+            positional_list: Vec::new(),
+            sub_name: String.from(""),
+            subs: Vec::new(),
+        }
+    }
+
+    fn set_flag(&mut self, name: &str, on: bool) {
+        let mut i: usize = 0
+        while i < self.flags.len() {
+            if self.flags.get(i).name == name {
+                let state: &mut FlagState = self.flags.get_mut(i)
+                state.on = on
+                state.count += 1
+                return
+            }
+            i += 1
+        }
+        self.flags.push(FlagState { name: String.from(name), on: on, count: 1 })
+    }
+
+    // Vrai si le drapeau ou l'argument `name` a été donné (ou a une valeur par
+    // défaut appliquée).
+    fn is_present(&self, name: &str) -> bool {
+        let mut i: usize = 0
+        while i < self.flags.len() {
+            if self.flags.get(i).name == name {
+                return true
+            }
+            i += 1
+        }
+        let mut j: usize = 0
+        while j < self.values.len() {
+            if self.values.get(j).name == name {
+                return true
+            }
+            j += 1
+        }
+        return false
+    }
+
+    // Le drapeau `name` est-il actif ? (dernier mot à `--no-name`.)
+    fn flag(&self, name: &str) -> bool {
+        let mut i: usize = 0
+        while i < self.flags.len() {
+            let state: &FlagState = self.flags.get(i)
+            if state.name == name {
+                return state.on
+            }
+            i += 1
+        }
+        return false
+    }
+
+    // Nombre d'apparitions du drapeau ou de l'option `name` (`-vvv` : 3).
+    fn count(&self, name: &str) -> i64 {
+        let mut total: i64 = 0
+        let mut i: usize = 0
+        while i < self.flags.len() {
+            if self.flags.get(i).name == name {
+                total += self.flags.get(i).count
+            }
+            i += 1
+        }
+        let mut j: usize = 0
+        while j < self.values.len() {
+            if self.values.get(j).name == name {
+                total += 1
+            }
+            j += 1
+        }
+        return total
+    }
+
+    // Dernière valeur de l'option ou de l'argument `name` ; `None` si absent et
+    // sans défaut.
+    fn value(&self, name: &str) -> Option<string> {
+        let mut i: usize = self.values.len()
+        while i > 0 {
+            i -= 1
+            let entry: &Entry = self.values.get(i)
+            if entry.name == name {
+                return Some(String.from(&entry.value))
+            }
+        }
+        return None
+    }
+
+    // Valeur de `name`, ou `default` si absente.
+    fn value_or(&self, name: &str, default: &str) -> string {
+        match self.value(name) {
+            Some(value) => { return value },
+            None => { return String.from(default) },
+        }
+        return String.from(default)
+    }
+
+    // Toutes les valeurs de `name`, dans l'ordre d'arrivée.
+    fn values(&self, name: &str) -> Vec<string> {
+        let mut out: Vec<string> = Vec::new()
+        let mut i: usize = 0
+        while i < self.values.len() {
+            let entry: &Entry = self.values.get(i)
+            if entry.name == name {
+                out.push(String.from(&entry.value))
+            }
+            i += 1
+        }
+        return out
+    }
+
+    // Dernière valeur de `name` lue comme entier ; `None` si absente ou si ce
+    // n'est pas un entier (déclarer `int()` pour en faire une erreur d'analyse).
+    fn value_i64(&self, name: &str) -> Option<i64> {
+        match self.value(name) {
+            Some(value) => { return text::parse_i64(&value) },
+            None => { return None },
+        }
+        return None
+    }
+
+    // Tous les arguments ordinaires, dans l'ordre (ceux d'après `--` compris).
+    fn positionals(&self) -> Vec<string> {
+        let mut out: Vec<string> = Vec::new()
+        let mut i: usize = 0
+        while i < self.positional_list.len() {
+            out.push(String.from(self.positional_list.get(i)))
+            i += 1
+        }
+        return out
+    }
+
+    // Nom de la commande qui a été analysée.
+    fn command_name(&self) -> string {
+        return String.from(&self.command)
+    }
+
+    // Nom de la sous-commande choisie.
+    fn subcommand_name(&self) -> Option<string> {
+        if self.subs.len() == 0 {
+            return None
+        }
+        return Some(String.from(&self.sub_name))
+    }
+
+    // Résultat de l'analyse de la sous-commande choisie.
+    fn subcommand(&self) -> Option<&Matches> {
+        if self.subs.len() == 0 {
+            return None
+        }
+        return Some(self.subs.get(0))
+    }
+}
+
+// ----- programme -----
+
+// Analyse les arguments du programme (`std::env::args()` sans l'indice 0).
+fn parse_env(command: &Command) -> Result<Matches, CliError> {
+    let all: Vec<string> = env::args()
+    let mut rest: Vec<string> = Vec::new()
+    let mut i: usize = 1
+    while i < all.len() {
+        rest.push(String.from(all.get(i)))
+        i += 1
+    }
+    return command.parse(&rest)
+}
+
+// Écrit `message` et une fin de ligne sur la sortie standard.
+fn write_stdout(message: &str) {
+    let bytes: Vec<u8> = io::c_string(message)
+    unsafe { sys::puts(bytes.ptr) }
+}
+
+// Écrit `message` et une fin de ligne sur la sortie d'erreur (un seul bloc).
+fn write_stderr(message: &str) {
+    let mut out = StringBuilder::with_capacity(mem.str_len(message) + 1)
+    out.push_str(message)
+    out.push_byte(10)
+    let total: usize = out.len()
+    let mut done: usize = 0
+    let mut refused: i64 = 0
+    while done < total {
+        let mut written: i64 = 0
+        unsafe {
+            let base: *mut u8 = mem.cast<u8>(mem.str_ptr(out.as_str()))
+            written = sys::write(2, mem.addr<u8>(base, done), total - done)
+        }
+        if written <= 0 {
+            refused += 1
+            if refused > 8 {
+                return
+            }
+        } else {
+            done += try_as<usize>(written).unwrap()
+        }
+    }
+}
+
+// Comme `parse_env`, mais gère tout seul les demandes et les erreurs :
+// `--help` et `--version` s'affichent sur la sortie standard (code de sortie 0) ;
+// une erreur s'écrit sur la sortie d'erreur avec le rappel de l'utilisation
+// (code 2).
+fn parse_env_or_exit(command: &Command) -> Matches {
+    match parse_env(command) {
+        Ok(m) => { return m },
+        Err(e) => {
+            let message: string = e.message()
+            if e.is_request() {
+                write_stdout(&message)
+                process::exit(0)
+            } else {
+                let mut report = StringBuilder::new()
+                report.push_str("erreur : ")
+                report.push_str(&message)
+                report.push_str("\n")
+                let usage: string = command.usage()
+                report.push_str(&usage)
+                report.push_str("\nEssayer --help pour la liste des options.")
+                write_stderr(report.as_str())
+                process::exit(2)
+            }
+        },
+    }
+    panic("std::cli : inatteignable")
+}

@@ -1,0 +1,1892 @@
+// TOML v1.0.0 : arbre de valeurs, analyse et écriture (nova.md §23.41).
+//
+//   use std::toml;
+//   use std::toml::Toml;
+//   match toml::parse("[serveur]\nhote = \"localhost\"\nports = [80, 443]\n") {
+//       Ok(doc) => {
+//           print(doc.get_str("serveur.hote").unwrap())          // localhost
+//           print(doc.get("serveur.ports.1").unwrap().as_i64().unwrap())   // 443
+//           print(doc.to_string())                               // TOML qui se relit identique
+//       },
+//       Err(e) => { print(e.describe()) },                       // `message (ligne L, colonne C)`
+//   }
+//
+//   let mut doc = Toml::table()
+//   doc.set("nom", Toml::text("nova"))
+//   doc.set("version", Toml::Int(2))
+//   print(doc.to_string())
+//
+// Le document est un `Toml::Table` ; une table garde l'ordre de ses clés
+// (premier ordre de définition) et la recherche d'une clé y est linéaire.
+// L'analyse suit la spécification 1.0.0 : commentaires, clés nues, entre
+// guillemets et pointées, tables `[a.b]`, tableaux de tables `[[x]]`, tables en
+// ligne, tous les types de chaînes, entiers (`_`, `0x`, `0o`, `0b`), flottants
+// (`inf`, `nan`, exposants), booléens et dates-heures. Une table définie une
+// fois ne se redéfinit pas, une clé n'a qu'une valeur, une table en ligne ou un
+// tableau statique ne s'étend pas ; `[a.b]` peut précéder `[a]`.
+//
+// Dates-heures : `Toml::Datetime(string)` garde le texte validé, tel qu'écrit
+// (`1979-05-27T07:32:00Z`, `1979-05-27 07:32:00.5-07:00`, `1979-05-27`,
+// `07:32:00`) : `std::time::DateTime` n'a ni fuseau, ni fractions, ni dates ou
+// heures locales. `datetime_kind` donne la forme et `as_unix_seconds` les
+// secondes UNIX d'une date-heure avec décalage.
+//
+// Les chaînes sont de l'UTF-8 (l'analyse refuse un texte qui n'en est pas), un
+// BOM de tête est ignoré, `\r\n` dans une chaîne multiligne devient `\n`.
+// L'analyse refuse au-delà de 256 niveaux d'imbrication (tableaux, tables en
+// ligne, chemins de clés) ; la mémoire est proportionnelle à la taille du texte
+// (borner celle-ci en amont pour un texte non fiable).
+
+use std::collections::hash_map::HashMap;
+use std::collections::vec::Vec;
+use std::text;
+use std::text::StringBuilder;
+use std::time;
+
+struct Entry {
+    key: string,
+    value: Toml,
+}
+
+enum Toml {
+    Str(string),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Datetime(string),
+    Array(Vec<Toml>),
+    Table(Vec<Entry>),
+}
+
+// Erreur d'analyse : ce qui ne va pas, et où (ligne et colonne à partir de 1 ;
+// la colonne compte des caractères UTF-8).
+struct TomlError {
+    message: string,
+    line: usize,
+    column: usize,
+}
+
+impl TomlError {
+    // `message (ligne L, colonne C)`
+    fn describe(&self) -> string {
+        let mut out = StringBuilder::new()
+        out.push_str(&self.message)
+        out.push_str(" (ligne ")
+        let line: string = number(self.line)
+        out.push_str(&line)
+        out.push_str(", colonne ")
+        let column: string = number(self.column)
+        out.push_str(&column)
+        out.push_byte(41)
+        return out.to_string()
+    }
+}
+
+fn number(value: usize) -> string {
+    return text::from_i64(try_as<i64>(value).unwrap())
+}
+
+fn max_depth() -> usize {
+    return 256
+}
+
+struct Done {
+}
+
+impl Toml {
+    // Table vide.
+    fn table() -> Toml {
+        return Toml::Table(Vec::new())
+    }
+
+    // Tableau vide.
+    fn array() -> Toml {
+        return Toml::Array(Vec::new())
+    }
+
+    // Chaîne (copie de `value`).
+    fn text(value: &str) -> Toml {
+        return Toml::Str(String.from(value))
+    }
+
+    fn is_table(&self) -> bool {
+        match self {
+            Table(entries) => { return true },
+            _ => { return false },
+        }
+        return false
+    }
+
+    fn is_array(&self) -> bool {
+        match self {
+            Array(items) => { return true },
+            _ => { return false },
+        }
+        return false
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Bool(b) => { return Some(*b) },
+            _ => { return None },
+        }
+        return None
+    }
+
+    // Entier : seulement une valeur `Int`.
+    fn as_i64(&self) -> Option<i64> {
+        match self {
+            Int(n) => { return Some(*n) },
+            _ => { return None },
+        }
+        return None
+    }
+
+    // Nombre : `Int` ou `Float`.
+    fn as_f64(&self) -> Option<f64> {
+        match self {
+            Int(n) => {
+                // `as` refuse i64 → f64 (perte possible) : on passe par l'écriture décimale
+                let digits: string = text::from_i64(*n)
+                return text::parse_f64(&digits)
+            },
+            Float(f) => { return Some(*f) },
+            _ => { return None },
+        }
+        return None
+    }
+
+    // Copie de la chaîne.
+    fn as_str(&self) -> Option<string> {
+        match self {
+            Str(s) => { return Some(String.from(s)) },
+            _ => { return None },
+        }
+        return None
+    }
+
+    // Copie du texte d'une date-heure (voir `datetime_kind`).
+    fn as_datetime(&self) -> Option<string> {
+        match self {
+            Datetime(d) => { return Some(String.from(d)) },
+            _ => { return None },
+        }
+        return None
+    }
+
+    // Forme d'une date-heure : `offset-date-time`, `local-date-time`,
+    // `local-date` ou `local-time` ; `None` pour toute autre valeur.
+    fn datetime_kind(&self) -> Option<string> {
+        match self {
+            Datetime(d) => {
+                let shape: i64 = datetime_shape(d)
+                if shape == 0 {
+                    return Some(String.from("offset-date-time"))
+                }
+                if shape == 1 {
+                    return Some(String.from("local-date-time"))
+                }
+                if shape == 2 {
+                    return Some(String.from("local-date"))
+                }
+                if shape == 3 {
+                    return Some(String.from("local-time"))
+                }
+            },
+            _ => {},
+        }
+        return None
+    }
+
+    // Secondes depuis le 1er janvier 1970 UTC d'une date-heure avec décalage
+    // (`Z` ou `±hh:mm`) ; les fractions de seconde sont ignorées. `None` pour
+    // une date ou une heure locale, ou une autre valeur.
+    fn as_unix_seconds(&self) -> Option<i64> {
+        match self {
+            Datetime(d) => { return datetime_unix(d) },
+            _ => { return None },
+        }
+        return None
+    }
+
+    // Nombre d'éléments d'un tableau ou d'entrées d'une table, 0 sinon.
+    fn len(&self) -> usize {
+        match self {
+            Array(items) => { return items.len() },
+            Table(entries) => { return entries.len() },
+            _ => { return 0 },
+        }
+        return 0
+    }
+
+    // Élément `index` d'un tableau, ou valeur de la `index`-ième entrée d'une table.
+    fn at(&self, index: usize) -> Option<&Toml> {
+        match self {
+            Array(items) => {
+                if index < items.len() {
+                    return Some(items.get(index))
+                }
+            },
+            Table(entries) => {
+                if index < entries.len() {
+                    let entry: &Entry = entries.get(index)
+                    return Some(&entry.value)
+                }
+            },
+            _ => {},
+        }
+        return None
+    }
+
+    // Clé de la `index`-ième entrée d'une table.
+    fn key_at(&self, index: usize) -> Option<string> {
+        match self {
+            Table(entries) => {
+                if index < entries.len() {
+                    let entry: &Entry = entries.get(index)
+                    return Some(String.from(&entry.key))
+                }
+            },
+            _ => {},
+        }
+        return None
+    }
+
+    // Clés d'une table, dans l'ordre (vide pour toute autre valeur).
+    fn keys(&self) -> Vec<string> {
+        let mut out: Vec<string> = Vec::new()
+        match self {
+            Table(entries) => {
+                let mut i: usize = 0
+                while i < entries.len() {
+                    let entry: &Entry = entries.get(i)
+                    out.push(String.from(&entry.key))
+                    i += 1
+                }
+            },
+            _ => {},
+        }
+        return out
+    }
+
+    // Valeur de la clé `key` d'une table (la clé entière, points compris).
+    fn field(&self, key: &str) -> Option<&Toml> {
+        match self {
+            Table(entries) => {
+                let mut i: usize = 0
+                while i < entries.len() {
+                    let entry: &Entry = entries.get(i)
+                    if entry.key == key {
+                        return Some(&entry.value)
+                    }
+                    i += 1
+                }
+            },
+            _ => {},
+        }
+        return None
+    }
+
+    // Un pas d'un chemin : une clé de table, ou un indice de tableau.
+    fn step(&self, segment: &str) -> Option<&Toml> {
+        match self {
+            Table(entries) => { return self.field(segment) },
+            Array(items) => {
+                match text::parse_i64(segment) {
+                    Some(n) => {
+                        if n >= 0 {
+                            return self.at(try_as<usize>(n).unwrap())
+                        }
+                    },
+                    None => {},
+                }
+            },
+            _ => {},
+        }
+        return None
+    }
+
+    // Valeur au bout d'un chemin pointé : `serveur.ports.1` (clés de tables,
+    // indices de tableaux). Une clé qui contient un point s'atteint par `field`.
+    fn get(&self, path: &str) -> Option<&Toml> {
+        let parts: Vec<string> = text::split(path, ".")
+        return self.walk(&parts, 0)
+    }
+
+    // Suite d'un chemin déjà découpé, à partir du segment `from`.
+    fn walk(&self, parts: &Vec<string>, from: usize) -> Option<&Toml> {
+        if from >= parts.len() {
+            return Some(self)
+        }
+        match self.step(parts.get(from)) {
+            Some(next) => { return next.walk(parts, from + 1) },
+            None => { return None },
+        }
+        return None
+    }
+
+    fn get_str(&self, path: &str) -> Option<string> {
+        match self.get(path) {
+            Some(value) => { return value.as_str() },
+            None => { return None },
+        }
+        return None
+    }
+
+    fn get_i64(&self, path: &str) -> Option<i64> {
+        match self.get(path) {
+            Some(value) => { return value.as_i64() },
+            None => { return None },
+        }
+        return None
+    }
+
+    fn get_f64(&self, path: &str) -> Option<f64> {
+        match self.get(path) {
+            Some(value) => { return value.as_f64() },
+            None => { return None },
+        }
+        return None
+    }
+
+    fn get_bool(&self, path: &str) -> Option<bool> {
+        match self.get(path) {
+            Some(value) => { return value.as_bool() },
+            None => { return None },
+        }
+        return None
+    }
+
+    // Pose l'entrée `key` d'une table (une clé, pas un chemin), en remplaçant
+    // l'ancienne valeur (`panic` si `self` n'est pas une table).
+    fn set(&mut self, key: &str, value: Toml) {
+        match self {
+            Table(entries) => {
+                let mut i: usize = 0
+                while i < entries.len() {
+                    if entries.get(i).key == key {
+                        let entry: &mut Entry = entries.get_mut(i)
+                        entry.value = value
+                        return
+                    }
+                    i += 1
+                }
+                entries.push(Entry { key: String.from(key), value: value })
+            },
+            _ => { panic("std::toml::Toml::set : ce n'est pas une table") },
+        }
+    }
+
+    // Ajoute à un tableau (`panic` si `self` n'en est pas un).
+    fn push(&mut self, value: Toml) {
+        match self {
+            Array(items) => { items.push(value) },
+            _ => { panic("std::toml::Toml::push : ce n'est pas un tableau") },
+        }
+    }
+
+    // Égalité structurelle : l'ordre des clés d'une table ne compte pas, celui
+    // d'un tableau compte ; deux `nan` sont égaux, `0.0` et `-0.0` ne le sont pas.
+    fn equals(&self, other: &Toml) -> bool {
+        match self {
+            Str(a) => {
+                match other {
+                    Str(b) => { return a == b },
+                    _ => { return false },
+                }
+            },
+            Int(a) => {
+                match other {
+                    Int(b) => { return *a == *b },
+                    _ => { return false },
+                }
+            },
+            Float(a) => {
+                match other {
+                    Float(b) => {
+                        let left: string = text::from_f64(*a)
+                        let right: string = text::from_f64(*b)
+                        return left == right
+                    },
+                    _ => { return false },
+                }
+            },
+            Bool(a) => {
+                match other {
+                    Bool(b) => { return *a == *b },
+                    _ => { return false },
+                }
+            },
+            Datetime(a) => {
+                match other {
+                    Datetime(b) => { return a == b },
+                    _ => { return false },
+                }
+            },
+            Array(a) => {
+                match other {
+                    Array(b) => {
+                        if a.len() != b.len() {
+                            return false
+                        }
+                        let mut i: usize = 0
+                        while i < a.len() {
+                            if !a.get(i).equals(b.get(i)) {
+                                return false
+                            }
+                            i += 1
+                        }
+                        return true
+                    },
+                    _ => { return false },
+                }
+            },
+            Table(a) => {
+                match other {
+                    Table(b) => {
+                        if a.len() != b.len() {
+                            return false
+                        }
+                        let mut i: usize = 0
+                        while i < a.len() {
+                            let entry: &Entry = a.get(i)
+                            match other.field(&entry.key) {
+                                Some(found) => {
+                                    if !entry.value.equals(found) {
+                                        return false
+                                    }
+                                },
+                                None => { return false },
+                            }
+                            i += 1
+                        }
+                        return true
+                    },
+                    _ => { return false },
+                }
+            },
+        }
+        return false
+    }
+
+    // Écriture TOML : valeurs simples d'abord, puis `[table]` et `[[tableau]]` ;
+    // le texte se relit en un arbre égal (`equals`). Une valeur qui n'est pas
+    // une table s'écrit en forme « en ligne ».
+    fn to_string(&self) -> string {
+        let mut out = StringBuilder::new()
+        match self {
+            Table(entries) => {
+                let mut path: Vec<string> = Vec::new()
+                write_table_body(&mut out, entries, &mut path)
+            },
+            _ => { write_inline(&mut out, self) },
+        }
+        return out.to_string()
+    }
+}
+
+// ----- dates-heures -----
+
+fn digit_at(value: &str, index: usize) -> bool {
+    return index < mem.str_len(value) && is_digit(text::byte_at(value, index))
+}
+
+fn byte_is(value: &str, index: usize, expected: u8) -> bool {
+    return index < mem.str_len(value) && text::byte_at(value, index) == expected
+}
+
+// Fin (indice suivant) d'une heure `hh:mm:ss[.fraction]` commençant à `at`.
+fn time_end(value: &str, at: usize) -> Option<usize> {
+    let hour = time::digits_at(value, at, 2)?
+    let minute = time::digits_at(value, at + 3, 2)?
+    let second = time::digits_at(value, at + 6, 2)?
+    if !byte_is(value, at + 2, 58) || !byte_is(value, at + 5, 58) {
+        return None
+    }
+    if hour > 23 || minute > 59 || second > 60 {
+        return None
+    }
+    let mut end: usize = at + 8
+    if byte_is(value, end, 46) {
+        end += 1
+        if !digit_at(value, end) {
+            return None
+        }
+        while digit_at(value, end) {
+            end += 1
+        }
+    }
+    return Some(end)
+}
+
+// Forme d'une date-heure : 0 avec décalage, 1 date-heure locale, 2 date locale,
+// 3 heure locale ; -1 si le texte n'est aucune de ces formes ou n'existe pas.
+fn datetime_shape(value: &str) -> i64 {
+    let count: usize = mem.str_len(value)
+    if count >= 8 && byte_is(value, 2, 58) {
+        match time_end(value, 0) {
+            Some(end) => {
+                if end == count {
+                    return 3
+                }
+            },
+            None => {},
+        }
+        return -1
+    }
+    if count < 10 || !byte_is(value, 4, 45) || !byte_is(value, 7, 45) {
+        return -1
+    }
+    let year: i64 = match_digits(value, 0, 4)
+    let month: i64 = match_digits(value, 5, 2)
+    let day: i64 = match_digits(value, 8, 2)
+    if year < 0 || month < 1 || month > 12 || day < 1 || day > time::days_in_month(year, month) {
+        return -1
+    }
+    if count == 10 {
+        return 2
+    }
+    if !byte_is(value, 10, 84) && !byte_is(value, 10, 116) && !byte_is(value, 10, 32) {
+        return -1
+    }
+    match time_end(value, 11) {
+        Some(end) => {
+            if end == count {
+                return 1
+            }
+            if end + 1 == count && (byte_is(value, end, 90) || byte_is(value, end, 122)) {
+                return 0
+            }
+            if end + 6 == count && (byte_is(value, end, 43) || byte_is(value, end, 45)) && byte_is(value, end + 3, 58) {
+                let hours = time::digits_at(value, end + 1, 2)
+                let minutes = time::digits_at(value, end + 4, 2)
+                if hours.is_some() && minutes.is_some() && hours.unwrap() <= 23 && minutes.unwrap() <= 59 {
+                    return 0
+                }
+            }
+        },
+        None => {},
+    }
+    return -1
+}
+
+// Entier de `width` chiffres à `start`, -1 s'il n'y en a pas.
+fn match_digits(value: &str, start: usize, width: usize) -> i64 {
+    match time::digits_at(value, start, width) {
+        Some(n) => { return n },
+        None => { return -1 },
+    }
+    return -1
+}
+
+// Secondes UNIX d'une date-heure avec décalage (voir `as_unix_seconds`).
+fn datetime_unix(value: &str) -> Option<i64> {
+    if datetime_shape(value) != 0 {
+        return None
+    }
+    let count: usize = mem.str_len(value)
+    let days: i64 = time::days_from_civil(match_digits(value, 0, 4), match_digits(value, 5, 2), match_digits(value, 8, 2))
+    let mut seconds: i64 = days * 86400 + match_digits(value, 11, 2) * 3600 + match_digits(value, 14, 2) * 60 + match_digits(value, 17, 2)
+    // le décalage est le dernier élément : `Z`, `z` ou `±hh:mm`
+    let last: u8 = text::byte_at(value, count - 1)
+    if last != 90 && last != 122 {
+        let sign: u8 = text::byte_at(value, count - 6)
+        let shift: i64 = match_digits(value, count - 5, 2) * 3600 + match_digits(value, count - 2, 2) * 60
+        if sign == 43 {
+            seconds -= shift
+        } else {
+            seconds += shift
+        }
+    }
+    return Some(seconds)
+}
+
+// ----- écriture -----
+
+// `push_str` réalloue au plus juste à chaque appel : on garantit d'abord une
+// croissance géométrique, pour que l'écriture d'un gros document reste linéaire.
+fn put(out: &mut StringBuilder, value: &str) {
+    let need: usize = out.bytes.len + mem.str_len(value)
+    if need > out.bytes.cap {
+        let mut grown: usize = out.bytes.cap * 2
+        if grown < need {
+            grown = need
+        }
+        out.bytes.reserve(grown)
+    }
+    out.push_str(value)
+}
+
+fn is_bare(byte: u8) -> bool {
+    return (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 45 || byte == 95
+}
+
+fn is_digit(byte: u8) -> bool {
+    return byte >= 48 && byte <= 57
+}
+
+fn hex_digit(value: u32) -> u8 {
+    if value < 10 {
+        return text::low_byte(value + 48)
+    }
+    return text::low_byte(value + 55)
+}
+
+fn write_string(out: &mut StringBuilder, value: &str) {
+    out.push_byte(34)
+    let count: usize = mem.str_len(value)
+    let mut i: usize = 0
+    while i < count {
+        let byte: u8 = text::byte_at(value, i)
+        if byte == 34 {
+            put(out, "\\\"")
+        } else if byte == 92 {
+            put(out, "\\\\")
+        } else if byte == 10 {
+            put(out, "\\n")
+        } else if byte == 13 {
+            put(out, "\\r")
+        } else if byte == 9 {
+            put(out, "\\t")
+        } else if byte == 8 {
+            put(out, "\\b")
+        } else if byte == 12 {
+            put(out, "\\f")
+        } else if byte < 32 || byte == 127 {
+            let code: u32 = byte as u32
+            put(out, "\\u00")
+            out.push_byte(hex_digit(code >> 4))
+            out.push_byte(hex_digit(code & 15))
+        } else {
+            out.push_byte(byte)
+        }
+        i += 1
+    }
+    out.push_byte(34)
+}
+
+// Clé nue si elle s'écrit `[A-Za-z0-9_-]+`, sinon entre guillemets.
+fn write_key(out: &mut StringBuilder, key: &str) {
+    let count: usize = mem.str_len(key)
+    let mut bare: bool = count > 0
+    let mut i: usize = 0
+    while i < count {
+        if !is_bare(text::byte_at(key, i)) {
+            bare = false
+        }
+        i += 1
+    }
+    if bare {
+        put(out, key)
+    } else {
+        write_string(out, key)
+    }
+}
+
+fn write_float(out: &mut StringBuilder, value: f64) {
+    let digits: string = text::from_f64(value)
+    put(out, &digits)
+    // un flottant entier garde sa marque : `2` se relirait entier
+    if text::is_finite_f64(value) && !text::contains(&digits, ".") && !text::contains(&digits, "e") {
+        put(out, ".0")
+    }
+}
+
+// Forme « en ligne » : `[1, 2]`, `{ a = 1, b = "x" }`.
+fn write_inline(out: &mut StringBuilder, value: &Toml) {
+    match value {
+        Str(s) => { write_string(out, s) },
+        Int(n) => {
+            let digits: string = text::from_i64(*n)
+            put(out, &digits)
+        },
+        Float(f) => { write_float(out, *f) },
+        Bool(b) => {
+            if *b {
+                put(out, "true")
+            } else {
+                put(out, "false")
+            }
+        },
+        Datetime(d) => { put(out, d) },
+        Array(items) => {
+            out.push_byte(91)
+            let mut i: usize = 0
+            while i < items.len() {
+                if i > 0 {
+                    put(out, ", ")
+                }
+                write_inline(out, items.get(i))
+                i += 1
+            }
+            out.push_byte(93)
+        },
+        Table(entries) => {
+            if entries.len() == 0 {
+                put(out, "{}")
+            } else {
+                put(out, "{ ")
+                let mut i: usize = 0
+                while i < entries.len() {
+                    if i > 0 {
+                        put(out, ", ")
+                    }
+                    let entry: &Entry = entries.get(i)
+                    write_key(out, &entry.key)
+                    put(out, " = ")
+                    write_inline(out, &entry.value)
+                    i += 1
+                }
+                put(out, " }")
+            }
+        },
+    }
+}
+
+// Vrai pour un tableau non vide qui ne contient que des tables : il s'écrit
+// `[[chemin]]` plutôt qu'en ligne.
+fn is_table_array(value: &Toml) -> bool {
+    match value {
+        Array(items) => {
+            if items.len() == 0 {
+                return false
+            }
+            let mut i: usize = 0
+            while i < items.len() {
+                if !items.get(i).is_table() {
+                    return false
+                }
+                i += 1
+            }
+            return true
+        },
+        _ => { return false },
+    }
+    return false
+}
+
+fn write_header(out: &mut StringBuilder, path: &Vec<string>, array: bool) {
+    if out.len() > 0 {
+        out.push_byte(10)
+    }
+    if array {
+        put(out, "[[")
+    } else {
+        out.push_byte(91)
+    }
+    let mut i: usize = 0
+    while i < path.len() {
+        if i > 0 {
+            out.push_byte(46)
+        }
+        write_key(out, path.get(i))
+        i += 1
+    }
+    if array {
+        put(out, "]]\n")
+    } else {
+        put(out, "]\n")
+    }
+}
+
+// Les entrées d'une table : d'abord les valeurs, puis les sous-tables et les
+// tableaux de tables sous leur chemin complet.
+fn write_table_body(out: &mut StringBuilder, entries: &Vec<Entry>, path: &mut Vec<string>) {
+    let mut i: usize = 0
+    while i < entries.len() {
+        let entry: &Entry = entries.get(i)
+        if !entry.value.is_table() && !is_table_array(&entry.value) {
+            write_key(out, &entry.key)
+            put(out, " = ")
+            write_inline(out, &entry.value)
+            out.push_byte(10)
+        }
+        i += 1
+    }
+    i = 0
+    while i < entries.len() {
+        let entry: &Entry = entries.get(i)
+        match &entry.value {
+            Table(sub) => {
+                path.push(String.from(&entry.key))
+                write_header(out, &*path, false)
+                write_table_body(out, sub, path)
+                path.pop()
+            },
+            Array(items) => {
+                if is_table_array(&entry.value) {
+                    path.push(String.from(&entry.key))
+                    let mut j: usize = 0
+                    while j < items.len() {
+                        write_header(out, &*path, true)
+                        match items.get(j) {
+                            Table(sub) => { write_table_body(out, sub, path) },
+                            _ => {},
+                        }
+                        j += 1
+                    }
+                    path.pop()
+                }
+            },
+            _ => {},
+        }
+        i += 1
+    }
+}
+
+// ----- construction de l'arbre pendant l'analyse -----
+//
+// Une table ou un tableau de tables du document est un nœud ; une valeur
+// (scalaire, tableau, table en ligne) est une feuille, ce qui la rend
+// inextensible. Un index `(parent, clé)` rend la recherche et la détection des
+// doublons indépendantes de la taille des tables.
+//
+// `state` d'une table : 0 créée en traversant un chemin, 1 définie par un en-tête,
+// 2 définie par une clé pointée (ouverte seulement dans la section qui l'a créée).
+
+struct Node {
+    kind: i64,
+    state: i64,
+    section: usize,
+    key: string,
+    depth: usize,
+    children: Vec<usize>,
+    value: usize,
+}
+
+struct Builder {
+    nodes: Vec<Node>,
+    index: HashMap<string, usize>,
+    values: Vec<Toml>,
+}
+
+fn new_builder(depth: usize) -> Builder {
+    let mut nodes: Vec<Node> = Vec::new()
+    nodes.push(Node { kind: 0, state: 1, section: 0, key: String.from(""), depth: depth, children: Vec::new(), value: 0 })
+    return Builder { nodes: nodes, index: HashMap::new(), values: Vec::new() }
+}
+
+fn child_key(parent: usize, key: &str) -> string {
+    let mut out = StringBuilder::new()
+    let digits: string = number(parent)
+    out.push_str(&digits)
+    out.push_byte(58)
+    out.push_str(key)
+    return out.to_string()
+}
+
+fn find_child(b: &mut Builder, parent: usize, key: &str) -> Option<usize> {
+    let probe: string = child_key(parent, key)
+    match b.index.get(&probe) {
+        Some(id) => { return Some(*id) },
+        None => { return None },
+    }
+    return None
+}
+
+fn add_child(b: &mut Builder, parent: usize, key: &str, kind: i64, state: i64, section: usize, value: usize) -> usize {
+    let id: usize = b.nodes.len()
+    let depth: usize = b.nodes.get(parent).depth + 1
+    b.nodes.push(Node { kind: kind, state: state, section: section, key: String.from(key), depth: depth, children: Vec::new(), value: value })
+    b.nodes.get_mut(parent).children.push(id)
+    let probe: string = child_key(parent, key)
+    b.index.insert(probe, id)
+    return id
+}
+
+// Nouvel élément (table définie par un en-tête) d'un tableau de tables.
+fn add_element(b: &mut Builder, array: usize) -> usize {
+    let id: usize = b.nodes.len()
+    let depth: usize = b.nodes.get(array).depth + 1
+    b.nodes.push(Node { kind: 0, state: 1, section: 0, key: String.from(""), depth: depth, children: Vec::new(), value: 0 })
+    b.nodes.get_mut(array).children.push(id)
+    return id
+}
+
+fn named(before: &str, key: &str, after: &str) -> string {
+    let mut out = StringBuilder::new()
+    out.push_str(before)
+    out.push_str(key)
+    out.push_str(after)
+    return out.to_string()
+}
+
+fn too_deep() -> string {
+    return String.from("imbrication trop profonde")
+}
+
+// Un segment d'un en-tête `[a.b]` (`array` faux) ou `[[a.b]]` (`array` vrai) :
+// rend le nœud où poursuivre, ou la raison du refus.
+fn header_step(b: &mut Builder, current: usize, key: &str, last: bool, array: bool) -> Result<usize, string> {
+    match find_child(b, current, key) {
+        None => {
+            if b.nodes.get(current).depth + 2 > max_depth() {
+                return Err(too_deep())
+            }
+            if !last {
+                return Ok(add_child(b, current, key, 0, 0, 0, 0))
+            }
+            if array {
+                let id: usize = add_child(b, current, key, 1, 1, 0, 0)
+                return Ok(add_element(b, id))
+            }
+            return Ok(add_child(b, current, key, 0, 1, 0, 0))
+        },
+        Some(id) => {
+            let kind: i64 = b.nodes.get(id).kind
+            let state: i64 = b.nodes.get(id).state
+            if kind == 2 {
+                return Err(named("la clé « ", key, " » est déjà définie avec une valeur"))
+            }
+            if kind == 1 {
+                if last && !array {
+                    return Err(named("« ", key, " » est déjà défini comme tableau de tables"))
+                }
+                if last {
+                    if b.nodes.get(id).depth + 1 > max_depth() {
+                        return Err(too_deep())
+                    }
+                    return Ok(add_element(b, id))
+                }
+                let count: usize = b.nodes.get(id).children.len()
+                return Ok(*b.nodes.get(id).children.get(count - 1))
+            }
+            if last {
+                if array {
+                    return Err(named("« ", key, " » est déjà défini comme table"))
+                }
+                if state != 0 {
+                    return Err(named("la table « ", key, " » est déjà définie"))
+                }
+                let table: &mut Node = b.nodes.get_mut(id)
+                table.state = 1
+            }
+            return Ok(id)
+        },
+    }
+    return Err(String.from("en-tête invalide"))
+}
+
+// Pose `keys = value` dans la table `current` (clés pointées comprises).
+fn insert_value(b: &mut Builder, current: usize, keys: &Vec<string>, value: Toml, section: usize) -> Result<Done, string> {
+    let mut node: usize = current
+    let count: usize = keys.len()
+    let mut i: usize = 0
+    while i + 1 < count {
+        let key: &string = keys.get(i)
+        match find_child(b, node, key) {
+            None => {
+                if b.nodes.get(node).depth + 1 > max_depth() {
+                    return Err(too_deep())
+                }
+                node = add_child(b, node, key, 0, 2, section, 0)
+            },
+            Some(id) => {
+                if b.nodes.get(id).kind != 0 {
+                    return Err(named("« ", key, " » n'est pas une table"))
+                }
+                let state: i64 = b.nodes.get(id).state
+                if state == 1 || (state == 2 && b.nodes.get(id).section != section) {
+                    return Err(named("la table « ", key, " » est déjà définie : une clé pointée ne peut pas l'étendre"))
+                }
+                if state == 0 {
+                    let table: &mut Node = b.nodes.get_mut(id)
+                    table.state = 2
+                    table.section = section
+                }
+                node = id
+            },
+        }
+        i += 1
+    }
+    let last: &string = keys.get(count - 1)
+    match find_child(b, node, last) {
+        Some(id) => { return Err(named("clé dupliquée : « ", last, " »")) },
+        None => {},
+    }
+    if b.nodes.get(node).depth + 1 > max_depth() {
+        return Err(too_deep())
+    }
+    let slot: usize = b.values.len()
+    b.values.push(value)
+    add_child(b, node, last, 2, 0, 0, slot)
+    return Ok(Done { })
+}
+
+// Le `Toml` du nœud `id` (les feuilles sont déplacées hors du constructeur).
+fn build(b: &mut Builder, id: usize) -> Toml {
+    let kind: i64 = b.nodes.get(id).kind
+    if kind == 2 {
+        let slot: usize = b.nodes.get(id).value
+        let placeholder: Toml = Toml::Bool(false)
+        return b.values.replace(slot, placeholder)
+    }
+    let count: usize = b.nodes.get(id).children.len()
+    if kind == 1 {
+        let mut items: Vec<Toml> = Vec::with_capacity(count)
+        let mut i: usize = 0
+        while i < count {
+            let child: usize = *b.nodes.get(id).children.get(i)
+            items.push(build(b, child))
+            i += 1
+        }
+        return Toml::Array(items)
+    }
+    let mut entries: Vec<Entry> = Vec::with_capacity(count)
+    let mut i: usize = 0
+    while i < count {
+        let child: usize = *b.nodes.get(id).children.get(i)
+        let node: &Node = b.nodes.get(child)
+        let key: string = String.from(&node.key)
+        let value: Toml = build(b, child)
+        entries.push(Entry { key: key, value: value })
+        i += 1
+    }
+    return Toml::Table(entries)
+}
+
+// ----- analyse : octets, positions, erreurs -----
+
+// Le texte est lu par son pointeur (sans copie) : l'analyseur ne survit pas à `input`.
+struct Parser {
+    data: *const u8,
+    len: usize,
+    pos: usize,
+    origin: usize,
+}
+
+fn byte_in(data: *const u8, index: usize) -> u8 {
+    unsafe {
+        return mem.read<u8>(data, index)
+    }
+}
+
+fn input_pointer(input: &str) -> *const u8 {
+    unsafe {
+        return mem.str_ptr(input)
+    }
+}
+
+// Erreur à l'octet `at` : ligne et colonne recalculées depuis le début du texte
+// (seulement quand une erreur survient).
+fn fail_at(parser: &mut Parser, at: usize, message: &str) -> TomlError {
+    let mut line: usize = 1
+    let mut column: usize = 1
+    let total: usize = parser.len
+    let mut i: usize = parser.origin
+    while i < at && i < total {
+        let byte: u8 = byte_in(parser.data, i)
+        if byte == 10 {
+            line += 1
+            column = 1
+        } else if (byte & 192) != 128 {
+            column += 1
+        }
+        i += 1
+    }
+    return TomlError { message: String.from(message), line: line, column: column }
+}
+
+fn fail(parser: &mut Parser, message: &str) -> TomlError {
+    return fail_at(parser, parser.pos, message)
+}
+
+fn at_end(parser: &mut Parser) -> bool {
+    return parser.pos >= parser.len
+}
+
+fn current(parser: &mut Parser) -> u8 {
+    return byte_in(parser.data, parser.pos)
+}
+
+fn is_ws(byte: u8) -> bool {
+    return byte == 32 || byte == 9
+}
+
+fn skip_ws(parser: &mut Parser) {
+    while !at_end(parser) && is_ws(current(parser)) {
+        parser.pos += 1
+    }
+}
+
+// Sur un `\n` ou un `\r\n`.
+fn at_newline(parser: &mut Parser) -> bool {
+    if at_end(parser) {
+        return false
+    }
+    let byte: u8 = current(parser)
+    if byte == 10 {
+        return true
+    }
+    return byte == 13 && parser.pos + 1 < parser.len && byte_in(parser.data, parser.pos + 1) == 10
+}
+
+fn skip_newline(parser: &mut Parser) {
+    if current(parser) == 13 {
+        parser.pos += 1
+    }
+    parser.pos += 1
+}
+
+// Caractère de contrôle interdit dans un commentaire ou une chaîne (la
+// tabulation est permise).
+fn is_forbidden(byte: u8) -> bool {
+    return (byte < 32 && byte != 9) || byte == 127
+}
+
+// Indice du premier octet qui n'est pas de l'UTF-8 valide.
+fn invalid_utf8(parser: &mut Parser) -> Option<usize> {
+    let count: usize = parser.len
+    let mut i: usize = parser.pos
+    while i < count {
+        let byte: u8 = byte_in(parser.data, i)
+        if byte < 128 {
+            i += 1
+            continue
+        }
+        let mut extra: usize = 0
+        let mut low: u8 = 128
+        let mut high: u8 = 191
+        if byte >= 194 && byte <= 223 {
+            extra = 1
+        } else if byte == 224 {
+            extra = 2
+            low = 160
+        } else if byte == 237 {
+            extra = 2
+            high = 159
+        } else if byte >= 225 && byte <= 239 {
+            extra = 2
+        } else if byte == 240 {
+            extra = 3
+            low = 144
+        } else if byte == 244 {
+            extra = 3
+            high = 143
+        } else if byte >= 241 && byte <= 243 {
+            extra = 3
+        } else {
+            return Some(i)
+        }
+        if i + extra >= count {
+            return Some(i)
+        }
+        let second: u8 = byte_in(parser.data, i + 1)
+        if second < low || second > high {
+            return Some(i)
+        }
+        let mut k: usize = 2
+        while k <= extra {
+            if (byte_in(parser.data, i + k) & 192) != 128 {
+                return Some(i)
+            }
+            k += 1
+        }
+        i += extra + 1
+    }
+    return None
+}
+
+// ----- analyse : commentaires, clés, en-têtes -----
+
+// Sur un `#` : avance jusqu'à la fin de la ligne (qui n'est pas consommée).
+fn skip_comment(parser: &mut Parser) -> Result<Done, TomlError> {
+    parser.pos += 1
+    while !at_end(parser) {
+        let byte: u8 = current(parser)
+        if at_newline(parser) {
+            return Ok(Done { })
+        }
+        if byte == 13 {
+            return Err(fail(parser, "retour chariot isolé"))
+        }
+        if is_forbidden(byte) {
+            return Err(fail(parser, "caractère de contrôle interdit dans un commentaire"))
+        }
+        parser.pos += 1
+    }
+    return Ok(Done { })
+}
+
+// Espaces, retours à la ligne et commentaires (dans un tableau).
+fn skip_blank(parser: &mut Parser) -> Result<Done, TomlError> {
+    while true {
+        skip_ws(parser)
+        if at_end(parser) {
+            return Ok(Done { })
+        }
+        if current(parser) == 35 {
+            skip_comment(parser)?
+        } else if at_newline(parser) {
+            skip_newline(parser)
+        } else if current(parser) == 13 {
+            return Err(fail(parser, "retour chariot isolé"))
+        } else {
+            return Ok(Done { })
+        }
+    }
+    return Ok(Done { })
+}
+
+// Après une valeur ou un en-tête : seul un commentaire ou la fin de ligne peut suivre.
+fn end_of_statement(parser: &mut Parser) -> Result<Done, TomlError> {
+    skip_ws(parser)
+    if at_end(parser) || current(parser) == 35 || at_newline(parser) {
+        return Ok(Done { })
+    }
+    if current(parser) == 13 {
+        return Err(fail(parser, "retour chariot isolé"))
+    }
+    return Err(fail(parser, "fin de ligne attendue"))
+}
+
+// Clé simple ou pointée : `a`, `"a b"`, `'c'`, `a . b . "c"`.
+fn parse_key(parser: &mut Parser) -> Result<Vec<string>, TomlError> {
+    let mut keys: Vec<string> = Vec::new()
+    while true {
+        skip_ws(parser)
+        if at_end(parser) {
+            return Err(fail(parser, "clé attendue"))
+        }
+        let byte: u8 = current(parser)
+        if byte == 34 {
+            let key: string = parse_basic(parser)?
+            keys.push(key)
+        } else if byte == 39 {
+            let key: string = parse_literal(parser)?
+            keys.push(key)
+        } else if is_bare(byte) {
+            let mut key = StringBuilder::new()
+            while !at_end(parser) && is_bare(current(parser)) {
+                key.push_byte(current(parser))
+                parser.pos += 1
+            }
+            keys.push(key.to_string())
+        } else {
+            return Err(fail(parser, "clé attendue"))
+        }
+        skip_ws(parser)
+        if !at_end(parser) && current(parser) == 46 {
+            parser.pos += 1
+            if keys.len() >= max_depth() {
+                return Err(fail(parser, "imbrication trop profonde"))
+            }
+        } else {
+            return Ok(keys)
+        }
+    }
+    return Ok(keys)
+}
+
+// `[a.b]` ou `[[a.b]]` : rend le nœud de la table courante.
+fn parse_header(parser: &mut Parser, b: &mut Builder) -> Result<usize, TomlError> {
+    let start: usize = parser.pos
+    parser.pos += 1
+    let mut array: bool = false
+    if !at_end(parser) && current(parser) == 91 {
+        array = true
+        parser.pos += 1
+    }
+    let keys: Vec<string> = parse_key(parser)?
+    if at_end(parser) || current(parser) != 93 {
+        return Err(fail(parser, "`]` attendu"))
+    }
+    parser.pos += 1
+    if array {
+        if at_end(parser) || current(parser) != 93 {
+            return Err(fail(parser, "`]]` attendu"))
+        }
+        parser.pos += 1
+    }
+    let mut node: usize = 0
+    let count: usize = keys.len()
+    let mut i: usize = 0
+    while i < count {
+        match header_step(b, node, keys.get(i), i + 1 == count, array) {
+            Ok(id) => { node = id },
+            Err(message) => { return Err(fail_at(parser, start, &message)) },
+        }
+        i += 1
+    }
+    return Ok(node)
+}
+
+// `clé = valeur` dans la table `current` ; `section` numérote l'en-tête courant.
+fn parse_key_value(parser: &mut Parser, b: &mut Builder, current_table: usize, section: usize) -> Result<Done, TomlError> {
+    let start: usize = parser.pos
+    let keys: Vec<string> = parse_key(parser)?
+    skip_ws(parser)
+    if at_end(parser) || current(parser) != 61 {
+        return Err(fail(parser, "`=` attendu"))
+    }
+    parser.pos += 1
+    skip_ws(parser)
+    if at_end(parser) || at_newline(parser) || current(parser) == 35 {
+        return Err(fail(parser, "valeur attendue"))
+    }
+    let depth: usize = b.nodes.get(current_table).depth + keys.len()
+    if depth > max_depth() {
+        return Err(fail_at(parser, start, "imbrication trop profonde"))
+    }
+    let value: Toml = parse_value(parser, depth)?
+    match insert_value(b, current_table, &keys, value, section) {
+        Ok(done) => { return Ok(Done { }) },
+        Err(message) => { return Err(fail_at(parser, start, &message)) },
+    }
+    return Ok(Done { })
+}
+
+// ----- analyse : valeurs -----
+
+fn parse_value(parser: &mut Parser, depth: usize) -> Result<Toml, TomlError> {
+    if depth > max_depth() {
+        return Err(fail(parser, "imbrication trop profonde"))
+    }
+    if at_end(parser) {
+        return Err(fail(parser, "valeur attendue"))
+    }
+    let byte: u8 = current(parser)
+    if byte == 34 {
+        if triple_at(parser, 34) {
+            let value: string = parse_ml_basic(parser)?
+            return Ok(Toml::Str(value))
+        }
+        let value: string = parse_basic(parser)?
+        return Ok(Toml::Str(value))
+    }
+    if byte == 39 {
+        if triple_at(parser, 39) {
+            let value: string = parse_ml_literal(parser)?
+            return Ok(Toml::Str(value))
+        }
+        let value: string = parse_literal(parser)?
+        return Ok(Toml::Str(value))
+    }
+    if byte == 91 {
+        return parse_array(parser, depth)
+    }
+    if byte == 123 {
+        return parse_inline_table(parser, depth)
+    }
+    return parse_scalar(parser)
+}
+
+// Trois fois `quote` à partir du curseur.
+fn triple_at(parser: &mut Parser, quote: u8) -> bool {
+    return parser.pos + 2 < parser.len && byte_in(parser.data, parser.pos + 1) == quote && byte_in(parser.data, parser.pos + 2) == quote
+}
+
+fn parse_array(parser: &mut Parser, depth: usize) -> Result<Toml, TomlError> {
+    let open: usize = parser.pos
+    parser.pos += 1
+    let mut items: Vec<Toml> = Vec::new()
+    while true {
+        skip_blank(parser)?
+        if at_end(parser) {
+            return Err(fail_at(parser, open, "tableau non terminé"))
+        }
+        if current(parser) == 93 {
+            parser.pos += 1
+            return Ok(Toml::Array(items))
+        }
+        let value: Toml = parse_value(parser, depth + 1)?
+        items.push(value)
+        skip_blank(parser)?
+        if at_end(parser) {
+            return Err(fail_at(parser, open, "tableau non terminé"))
+        }
+        let byte: u8 = current(parser)
+        if byte == 44 {
+            parser.pos += 1
+        } else if byte == 93 {
+            parser.pos += 1
+            return Ok(Toml::Array(items))
+        } else {
+            return Err(fail(parser, "`,` ou `]` attendu"))
+        }
+    }
+    return Err(fail_at(parser, open, "tableau non terminé"))
+}
+
+// Table en ligne : autonome (son propre constructeur), sur une seule ligne,
+// sans virgule finale.
+fn parse_inline_table(parser: &mut Parser, depth: usize) -> Result<Toml, TomlError> {
+    let open: usize = parser.pos
+    parser.pos += 1
+    let mut inner: Builder = new_builder(depth)
+    skip_ws(parser)
+    if !at_end(parser) && current(parser) == 125 {
+        parser.pos += 1
+        return Ok(Toml::Table(Vec::new()))
+    }
+    while true {
+        skip_ws(parser)
+        parse_key_value(parser, &mut inner, 0, 1)?
+        skip_ws(parser)
+        if at_end(parser) || at_newline(parser) {
+            return Err(fail_at(parser, open, "table en ligne non terminée"))
+        }
+        let byte: u8 = current(parser)
+        if byte == 44 {
+            parser.pos += 1
+            skip_ws(parser)
+            if !at_end(parser) && current(parser) == 125 {
+                return Err(fail(parser, "virgule finale interdite dans une table en ligne"))
+            }
+        } else if byte == 125 {
+            parser.pos += 1
+            return Ok(build(&mut inner, 0))
+        } else {
+            return Err(fail(parser, "`,` ou `}` attendu"))
+        }
+    }
+    return Err(fail_at(parser, open, "table en ligne non terminée"))
+}
+
+fn is_token_byte(byte: u8) -> bool {
+    return is_bare(byte) || byte == 43 || byte == 46 || byte == 58
+}
+
+fn token_text(parser: &mut Parser, start: usize, end: usize) -> string {
+    let mut out = StringBuilder::with_capacity(end - start)
+    let mut i: usize = start
+    while i < end {
+        out.push_byte(byte_in(parser.data, i))
+        i += 1
+    }
+    return out.to_string()
+}
+
+// Booléen, nombre ou date-heure : un mot de `[A-Za-z0-9_+.:-]`, avec une date
+// suivie d'une espace et d'une heure.
+fn parse_scalar(parser: &mut Parser) -> Result<Toml, TomlError> {
+    let start: usize = parser.pos
+    while !at_end(parser) && is_token_byte(current(parser)) {
+        parser.pos += 1
+    }
+    if parser.pos == start {
+        return Err(fail(parser, "valeur invalide"))
+    }
+    if parser.pos - start == 10 && !at_end(parser) && current(parser) == 32 && parser.pos + 1 < parser.len && is_digit(byte_in(parser.data, parser.pos + 1)) {
+        // `1979-05-27 07:32:00Z` : la date et l'heure sont séparées par une espace
+        let date: string = token_text(parser, start, parser.pos)
+        if datetime_shape(&date) == 2 {
+            parser.pos += 1
+            while !at_end(parser) && is_token_byte(current(parser)) {
+                parser.pos += 1
+            }
+        }
+    }
+    let token: string = token_text(parser, start, parser.pos)
+    match classify(&token) {
+        Ok(value) => { return Ok(value) },
+        Err(message) => { return Err(fail_at(parser, start, &message)) },
+    }
+    return Err(fail_at(parser, start, "valeur invalide"))
+}
+
+fn special_float(token: &str) -> Option<f64> {
+    let zero: f64 = 0.0
+    if token == "inf" || token == "+inf" {
+        return Some(1.0 / zero)
+    }
+    if token == "-inf" {
+        return Some(-1.0 / zero)
+    }
+    if token == "nan" || token == "+nan" || token == "-nan" {
+        return Some(zero / zero)
+    }
+    return None
+}
+
+fn classify(token: &str) -> Result<Toml, string> {
+    if token == "true" {
+        return Ok(Toml::Bool(true))
+    }
+    if token == "false" {
+        return Ok(Toml::Bool(false))
+    }
+    match special_float(token) {
+        Some(f) => { return Ok(Toml::Float(f)) },
+        None => {},
+    }
+    let count: usize = mem.str_len(token)
+    let time_like: bool = count >= 3 && byte_is(token, 2, 58)
+    let date_like: bool = count >= 5 && digit_at(token, 0) && digit_at(token, 1) && digit_at(token, 2) && digit_at(token, 3) && byte_is(token, 4, 45)
+    if time_like || date_like {
+        if datetime_shape(token) < 0 {
+            return Err(String.from("date-heure invalide"))
+        }
+        return Ok(Toml::Datetime(String.from(token)))
+    }
+    return parse_number(token)
+}
+
+// Chiffres de `token` à partir de `from` (au moins un, `_` seulement entre deux
+// chiffres), recopiés dans `clean` ; rend l'indice suivant.
+fn scan_digits(token: &str, from: usize, clean: &mut StringBuilder) -> Result<usize, string> {
+    let count: usize = mem.str_len(token)
+    let mut i: usize = from
+    if i >= count || !is_digit(text::byte_at(token, i)) {
+        return Err(String.from("nombre invalide : chiffre attendu"))
+    }
+    while i < count {
+        let byte: u8 = text::byte_at(token, i)
+        if is_digit(byte) {
+            clean.push_byte(byte)
+            i += 1
+        } else if byte == 95 {
+            if i + 1 < count && is_digit(text::byte_at(token, i + 1)) {
+                i += 1
+            } else {
+                return Err(String.from("nombre invalide : `_` mal placé"))
+            }
+        } else {
+            return Ok(i)
+        }
+    }
+    return Ok(i)
+}
+
+fn digit_value(byte: u8) -> i64 {
+    if byte >= 48 && byte <= 57 {
+        return (byte as i64) - 48
+    }
+    if byte >= 97 && byte <= 102 {
+        return (byte as i64) - 87
+    }
+    if byte >= 65 && byte <= 70 {
+        return (byte as i64) - 55
+    }
+    return 99
+}
+
+// `0xFF`, `0o755`, `0b1010` (pas de signe, `_` entre deux chiffres).
+fn parse_radix(token: &str, marker: u8) -> Result<Toml, string> {
+    let mut radix: i64 = 2
+    if marker == 120 {
+        radix = 16
+    } else if marker == 111 {
+        radix = 8
+    }
+    let count: usize = mem.str_len(token)
+    let highest: i64 = 9223372036854775807
+    let mut value: i64 = 0
+    let mut i: usize = 2
+    if i >= count {
+        return Err(String.from("nombre invalide : chiffre attendu"))
+    }
+    while i < count {
+        let byte: u8 = text::byte_at(token, i)
+        if byte == 95 {
+            let before: bool = i > 2 && digit_value(text::byte_at(token, i - 1)) < radix
+            let after: bool = i + 1 < count && digit_value(text::byte_at(token, i + 1)) < radix
+            if !before || !after {
+                return Err(String.from("nombre invalide : `_` mal placé"))
+            }
+        } else {
+            let digit: i64 = digit_value(byte)
+            if digit >= radix {
+                return Err(String.from("nombre invalide : chiffre hors de la base"))
+            }
+            if value > (highest - digit) / radix {
+                return Err(String.from("entier hors limites"))
+            }
+            value = value * radix + digit
+        }
+        i += 1
+    }
+    return Ok(Toml::Int(value))
+}
+
+fn parse_number(token: &str) -> Result<Toml, string> {
+    let count: usize = mem.str_len(token)
+    let first: u8 = text::byte_at(token, 0)
+    let mut i: usize = 0
+    if first == 43 || first == 45 {
+        i = 1
+    }
+    if i == 0 && !is_digit(first) {
+        return Err(String.from("valeur invalide"))
+    }
+    if i == 0 && count >= 2 && first == 48 {
+        let marker: u8 = text::byte_at(token, 1)
+        if marker == 120 || marker == 111 || marker == 98 {
+            return parse_radix(token, marker)
+        }
+    }
+    let mut clean = StringBuilder::with_capacity(count)
+    if first == 45 {
+        clean.push_byte(45)
+    }
+    let int_start: usize = i
+    i = scan_digits(token, i, &mut clean)?
+    if text::byte_at(token, int_start) == 48 && i - int_start > 1 {
+        return Err(String.from("nombre invalide : zéro non significatif"))
+    }
+    let mut float: bool = false
+    if i < count && text::byte_at(token, i) == 46 {
+        float = true
+        clean.push_byte(46)
+        i = scan_digits(token, i + 1, &mut clean)?
+    }
+    if i < count && (text::byte_at(token, i) == 101 || text::byte_at(token, i) == 69) {
+        float = true
+        clean.push_byte(101)
+        i += 1
+        if i < count && (text::byte_at(token, i) == 43 || text::byte_at(token, i) == 45) {
+            clean.push_byte(text::byte_at(token, i))
+            i += 1
+        }
+        i = scan_digits(token, i, &mut clean)?
+    }
+    if i != count {
+        return Err(String.from("valeur invalide"))
+    }
+    let digits: string = clean.to_string()
+    if float {
+        match text::parse_f64(&digits) {
+            Some(f) => { return Ok(Toml::Float(f)) },
+            None => { return Err(String.from("flottant hors limites")) },
+        }
+    }
+    match text::parse_i64(&digits) {
+        Some(n) => { return Ok(Toml::Int(n)) },
+        None => { return Err(String.from("entier hors limites")) },
+    }
+    return Err(String.from("valeur invalide"))
+}
+
+// ----- analyse : chaînes -----
+
+fn hex_count(parser: &mut Parser, count: usize) -> Result<u32, TomlError> {
+    let mut value: u32 = 0
+    let mut i: usize = 0
+    while i < count {
+        if at_end(parser) {
+            return Err(fail(parser, "échappement \\u incomplet"))
+        }
+        let digit: i64 = digit_value(current(parser))
+        if digit > 15 {
+            return Err(fail(parser, "échappement \\u invalide"))
+        }
+        value = value * 16 + try_as<u32>(digit).unwrap()
+        parser.pos += 1
+        i += 1
+    }
+    return Ok(value)
+}
+
+// Après le `\` : un échappement de chaîne basique.
+fn read_escape(parser: &mut Parser, out: &mut StringBuilder) -> Result<Done, TomlError> {
+    let slash: usize = parser.pos - 1
+    if at_end(parser) {
+        return Err(fail_at(parser, slash, "chaîne non terminée"))
+    }
+    let escape: u8 = current(parser)
+    parser.pos += 1
+    if escape == 98 {
+        out.push_byte(8)
+    } else if escape == 116 {
+        out.push_byte(9)
+    } else if escape == 110 {
+        out.push_byte(10)
+    } else if escape == 102 {
+        out.push_byte(12)
+    } else if escape == 114 {
+        out.push_byte(13)
+    } else if escape == 34 {
+        out.push_byte(34)
+    } else if escape == 92 {
+        out.push_byte(92)
+    } else if escape == 117 || escape == 85 {
+        let mut width: usize = 4
+        if escape == 85 {
+            width = 8
+        }
+        let code: u32 = hex_count(parser, width)?
+        if code > 1114111 || (code >= 55296 && code <= 57343) {
+            return Err(fail_at(parser, slash, "point de code Unicode invalide"))
+        }
+        out.push_code_point(code)
+    } else {
+        return Err(fail_at(parser, slash, "séquence d'échappement invalide"))
+    }
+    return Ok(Done { })
+}
+
+// Chaîne basique `"…"` sur une ligne ; le curseur est sur le premier guillemet.
+fn parse_basic(parser: &mut Parser) -> Result<string, TomlError> {
+    let open: usize = parser.pos
+    parser.pos += 1
+    let mut out = StringBuilder::new()
+    while true {
+        if at_end(parser) || at_newline(parser) {
+            return Err(fail_at(parser, open, "chaîne non terminée"))
+        }
+        let byte: u8 = current(parser)
+        if byte == 34 {
+            parser.pos += 1
+            return Ok(out.to_string())
+        }
+        if byte == 92 {
+            parser.pos += 1
+            read_escape(parser, &mut out)?
+        } else if is_forbidden(byte) {
+            return Err(fail(parser, "caractère de contrôle interdit dans une chaîne"))
+        } else {
+            out.push_byte(byte)
+            parser.pos += 1
+        }
+    }
+    return Err(fail_at(parser, open, "chaîne non terminée"))
+}
+
+// Chaîne littérale `'…'` sur une ligne.
+fn parse_literal(parser: &mut Parser) -> Result<string, TomlError> {
+    let open: usize = parser.pos
+    parser.pos += 1
+    let mut out = StringBuilder::new()
+    while true {
+        if at_end(parser) || at_newline(parser) {
+            return Err(fail_at(parser, open, "chaîne non terminée"))
+        }
+        let byte: u8 = current(parser)
+        if byte == 39 {
+            parser.pos += 1
+            return Ok(out.to_string())
+        }
+        if is_forbidden(byte) {
+            return Err(fail(parser, "caractère de contrôle interdit dans une chaîne"))
+        }
+        out.push_byte(byte)
+        parser.pos += 1
+    }
+    return Err(fail_at(parser, open, "chaîne non terminée"))
+}
+
+// Nombre de `quote` consécutifs à partir du curseur.
+fn quote_run(parser: &mut Parser, quote: u8) -> usize {
+    let mut n: usize = 0
+    while parser.pos + n < parser.len && byte_in(parser.data, parser.pos + n) == quote {
+        n += 1
+    }
+    return n
+}
+
+// Corps commun des chaînes multilignes : `quote` délimite, `escapes` autorise `\`.
+fn parse_multiline(parser: &mut Parser, quote: u8, escapes: bool) -> Result<string, TomlError> {
+    let open: usize = parser.pos
+    parser.pos += 3
+    if at_newline(parser) {
+        skip_newline(parser)
+    }
+    let mut out = StringBuilder::new()
+    while true {
+        if at_end(parser) {
+            return Err(fail_at(parser, open, "chaîne multiligne non terminée"))
+        }
+        let byte: u8 = current(parser)
+        if byte == quote {
+            let run: usize = quote_run(parser, quote)
+            if run >= 3 {
+                if run > 5 {
+                    return Err(fail(parser, "trop de guillemets de suite dans une chaîne multiligne"))
+                }
+                let mut extra: usize = run - 3
+                while extra > 0 {
+                    out.push_byte(quote)
+                    extra -= 1
+                }
+                parser.pos += run
+                return Ok(out.to_string())
+            }
+            let mut again: usize = run
+            while again > 0 {
+                out.push_byte(quote)
+                again -= 1
+            }
+            parser.pos += run
+        } else if byte == 92 && escapes {
+            // `\` en fin de ligne : avale les espaces et retours à la ligne qui suivent
+            let mut ahead: usize = parser.pos + 1
+            while ahead < parser.len && is_ws(byte_in(parser.data, ahead)) {
+                ahead += 1
+            }
+            let line_end: bool = ahead < parser.len && (byte_in(parser.data, ahead) == 10 || (byte_in(parser.data, ahead) == 13 && ahead + 1 < parser.len && byte_in(parser.data, ahead + 1) == 10))
+            if line_end {
+                parser.pos = ahead
+                while !at_end(parser) && (is_ws(current(parser)) || at_newline(parser)) {
+                    if at_newline(parser) {
+                        skip_newline(parser)
+                    } else {
+                        parser.pos += 1
+                    }
+                }
+            } else {
+                parser.pos += 1
+                read_escape(parser, &mut out)?
+            }
+        } else if at_newline(parser) {
+            // `\r\n` devient `\n`
+            out.push_byte(10)
+            skip_newline(parser)
+        } else if byte == 13 {
+            return Err(fail(parser, "retour chariot isolé"))
+        } else if is_forbidden(byte) {
+            return Err(fail(parser, "caractère de contrôle interdit dans une chaîne"))
+        } else {
+            out.push_byte(byte)
+            parser.pos += 1
+        }
+    }
+    return Err(fail_at(parser, open, "chaîne multiligne non terminée"))
+}
+
+fn parse_ml_basic(parser: &mut Parser) -> Result<string, TomlError> {
+    return parse_multiline(parser, 34, true)
+}
+
+fn parse_ml_literal(parser: &mut Parser) -> Result<string, TomlError> {
+    return parse_multiline(parser, 39, false)
+}
+
+// ----- analyse : document -----
+
+// Lit un document TOML complet ; rend toujours une `Toml::Table`.
+fn parse(input: &str) -> Result<Toml, TomlError> {
+    let mut parser = Parser { data: input_pointer(input), len: mem.str_len(input), pos: 0, origin: 0 }
+    if parser.len >= 3 && byte_in(parser.data, 0) == 239 && byte_in(parser.data, 1) == 187 && byte_in(parser.data, 2) == 191 {
+        parser.pos = 3
+        parser.origin = 3
+    }
+    match invalid_utf8(&mut parser) {
+        Some(at) => { return Err(fail_at(&mut parser, at, "UTF-8 invalide")) },
+        None => {},
+    }
+    let mut builder: Builder = new_builder(0)
+    let mut table: usize = 0
+    let mut section: usize = 0
+    while true {
+        skip_ws(&mut parser)
+        if at_end(&mut parser) {
+            break
+        }
+        if current(&mut parser) == 35 {
+            skip_comment(&mut parser)?
+        } else if at_newline(&mut parser) {
+            skip_newline(&mut parser)
+        } else if current(&mut parser) == 13 {
+            return Err(fail(&mut parser, "retour chariot isolé"))
+        } else {
+            if current(&mut parser) == 91 {
+                section += 1
+                table = parse_header(&mut parser, &mut builder)?
+            } else {
+                parse_key_value(&mut parser, &mut builder, table, section)?
+            }
+            end_of_statement(&mut parser)?
+        }
+    }
+    return Ok(build(&mut builder, 0))
+}

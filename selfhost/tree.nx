@@ -1,0 +1,192 @@
+// Lecture et retouche de l'arène syntaxique du parseur NOVA (`parser.nx`) :
+// accès aux enfants, renommage d'un identifiant, création de nœuds et copie
+// profonde d'un sous-arbre (dans la même arène ou vers une autre). Les passes
+// qui réécrivent l'AST (`unique.nx`, `interfaces.nx`, `project.nx`)
+// s'appuient dessus.
+
+use std::collections::vec::Vec;
+use std::text;
+use std::text::StringBuilder;
+use parser::Node;
+
+fn kid(nodes: &Vec<Node>, node: usize, index: usize) -> usize {
+    let n = nodes.get(node)
+    return *n.kids.get(index)
+}
+
+fn kid_count(nodes: &Vec<Node>, node: usize) -> usize {
+    let n = nodes.get(node)
+    return n.kids.len()
+}
+
+// copie de la liste des enfants (on peut ensuite modifier l'arène)
+fn kids_of(nodes: &Vec<Node>, node: usize) -> Vec<usize> {
+    let n = nodes.get(node)
+    let mut out: Vec<usize> = Vec::new()
+    let mut i: usize = 0
+    while i < n.kids.len() {
+        out.push(*n.kids.get(i))
+        i += 1
+    }
+    return out
+}
+
+fn is(nodes: &Vec<Node>, node: usize, name: &str) -> bool {
+    let n = nodes.get(node)
+    return n.name == name
+}
+
+fn text_of(nodes: &Vec<Node>, node: usize) -> string {
+    let n = nodes.get(node)
+    return String.from(&n.text)
+}
+
+fn start_of(nodes: &Vec<Node>, node: usize) -> usize {
+    let n = nodes.get(node)
+    return n.start
+}
+
+fn end_of(nodes: &Vec<Node>, node: usize) -> usize {
+    let n = nodes.get(node)
+    return n.end
+}
+
+fn set_kid(nodes: &mut Vec<Node>, node: usize, index: usize, value: usize) {
+    let n = nodes.get_mut(node)
+    n.kids.set(index, value)
+}
+
+fn set_kids(nodes: &mut Vec<Node>, node: usize, kids: Vec<usize>) {
+    let n = nodes.get_mut(node)
+    n.kids = kids
+}
+
+fn add_kid(nodes: &mut Vec<Node>, node: usize, value: usize) {
+    let n = nodes.get_mut(node)
+    n.kids.push(value)
+}
+
+// renomme un `Ident` ou un `Seg` : texte brut et attribut ` "nom"`
+fn rename(nodes: &mut Vec<Node>, node: usize, name: &str) {
+    let quoted = parser::quote(name)
+    let n = nodes.get_mut(node)
+    n.text = String.from(name)
+    n.atoms = quoted
+}
+
+fn push_node(nodes: &mut Vec<Node>, name: &str, has_span: bool, start: usize, end: usize, raw: &str, atoms: string, kids: Vec<usize>) -> usize {
+    nodes.push(Node {
+        name: String.from(name),
+        has_span: has_span,
+        start: start,
+        end: end,
+        text: String.from(raw),
+        atoms: atoms,
+        kids: kids,
+    })
+    return nodes.len() - 1
+}
+
+// `Ident` à span, de texte `name`
+fn new_ident(nodes: &mut Vec<Node>, name: &str, start: usize, end: usize) -> usize {
+    let quoted = parser::quote(name)
+    return push_node(nodes, "Ident", true, start, end, name, quoted, Vec::new())
+}
+
+// arène neuve : le nœud 0 représente l'option vide
+fn new_arena() -> Vec<Node> {
+    let mut nodes: Vec<Node> = Vec::new()
+    push_node(&mut nodes, "_", false, 0, 0, "", String.from(""), Vec::new())
+    return nodes
+}
+
+// copie profonde du sous-arbre `node` à la fin de la même arène
+fn copy_within(nodes: &mut Vec<Node>, node: usize) -> usize {
+    if node == 0 {
+        return 0
+    }
+    let old = kids_of(&*nodes, node)
+    let mut kids: Vec<usize> = Vec::new()
+    let mut i: usize = 0
+    while i < old.len() {
+        kids.push(copy_within(nodes, *old.get(i)))
+        i += 1
+    }
+    let n = nodes.get(node)
+    let name = String.from(&n.name)
+    let has_span = n.has_span
+    let start = n.start
+    let end = n.end
+    let raw = String.from(&n.text)
+    let atoms = String.from(&n.atoms)
+    return push_node(nodes, &name, has_span, start, end, &raw, atoms, kids)
+}
+
+// copie profonde du sous-arbre `node` de `src` vers la fin de `dst`
+fn copy_into(src: &Vec<Node>, node: usize, dst: &mut Vec<Node>) -> usize {
+    if node == 0 {
+        return 0
+    }
+    let n = src.get(node)
+    let mut kids: Vec<usize> = Vec::new()
+    let mut i: usize = 0
+    while i < n.kids.len() {
+        kids.push(copy_into(src, *n.kids.get(i), dst))
+        i += 1
+    }
+    return push_node(dst, &n.name, n.has_span, n.start, n.end, &n.text, String.from(&n.atoms), kids)
+}
+
+// premier octet ASCII majuscule (les identifiants NOVA sont ASCII)
+fn starts_uppercase(name: &str) -> bool {
+    if mem.str_len(name) == 0 {
+        return false
+    }
+    let b = text::byte_at(name, 0)
+    return b >= 65 && b <= 90
+}
+
+fn contains_byte(value: &str, byte: u8) -> bool {
+    let mut i: usize = 0
+    while i < mem.str_len(value) {
+        if text::byte_at(value, i) == byte {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn contains_string(values: &Vec<string>, value: &str) -> bool {
+    let mut i: usize = 0
+    while i < values.len() {
+        if values.get(i) == value {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn push_usize(out: &mut StringBuilder, value: usize) {
+    if value >= 10 {
+        push_usize(out, value / 10)
+    }
+    let digit: usize = value % 10 + 48
+    out.push_byte(try_as<u8>(digit).unwrap())
+}
+
+// segments d'un `Path` joints par `::`
+fn path_text(nodes: &Vec<Node>, path: usize) -> string {
+    let mut out = StringBuilder::new()
+    let mut i: usize = 0
+    while i < kid_count(nodes, path) {
+        if i > 0 {
+            out.push_str("::")
+        }
+        let segment = nodes.get(kid(nodes, path, i))
+        out.push_str(&segment.text)
+        i += 1
+    }
+    return out.to_string()
+}

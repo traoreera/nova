@@ -1,0 +1,19 @@
+// §23.53 — le type attendu (annotation, type de retour) fixe les arguments d'une
+// structure générique avant le type d'un littéral de champ : `Wrap { last: 5 }`
+// attendu `Wrap<i64>` garde un `i64`.
+// sortie: 5 9
+struct Wrap<T> {
+    count: i64,
+    last: T,
+}
+
+fn fabrique() -> Wrap<i64> {
+    return Wrap { count: 0, last: 9 }
+}
+
+fn main() -> i32 {
+    let w: Wrap<i64> = Wrap { count: 0, last: 5 }
+    let m = fabrique()
+    print(w.last, m.last)
+    return 0
+}

@@ -1,14 +1,17 @@
 pub mod ast;
+pub mod ast_dump;
 pub mod codegen;
 pub mod diagnostic;
 pub mod hir;
 pub mod interfaces;
 pub mod lexer;
 pub mod mir;
+pub mod mir_dump;
 pub mod ownership;
 pub mod parser;
 pub mod project;
 pub mod resolve;
+pub mod resolve_dump;
 pub mod source;
 pub mod types;
 pub mod unique;

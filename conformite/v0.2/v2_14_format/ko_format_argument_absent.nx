@@ -1,0 +1,7 @@
+// §23.48 — la chaîne de format cite plus d'arguments qu'on n'en passe.
+// erreur: argument 1 absent
+fn main() -> i32 {
+    let x: i64 = 1
+    let s: string = format("{} et {}", x)
+    return 0
+}

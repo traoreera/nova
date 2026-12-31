@@ -1,0 +1,266 @@
+// Fonctions mathématiques sur `f64`.
+//
+// Les fonctions transcendantes viennent de la libm du système (`std::math::sys`,
+// déclarées `@link("m")`, donc `-lm` est passé à l'éditeur de liens) ; ces
+// enveloppes les rendent sûres (sans `unsafe`). Sémantique IEEE 754 : un
+// argument hors domaine rend NaN (`sqrt(-1.0)`, `ln(-1.0)`), testable avec
+// `is_nan`. Pour `f32`, convertir avec `as` (`x as f64`, résultat `as f32`).
+//
+// Usage : `use std::math;` puis `math::sqrt(2.0)`, ou
+// `use std::math::sqrt;` puis `sqrt(2.0)`.
+
+mod sys;
+
+// ----- constantes -----
+
+// π
+fn pi() -> f64 {
+    return 3.141592653589793
+}
+
+// τ = 2π
+fn tau() -> f64 {
+    return 6.283185307179586
+}
+
+// e, base du logarithme naturel
+fn e() -> f64 {
+    return 2.718281828459045
+}
+
+// ----- valeurs et comparaisons -----
+
+// Valeur absolue.
+fn abs(x: f64) -> f64 {
+    if x < 0.0 {
+        return 0.0 - x
+    }
+    return x
+}
+
+// Minimum de deux valeurs.
+fn min(a: f64, b: f64) -> f64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+// Maximum de deux valeurs.
+fn max(a: f64, b: f64) -> f64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+// borne `x` dans `[lo, hi]` ; si `lo > hi` le résultat est non spécifié.
+fn clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+// `x` n'est pas un nombre (seul NaN est différent de lui-même).
+fn is_nan(x: f64) -> bool {
+    return x != x
+}
+
+// `x` n'est ni infini ni NaN (`x - x` vaut NaN dans ces deux cas).
+fn is_finite(x: f64) -> bool {
+    return x - x == 0.0
+}
+
+// ----- puissances et racines -----
+
+// Racine carrée (NaN si `x < 0`).
+fn sqrt(x: f64) -> f64 {
+    let mut r: f64 = 0.0
+    unsafe { r = sys::sqrt(x) }
+    return r
+}
+
+// Racine cubique (définie pour `x < 0`).
+fn cbrt(x: f64) -> f64 {
+    let mut r: f64 = 0.0
+    unsafe { r = sys::cbrt(x) }
+    return r
+}
+
+// `x` puissance `y`.
+fn pow(x: f64, y: f64) -> f64 {
+    let mut r: f64 = 0.0
+    unsafe { r = sys::pow(x, y) }
+    return r
+}
+
+// `x` puissance `n` (exposant entier, négatif autorisé) par
+// exponentiation rapide.
+fn powi(x: f64, n: i64) -> f64 {
+    if n == 0 {
+        return 1.0
+    }
+    let mut base = x
+    let mut exp: i64 = n
+    if exp < 0 {
+        exp = 0i64 - exp
+        base = 1.0 / x
+    }
+    let mut result = 1.0
+    while exp > 0i64 {
+        if exp % 2i64 == 1i64 {
+            result = result * base
+        }
+        base = base * base
+        exp = exp / 2i64
+    }
+    return result
+}
+
+// √(x² + y²) sans dépassement intermédiaire.
+fn hypot(x: f64, y: f64) -> f64 {
+    let mut r: f64 = 0.0
+    unsafe { r = sys::hypot(x, y) }
+    return r
+}
+
+// ----- exponentielles et logarithmes -----
+
+// eˣ
+fn exp(x: f64) -> f64 {
+    let mut r: f64 = 0.0
+    unsafe { r = sys::exp(x) }
+    return r
+}
+
+// 2ˣ
+fn exp2(x: f64) -> f64 {
+    let mut r: f64 = 0.0
+    unsafe { r = sys::exp2(x) }
+    return r
+}
+
+// Logarithme naturel (NaN si `x < 0`, -∞ en 0).
+fn ln(x: f64) -> f64 {
+    let mut r: f64 = 0.0
+    unsafe { r = sys::log(x) }
+    return r
+}
+
+// Logarithme en base 2.
+fn log2(x: f64) -> f64 {
+    let mut r: f64 = 0.0
+    unsafe { r = sys::log2(x) }
+    return r
+}
+
+// Logarithme en base 10.
+fn log10(x: f64) -> f64 {
+    let mut r: f64 = 0.0
+    unsafe { r = sys::log10(x) }
+    return r
+}
+
+// ----- trigonométrie (radians) -----
+
+fn sin(x: f64) -> f64 {
+    let mut r: f64 = 0.0
+    unsafe { r = sys::sin(x) }
+    return r
+}
+
+fn cos(x: f64) -> f64 {
+    let mut r: f64 = 0.0
+    unsafe { r = sys::cos(x) }
+    return r
+}
+
+fn tan(x: f64) -> f64 {
+    let mut r: f64 = 0.0
+    unsafe { r = sys::tan(x) }
+    return r
+}
+
+fn asin(x: f64) -> f64 {
+    let mut r: f64 = 0.0
+    unsafe { r = sys::asin(x) }
+    return r
+}
+
+fn acos(x: f64) -> f64 {
+    let mut r: f64 = 0.0
+    unsafe { r = sys::acos(x) }
+    return r
+}
+
+fn atan(x: f64) -> f64 {
+    let mut r: f64 = 0.0
+    unsafe { r = sys::atan(x) }
+    return r
+}
+
+// Angle du point `(x, y)` dans `]-π, π]` (attention à l'ordre : `y` d'abord).
+fn atan2(y: f64, x: f64) -> f64 {
+    let mut r: f64 = 0.0
+    unsafe { r = sys::atan2(y, x) }
+    return r
+}
+
+fn sinh(x: f64) -> f64 {
+    let mut r: f64 = 0.0
+    unsafe { r = sys::sinh(x) }
+    return r
+}
+
+fn cosh(x: f64) -> f64 {
+    let mut r: f64 = 0.0
+    unsafe { r = sys::cosh(x) }
+    return r
+}
+
+fn tanh(x: f64) -> f64 {
+    let mut r: f64 = 0.0
+    unsafe { r = sys::tanh(x) }
+    return r
+}
+
+// ----- arrondis -----
+
+// Plus grand entier ≤ x.
+fn floor(x: f64) -> f64 {
+    let mut r: f64 = 0.0
+    unsafe { r = sys::floor(x) }
+    return r
+}
+
+// Plus petit entier ≥ x.
+fn ceil(x: f64) -> f64 {
+    let mut r: f64 = 0.0
+    unsafe { r = sys::ceil(x) }
+    return r
+}
+
+// Entier le plus proche, les moitiés loin de zéro (`round(-2.5) = -3`).
+fn round(x: f64) -> f64 {
+    let mut r: f64 = 0.0
+    unsafe { r = sys::round(x) }
+    return r
+}
+
+// Partie entière (vers zéro).
+fn trunc(x: f64) -> f64 {
+    let mut r: f64 = 0.0
+    unsafe { r = sys::trunc(x) }
+    return r
+}
+
+// Reste flottant de `x / y`, du signe de `x` (`fmod(-7.0, 3.0) = -1`).
+fn fmod(x: f64, y: f64) -> f64 {
+    let mut r: f64 = 0.0
+    unsafe { r = sys::fmod(x, y) }
+    return r
+}

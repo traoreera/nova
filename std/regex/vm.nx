@@ -1,0 +1,432 @@
+// Machine de Pike de `std::regex` : simulation de l'automate en parallèle,
+// UN SEUL PASSAGE sur le texte, en temps O(texte × programme) quel que soit
+// le motif (jamais de retour arrière).
+//
+// À chaque position, la liste des « fils » (instructions consommantes en
+// attente, avec leurs captures) est ordonnée par priorité : la
+// correspondance gauche-gloutonne est celle du premier fil qui atteint
+// MATCH, ce qui coupe tous les fils moins prioritaires. Un tampon de
+// générations (`mark`) garantit qu'une instruction n'est visitée qu'une fois
+// par position — c'est lui qui rend `(a*)*` et `(a+)+b` linéaires.
+//
+// Mémoire de travail d'une recherche, allouée par `Machine::new` et libérée
+// avec elle : `ninst` mots de marques, deux listes de `nthreads` fils
+// (`nslots + 1` mots chacun) et une pile de `ninst` cadres. Elle ne dépend
+// pas de la taille du texte. Une `Machine` n'appartient qu'à un appelant :
+// le `Program` est, lui, en lecture seule et partageable entre threads.
+//
+// Les positions sont des octets ; `unset()` marque une capture absente.
+
+use std::regex::utf8;
+use std::regex::program::Program;
+
+fn unset() -> usize {
+    return 18446744073709551615
+}
+
+struct Machine {
+    mark: *mut usize,
+    cur_pc: *mut usize,
+    cur_caps: *mut usize,
+    nxt_pc: *mut usize,
+    nxt_caps: *mut usize,
+    stack: *mut usize,
+    work: *mut usize,
+    best: *mut usize,
+    nslots: usize,
+    gen: usize,
+}
+
+fn alloc_words(count: usize) -> *mut usize {
+    unsafe {
+        return mem.cast<usize>(mem.alloc(count * 8 + 8))
+    }
+}
+
+impl Machine {
+    // Machine pour des recherches qui suivent `nslots` cases de capture
+    // (2 par groupe ; 0 pour un simple test d'existence).
+    fn new(prog: &Program, nslots: usize) -> Machine {
+        let ninst: usize = prog.ninst
+        let threads: usize = prog.nthreads + 1
+        let mark: *mut usize = alloc_words(ninst + 1)
+        unsafe {
+            let mut i: usize = 0
+            while i <= ninst {
+                mem.write(mark, i, 0)
+                i += 1
+            }
+        }
+        return Machine {
+            mark: mark,
+            cur_pc: alloc_words(threads),
+            cur_caps: alloc_words(threads * (nslots + 1)),
+            nxt_pc: alloc_words(threads),
+            nxt_caps: alloc_words(threads * (nslots + 1)),
+            stack: alloc_words((ninst + 2) * 2),
+            work: alloc_words(nslots + 1),
+            best: alloc_words(nslots + 1),
+            nslots: nslots,
+            gen: 0,
+        }
+    }
+
+    // Position de la case de capture `slot` de la dernière correspondance.
+    fn slot(&self, slot: usize) -> usize {
+        unsafe {
+            return mem.read<usize>(self.best, slot)
+        }
+    }
+
+    fn drop(&mut self) {
+        unsafe {
+            mem.free(mem.cast<u8>(self.mark))
+            mem.free(mem.cast<u8>(self.cur_pc))
+            mem.free(mem.cast<u8>(self.cur_caps))
+            mem.free(mem.cast<u8>(self.nxt_pc))
+            mem.free(mem.cast<u8>(self.nxt_caps))
+            mem.free(mem.cast<u8>(self.stack))
+            mem.free(mem.cast<u8>(self.work))
+            mem.free(mem.cast<u8>(self.best))
+        }
+    }
+}
+
+// Le point de code `cp` appartient-il à la classe `id` ?
+fn class_has(prog: &Program, id: usize, cp: usize) -> bool {
+    unsafe {
+        let meta: *mut usize = prog.meta.ptr
+        let base: usize = id * 4
+        if cp < 64 {
+            return ((mem.read<usize>(meta, base + 2) >> cp) & 1) == 1
+        }
+        if cp < 128 {
+            return ((mem.read<usize>(meta, base + 3) >> (cp - 64)) & 1) == 1
+        }
+        if cp > 1114111 {
+            return false
+        }
+        let ranges: *mut usize = prog.ranges.ptr
+        let start: usize = mem.read<usize>(meta, base)
+        let mut lo: usize = 0
+        let mut hi: usize = mem.read<usize>(meta, base + 1)
+        while lo < hi {
+            let mid: usize = (lo + hi) / 2
+            let rlo: usize = mem.read<usize>(ranges, (start + mid) * 2)
+            if cp < rlo {
+                hi = mid
+            } else if cp > mem.read<usize>(ranges, (start + mid) * 2 + 1) {
+                lo = mid + 1
+            } else {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+fn ascii_word(cp: usize) -> bool {
+    return (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || cp == 95 || (cp >= 97 && cp <= 122)
+}
+
+// Assertion de largeur nulle entre `prev` et `next` (`utf8::edge()` aux bords).
+fn assertion_holds(prog: &Program, kind: usize, word_class: usize, prev: usize, next: usize) -> bool {
+    let edge: usize = utf8::edge()
+    if kind == 1 {
+        return prev == edge
+    }
+    if kind == 2 {
+        return next == edge
+    }
+    if kind == 3 {
+        return prev == edge || prev == 10
+    }
+    if kind == 4 {
+        return next == edge || next == 10
+    }
+    let mut before: bool = false
+    let mut after: bool = false
+    if kind <= 6 {
+        before = ascii_word(prev)
+        after = ascii_word(next)
+    } else {
+        before = class_has(prog, word_class, prev)
+        after = class_has(prog, word_class, next)
+    }
+    if kind == 5 || kind == 7 {
+        return before != after
+    }
+    return before == after
+}
+
+// Ajoute à la liste (`list_pc`, `list_caps`, `count` fils) le fil qui part de
+// `pc0` avec les captures de `m.work`, en suivant les instructions sans
+// consommation (SPLIT, JMP, SAVE, ASSERT) dans l'ordre de priorité. `pos` est
+// la position du fil, `prev`/`next` les points de code qui l'encadrent.
+// Renvoie le nouveau nombre de fils.
+fn add_thread(prog: &Program, m: &Machine, gen: usize, list_pc: *mut usize, list_caps: *mut usize, count: usize, pc0: usize, pos: usize, prev: usize, next: usize) -> usize {
+    let code: *mut usize = prog.code.ptr
+    let mark: *mut usize = m.mark
+    let stack: *mut usize = m.stack
+    let work: *mut usize = m.work
+    let nslots: usize = m.nslots
+    let mut n: usize = count
+    let mut sp: usize = 1
+    unsafe {
+        mem.write(stack, 0, pc0 * 2)
+        mem.write(stack, 1, 0)
+        while sp > 0 {
+            sp -= 1
+            let frame: usize = mem.read<usize>(stack, sp * 2)
+            if (frame & 1) == 1 {
+                // fin de branche : restaure la capture écrasée par un SAVE
+                mem.write(work, frame >> 1, mem.read<usize>(stack, sp * 2 + 1))
+            } else {
+                let mut pc: usize = frame >> 1
+                while true {
+                    if mem.read<usize>(mark, pc) == gen {
+                        break
+                    }
+                    mem.write(mark, pc, gen)
+                    let base: usize = pc * 4
+                    let op: usize = mem.read<usize>(code, base)
+                    if op == 7 {
+                        pc = mem.read<usize>(code, base + 1)
+                    } else if op == 6 {
+                        mem.write(stack, sp * 2, mem.read<usize>(code, base + 2) * 2)
+                        sp += 1
+                        pc = mem.read<usize>(code, base + 1)
+                    } else if op == 8 {
+                        let slot: usize = mem.read<usize>(code, base + 1)
+                        if slot < nslots {
+                            mem.write(stack, sp * 2, slot * 2 + 1)
+                            mem.write(stack, sp * 2 + 1, mem.read<usize>(work, slot))
+                            sp += 1
+                            mem.write(work, slot, pos)
+                        }
+                        pc += 1
+                    } else if op == 9 {
+                        if assertion_holds(prog, mem.read<usize>(code, base + 1), mem.read<usize>(code, base + 2), prev, next) {
+                            pc += 1
+                        } else {
+                            break
+                        }
+                    } else {
+                        // instruction consommante ou MATCH : un fil de plus
+                        mem.write(list_pc, n, pc)
+                        let dest: usize = n * (nslots + 1)
+                        let mut s: usize = 0
+                        while s < nslots {
+                            mem.write(list_caps, dest + s, mem.read<usize>(work, s))
+                            s += 1
+                        }
+                        n += 1
+                        break
+                    }
+                }
+            }
+        }
+    }
+    return n
+}
+
+// Point de code (et largeur) à `pos` : `edge()` de largeur 0 au bord.
+fn decode_at(src: *const u8, len: usize, pos: usize) -> usize {
+    if pos >= len {
+        return utf8::pack(utf8::edge(), 0)
+    }
+    return utf8::decode(src, len, pos)
+}
+
+// Premier indice ≥ `from` où `needle` (de `nlen` octets) apparaît dans `src`,
+// ou `len + 1` s'il n'apparaît pas. Pire cas O(texte × nlen), borné par les
+// 32 octets de préfixe que le compilateur retient.
+fn find_bytes(src: *const u8, len: usize, from: usize, needle: *mut u8, nlen: usize) -> usize {
+    if from > len {
+        return len + 1
+    }
+    if nlen == 0 {
+        return from
+    }
+    if nlen > len - from {
+        return len + 1
+    }
+    unsafe {
+        let head: u8 = mem.read<u8>(needle, 0)
+        let last: usize = len - nlen
+        let mut i: usize = from
+        while i <= last {
+            if mem.read<u8>(src, i) == head {
+                let mut j: usize = 1
+                while j < nlen && mem.read<u8>(src, i + j) == mem.read<u8>(needle, j) {
+                    j += 1
+                }
+                if j == nlen {
+                    return i
+                }
+            }
+            i += 1
+        }
+    }
+    return len + 1
+}
+
+// Cherche la première correspondance gauche-gloutonne de `prog` dans `text` à
+// partir de l'octet `start` (le contexte des assertions regarde le texte
+// avant `start`). Vrai si trouvée : `m.slot(0)`/`m.slot(1)` donnent ses
+// bornes, les autres cases les groupes (`unset()` s'ils n'ont pas
+// participé). Avec `test_only`, rend vrai dès qu'une correspondance existe
+// (la machine doit avoir `nslots == 0`).
+fn search(prog: &Program, m: &mut Machine, text: &str, start: usize, test_only: bool) -> bool {
+    let len: usize = mem.str_len(text)
+    if start > len {
+        return false
+    }
+    let src: *const u8 = mem.str_ptr(text)
+    let nslots: usize = m.nslots
+    if prog.literal_only {
+        let found: usize = find_bytes(src, len, start, prog.prefix.ptr, prog.prefix.len)
+        if found > len {
+            return false
+        }
+        if nslots >= 2 {
+            unsafe {
+                mem.write(m.best, 0, found)
+                mem.write(m.best, 1, found + prog.prefix.len)
+            }
+        }
+        return true
+    }
+    let code: *mut usize = prog.code.ptr
+    let anchored: bool = prog.anchored
+    let has_prefix: bool = prog.prefix.len > 0
+    let has_first: bool = prog.has_first
+    let first: *mut u8 = prog.first.ptr
+    let prefix_ptr: *mut u8 = prog.prefix.ptr
+    let prefix_len: usize = prog.prefix.len
+    let edge: usize = utf8::edge()
+    let mut cur_pc: *mut usize = m.cur_pc
+    let mut cur_caps: *mut usize = m.cur_caps
+    let mut nxt_pc: *mut usize = m.nxt_pc
+    let mut nxt_caps: *mut usize = m.nxt_caps
+    let stride: usize = nslots + 1
+    let mut gen: usize = m.gen
+    let mut n: usize = 0
+    let mut matched = false
+    let mut pos: usize = start
+    let mut prev: usize = utf8::before(src, start)
+    let mut packed: usize = decode_at(src, len, pos)
+    let mut cp: usize = utf8::packed_cp(packed)
+    let mut w: usize = utf8::packed_width(packed)
+    while true {
+        if n == 0 {
+            if matched {
+                break
+            }
+            if anchored && pos > start {
+                break
+            }
+            // saut rapide jusqu'au prochain candidat de début de correspondance
+            let mut target: usize = pos
+            if has_prefix {
+                target = find_bytes(src, len, pos, prefix_ptr, prefix_len)
+                if target > len {
+                    break
+                }
+            } else if has_first {
+                unsafe {
+                    while target < len && mem.read<u8>(first, mem.read<u8>(src, target) as usize) == 0 {
+                        target += 1
+                    }
+                }
+                if target >= len {
+                    break
+                }
+            }
+            if target != pos {
+                pos = target
+                prev = utf8::before(src, pos)
+                packed = decode_at(src, len, pos)
+                cp = utf8::packed_cp(packed)
+                w = utf8::packed_width(packed)
+            }
+            gen += 1
+        }
+        // un nouveau fil de départ, le moins prioritaire
+        if !matched && (!anchored || pos == start) {
+            unsafe {
+                let mut s: usize = 0
+                while s < nslots {
+                    mem.write(m.work, s, unset())
+                    s += 1
+                }
+            }
+            n = add_thread(prog, &*m, gen, cur_pc, cur_caps, n, 0, pos, prev, cp)
+        }
+        // contexte de la position suivante
+        let next_pos: usize = pos + w
+        let next_packed: usize = decode_at(src, len, next_pos)
+        let next_cp: usize = utf8::packed_cp(next_packed)
+        let next_w: usize = utf8::packed_width(next_packed)
+        gen += 1
+        let mut nn: usize = 0
+        let mut k: usize = 0
+        unsafe {
+            while k < n {
+                let pc: usize = mem.read<usize>(cur_pc, k)
+                let base: usize = pc * 4
+                let op: usize = mem.read<usize>(code, base)
+                if op == 10 {
+                    matched = true
+                    if test_only {
+                        m.gen = gen
+                        return true
+                    }
+                    let mut s: usize = 0
+                    while s < nslots {
+                        mem.write(m.best, s, mem.read<usize>(cur_caps, k * stride + s))
+                        s += 1
+                    }
+                    break
+                }
+                let mut ok = false
+                if op == 1 {
+                    ok = cp == mem.read<usize>(code, base + 1)
+                } else if op == 5 {
+                    ok = class_has(prog, mem.read<usize>(code, base + 1), cp)
+                } else if op == 4 {
+                    ok = cp <= 1114111 && cp != 10
+                } else if op == 3 {
+                    ok = cp <= 1114111
+                } else if op == 2 {
+                    ok = cp == mem.read<usize>(code, base + 1) || cp == mem.read<usize>(code, base + 2)
+                }
+                if ok {
+                    let mut s: usize = 0
+                    while s < nslots {
+                        mem.write(m.work, s, mem.read<usize>(cur_caps, k * stride + s))
+                        s += 1
+                    }
+                    nn = add_thread(prog, &*m, gen, nxt_pc, nxt_caps, nn, pc + 1, next_pos, cp, next_cp)
+                }
+                k += 1
+            }
+        }
+        let swap_pc: *mut usize = cur_pc
+        cur_pc = nxt_pc
+        nxt_pc = swap_pc
+        let swap_caps: *mut usize = cur_caps
+        cur_caps = nxt_caps
+        nxt_caps = swap_caps
+        n = nn
+        if cp == edge {
+            break
+        }
+        prev = cp
+        pos = next_pos
+        cp = next_cp
+        w = next_w
+    }
+    m.gen = gen
+    return matched
+}

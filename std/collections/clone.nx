@@ -1,0 +1,99 @@
+// Copie explicite : l'interface `Clone`.
+//
+// Usage :
+//   use std::collections::clone::Clone;
+//   fn deux_fois<T: Clone>(x: &T) -> Vec<T> { … x.clone() … }
+//
+// `clone(&self) -> Self` rend une copie indépendante de la valeur (pour
+// `string`, un nouveau tampon). Elle est implémentée pour les entiers, les
+// flottants, `bool`, `char` et `string` ; un type du programme l'implémente
+// par `impl Clone for MonType { fn clone(&self) -> MonType { … } }`.
+// Les opérations d'ensemble (`HashSet::union`, `BTreeSet::intersection`, …)
+// exigent `T: Clone` parce qu'elles construisent de nouveaux ensembles sans
+// détruire les anciens.
+//
+// L'interface doit être visible dans le fichier qui appelle `x.clone()`
+// (`use std::collections::clone::Clone;`) ; les types qui ont déjà une
+// méthode propre `clone` (`Shared`, `Channel`) gardent la leur.
+
+interface Clone {
+    fn clone(&self) -> Self
+}
+
+impl Clone for i8 {
+    fn clone(&self) -> i8 {
+        return *self
+    }
+}
+
+impl Clone for i16 {
+    fn clone(&self) -> i16 {
+        return *self
+    }
+}
+
+impl Clone for i32 {
+    fn clone(&self) -> i32 {
+        return *self
+    }
+}
+
+impl Clone for i64 {
+    fn clone(&self) -> i64 {
+        return *self
+    }
+}
+
+impl Clone for u8 {
+    fn clone(&self) -> u8 {
+        return *self
+    }
+}
+
+impl Clone for u16 {
+    fn clone(&self) -> u16 {
+        return *self
+    }
+}
+
+impl Clone for u32 {
+    fn clone(&self) -> u32 {
+        return *self
+    }
+}
+
+impl Clone for u64 {
+    fn clone(&self) -> u64 {
+        return *self
+    }
+}
+
+impl Clone for f32 {
+    fn clone(&self) -> f32 {
+        return *self
+    }
+}
+
+impl Clone for f64 {
+    fn clone(&self) -> f64 {
+        return *self
+    }
+}
+
+impl Clone for bool {
+    fn clone(&self) -> bool {
+        return *self
+    }
+}
+
+impl Clone for char {
+    fn clone(&self) -> char {
+        return *self
+    }
+}
+
+impl Clone for string {
+    fn clone(&self) -> string {
+        return String.from(self)
+    }
+}

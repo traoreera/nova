@@ -1,0 +1,440 @@
+// Chemins POSIX : manipulation lexicale de textes `/a/b.txt` (nova.md §23.34).
+//
+//   use std::path;
+//   let p: string = path::join("/srv/www", "css/site.css")   // /srv/www/css/site.css
+//   print(path::file_name(&p).unwrap())                       // site.css
+//   print(path::extension(&p).unwrap())                       // css
+//   print(path::normalize("/a/b/../c/./d"))                   // /a/c/d
+//
+// Tout est lexical : aucune fonction ne touche au disque (ni liens
+// symboliques, ni existence) ; pour résoudre un chemin réel, utiliser
+// `std::filesystem::canonicalize`. Les chemins sont des `&str` (`string` s'y
+// passe), le séparateur est `/` seul, les octets ne sont pas validés en UTF-8.
+//
+// Un composant significatif est un morceau non vide entre deux `/` qui n'est
+// pas `.` ; `..` en est un. Les barres répétées (`a//b`) et finales (`a/b/`) ne
+// comptent pas. Un chemin commençant par `/` (même `//`) est absolu.
+
+use std::collections::vec::Vec;
+use std::env;
+use std::text;
+use std::text::StringBuilder;
+
+// Bornes `[start, end)` d'un composant dans le texte d'origine.
+struct Span {
+    start: usize,
+    end: usize,
+}
+
+fn is_dot_span(path: &str, s: &Span) -> bool {
+    return s.end - s.start == 1 && text::byte_at(path, s.start) == 46
+}
+
+fn is_parent_span(path: &str, s: &Span) -> bool {
+    return s.end - s.start == 2 && text::byte_at(path, s.start) == 46 && text::byte_at(path, s.start + 1) == 46
+}
+
+// Composants significatifs de `path`, dans l'ordre.
+fn spans(path: &str) -> Vec<Span> {
+    let total: usize = mem.str_len(path)
+    let mut out: Vec<Span> = Vec::new()
+    let mut i: usize = 0
+    while i < total {
+        if text::byte_at(path, i) == 47 {
+            i += 1
+        } else {
+            let start: usize = i
+            while i < total && text::byte_at(path, i) != 47 {
+                i += 1
+            }
+            let found = Span { start: start, end: i }
+            if !is_dot_span(path, &found) {
+                out.push(found)
+            }
+        }
+    }
+    return out
+}
+
+// Dernier composant significatif, en lisant depuis la fin.
+fn last_span(path: &str) -> Option<Span> {
+    let mut end: usize = mem.str_len(path)
+    while end > 0 {
+        while end > 0 && text::byte_at(path, end - 1) == 47 {
+            end -= 1
+        }
+        if end == 0 {
+            return None
+        }
+        let mut start: usize = end
+        while start > 0 && text::byte_at(path, start - 1) != 47 {
+            start -= 1
+        }
+        let found = Span { start: start, end: end }
+        if !is_dot_span(path, &found) {
+            return Some(found)
+        }
+        end = start
+    }
+    return None
+}
+
+// Ajoute à `out` les octets `from..to` de `source`.
+fn push_range(out: &mut StringBuilder, source: &str, from: usize, to: usize) {
+    let mut i: usize = from
+    while i < to {
+        out.push_byte(text::byte_at(source, i))
+        i += 1
+    }
+}
+
+// Écriture des composants `parts[from..]` ; l'élément `/` (racine) n'est
+// possible qu'en tête.
+fn join_components(parts: &Vec<string>, from: usize) -> string {
+    let mut out = StringBuilder::new()
+    let mut separate = false
+    let mut i: usize = from
+    while i < parts.len() {
+        let part: &string = parts.get(i)
+        if part == "/" {
+            out.push_byte(47)
+            separate = false
+        } else {
+            if separate {
+                out.push_byte(47)
+            }
+            out.push_str(part)
+            separate = true
+        }
+        i += 1
+    }
+    return out.to_string()
+}
+
+// Vrai si `path` commence par `/`.
+fn is_absolute(path: &str) -> bool {
+    return mem.str_len(path) > 0 && text::byte_at(path, 0) == 47
+}
+
+// Colle `b` à `a` avec un `/` (sans le doubler). Si `b` est absolu, il
+// remplace `a` ; si l'un est vide, le résultat est l'autre. `a` n'est pas
+// normalisé : `join("a//", "b")` rend `a//b`.
+fn join(a: &str, b: &str) -> string {
+    if is_absolute(b) || mem.str_len(a) == 0 {
+        return String.from(b)
+    }
+    if mem.str_len(b) == 0 {
+        return String.from(a)
+    }
+    let mut out = StringBuilder::with_capacity(mem.str_len(a) + mem.str_len(b) + 1)
+    out.push_str(a)
+    if text::byte_at(a, mem.str_len(a) - 1) != 47 {
+        out.push_byte(47)
+    }
+    out.push_str(b)
+    return out.to_string()
+}
+
+// Composants de `path` : `/` en premier si le chemin est absolu, puis chaque
+// composant significatif (`.`, barres répétées et finales disparaissent ; `..`
+// reste). `""`, `"."` : aucun composant.
+fn components(path: &str) -> Vec<string> {
+    let mut out: Vec<string> = Vec::new()
+    if is_absolute(path) {
+        out.push(String.from("/"))
+    }
+    let parts: Vec<Span> = spans(path)
+    let mut i: usize = 0
+    while i < parts.len() {
+        let s: &Span = parts.get(i)
+        out.push(text::substring(path, s.start, s.end))
+        i += 1
+    }
+    return out
+}
+
+// `path` sans son dernier composant (le texte d'origine est conservé, barres
+// finales de la coupure retirées) ; `/a` a pour parent `/`, `a` a pour parent
+// `""`. `None` pour `""`, `/`, `.` (aucun composant) : une boucle `parent`
+// termine toujours.
+fn parent(path: &str) -> Option<string> {
+    let last: Span = last_span(path)?
+    let mut end: usize = last.start
+    while end > 0 && text::byte_at(path, end - 1) == 47 {
+        end -= 1
+    }
+    if end == 0 && is_absolute(path) {
+        return Some(String.from("/"))
+    }
+    return Some(text::substring(path, 0, end))
+}
+
+// Dernier composant, sauf `..` (qui n'est pas un nom) ; `None` pour `""`, `/`.
+// `a/b/` donne `b`, `a/.` donne `a`.
+fn file_name(path: &str) -> Option<string> {
+    let last: Span = last_span(path)?
+    if is_parent_span(path, &last) {
+        return None
+    }
+    return Some(text::substring(path, last.start, last.end))
+}
+
+// Indice du dernier `.` d'un nom, sauf s'il est en tête (`.bashrc` n'a pas
+// d'extension) ; `name` est un nom sans `/`.
+fn dot_index(name: &str) -> Option<usize> {
+    let mut i: usize = mem.str_len(name)
+    while i > 1 {
+        i -= 1
+        if text::byte_at(name, i) == 46 {
+            return Some(i)
+        }
+    }
+    return None
+}
+
+// Nom de fichier sans sa dernière extension : `archive.tar.gz` donne
+// `archive.tar`, `.bashrc` reste `.bashrc`, `foo.` donne `foo`.
+fn stem(path: &str) -> Option<string> {
+    let name: string = file_name(path)?
+    match dot_index(&name) {
+        Some(at) => { return Some(text::substring(&name, 0, at)) },
+        None => { return Some(name) },
+    }
+    return None
+}
+
+// Dernière extension du nom, sans le point : `archive.tar.gz` donne `gz`,
+// `foo.` donne `""`, `.bashrc` et `Makefile` donnent `None`.
+fn extension(path: &str) -> Option<string> {
+    let name: string = file_name(path)?
+    match dot_index(&name) {
+        Some(at) => { return Some(text::substring(&name, at + 1, mem.str_len(&name))) },
+        None => { return None },
+    }
+    return None
+}
+
+// Remplace l'extension du nom de fichier (ou l'ajoute) ; `ext` vide la retire.
+// `ext` s'écrit sans point et sans `/` (inséré tel quel). Sans nom de fichier
+// (`""`, `/`, `..`), `path` est rendu inchangé. Les barres finales sont perdues.
+fn with_extension(path: &str, ext: &str) -> string {
+    match last_span(path) {
+        Some(last) => {
+            if !is_parent_span(path, &last) {
+                let name: string = text::substring(path, last.start, last.end)
+                let mut cut: usize = mem.str_len(&name)
+                match dot_index(&name) {
+                    Some(at) => { cut = at },
+                    None => {},
+                }
+                let mut out = StringBuilder::new()
+                push_range(&mut out, path, 0, last.start)
+                push_range(&mut out, &name, 0, cut)
+                if mem.str_len(ext) > 0 {
+                    out.push_byte(46)
+                    out.push_str(ext)
+                }
+                return out.to_string()
+            }
+        },
+        None => {},
+    }
+    return String.from(path)
+}
+
+// Remplace le dernier composant par `name` (inséré tel quel) ; sans nom de
+// fichier (`""`, `/`, `..`), `name` est ajouté comme par `join`. Les barres
+// finales sont perdues.
+fn with_file_name(path: &str, name: &str) -> string {
+    match last_span(path) {
+        Some(last) => {
+            if !is_parent_span(path, &last) {
+                let mut out = StringBuilder::new()
+                push_range(&mut out, path, 0, last.start)
+                out.push_str(name)
+                return out.to_string()
+            }
+        },
+        None => {},
+    }
+    return join(path, name)
+}
+
+// Résout `.` et `..` sans toucher au disque, supprime les barres répétées et
+// finales. Un `..` au-dessus de la racine d'un chemin absolu est ignoré ; un
+// chemin relatif garde les `..` de tête (`a/../..` donne `..`). Le résultat
+// d'un chemin relatif vide est `.`, celui d'un chemin absolu vide `/`.
+// Les liens symboliques ne sont pas pris en compte : `a/link/..` n'est pas
+// forcément `a`.
+fn normalize(path: &str) -> string {
+    let absolute: bool = is_absolute(path)
+    let parts: Vec<Span> = spans(path)
+    let mut kept: Vec<Span> = Vec::new()
+    let mut i: usize = 0
+    while i < parts.len() {
+        let s: &Span = parts.get(i)
+        if is_parent_span(path, s) {
+            let mut climb = false
+            if kept.len() > 0 {
+                let top: &Span = kept.get(kept.len() - 1)
+                climb = !is_parent_span(path, top)
+            }
+            if climb {
+                kept.pop()
+            } else if !absolute {
+                kept.push(Span { start: s.start, end: s.end })
+            }
+        } else {
+            kept.push(Span { start: s.start, end: s.end })
+        }
+        i += 1
+    }
+    let mut out = StringBuilder::new()
+    if absolute {
+        out.push_byte(47)
+    }
+    let mut j: usize = 0
+    while j < kept.len() {
+        let s: &Span = kept.get(j)
+        if j > 0 {
+            out.push_byte(47)
+        }
+        push_range(&mut out, path, s.start, s.end)
+        j += 1
+    }
+    if kept.len() == 0 && !absolute {
+        out.push_byte(46)
+    }
+    return out.to_string()
+}
+
+// Chemin qui reste quand on retire le préfixe `prefix`, composant par
+// composant (sans normaliser : `/ab` ne commence pas par `/a`, `a/./b`
+// commence par `a`). `""` si les deux sont égaux ; `None` si `prefix` n'est
+// pas un préfixe. Un préfixe vide convient à tout chemin.
+fn strip_prefix(path: &str, prefix: &str) -> Option<string> {
+    let have: Vec<string> = components(path)
+    let want: Vec<string> = components(prefix)
+    if want.len() > have.len() {
+        return None
+    }
+    let mut i: usize = 0
+    while i < want.len() {
+        let a: &string = have.get(i)
+        let b: &string = want.get(i)
+        if a != b {
+            return None
+        }
+        i += 1
+    }
+    return Some(join_components(&have, want.len()))
+}
+
+// Vrai si `prefix` est un préfixe de `path` composant par composant.
+fn starts_with(path: &str, prefix: &str) -> bool {
+    return strip_prefix(path, prefix).is_some()
+}
+
+// Chemin pour aller de `base` à `path` (comme `relpath`), lexicalement :
+// `relative_to("/a/b", "/a/c/d")` donne `../c/d`, deux chemins égaux donnent
+// `.`. Les deux sont normalisés d'abord. `None` si l'un est absolu et l'autre
+// non, ou si `base` garde des `..` que `path` n'a pas (on ne sait pas où
+// aller sans connaître le répertoire courant).
+fn relative_to(base: &str, path: &str) -> Option<string> {
+    let nb: string = normalize(base)
+    let np: string = normalize(path)
+    if is_absolute(&nb) != is_absolute(&np) {
+        return None
+    }
+    let from: Vec<string> = components(&nb)
+    let to: Vec<string> = components(&np)
+    let mut common: usize = 0
+    while common < from.len() && common < to.len() {
+        let a: &string = from.get(common)
+        let b: &string = to.get(common)
+        if a != b {
+            break
+        }
+        common += 1
+    }
+    let mut steps: Vec<string> = Vec::new()
+    let mut i: usize = common
+    while i < from.len() {
+        let part: &string = from.get(i)
+        if part == ".." {
+            return None
+        }
+        steps.push(String.from(".."))
+        i += 1
+    }
+    let mut j: usize = common
+    while j < to.len() {
+        steps.push(String.from(to.get(j)))
+        j += 1
+    }
+    if steps.len() == 0 {
+        return Some(String.from("."))
+    }
+    return Some(join_components(&steps, 0))
+}
+
+// Vrai si `path` désigne un emplacement sous le répertoire où on le joint :
+// relatif, sans octet NUL, et sans `..` qui remonte au-dessus de son point de
+// départ (`a/../b` oui, `a/../../b` et `..` non). Utile pour confiner l'URL d'un
+// serveur de fichiers statiques ; la vérification est lexicale, un lien
+// symbolique dans le répertoire servi reste une sortie possible. `""` est sûr.
+fn is_safe_relative(path: &str) -> bool {
+    if is_absolute(path) {
+        return false
+    }
+    let total: usize = mem.str_len(path)
+    let mut i: usize = 0
+    while i < total {
+        if text::byte_at(path, i) == 0 {
+            return false
+        }
+        i += 1
+    }
+    let parts: Vec<Span> = spans(path)
+    let mut depth: i64 = 0
+    let mut k: usize = 0
+    while k < parts.len() {
+        let s: &Span = parts.get(k)
+        if is_parent_span(path, s) {
+            depth -= 1
+            if depth < 0 {
+                return false
+            }
+        } else {
+            depth += 1
+        }
+        k += 1
+    }
+    return true
+}
+
+// Répertoire personnel (`$HOME`) ; `None` si la variable est absente ou vide.
+fn home_dir() -> Option<string> {
+    match env::var("HOME") {
+        Some(home) => {
+            if mem.str_len(&home) > 0 {
+                return Some(home)
+            }
+        },
+        None => {},
+    }
+    return None
+}
+
+// Répertoire temporaire : `$TMPDIR` s'il est défini et non vide, sinon `/tmp`.
+fn temp_dir() -> string {
+    match env::var("TMPDIR") {
+        Some(dir) => {
+            if mem.str_len(&dir) > 0 {
+                return dir
+            }
+        },
+        None => {},
+    }
+    return String.from("/tmp")
+}

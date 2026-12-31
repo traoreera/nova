@@ -1,0 +1,52 @@
+// Bibliothèque standard NOVA — chargé automatiquement par le compilateur
+// comme module `std`. Les `mod` ci-dessous déclarent les modules disponibles ;
+// leurs `impl` sont enregistrés globalement, donc les méthodes sont
+// utilisables sans `use` (effet prélude). Les fonctions et types libres
+// s'importent par `use std::<module>` ou un chemin qualifié `std::<module>::nom`.
+//
+// `collections` (`Vec`, `VecDeque`, `HashMap`) et `text` (`StringBuilder`) sont
+// implémentés au-dessus de `mem.*` ; `io` (erreurs, entrée standard),
+// `filesystem`, `process`, `env` (arguments), `threading` et `networking`
+// passent par la libc, déclarée dans leur sous-module interne `sys`
+// (`<module>/sys.nx`), et par leur unité C compagnon (`<module>/mod.c`,
+// nova.md §23.20, compilée et liée par `nova build`), déclarée dans leur
+// propre `mod.nx`. `crypto` (SHA-2, HMAC, nova.md §23.21) est en NOVA pur.
+
+mod core;
+mod cmp;
+mod boxed;
+mod math;
+mod collections;
+mod iter;
+mod io;
+mod env;
+mod filesystem;
+mod process;
+mod networking;
+mod aio;
+mod time;
+mod encoding;
+mod url;
+mod http;
+mod json;
+mod websocket;
+mod random;
+mod hash;
+mod uuid;
+mod signal;
+mod path;
+mod log;
+mod cli;
+mod csv;
+mod toml;
+mod compress;
+mod tls;
+mod sqlite;
+mod postgres;
+mod mysql;
+mod threading;
+mod crypto;
+mod text;
+mod regex;
+mod fmt;
+mod unicode;

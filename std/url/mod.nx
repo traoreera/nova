@@ -1,0 +1,358 @@
+// URL : analyse, reconstruction et paramètres de requête (RFC 3986, nova.md
+// §23.28).
+//
+//   use std::url::Url;
+//   match Url::parse("http://exemple.org:8080/a/b?x=1&y=a%20b#haut") {
+//       Ok(u) => { print(u.host, u.port, u.path, u.query_get("y")) },
+//       Err(e) => { print(e.message()) },
+//   }
+//
+// `Url` couvre les URL absolues à autorité (`schéma://hôte[:port]/chemin`).
+// Les parties sont gardées telles qu'écrites (pourcent-encodées) ; les
+// paramètres de requête sont décodés à la demande. Le nom d'hôte garde sa
+// casse ; un hôte IPv6 s'écrit `[::1]` et est rangé sans crochets.
+
+use std::collections::vec::Vec;
+use std::encoding;
+use std::text;
+use std::text::StringBuilder;
+
+enum UrlError {
+    Empty,
+    MissingScheme,
+    InvalidScheme,
+    MissingHost,
+    InvalidPort,
+    InvalidHost,
+}
+
+impl UrlError {
+    fn message(&self) -> string {
+        match self {
+            Empty => { return String.from("URL vide") },
+            MissingScheme => { return String.from("schéma manquant (attendu `schéma://`)") },
+            InvalidScheme => { return String.from("schéma invalide") },
+            MissingHost => { return String.from("hôte manquant") },
+            InvalidPort => { return String.from("port invalide (0 à 65535)") },
+            InvalidHost => { return String.from("hôte invalide") },
+        }
+    }
+}
+
+struct Url {
+    scheme: string,
+    host: string,
+    // Port écrit, sinon celui du schéma (`http` 80, `https` 443, `ws` 80,
+    // `wss` 443, `ftp` 21), sinon 0.
+    port: u16,
+    // Commence par `/` (vaut `/` si l'URL n'en a pas).
+    path: string,
+    // Sans le `?` ; vide si absent.
+    query: string,
+    // Sans le `#` ; vide si absent.
+    fragment: string,
+}
+
+// Une paire `nom=valeur` d'une requête, décodée.
+struct Param {
+    name: string,
+    value: string,
+}
+
+// Port par défaut du schéma, 0 s'il n'est pas connu.
+fn default_port(scheme: &str) -> u16 {
+    if scheme == "http" || scheme == "ws" {
+        return 80
+    }
+    if scheme == "https" || scheme == "wss" {
+        return 443
+    }
+    if scheme == "ftp" {
+        return 21
+    }
+    return 0
+}
+
+fn scheme_valid(scheme: &str) -> bool {
+    let count: usize = mem.str_len(scheme)
+    if count == 0 {
+        return false
+    }
+    let mut i: usize = 0
+    while i < count {
+        let byte: u8 = text::byte_at(scheme, i)
+        let letter: bool = (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90)
+        let other: bool = (byte >= 48 && byte <= 57) || byte == 43 || byte == 45 || byte == 46
+        if !letter && (i == 0 || !other) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn host_valid(host: &str) -> bool {
+    let count: usize = mem.str_len(host)
+    let mut i: usize = 0
+    while i < count {
+        let byte: u8 = text::byte_at(host, i)
+        // espace, `/`, `?`, `#`, `@`, `[`, `]` et caractères de contrôle interdits
+        if byte <= 32 || byte == 47 || byte == 63 || byte == 35 || byte == 64 || byte == 91 || byte == 93 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+impl Url {
+    // Analyse une URL absolue à autorité.
+    fn parse(input: &str) -> Result<Url, UrlError> {
+        let total: usize = mem.str_len(input)
+        if total == 0 {
+            return Err(UrlError::Empty)
+        }
+        let marker = text::find(input, "://")
+        if marker.is_none() {
+            return Err(UrlError::MissingScheme)
+        }
+        let at: usize = marker.unwrap()
+        let raw_scheme: string = text::substring(input, 0, at)
+        let scheme: string = text::to_lowercase(&raw_scheme)
+        if !scheme_valid(&scheme) {
+            return Err(UrlError::InvalidScheme)
+        }
+        let mut rest: string = text::substring(input, at + 3, total)
+
+        // fragment, puis requête, puis chemin : du plus à droite au plus à gauche
+        let mut fragment: string = String.from("")
+        match text::find(&rest, "#") {
+            Some(hash) => {
+                fragment = text::substring(&rest, hash + 1, mem.str_len(&rest))
+                rest = text::substring(&rest, 0, hash)
+            },
+            None => {},
+        }
+        let mut query: string = String.from("")
+        match text::find(&rest, "?") {
+            Some(mark) => {
+                query = text::substring(&rest, mark + 1, mem.str_len(&rest))
+                rest = text::substring(&rest, 0, mark)
+            },
+            None => {},
+        }
+        let mut path: string = String.from("/")
+        match text::find(&rest, "/") {
+            Some(slash) => {
+                path = text::substring(&rest, slash, mem.str_len(&rest))
+                rest = text::substring(&rest, 0, slash)
+            },
+            None => {},
+        }
+
+        // `rest` est l'autorité : [infos@]hôte[:port]
+        match text::find(&rest, "@") {
+            Some(arobase) => { rest = text::substring(&rest, arobase + 1, mem.str_len(&rest)) },
+            None => {},
+        }
+        let mut host: string = String.from("")
+        let mut port_text: string = String.from("")
+        let mut has_port = false
+        if text::starts_with(&rest, "[") {
+            match text::find(&rest, "]") {
+                Some(close) => {
+                    host = text::substring(&rest, 1, close)
+                    let after: string = text::substring(&rest, close + 1, mem.str_len(&rest))
+                    if mem.str_len(&after) > 0 {
+                        if !text::starts_with(&after, ":") {
+                            return Err(UrlError::InvalidHost)
+                        }
+                        port_text = text::substring(&after, 1, mem.str_len(&after))
+                        has_port = true
+                    }
+                },
+                None => { return Err(UrlError::InvalidHost) },
+            }
+        } else {
+            match text::find(&rest, ":") {
+                Some(colon) => {
+                    host = text::substring(&rest, 0, colon)
+                    port_text = text::substring(&rest, colon + 1, mem.str_len(&rest))
+                    has_port = true
+                },
+                None => { host = text::substring(&rest, 0, mem.str_len(&rest)) },
+            }
+            if !host_valid(&host) {
+                return Err(UrlError::InvalidHost)
+            }
+        }
+        if mem.str_len(&host) == 0 {
+            return Err(UrlError::MissingHost)
+        }
+        let mut port: u16 = default_port(&scheme)
+        if has_port {
+            let parsed = text::parse_i64(&port_text)
+            if parsed.is_none() {
+                return Err(UrlError::InvalidPort)
+            }
+            let number: i64 = parsed.unwrap()
+            if number < 0 || number > 65535 {
+                return Err(UrlError::InvalidPort)
+            }
+            port = try_as<u16>(number).unwrap()
+        }
+        return Ok(Url { scheme: scheme, host: host, port: port, path: path, query: query, fragment: fragment })
+    }
+
+    // `hôte` ou `hôte:port` (port omis s'il est celui du schéma ; hôte IPv6
+    // remis entre crochets).
+    fn authority(&self) -> string {
+        let mut out = StringBuilder::new()
+        if text::contains(&self.host, ":") {
+            out.push_byte(91)
+            out.push_str(&self.host)
+            out.push_byte(93)
+        } else {
+            out.push_str(&self.host)
+        }
+        if self.port != default_port(&self.scheme) {
+            out.push_byte(58)
+            let digits: string = text::from_i64(self.port as i64)
+            out.push_str(&digits)
+        }
+        return out.to_string()
+    }
+
+    // `chemin?requête` : la cible d'une requête HTTP.
+    fn target(&self) -> string {
+        let mut out = StringBuilder::new()
+        out.push_str(&self.path)
+        if mem.str_len(&self.query) > 0 {
+            out.push_byte(63)
+            out.push_str(&self.query)
+        }
+        return out.to_string()
+    }
+
+    // L'URL complète, normalisée (schéma en minuscules, port par défaut omis).
+    fn to_string(&self) -> string {
+        let mut out = StringBuilder::new()
+        out.push_str(&self.scheme)
+        out.push_str("://")
+        let authority: string = self.authority()
+        let target: string = self.target()
+        out.push_str(&authority)
+        out.push_str(&target)
+        if mem.str_len(&self.fragment) > 0 {
+            out.push_byte(35)
+            out.push_str(&self.fragment)
+        }
+        return out.to_string()
+    }
+
+    // Paramètres de la requête, décodés, dans l'ordre.
+    fn query_params(&self) -> Vec<Param> {
+        return parse_query(&self.query)
+    }
+
+    // Valeur décodée du premier paramètre nommé `name`.
+    fn query_get(&self, name: &str) -> Option<string> {
+        return query_value(&self.query, name)
+    }
+}
+
+// Cible d'une requête HTTP (`/chemin?requête`), sans le fragment.
+struct Target {
+    path: string,
+    query: string,
+}
+
+// Sépare `/chemin?requête` ; le fragment éventuel est ignoré.
+fn parse_target(target: &str) -> Target {
+    let mut rest: string = String.from(target)
+    match text::find(&rest, "#") {
+        Some(hash) => { rest = text::substring(&rest, 0, hash) },
+        None => {},
+    }
+    match text::find(&rest, "?") {
+        Some(mark) => {
+            let query: string = text::substring(&rest, mark + 1, mem.str_len(&rest))
+            let path: string = text::substring(&rest, 0, mark)
+            return Target { path: path, query: query }
+        },
+        None => {},
+    }
+    return Target { path: rest, query: String.from("") }
+}
+
+// Découpe `a=1&b=x%20y` en paires décodées (`+` = espace). Un `%` mal formé
+// laisse le texte tel quel ; une paire sans `=` a une valeur vide ; les
+// paires vides sont ignorées.
+fn parse_query(query: &str) -> Vec<Param> {
+    let mut params: Vec<Param> = Vec::new()
+    if mem.str_len(query) == 0 {
+        return params
+    }
+    let pieces: Vec<string> = text::split(query, "&")
+    let mut i: usize = 0
+    while i < pieces.len() {
+        let piece: &string = pieces.get(i)
+        if mem.str_len(piece) > 0 {
+            let mut raw_name: string = String.from(piece)
+            let mut raw_value: string = String.from("")
+            match text::find(piece, "=") {
+                Some(equal) => {
+                    raw_name = text::substring(piece, 0, equal)
+                    raw_value = text::substring(piece, equal + 1, mem.str_len(piece))
+                },
+                None => {},
+            }
+            let name: string = decode_part(&raw_name)
+            let value: string = decode_part(&raw_value)
+            params.push(Param { name: name, value: value })
+        }
+        i += 1
+    }
+    return params
+}
+
+fn decode_part(part: &str) -> string {
+    match encoding::percent_decode_form(part) {
+        Some(decoded) => { return decoded },
+        None => { return String.from(part) },
+    }
+    return String.from(part)
+}
+
+// Valeur décodée du premier paramètre `name` de `query`.
+fn query_value(query: &str, name: &str) -> Option<string> {
+    let params: Vec<Param> = parse_query(query)
+    let mut i: usize = 0
+    while i < params.len() {
+        let param: &Param = params.get(i)
+        if param.name == name {
+            return Some(String.from(&param.value))
+        }
+        i += 1
+    }
+    return None
+}
+
+// Construit `a=1&b=x%20y` à partir de paires (encodées).
+fn build_query(params: &Vec<Param>) -> string {
+    let mut out = StringBuilder::new()
+    let mut i: usize = 0
+    while i < params.len() {
+        let param: &Param = params.get(i)
+        if i > 0 {
+            out.push_byte(38)
+        }
+        let name: string = encoding::percent_encode(&param.name)
+        let value: string = encoding::percent_encode(&param.value)
+        out.push_str(&name)
+        out.push_byte(61)
+        out.push_str(&value)
+        i += 1
+    }
+    return out.to_string()
+}

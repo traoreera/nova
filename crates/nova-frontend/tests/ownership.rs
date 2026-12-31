@@ -5,7 +5,7 @@ use nova_frontend::source::SourceFile;
 use nova_frontend::types;
 
 fn check(source: &str) -> Vec<String> {
-    let file = SourceFile::new("test.nova", source.to_string());
+    let file = SourceFile::new("test.nx", source.to_string());
     let output = parse(&file);
     assert!(
         output.diagnostics.is_empty(),
@@ -20,7 +20,7 @@ fn check(source: &str) -> Vec<String> {
 }
 
 fn check_drops(source: &str) -> Vec<Vec<String>> {
-    let file = SourceFile::new("test.nova", source.to_string());
+    let file = SourceFile::new("test.nx", source.to_string());
     let output = parse(&file);
     assert!(output.diagnostics.is_empty());
     analyze(&file, &output.file, None, None)
@@ -31,7 +31,7 @@ fn check_drops(source: &str) -> Vec<Vec<String>> {
 }
 
 fn check_typed(source: &str) -> Vec<String> {
-    let file = SourceFile::new("test.nova", source.to_string());
+    let file = SourceFile::new("test.nx", source.to_string());
     let output = parse(&file);
     assert!(
         output.diagnostics.is_empty(),
@@ -561,6 +561,78 @@ fn main() -> i64 {
     while x < 10i64 {
         *r = *r + 1i64
         x = x + 1i64
+    }
+    return x
+}
+"#,
+    );
+    assert!(errors.iter().any(|e| e.contains("emprunté")), "{errors:?}");
+}
+
+#[test]
+fn emprunt_declare_dans_une_boucle_meurt_a_son_dernier_usage() {
+    // `nova.md` §23.19 : une liaison déclarée dans le corps d'une boucle
+    // est neuve à chaque itération ; son emprunt finit à son dernier
+    // usage, la mutation qui suit dans la même itération est acceptée
+    let errors = check_typed(
+        r#"
+fn main() -> i64 {
+    let mut x = 1i64
+    let mut i = 0i64
+    while i < 3i64 {
+        let r = &x
+        let v = *r
+        x = v + 1i64
+        i = i + 1i64
+    }
+    return x
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn emprunt_pris_avant_une_boucle_meurt_apres_la_boucle() {
+    // un usage dans une boucle prolonge l'emprunt jusqu'à la fin de cette
+    // boucle seulement : la mutation qui suit la boucle est acceptée
+    let errors = check_typed(
+        r#"
+fn main() -> i64 {
+    let mut x = 1i64
+    let r = &x
+    let mut i = 0i64
+    let mut s = 0i64
+    while i < 3i64 {
+        s = s + *r
+        i = i + 1i64
+    }
+    x = s
+    return x
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn emprunt_de_boucle_externe_reste_vivant_dans_une_boucle_interne() {
+    // `r`, déclaré dans la boucle externe, est lu dans la boucle
+    // interne : il reste vivant pendant toute la boucle interne
+    let errors = check_typed(
+        r#"
+fn main() -> i64 {
+    let mut x = 1i64
+    let mut i = 0i64
+    while i < 3i64 {
+        let r = &mut x
+        let mut j = 0i64
+        while j < 2i64 {
+            x = 5i64
+            *r = *r + 1i64
+            j = j + 1i64
+        }
+        i = i + 1i64
     }
     return x
 }
@@ -1709,4 +1781,541 @@ fn main() {
 "#,
     );
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Motifs empruntés : `match` sur `&E` / `&mut E` lie des références vers les
+// champs ; le sujet reste emprunté tant qu'une liaison est vivante.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn motif_emprunte_accepte_lecture_puis_modification_apres_le_match() {
+    let errors = check_typed(
+        r#"
+fn main() -> i32 {
+    let mut o: Option<i64> = Some(1)
+    match &o {
+        Some(v) => { print(*v) }
+        None => {}
+    }
+    o = None
+    match &mut o {
+        Some(v) => { *v = 5 }
+        None => { o = Some(9) }
+    }
+    return 0
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn motif_emprunte_mutable_interdit_d_affecter_le_sujet() {
+    let errors = check_typed(
+        r#"
+fn main() -> i32 {
+    let mut o: Option<i64> = Some(1)
+    match &mut o {
+        Some(v) => {
+            o = None
+            *v = 2
+        }
+        None => {}
+    }
+    return 0
+}
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("affectation de 'o' pendant qu'il est emprunté")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn motif_emprunte_partage_interdit_d_affecter_le_sujet() {
+    let errors = check_typed(
+        r#"
+fn main() -> i32 {
+    let mut o: Option<i64> = Some(1)
+    match &o {
+        Some(v) => {
+            o = None
+            print(*v)
+        }
+        None => {}
+    }
+    return 0
+}
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("affectation de 'o' pendant qu'il est emprunté")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn motif_emprunte_partage_interdit_d_ecrire_a_travers_la_liaison() {
+    let errors = check_typed(
+        r#"
+fn main() -> i32 {
+    let o: Option<i64> = Some(1)
+    match &o {
+        Some(v) => { *v = 3 }
+        None => {}
+    }
+    return 0
+}
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("affectation à travers une référence non mutable")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn motif_emprunte_ne_laisse_pas_fuir_une_reference_vers_une_locale() {
+    let errors = check_typed(
+        r#"
+fn f() -> &i64 {
+    let o: Option<i64> = Some(1)
+    match &o {
+        Some(v) => { return v }
+        None => {}
+    }
+    panic("x")
+}
+"#,
+    );
+    assert!(!errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn comparer_deux_string_ne_les_deplace_pas() {
+    let errs = check(
+        r#"
+fn main() {
+    let a: string = String.from("a")
+    let b: string = String.from("b")
+    let same = a == b
+    let before = a < b
+    print(a, b, same, before)
+}
+"#,
+    );
+    assert!(errs.is_empty(), "{errs:?}");
+}
+
+#[test]
+fn vue_str_d_une_string_la_garde_empruntee() {
+    let errs = check(
+        r#"
+fn take(s: string) {
+}
+
+fn main() {
+    let s: string = String.from("a")
+    let v: &str = &s
+    take(s)
+    print(v)
+}
+"#,
+    );
+    assert!(
+        errs.iter().any(|e| e.contains("emprunt")),
+        "déplacer `s` pendant que la vue vit doit être refusé : {errs:?}"
+    );
+}
+
+#[test]
+fn garde_de_match_ne_peut_pas_deplacer() {
+    let errs = check_typed(
+        r#"
+fn consume(s: string) -> bool {
+    return true
+}
+
+fn f(o: Option<string>) {
+    match o {
+        Some(s) if consume(s) => print(1)
+        _ => print(0)
+    }
+}
+"#,
+    );
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("la garde d'un bras ne peut pas déplacer 's'")),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn garde_qui_lit_puis_corps_qui_deplace_est_accepte() {
+    let errs = check_typed(
+        r#"
+fn consume(s: string) -> bool {
+    return true
+}
+
+fn f(o: Option<string>) {
+    match o {
+        Some(s) if s == "x" => {
+            consume(s)
+        }
+        Some(s) => print(s)
+        None => print(0)
+    }
+}
+"#,
+    );
+    assert!(errs.is_empty(), "{errs:?}");
+}
+
+// §23.9 — réemprunt implicite d'un `&mut` passé en argument
+
+const ACC: &str = r#"
+struct Acc {
+    n: i64
+}
+
+fn add(a: &mut Acc, k: i64) {
+    a.n = a.n + k
+}
+
+fn both(a: &mut Acc, b: &mut Acc) {
+    a.n = b.n
+}
+
+fn pass<'a>(a: &'a mut Acc) -> &'a mut Acc {
+    return a
+}
+"#;
+
+#[test]
+fn reference_mutable_passee_en_argument_est_reempruntee() {
+    let errs = check_typed(&format!(
+        "{ACC}
+fn f(a: &mut Acc) {{
+    add(a, 1)
+    add(a, 2)
+    a.n = a.n + 1
+}}
+"
+    ));
+    assert!(errs.is_empty(), "{errs:?}");
+}
+
+#[test]
+fn reemprunt_dans_les_bras_d_un_match() {
+    let errs = check_typed(&format!(
+        "{ACC}
+fn f(a: &mut Acc, o: &Option<i64>) {{
+    match o {{
+        Some(v) => {{
+            add(a, *v)
+            add(a, 1)
+        }}
+        None => add(a, 0)
+    }}
+    add(a, 5)
+}}
+"
+    ));
+    assert!(errs.is_empty(), "{errs:?}");
+}
+
+#[test]
+fn meme_reference_mutable_passee_deux_fois_reste_refusee() {
+    let errs = check_typed(&format!(
+        "{ACC}
+fn f(a: &mut Acc) {{
+    both(a, a)
+}}
+"
+    ));
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("utilisation de 'a' après son déplacement")),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn reference_mutable_rendue_par_l_appel_reste_un_deplacement() {
+    let errs = check_typed(&format!(
+        "{ACC}
+fn f(a: &mut Acc) {{
+    let r = pass(a)
+    add(a, 1)
+    r.n = 2
+}}
+"
+    ));
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("utilisation de 'a' après son déplacement")),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn deplacement_dans_une_branche_qui_quitte_la_fonction_est_accepte() {
+    // la branche `if` sort toujours de la fonction : après le `if`, `s`
+    // n'a pas été déplacé sur le chemin qui continue
+    let errors = check(
+        r#"
+fn make() -> string { return "" }
+fn consume(s: string) {}
+fn f(c: bool) -> i32 {
+    let s = make()
+    if c {
+        consume(s)
+        return 1
+    }
+    consume(s)
+    return 0
+}
+fn g(c: i32) {
+    let s = make()
+    match c {
+        0 => {
+            consume(s)
+            panic("zéro")
+        }
+        _ => {}
+    }
+    consume(s)
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn deplacement_dans_une_branche_qui_continue_reste_une_erreur() {
+    let errors = check(
+        r#"
+fn make() -> string { return "" }
+fn consume(s: string) {}
+fn f(c: bool) {
+    let s = make()
+    while c {
+        if c {
+            consume(s)
+            break
+        }
+    }
+    consume(s)
+}
+fn g(c: bool) {
+    let s = make()
+    if c {
+        consume(s)
+    }
+    consume(s)
+}
+"#,
+    );
+    assert_eq!(errors.len(), 2, "{errors:?}");
+}
+
+// ----- itérateurs génériques (nova.md §23.47) -----
+
+const SOURCE_GENERIQUE: &str = r#"
+interface Source<T> {
+    fn next(&mut self) -> Option<T>
+}
+
+struct Tour<I, A> {
+    inner: I,
+    compte: usize,
+}
+"#;
+
+#[test]
+fn sortie_generique_par_valeur_ne_retient_pas_le_receveur() {
+    // `self.inner.next()` rend `Option<A>` : `x` ne tient pas `self` emprunté,
+    // le corps du bras peut lire et écrire `self.compte`
+    let source = format!(
+        "{SOURCE_GENERIQUE}{}",
+        r#"
+impl<I: Source<A>, A> Tour<I, A> {
+    fn avancer(&mut self) -> Option<A> {
+        match self.inner.next() {
+            Some(x) => {
+                let n: usize = self.compte
+                self.compte = n + 1
+                return Some(x)
+            },
+            None => { return None },
+        }
+        return None
+    }
+}
+"#
+    );
+    let errors = check_typed(&source);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn deux_appels_successifs_a_travers_une_borne_sont_acceptes() {
+    // le premier résultat reste vivant pendant le second appel : l'emprunt de
+    // `self.gauche` ne l'accompagne pas
+    let errors = check_typed(
+        r#"
+interface Source<T> {
+    fn next(&mut self) -> Option<T>
+}
+
+struct Couple<I, J, A, B> {
+    gauche: I,
+    droite: J,
+}
+
+impl<I: Source<A>, J: Source<B>, A, B> Couple<I, J, A, B> {
+    fn deux(&mut self) -> Option<A> {
+        match self.gauche.next() {
+            Some(a) => {
+                match self.droite.next() {
+                    Some(_) => { return Some(a) },
+                    None => { return None },
+                }
+            },
+            None => { return None },
+        }
+        return None
+    }
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn sortie_structuree_garde_l_emprunt_du_receveur() {
+    // `iter()` rend un type nommé qui garde un `&Vec<T>` : le vecteur reste
+    // emprunté tant que l'itérateur vit
+    let errors = check_typed(
+        r#"
+struct Vue<T> {
+    items: &Vec<T>,
+}
+
+struct Vec<T> {
+    ptr: *mut T,
+    len: usize,
+}
+
+impl<T> Vec<T> {
+    fn vue(&self) -> Vue<T> {
+        return Vue { items: self }
+    }
+
+    fn ajouter(&mut self, v: T) {}
+}
+
+fn f(v: Vec<i64>) {
+    let mut v = v
+    let vue = v.vue()
+    v.ajouter(1)
+    let reste = vue
+}
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("emprunté")),
+        "emprunt attendu : {errors:?}"
+    );
+}
+
+#[test]
+fn champ_receveur_sans_reference_ne_retient_pas_l_argument() {
+    // `p` est une référence, mais le champ receveur `vus: Tas<string>` ne
+    // peut contenir aucune référence : `String.from(&nom)` n'emprunte plus
+    // `nom` une fois l'appel fini, et `nom` peut être déplacé ensuite
+    let errors = check_typed(
+        r#"
+struct Tas<T> {
+    ptr: *mut T,
+    len: usize,
+}
+
+impl<T> Tas<T> {
+    fn ajouter(&mut self, v: T) {
+        unsafe {
+            mem.write(self.ptr, self.len, v)
+        }
+    }
+}
+
+struct Registre {
+    vus: Tas<string>,
+    noms: Tas<string>,
+}
+
+fn enregistrer(p: &mut Registre, nom: string) {
+    p.vus.ajouter(String.from(&nom))
+    p.noms.ajouter(nom)
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn reference_vers_un_self_par_valeur_generique_est_refusee() {
+    // `self` passé par valeur est détruit au retour : `&self.x` pointerait dans
+    // une pile morte, même quand `T` pourrait porter des références (§22.8)
+    let errors = check_typed(
+        r#"
+struct W<T> {
+    x: T,
+}
+
+impl<T> W<T> {
+    fn mauvais(self) -> &T {
+        return &self.x
+    }
+}
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("ne provient pas d'une durée de vie liée à la signature")),
+        "attendu : référence retournée refusée, obtenu {errors:?}"
+    );
+}
+
+#[test]
+fn reference_a_travers_un_champ_reference_d_un_self_par_valeur_reste_acceptee() {
+    // `h.r` est une référence : `&h.r.n` emprunte son référent (durée `'a`),
+    // pas le stockage de `h`
+    let errors = check_typed(
+        r#"
+struct Cible {
+    n: i64,
+}
+
+struct Porteur<'a> {
+    r: &'a Cible,
+}
+
+fn lire<'a>(h: Porteur<'a>) -> &'a i64 {
+    return &h.r.n
+}
+"#,
+    );
+    assert!(errors.is_empty(), "inattendu : {errors:?}");
 }

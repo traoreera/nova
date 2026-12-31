@@ -12,7 +12,7 @@ use nova_frontend::types;
 
 /// Tous les diagnostics (resolve + types + ownership) d'un programme.
 fn diagnostics(source: &str) -> Vec<String> {
-    let file = SourceFile::new("test.nova", source.to_string());
+    let file = SourceFile::new("test.nx", source.to_string());
     let output = parse(&file);
     assert!(
         output.diagnostics.is_empty(),
@@ -598,7 +598,7 @@ fn main() {
 
 /// Diagnostics de `resolve::collect` seuls (les erreurs de déclaration).
 fn declaration(source: &str) -> Vec<String> {
-    let file = SourceFile::new("test.nova", source.to_string());
+    let file = SourceFile::new("test.nx", source.to_string());
     let output = parse(&file);
     assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
     let (_, diags) = resolve::collect(&output.file);
@@ -887,7 +887,7 @@ impl Item {
 
 /// Diagnostics de syntaxe d'un programme (la clause `where` s'analyse au parseur).
 fn syntaxe(source: &str) -> Vec<String> {
-    let file = SourceFile::new("test.nova", source.to_string());
+    let file = SourceFile::new("test.nx", source.to_string());
     parse(&file)
         .diagnostics
         .iter()

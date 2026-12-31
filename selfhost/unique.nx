@@ -1,0 +1,299 @@
+// Noms de liaisons uniques par fonction : port fidèle de
+// `crates/nova-frontend/src/unique.rs` sur l'arène du parseur NOVA.
+//
+// Chaque déclaration redondante d'une fonction est renommée (`x`, puis
+// `x·2`, `x·3`…) et chaque usage (premier segment d'un chemin) pointe vers
+// la déclaration visible. Les méthodes des interfaces ne sont pas visitées,
+// comme côté Rust.
+
+use std::collections::vec::Vec;
+use std::text::StringBuilder;
+use parser::Node;
+use tree::kid;
+use tree::kid_count;
+use tree::kids_of;
+use tree::is;
+use tree::text_of;
+
+// une liaison visible : nom d'origine → nom unique
+struct Entry {
+    original: string,
+    unique: string,
+}
+
+struct Count {
+    name: string,
+    count: usize,
+}
+
+struct Renamer {
+    // pile des liaisons visibles ; `marks` repère le début de chaque portée
+    entries: Vec<Entry>,
+    marks: Vec<usize>,
+    // nombre de déclarations déjà vues par nom d'origine
+    declared: Vec<Count>,
+}
+
+fn uniquify_file(nodes: &mut Vec<Node>, root: usize) {
+    let items = kids_of(&*nodes, root)
+    let mut i: usize = 0
+    while i < items.len() {
+        let item = *items.get(i)
+        if is(&*nodes, item, "Fn") {
+            uniquify_function(nodes, item)
+        } else if is(&*nodes, item, "Impl") {
+            let methods = kids_of(&*nodes, kid(&*nodes, item, 3))
+            let mut j: usize = 0
+            while j < methods.len() {
+                uniquify_function(nodes, *methods.get(j))
+                j += 1
+            }
+        }
+        i += 1
+    }
+}
+
+fn uniquify_function(nodes: &mut Vec<Node>, function: usize) {
+    let mut r = Renamer { entries: Vec::new(), marks: Vec::new(), declared: Vec::new() }
+    r.marks.push(0)
+    let params = kids_of(&*nodes, kid(&*nodes, function, 3))
+    let mut i: usize = 0
+    while i < params.len() {
+        let first = kid(&*nodes, *params.get(i), 0)
+        if is(&*nodes, first, "Receiver") {
+            r.declare_name("self")
+        } else {
+            r.declare(nodes, first)
+        }
+        i += 1
+    }
+    let body = kid(&*nodes, function, 5)
+    if body != 0 {
+        r.block(nodes, body)
+    }
+}
+
+impl Renamer {
+    fn declare_name(&mut self, original: &str) -> string {
+        let mut count: usize = 1
+        let mut found = false
+        let mut i: usize = 0
+        while i < self.declared.len() {
+            let c = self.declared.get_mut(i)
+            if c.name == original {
+                c.count += 1
+                count = c.count
+                found = true
+            }
+            i += 1
+        }
+        if !found {
+            self.declared.push(Count { name: String.from(original), count: 1 })
+        }
+        let mut unique = StringBuilder::new()
+        unique.push_str(original)
+        if count > 1 {
+            unique.push_str("·")
+            tree::push_usize(&mut unique, count)
+        }
+        let name = unique.to_string()
+        let kept = String.from(&name)
+        self.entries.push(Entry { original: String.from(original), unique: kept })
+        return name
+    }
+
+    // renomme l'identifiant `ident` vers son nom unique
+    fn declare(&mut self, nodes: &mut Vec<Node>, ident: usize) {
+        let original = text_of(&*nodes, ident)
+        let unique = self.declare_name(&original)
+        tree::rename(nodes, ident, &unique)
+    }
+
+    fn resolve(&self, original: &str) -> Option<string> {
+        let mut i = self.entries.len()
+        while i > 0 {
+            i -= 1
+            let e = self.entries.get(i)
+            if e.original == original {
+                return Some(String.from(&e.unique))
+            }
+        }
+        return None
+    }
+
+    fn open_scope(&mut self) {
+        self.marks.push(self.entries.len())
+    }
+
+    fn close_scope(&mut self) {
+        let mut mark: usize = 0
+        match self.marks.pop() {
+            Some(m) => {
+                mark = m
+            }
+            None => {}
+        }
+        while self.entries.len() > mark {
+            match self.entries.pop() {
+                Some(_) => {}
+                None => {}
+            }
+        }
+    }
+
+    fn block(&mut self, nodes: &mut Vec<Node>, block: usize) {
+        self.open_scope()
+        let statements = kids_of(&*nodes, block)
+        let mut i: usize = 0
+        while i < statements.len() {
+            self.statement(nodes, *statements.get(i))
+            i += 1
+        }
+        self.close_scope()
+    }
+
+    fn statement(&mut self, nodes: &mut Vec<Node>, s: usize) {
+        if is(&*nodes, s, "Let") {
+            // l'initialiseur voit la liaison précédente de même nom
+            self.expr(nodes, kid(&*nodes, s, 2))
+            self.declare(nodes, kid(&*nodes, s, 0))
+        } else if is(&*nodes, s, "Assign") {
+            self.expr(nodes, kid(&*nodes, s, 0))
+            self.expr(nodes, kid(&*nodes, s, 1))
+        } else if is(&*nodes, s, "Return") {
+            let value = kid(&*nodes, s, 0)
+            if value != 0 {
+                self.expr(nodes, value)
+            }
+        } else if is(&*nodes, s, "If") {
+            self.expr(nodes, kid(&*nodes, s, 0))
+            self.block(nodes, kid(&*nodes, s, 1))
+            let other = kid(&*nodes, s, 2)
+            if other != 0 {
+                if is(&*nodes, other, "Block") {
+                    self.block(nodes, other)
+                } else {
+                    self.statement(nodes, other)
+                }
+            }
+        } else if is(&*nodes, s, "While") {
+            self.expr(nodes, kid(&*nodes, s, 0))
+            self.block(nodes, kid(&*nodes, s, 1))
+        } else if is(&*nodes, s, "For") {
+            self.expr(nodes, kid(&*nodes, s, 1))
+            self.expr(nodes, kid(&*nodes, s, 2))
+            self.open_scope()
+            self.declare(nodes, kid(&*nodes, s, 0))
+            self.block(nodes, kid(&*nodes, s, 3))
+            self.close_scope()
+        } else if is(&*nodes, s, "Match") {
+            self.expr(nodes, kid(&*nodes, s, 0))
+            let arms = kids_of(&*nodes, kid(&*nodes, s, 1))
+            let mut i: usize = 0
+            while i < arms.len() {
+                let arm = *arms.get(i)
+                self.open_scope()
+                self.pattern(nodes, kid(&*nodes, arm, 0))
+                let guard = kid(&*nodes, arm, 1)
+                if guard != 0 {
+                    self.expr(nodes, guard)
+                }
+                let body = kid(&*nodes, arm, 2)
+                if is(&*nodes, body, "Block") {
+                    self.block(nodes, body)
+                } else {
+                    self.expr(nodes, body)
+                }
+                self.close_scope()
+                i += 1
+            }
+        } else if is(&*nodes, s, "Unsafe") {
+            self.block(nodes, kid(&*nodes, s, 0))
+        } else if is(&*nodes, s, "Try") {
+            self.block(nodes, kid(&*nodes, s, 0))
+            let handlers = kids_of(&*nodes, kid(&*nodes, s, 1))
+            let mut i: usize = 0
+            while i < handlers.len() {
+                let handler = *handlers.get(i)
+                self.open_scope()
+                let binding = kid(&*nodes, handler, 1)
+                if binding != 0 {
+                    self.declare(nodes, binding)
+                }
+                self.block(nodes, kid(&*nodes, handler, 2))
+                self.close_scope()
+                i += 1
+            }
+        } else if is(&*nodes, s, "Raise") || is(&*nodes, s, "ExprStmt") {
+            self.expr(nodes, kid(&*nodes, s, 0))
+        }
+    }
+
+    // un `PBind` à initiale majuscule désigne une variante (`None`)
+    fn pattern(&mut self, nodes: &mut Vec<Node>, p: usize) {
+        if is(&*nodes, p, "PBind") {
+            let ident = kid(&*nodes, p, 0)
+            let name = text_of(&*nodes, ident)
+            if !tree::starts_uppercase(&name) {
+                self.declare(nodes, ident)
+            }
+        } else if is(&*nodes, p, "PTuple") {
+            let args = kids_of(&*nodes, kid(&*nodes, p, 1))
+            let mut i: usize = 0
+            while i < args.len() {
+                self.pattern(nodes, *args.get(i))
+                i += 1
+            }
+        } else if is(&*nodes, p, "PStruct") {
+            let fields = kids_of(&*nodes, kid(&*nodes, p, 1))
+            let mut i: usize = 0
+            while i < fields.len() {
+                self.pattern(nodes, kid(&*nodes, *fields.get(i), 1))
+                i += 1
+            }
+        }
+    }
+
+    fn exprs(&mut self, nodes: &mut Vec<Node>, list: usize) {
+        let items = kids_of(&*nodes, list)
+        let mut i: usize = 0
+        while i < items.len() {
+            self.expr(nodes, *items.get(i))
+            i += 1
+        }
+    }
+
+    fn expr(&mut self, nodes: &mut Vec<Node>, e: usize) {
+        if is(&*nodes, e, "EPath") {
+            let path = kid(&*nodes, e, 0)
+            if kid_count(&*nodes, path) > 0 {
+                let first = kid(&*nodes, path, 0)
+                let name = text_of(&*nodes, first)
+                match self.resolve(&name) {
+                    Some(unique) => tree::rename(nodes, first, &unique)
+                    None => {}
+                }
+            }
+        } else if is(&*nodes, e, "Call") {
+            self.expr(nodes, kid(&*nodes, e, 0))
+            self.exprs(nodes, kid(&*nodes, e, 2))
+        } else if is(&*nodes, e, "Member") {
+            self.expr(nodes, kid(&*nodes, e, 0))
+        } else if is(&*nodes, e, "Index") || is(&*nodes, e, "Binary") {
+            self.expr(nodes, kid(&*nodes, e, 0))
+            self.expr(nodes, kid(&*nodes, e, 1))
+        } else if (is(&*nodes, e, "Question") || is(&*nodes, e, "Await") || is(&*nodes, e, "Unary")
+            || is(&*nodes, e, "Borrow") || is(&*nodes, e, "Cast") || is(&*nodes, e, "Paren")) {
+            self.expr(nodes, kid(&*nodes, e, 0))
+        } else if is(&*nodes, e, "StructLit") {
+            let fields = kids_of(&*nodes, kid(&*nodes, e, 1))
+            let mut i: usize = 0
+            while i < fields.len() {
+                self.expr(nodes, kid(&*nodes, *fields.get(i), 1))
+                i += 1
+            }
+        } else if is(&*nodes, e, "ArrayLit") {
+            self.exprs(nodes, kid(&*nodes, e, 0))
+        }
+    }
+}

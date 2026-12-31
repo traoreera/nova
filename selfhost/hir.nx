@@ -1,0 +1,99 @@
+// HIR écrit en NOVA : port de `crates/nova-frontend/src/hir.rs`, étape 4 de
+// docs/auto-hebergement.md.
+//
+// Le HIR Rust recopie l'AST qualifié d'un fichier en liste de fonctions :
+// les fonctions libres sous leur nom, les méthodes d'`impl` sous
+// `Type::slot` (`slot` = nom, suivi de `@Interface<args>` pour une `impl`
+// d'interface), chacune avec ses paramètres (`self` pour le receveur) et
+// son corps. Les instructions et expressions restent celles de l'AST : ici,
+// les nœuds de l'arène du parseur, que `mir.nx` abaisse directement.
+
+use std::collections::vec::Vec;
+use parser::Node;
+use resolve::Resolver;
+use tree::kid;
+use tree::kid_count;
+use tree::is;
+use tree::text_of;
+use tree::start_of;
+use tree::end_of;
+
+struct HirParam {
+    name: string,
+    mutable_receiver: bool,
+    start: usize,
+    end: usize,
+}
+
+struct HirFunction {
+    name: string,
+    // étendue du nom de la fonction
+    start: usize,
+    end: usize,
+    params: Vec<HirParam>,
+    // bloc du corps, 0 sans corps
+    body: usize,
+}
+
+fn function_hir(nodes: &Vec<Node>, function: usize, name: string) -> HirFunction {
+    let mut params: Vec<HirParam> = Vec::new()
+    let list = kid(nodes, function, 3)
+    let mut i: usize = 0
+    while i < kid_count(nodes, list) {
+        let param = kid(nodes, list, i)
+        let first = kid(nodes, param, 0)
+        if is(nodes, first, "Receiver") {
+            let receiver = nodes.get(first)
+            let mutable = resolve::starts_with(&receiver.atoms, " refmut")
+            params.push(HirParam { name: String.from("self"), mutable_receiver: mutable, start: start_of(nodes, first), end: end_of(nodes, first) })
+        } else {
+            params.push(HirParam { name: text_of(nodes, first), mutable_receiver: false, start: start_of(nodes, first), end: end_of(nodes, first) })
+        }
+        i += 1
+    }
+    let ident = kid(nodes, function, 1)
+    return HirFunction { name: name, start: start_of(nodes, ident), end: end_of(nodes, ident), params: params, body: kid(nodes, function, 5) }
+}
+
+// `@Interface<args>` d'une `impl Interface for …`, "" sinon
+fn slot_suffix(r: &mut Resolver, nodes: &Vec<Node>, item: usize) -> string {
+    let iface_node = kid(nodes, item, 1)
+    if iface_node == 0 {
+        return String.from("")
+    }
+    match r.bound_ref_of(nodes, iface_node) {
+        Some(bound) => {
+            let id = r.iface_slot_id(&bound.iface, &bound.args)
+            return resolve::quoted("@", &id, "")
+        },
+        None => { return String.from("") },
+    }
+}
+
+// `hir::lower` : fonctions et méthodes du fichier, dans l'ordre
+fn lower(r: &mut Resolver, nodes: &Vec<Node>, root: usize) -> Vec<HirFunction> {
+    let mut out: Vec<HirFunction> = Vec::new()
+    let mut i: usize = 0
+    while i < kid_count(nodes, root) {
+        let item = kid(nodes, root, i)
+        if is(nodes, item, "Fn") {
+            let name = text_of(nodes, kid(nodes, item, 1))
+            out.push(function_hir(nodes, item, name))
+        } else if is(nodes, item, "Impl") {
+            let type_name = r.impl_type_name(nodes, kid(nodes, item, 2))
+            let suffix = slot_suffix(r, nodes, item)
+            let methods = kid(nodes, item, 3)
+            let mut m: usize = 0
+            while m < kid_count(nodes, methods) {
+                let method = kid(nodes, methods, m)
+                let plain = text_of(nodes, kid(nodes, method, 1))
+                let slot = resolve::quoted("", &plain, &suffix)
+                let name = resolve::quoted(&type_name, "::", &slot)
+                out.push(function_hir(nodes, method, name))
+                m += 1
+            }
+        }
+        i += 1
+    }
+    return out
+}

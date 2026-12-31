@@ -1,0 +1,9 @@
+// V2.4 — `?` sur un `Result<_, IoError>` exige une fonction qui retourne
+// elle-même un `Result`.
+// erreur: '?' sur Result exige un retour Result<T, E>
+use std::filesystem;
+
+fn main() -> i32 {
+    let t = filesystem::read_to_string("x")?
+    return 0
+}

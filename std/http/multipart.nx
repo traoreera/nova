@@ -1,0 +1,363 @@
+// `multipart/form-data` (RFC 7578, nova.md §23.37) : le corps d'un formulaire
+// avec fichiers, découpé en parties.
+//
+//   match request.multipart() {                       // ou multipart::parse(type, corps)
+//       Ok(parts) => { … parts.get(i).name, .filename, .content_type, .data },
+//       Err(e) => { … },
+//   }
+//
+// Le corps est déjà en mémoire (borné par `Server::max_body`) ; `parse` le
+// découpe sans rien lire d'autre. Les données sont des octets bruts : `data`
+// peut contenir du binaire (NUL, `\r\n`, texte ressemblant à un délimiteur).
+
+use std::collections::vec::Vec;
+use std::http;
+use std::http::HttpError;
+use std::text;
+use std::text::StringBuilder;
+use std::url::Param;
+
+// Une partie : le champ (`name`), le fichier envoyé s'il y en a un
+// (`filename`, ramené à son dernier segment : jamais un chemin), son type
+// déclaré et son contenu.
+struct Part {
+    name: string,
+    filename: Option<string>,
+    content_type: Option<string>,
+    data: string,
+}
+
+// Bornes de l'analyse.
+struct Limits {
+    // nombre de parties (100)
+    max_parts: usize,
+    // taille des données d'une partie (16 Mio)
+    max_part_bytes: usize,
+    // en-têtes par partie (16)
+    max_headers: usize,
+}
+
+impl Limits {
+    fn new() -> Limits {
+        return Limits { max_parts: 100, max_part_bytes: 16777216, max_headers: 16 }
+    }
+}
+
+// Paramètres d'une valeur d'en-tête `type; clé=valeur; clé="valeur"` : noms en
+// minuscules, valeurs entre guillemets dépouillées (`\"` et `\\` y sont
+// décodés, un autre `\` reste littéral ; un `;` entre guillemets ne coupe pas). Le premier élément (avant le
+// premier `;`) n'est pas un paramètre.
+fn parameters(value: &str) -> Vec<Param> {
+    let mut out: Vec<Param> = Vec::new()
+    let count: usize = mem.str_len(value)
+    let mut i: usize = 0
+    // on saute le type
+    while i < count && text::byte_at(value, i) != 59 {
+        i += 1
+    }
+    while i < count && out.len() < 32 {
+        // ici `value[i]` est `;`
+        i += 1
+        while i < count && (text::byte_at(value, i) == 32 || text::byte_at(value, i) == 9) {
+            i += 1
+        }
+        let mut name = StringBuilder::new()
+        while i < count && text::byte_at(value, i) != 61 && text::byte_at(value, i) != 59 {
+            name.push_byte(text::byte_at(value, i))
+            i += 1
+        }
+        let mut content = StringBuilder::new()
+        if i < count && text::byte_at(value, i) == 61 {
+            i += 1
+            if i < count && text::byte_at(value, i) == 34 {
+                i += 1
+                let mut closed = false
+                while i < count && !closed {
+                    let byte: u8 = text::byte_at(value, i)
+                    // `\"` et `\\` sont décodés ; tout autre `\` reste tel quel
+                    // (les chemins Windows `C:\dir\a.txt` des vieux navigateurs)
+                    if byte == 92 && i + 1 < count && (text::byte_at(value, i + 1) == 34 || text::byte_at(value, i + 1) == 92) {
+                        content.push_byte(text::byte_at(value, i + 1))
+                        i += 2
+                    } else if byte == 34 {
+                        closed = true
+                        i += 1
+                    } else {
+                        content.push_byte(byte)
+                        i += 1
+                    }
+                }
+                while i < count && text::byte_at(value, i) != 59 {
+                    i += 1
+                }
+            } else {
+                while i < count && text::byte_at(value, i) != 59 {
+                    content.push_byte(text::byte_at(value, i))
+                    i += 1
+                }
+            }
+        }
+        let raw_name: string = name.to_string()
+        let trimmed_name: string = text::trim(&raw_name)
+        let key: string = text::to_lowercase(&trimmed_name)
+        let raw_value: string = content.to_string()
+        let trimmed: string = text::trim(&raw_value)
+        if mem.str_len(&key) > 0 {
+            out.push(Param { name: key, value: trimmed })
+        }
+    }
+    return out
+}
+
+fn parameter(params: &Vec<Param>, name: &str) -> Option<string> {
+    let mut i: usize = 0
+    while i < params.len() {
+        let param: &Param = params.get(i)
+        if param.name == name {
+            return Some(String.from(&param.value))
+        }
+        i += 1
+    }
+    return None
+}
+
+// Octet permis dans un délimiteur (RFC 2046 §5.1.1) : chiffres, lettres et
+// `'()+_,-./:=?` ; l'espace aussi, sauf en dernier.
+fn boundary_byte(byte: u8) -> bool {
+    if (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) {
+        return true
+    }
+    return byte == 39 || byte == 40 || byte == 41 || byte == 43 || byte == 95 || byte == 44 || byte == 45 || byte == 46 || byte == 47 || byte == 58 || byte == 61 || byte == 63 || byte == 32
+}
+
+// Le délimiteur de `content_type` (`multipart/form-data; boundary=…`) ; `None`
+// si le type est autre, si `boundary` manque, est vide, dépasse 70 octets, finit
+// par une espace ou contient un octet interdit.
+fn boundary_of(content_type: &str) -> Option<string> {
+    if http::media_type(content_type) != "multipart/form-data" {
+        return None
+    }
+    let params: Vec<Param> = parameters(content_type)
+    let boundary: string = parameter(&params, "boundary")?
+    let count: usize = mem.str_len(&boundary)
+    if count == 0 || count > 70 || text::byte_at(&boundary, count - 1) == 32 {
+        return None
+    }
+    let mut i: usize = 0
+    while i < count {
+        if !boundary_byte(text::byte_at(&boundary, i)) {
+            return None
+        }
+        i += 1
+    }
+    return Some(boundary)
+}
+
+// Dernier segment d'un nom de fichier (`C:\dir\a.txt`, `../a.txt` → `a.txt`).
+fn base_name(name: &str) -> string {
+    let count: usize = mem.str_len(name)
+    let mut start: usize = 0
+    let mut i: usize = 0
+    while i < count {
+        let byte: u8 = text::byte_at(name, i)
+        if byte == 47 || byte == 92 {
+            start = i + 1
+        }
+        i += 1
+    }
+    return http::slice(name, start, count)
+}
+
+fn has_nul(value: &str) -> bool {
+    let count: usize = mem.str_len(value)
+    let mut i: usize = 0
+    while i < count {
+        if text::byte_at(value, i) == 0 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// Prochain délimiteur réel à partir de `from` : `separator` (`\r\n--limite`) suivi
+// de `--` (fin) ou d'espaces puis CRLF. Un `\r\n--limite` suivi d'autre chose
+// (`--limiteX`, `--limite texte`) est du contenu, pas un délimiteur.
+fn next_delimiter(body: &str, separator: &str, from: usize) -> Option<usize> {
+    let total: usize = mem.str_len(body)
+    let width: usize = mem.str_len(separator)
+    let mut start: usize = from
+    while start <= total {
+        match text::find_from(body, separator, start) {
+            Some(at) => {
+                let after: usize = at + width
+                if after + 2 <= total && text::byte_at(body, after) == 45 && text::byte_at(body, after + 1) == 45 {
+                    return Some(at)
+                }
+                let mut cursor: usize = after
+                while cursor < total && (text::byte_at(body, cursor) == 32 || text::byte_at(body, cursor) == 9) {
+                    cursor += 1
+                }
+                if cursor + 2 <= total && text::byte_at(body, cursor) == 13 && text::byte_at(body, cursor + 1) == 10 {
+                    return Some(at)
+                }
+                start = at + 1
+            },
+            None => { return None },
+        }
+    }
+    return None
+}
+
+// Les en-têtes d'une partie (`block` : lignes séparées par `\r\n`, sans la
+// ligne vide) → `Part` sans données. `Content-Disposition: form-data; name=…`
+// est obligatoire.
+fn part_head(block: &str, limits: &Limits) -> Result<Part, HttpError> {
+    let mut disposition: Option<string> = None
+    let mut kind: Option<string> = None
+    if mem.str_len(block) > 0 {
+        let lines: Vec<string> = text::split(block, "\r\n")
+        if lines.len() > limits.max_headers {
+            return Err(HttpError::HeaderTooLarge)
+        }
+        let mut i: usize = 0
+        while i < lines.len() {
+            let header: http::Header = http::parse_header_line(lines.get(i))?
+            if text::equals_ignore_case(&header.name, "content-disposition") {
+                disposition = Some(String.from(&header.value))
+            } else if text::equals_ignore_case(&header.name, "content-type") {
+                kind = Some(String.from(&header.value))
+            }
+            i += 1
+        }
+    }
+    let value: string = disposition.ok_or(HttpError::Malformed)?
+    let params: Vec<Param> = parameters(&value)
+    let lead: string = http::media_type(&value)
+    if lead != "form-data" {
+        return Err(HttpError::Malformed)
+    }
+    let name: string = parameter(&params, "name").ok_or(HttpError::Malformed)?
+    if has_nul(&name) {
+        return Err(HttpError::Malformed)
+    }
+    let mut filename: Option<string> = None
+    match parameter(&params, "filename") {
+        Some(raw) => {
+            if has_nul(&raw) {
+                return Err(HttpError::Malformed)
+            }
+            filename = Some(base_name(&raw))
+        },
+        None => {},
+    }
+    return Ok(Part { name: name, filename: filename, content_type: kind, data: String.from("") })
+}
+
+// Découpe `body` d'après le délimiteur de `content_type` (`Malformed` si le
+// type n'est pas `multipart/form-data` avec un `boundary` valide, ou si la
+// structure est cassée : délimiteur de fin absent, partie sans `name`, ligne
+// d'en-tête invalide ; `TooLarge`/`HeaderTooLarge` au-delà de `limits`). Le
+// préambule et l'épilogue sont ignorés ; chaque partie garde ses octets tels
+// quels.
+fn parse_with(content_type: &str, body: &str, limits: &Limits) -> Result<Vec<Part>, HttpError> {
+    let boundary: string = boundary_of(content_type).ok_or(HttpError::Malformed)?
+    let mut delimiter_builder = StringBuilder::new()
+    delimiter_builder.push_str("--")
+    delimiter_builder.push_str(&boundary)
+    let delimiter: string = delimiter_builder.to_string()
+    let mut separator_builder = StringBuilder::new()
+    separator_builder.push_str("\r\n")
+    separator_builder.push_str(&delimiter)
+    let separator: string = separator_builder.to_string()
+    let total: usize = mem.str_len(body)
+    let width: usize = mem.str_len(&delimiter)
+    let mut parts: Vec<Part> = Vec::new()
+    // première ligne de délimitation : au début du corps ou après un préambule
+    let mut position: usize = 0
+    if !text::starts_with(body, &delimiter) {
+        match next_delimiter(body, &separator, 0) {
+            Some(at) => { position = at + 2 },
+            None => { return Err(HttpError::Malformed) },
+        }
+    }
+    let mut finished = false
+    while !finished {
+        let after: usize = position + width
+        // `--boundary--` : fin
+        if after + 2 <= total && text::byte_at(body, after) == 45 && text::byte_at(body, after + 1) == 45 {
+            finished = true
+        } else {
+            // espaces de transport puis CRLF
+            let mut cursor: usize = after
+            while cursor < total && (text::byte_at(body, cursor) == 32 || text::byte_at(body, cursor) == 9) {
+                cursor += 1
+            }
+            if cursor + 2 > total || text::byte_at(body, cursor) != 13 || text::byte_at(body, cursor + 1) != 10 {
+                return Err(HttpError::Malformed)
+            }
+            let head_start: usize = cursor + 2
+            let mut block: string = String.from("")
+            let mut data_start: usize = head_start
+            if head_start + 2 <= total && text::byte_at(body, head_start) == 13 && text::byte_at(body, head_start + 1) == 10 {
+                // aucun en-tête
+                data_start = head_start + 2
+            } else {
+                match text::find_from(body, "\r\n\r\n", head_start) {
+                    Some(blank) => {
+                        if blank - head_start > 8192 {
+                            return Err(HttpError::HeaderTooLarge)
+                        }
+                        block = http::slice(body, head_start, blank)
+                        data_start = blank + 4
+                    },
+                    None => { return Err(HttpError::Malformed) },
+                }
+                // un délimiteur avant la ligne vide : la partie n'a pas de fin d'en-têtes
+                match next_delimiter(body, &separator, head_start) {
+                    Some(early) => {
+                        if early < data_start - 2 {
+                            return Err(HttpError::Malformed)
+                        }
+                    },
+                    None => {},
+                }
+            }
+            if parts.len() >= limits.max_parts {
+                return Err(HttpError::TooLarge)
+            }
+            let mut part: Part = part_head(&block, limits)?
+            match next_delimiter(body, &separator, data_start) {
+                Some(end) => {
+                    if end - data_start > limits.max_part_bytes {
+                        return Err(HttpError::TooLarge)
+                    }
+                    part.data = http::slice(body, data_start, end)
+                    position = end + 2
+                },
+                None => { return Err(HttpError::Malformed) },
+            }
+            parts.push(part)
+        }
+    }
+    return Ok(parts)
+}
+
+// `parse_with` avec les bornes par défaut (100 parties, 16 Mio chacune).
+fn parse(content_type: &str, body: &str) -> Result<Vec<Part>, HttpError> {
+    let limits = Limits::new()
+    return parse_with(content_type, body, &limits)
+}
+
+// Première partie nommée `name`.
+fn find_part(parts: &Vec<Part>, name: &str) -> Option<usize> {
+    let mut i: usize = 0
+    while i < parts.len() {
+        let part: &Part = parts.get(i)
+        if part.name == name {
+            return Some(i)
+        }
+        i += 1
+    }
+    return None
+}

@@ -1,0 +1,475 @@
+// Compilation de `std::regex` : l'arbre devient un programme d'automate de
+// Thompson (instructions à quatre mots dans un `Vec<usize>`), exécuté par la
+// machine de Pike de `vm.nx`.
+//
+// Instructions (mot 0 = opération, mots 1 et 2 = opérandes) :
+//    1 CHAR x         consomme le point de code x
+//    2 CHAR2 x y      consomme x ou y (casse ignorée)
+//    3 ANY            consomme n'importe quel point de code valide
+//    4 ANYNL          idem sauf `\n`
+//    5 CLASS id       consomme un point de code de la classe `id`
+//    6 SPLIT x y      deux chemins, x prioritaire
+//    7 JMP x
+//    8 SAVE n         enregistre la position dans la case de capture n
+//    9 ASSERT k c     assertion de largeur nulle (voir `syntax.nx`)
+//   10 MATCH
+//
+// La taille du programme est bornée par `Options::max_program` ; un compteur
+// d'étapes borne aussi le TRAVAIL de la compilation (`(?:){1000}{1000}` ne
+// produit aucune instruction mais le parcours, lui, coûterait un milliard
+// d'étapes).
+
+use std::collections::vec::Vec;
+use std::regex::RegexError;
+use std::regex::Options;
+use std::regex::utf8;
+use std::regex::syntax;
+use std::regex::syntax::Syntax;
+use std::regex::syntax::Node;
+
+struct Program {
+    code: Vec<usize>,
+    meta: Vec<usize>,
+    ranges: Vec<usize>,
+    names: Vec<string>,
+    ngroups: usize,
+    ninst: usize,
+    nthreads: usize,
+    first: Vec<u8>,
+    has_first: bool,
+    prefix: Vec<u8>,
+    literal_only: bool,
+    anchored: bool,
+}
+
+struct Compiler {
+    code: Vec<usize>,
+    limit: usize,
+    steps: usize,
+    step_limit: usize,
+    failed: bool,
+    err_pos: usize,
+}
+
+fn count_of(c: &mut Compiler) -> usize {
+    return c.code.len() / 4
+}
+
+fn emit(c: &mut Compiler, op: usize, x: usize, y: usize, pos: usize) -> usize {
+    let index: usize = c.code.len() / 4
+    if c.failed {
+        return index
+    }
+    if index >= c.limit {
+        c.failed = true
+        c.err_pos = pos
+        return index
+    }
+    c.code.push(op)
+    c.code.push(x)
+    c.code.push(y)
+    c.code.push(0)
+    return index
+}
+
+fn patch(c: &mut Compiler, index: usize, word: usize, value: usize) {
+    if c.failed {
+        return
+    }
+    c.code.set(index * 4 + word, value)
+}
+
+fn emit_repeat(syn: &Syntax, c: &mut Compiler, child: usize, min: usize, max: usize, greedy: bool, pos: usize) {
+    let inf: usize = syntax::infinite()
+    let mut copies: usize = min
+    if max == inf && min > 0 {
+        copies = min - 1
+    }
+    let mut i: usize = 0
+    while i < copies {
+        emit_node(syn, c, child)
+        if c.failed {
+            return
+        }
+        i += 1
+    }
+    if max == inf {
+        if min == 0 {
+            // e* : L1: SPLIT corps, fin ; corps ; JMP L1
+            let split: usize = emit(c, 6, 0, 0, pos)
+            emit_node(syn, c, child)
+            emit(c, 7, split, 0, pos)
+            let end: usize = count_of(c)
+            if greedy {
+                patch(c, split, 1, split + 1)
+                patch(c, split, 2, end)
+            } else {
+                patch(c, split, 1, end)
+                patch(c, split, 2, split + 1)
+            }
+        } else {
+            // e+ (après min-1 copies) : L1: corps ; SPLIT L1, fin
+            let start: usize = count_of(c)
+            emit_node(syn, c, child)
+            let split: usize = emit(c, 6, 0, 0, pos)
+            let end: usize = split + 1
+            if greedy {
+                patch(c, split, 1, start)
+                patch(c, split, 2, end)
+            } else {
+                patch(c, split, 1, end)
+                patch(c, split, 2, start)
+            }
+        }
+        return
+    }
+    // e{min,max} : max-min copies facultatives qui sautent toutes à la fin
+    let optional: usize = max - min
+    let mut splits: Vec<usize> = Vec::new()
+    let mut k: usize = 0
+    while k < optional {
+        let split: usize = emit(c, 6, 0, 0, pos)
+        splits.push(split)
+        emit_node(syn, c, child)
+        if c.failed {
+            return
+        }
+        k += 1
+    }
+    let end: usize = count_of(c)
+    let mut j: usize = 0
+    while j < splits.len() {
+        let split: usize = *splits.get(j)
+        if greedy {
+            patch(c, split, 1, split + 1)
+            patch(c, split, 2, end)
+        } else {
+            patch(c, split, 1, end)
+            patch(c, split, 2, split + 1)
+        }
+        j += 1
+    }
+}
+
+fn emit_node(syn: &Syntax, c: &mut Compiler, node: usize) {
+    if c.failed {
+        return
+    }
+    c.steps += 1
+    let n: &Node = syn.nodes.get(node)
+    let kind: usize = n.kind
+    let a: usize = n.a
+    let b: usize = n.b
+    let flag: usize = n.flag
+    let first: usize = n.first
+    let pos: usize = n.pos
+    if c.steps > c.step_limit {
+        c.failed = true
+        c.err_pos = pos
+        return
+    }
+    if kind == 1 {
+        return
+    }
+    if kind == 2 {
+        if flag == 1 {
+            emit(c, 2, a, syntax::other_case(a), pos)
+        } else {
+            emit(c, 1, a, 0, pos)
+        }
+        return
+    }
+    if kind == 3 {
+        if flag == 1 {
+            emit(c, 3, 0, 0, pos)
+        } else {
+            emit(c, 4, 0, 0, pos)
+        }
+        return
+    }
+    if kind == 4 {
+        emit(c, 5, a, 0, pos)
+        return
+    }
+    if kind == 5 {
+        let mut child: usize = first
+        while child != 0 {
+            emit_node(syn, c, child)
+            if c.failed {
+                return
+            }
+            child = syn.nodes.get(child).next
+        }
+        return
+    }
+    if kind == 6 {
+        let mut jumps: Vec<usize> = Vec::new()
+        let mut child: usize = first
+        while child != 0 {
+            let following: usize = syn.nodes.get(child).next
+            if following != 0 {
+                let split: usize = emit(c, 6, 0, 0, pos)
+                patch(c, split, 1, split + 1)
+                emit_node(syn, c, child)
+                if c.failed {
+                    return
+                }
+                let jump: usize = emit(c, 7, 0, 0, pos)
+                jumps.push(jump)
+                patch(c, split, 2, count_of(c))
+            } else {
+                emit_node(syn, c, child)
+                if c.failed {
+                    return
+                }
+            }
+            child = following
+        }
+        let end: usize = count_of(c)
+        let mut j: usize = 0
+        while j < jumps.len() {
+            patch(c, *jumps.get(j), 1, end)
+            j += 1
+        }
+        return
+    }
+    if kind == 7 {
+        emit_repeat(syn, c, first, a, b, flag == 1, pos)
+        return
+    }
+    if kind == 8 {
+        emit(c, 8, a * 2, 0, pos)
+        emit_node(syn, c, first)
+        emit(c, 8, a * 2 + 1, 0, pos)
+        return
+    }
+    if kind == 9 {
+        emit(c, 9, a, b, pos)
+        return
+    }
+}
+
+// ----- analyses du programme -----
+
+// Ajoute à `out` (256 drapeaux) les premiers octets possibles d'un point de
+// code de la classe `id` (sur-approximation pour les points non ASCII).
+fn mark_class_first(meta: &Vec<usize>, ranges: &Vec<usize>, id: usize, out: &mut Vec<u8>) {
+    let start: usize = *meta.get(id * 4)
+    let count: usize = *meta.get(id * 4 + 1)
+    let mut i: usize = 0
+    while i < count {
+        let lo: usize = *ranges.get((start + i) * 2)
+        let hi: usize = *ranges.get((start + i) * 2 + 1)
+        if lo < 128 {
+            let mut top: usize = hi
+            if top > 127 {
+                top = 127
+            }
+            let mut b: usize = lo
+            while b <= top {
+                out.set(b, 1)
+                b += 1
+            }
+        }
+        if hi >= 128 {
+            let mut from: usize = lo
+            if from < 128 {
+                from = 128
+            }
+            let mut b: usize = utf8::lead_byte(from)
+            let top: usize = utf8::lead_byte(hi)
+            while b <= top {
+                out.set(b, 1)
+                b += 1
+            }
+        }
+        i += 1
+    }
+}
+
+// Calcule l'ensemble des premiers octets d'une correspondance ; faux si le
+// motif peut correspondre au texte vide (ou à tout point de code), auquel
+// cas aucun saut n'est possible.
+fn first_bytes(code: &Vec<usize>, meta: &Vec<usize>, ranges: &Vec<usize>, ninst: usize, out: &mut Vec<u8>) -> bool {
+    let mut seen: Vec<u8> = Vec::with_capacity(ninst + 1)
+    let mut i: usize = 0
+    while i < ninst {
+        seen.push(0)
+        i += 1
+    }
+    let mut work: Vec<usize> = Vec::new()
+    work.push(0)
+    let mut usable = true
+    while work.len() > 0 && usable {
+        let pc: usize = work.pop().unwrap()
+        if *seen.get(pc) == 1 {
+            continue
+        }
+        seen.set(pc, 1)
+        let op: usize = *code.get(pc * 4)
+        let x: usize = *code.get(pc * 4 + 1)
+        let y: usize = *code.get(pc * 4 + 2)
+        if op == 7 {
+            work.push(x)
+        } else if op == 6 {
+            work.push(x)
+            work.push(y)
+        } else if op == 8 || op == 9 {
+            work.push(pc + 1)
+        } else if op == 10 || op == 3 || op == 4 {
+            usable = false
+        } else if op == 1 || op == 2 {
+            out.set(utf8::lead_byte(x), 1)
+            if op == 2 {
+                out.set(utf8::lead_byte(y), 1)
+            }
+        } else if op == 5 {
+            mark_class_first(meta, ranges, x, out)
+        }
+    }
+    return usable
+}
+
+// Préfixe littéral (octets UTF-8) du motif ; vrai si le motif ENTIER est ce
+// littéral. S'arrête à la première construction autre que littéral, groupe
+// ou concaténation, ou à 32 octets.
+fn literal_prefix(syn: &Syntax, node: usize, out: &mut Vec<u8>) -> bool {
+    if out.len() >= 32 {
+        return false
+    }
+    let n: &Node = syn.nodes.get(node)
+    let kind: usize = n.kind
+    if kind == 1 {
+        return true
+    }
+    if kind == 2 {
+        if n.flag == 1 {
+            return false
+        }
+        utf8::encode_into(out, n.a)
+        return true
+    }
+    if kind == 8 {
+        return literal_prefix(syn, n.first, out)
+    }
+    if kind == 5 {
+        let mut child: usize = n.first
+        while child != 0 {
+            if !literal_prefix(syn, child, out) {
+                return false
+            }
+            child = syn.nodes.get(child).next
+        }
+        return true
+    }
+    return false
+}
+
+// Vrai si toute correspondance commence par `\A` (début de texte).
+fn starts_anchored(syn: &Syntax, node: usize) -> bool {
+    let n: &Node = syn.nodes.get(node)
+    let kind: usize = n.kind
+    if kind == 9 {
+        return n.a == 1
+    }
+    if kind == 8 {
+        return starts_anchored(syn, n.first)
+    }
+    if kind == 7 {
+        if n.a >= 1 {
+            return starts_anchored(syn, n.first)
+        }
+        return false
+    }
+    if kind == 5 {
+        return starts_anchored(syn, n.first)
+    }
+    if kind == 6 {
+        let mut child: usize = n.first
+        while child != 0 {
+            if !starts_anchored(syn, child) {
+                return false
+            }
+            child = syn.nodes.get(child).next
+        }
+        return true
+    }
+    return false
+}
+
+fn is_consuming(op: usize) -> bool {
+    return op >= 1 && op <= 5
+}
+
+// Compile `syn` ; échoue si le programme dépasse `opts.max_program`
+// instructions ou si la mémoire de travail d'une recherche avec toutes les
+// captures dépasserait `opts.max_memory` octets.
+fn compile(syn: Syntax, opts: &Options) -> Result<Program, RegexError> {
+    let mut limit: usize = opts.max_program
+    if limit < 4 {
+        limit = 4
+    }
+    let mut c = Compiler {
+        code: Vec::new(),
+        limit: limit,
+        steps: 0,
+        step_limit: limit * 8 + 1000,
+        failed: false,
+        err_pos: 0,
+    }
+    emit(&mut c, 8, 0, 0, 0)
+    emit_node(&syn, &mut c, syn.root)
+    emit(&mut c, 8, 1, 0, 0)
+    emit(&mut c, 10, 0, 0, 0)
+    if c.failed {
+        return Err(RegexError::program_too_large("programme compilé trop grand", c.err_pos))
+    }
+    let ninst: usize = count_of(&mut c)
+    let mut nthreads: usize = 0
+    let mut i: usize = 0
+    while i < ninst {
+        let op: usize = *c.code.get(i * 4)
+        if is_consuming(op) || op == 10 {
+            nthreads += 1
+        }
+        i += 1
+    }
+    let nslots: usize = syn.ngroups * 2
+    let work_bytes: usize = 2 * (nthreads + 1) * (8 + nslots * 8) + (ninst + 2) * 24
+    if work_bytes > opts.max_memory {
+        return Err(RegexError::program_too_large("trop de groupes de capture pour la taille du programme", 0))
+    }
+    let mut first: Vec<u8> = Vec::with_capacity(256)
+    let mut b: usize = 0
+    while b < 256 {
+        first.push(0)
+        b += 1
+    }
+    let has_first: bool = first_bytes(&c.code, &syn.meta, &syn.ranges, ninst, &mut first)
+    let mut prefix: Vec<u8> = Vec::new()
+    let complete: bool = literal_prefix(&syn, syn.root, &mut prefix)
+    let literal_only: bool = complete && syn.ngroups == 1 && prefix.len() > 0
+    let anchored: bool = starts_anchored(&syn, syn.root)
+    match syn {
+        Syntax { meta: meta, ranges: ranges, names: names, ngroups: ngroups, .. } => {
+            match c {
+                Compiler { code: code, .. } => {
+                    return Ok(Program {
+                        code: code,
+                        meta: meta,
+                        ranges: ranges,
+                        names: names,
+                        ngroups: ngroups,
+                        ninst: ninst,
+                        nthreads: nthreads,
+                        first: first,
+                        has_first: has_first,
+                        prefix: prefix,
+                        literal_only: literal_only,
+                        anchored: anchored,
+                    })
+                },
+            }
+        },
+    }
+}

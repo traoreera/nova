@@ -1,0 +1,12 @@
+// §23.18 — une plage vide est rejetée.
+// erreur: plage de motif vide
+fn f(n: i64) -> i64 {
+    match n {
+        9..3 => { return 1 }
+        _ => { return 0 }
+    }
+}
+
+fn main() -> i32 {
+    return 0
+}

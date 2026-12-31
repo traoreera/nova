@@ -1,0 +1,9 @@
+// V2.4 — appeler une fonction C exige `unsafe`.
+// erreur: appel de fonction unsafe/extern hors bloc unsafe
+@extern("C")
+fn getpid() -> i32
+
+fn main() -> i32 {
+    let p = getpid()
+    return 0
+}

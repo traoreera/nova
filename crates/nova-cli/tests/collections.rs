@@ -52,7 +52,7 @@ fn compiler_et_executer(source: &str) -> Execution {
         .as_nanos();
     let numero = COMPTEUR.fetch_add(1, Ordering::SeqCst);
     let base = std::env::temp_dir().join(format!("nova_coll_{nonce}_{numero}"));
-    let fichier = base.with_extension("nova");
+    let fichier = base.with_extension("nx");
     let binaire = base.clone();
     let _nettoyage = Nettoyage(vec![
         fichier.clone(),
@@ -91,7 +91,7 @@ fn doit_etre_refuse(source: &str) -> String {
         .expect("horloge postérieure à l'epoch")
         .as_nanos();
     let numero = COMPTEUR.fetch_add(1, Ordering::SeqCst);
-    let fichier = std::env::temp_dir().join(format!("nova_coll_refus_{nonce}_{numero}.nova"));
+    let fichier = std::env::temp_dir().join(format!("nova_coll_refus_{nonce}_{numero}.nx"));
     let _nettoyage = Nettoyage(vec![fichier.clone()]);
     fs::write(&fichier, source).expect("écriture de la source de test");
     let check = Command::new(env!("CARGO_BIN_EXE_nova"))
@@ -420,6 +420,28 @@ fn main() -> i32 {{
 }
 
 #[test]
+fn vec_replace_rend_l_ancien_element_sans_le_detruire() {
+    // `Vec::replace` : l'ancien élément est rendu (possédé), pas détruit
+    let run = compiler_et_executer(
+        r#"
+use std::collections::vec::Vec;
+
+fn main() -> i32 {
+    let mut v: Vec<string> = Vec::new()
+    v.push(String.from("a"))
+    v.push(String.from("b"))
+    let old = v.replace(1, String.from("c"))
+    print("old", old)
+    print("new", *v.get(1), v.len())
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0));
+    assert_eq!(run.lignes(), vec!["old b", "new c 2"]);
+}
+
+#[test]
 fn vec_set_hors_bornes_panique() {
     let run = compiler_et_executer(
         r#"
@@ -597,6 +619,45 @@ fn main() -> i32 {
             "again",
         ]
     );
+}
+
+#[test]
+fn texte_octet_sous_chaine_et_push_byte() {
+    let run = compiler_et_executer(
+        r#"
+use std::text;
+use std::text::StringBuilder;
+
+fn main() -> i32 {
+    let s: string = String.from("héllo")
+    print(text::byte_at(&s, 0), text::byte_at(&s, 1), text::byte_at("abc", 2))
+    let sub = text::substring(&s, 1, 3)
+    print(sub, mem.str_len(&sub), text::substring("abcdef", 2, 5))
+    let mut b = StringBuilder::new()
+    b.push_byte(195)
+    b.push_byte(169)
+    print(b.as_str())
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(run.lignes(), vec!["104 195 99", "é 2 cde", "é"]);
+}
+
+#[test]
+fn texte_octet_hors_limites_panique() {
+    let run = compiler_et_executer(
+        r#"
+use std::text;
+
+fn main() -> i32 {
+    print(text::byte_at("abc", 3))
+    return 0
+}
+"#,
+    );
+    assert_ne!(run.code, Some(0), "{}", run.sortie());
 }
 
 #[test]
@@ -1357,7 +1418,7 @@ fn main() -> i32 {
             .as_nanos();
         let numero = COMPTEUR.fetch_add(1, Ordering::SeqCst);
         let base = std::env::temp_dir().join(format!("nova_coll_f64_{nonce}_{numero}"));
-        let fichier = base.with_extension("nova");
+        let fichier = base.with_extension("nx");
         let _nettoyage = Nettoyage(vec![
             fichier.clone(),
             base.clone(),
@@ -1584,6 +1645,45 @@ fn main() -> i32 {
     assert_eq!(
         run.lignes(),
         vec!["6000000000", "1099511627776", "31676", "5"]
+    );
+}
+
+#[test]
+fn litteraux_prefixes_hexadecimal_octal_binaire() {
+    // nova.md §23.22 : base, séparateurs, suffixe, signe, type attendu, plage
+    let run = compiler_et_executer(
+        r#"
+fn classe(octet: u8) -> i64 {
+    match octet {
+        0x00..0x80 => { return 1 }
+        0b1000_0000..=0xBF => { return 2 }
+        _ => { return 3 }
+    }
+}
+
+fn main() -> i32 {
+    let a: u32 = 0x428a2f98
+    let b = 0xFFu8
+    let c: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    let d = 0b1010_1010
+    let e = 0o777i64
+    let f = -0x10
+    let g: i64 = 0x7fff_ffff * 2
+    print(a, b, c, d, e, f, g)
+    print(classe(0x41), classe(0x9a), classe(0xe9))
+    print(0xff == 255, 0o17 + 0b1 == 0x10)
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(
+        run.lignes(),
+        vec![
+            "1116352408 255 18446744073709551615 170 511 -16 4294967294",
+            "1 2 3",
+            "true true",
+        ]
     );
 }
 
@@ -2131,5 +2231,889 @@ fn main() -> i32 {
             .count(),
         4,
         "{lignes:?}"
+    );
+}
+
+// Grâce aux motifs empruntés, interroger une option ou un résultat ne le
+// consomme plus : la valeur reste utilisable et n'est détruite qu'une fois.
+#[test]
+fn option_et_resultat_s_interrogent_par_emprunt() {
+    let run = compiler_et_executer(
+        r#"
+struct Marker {
+    id: i64,
+}
+
+impl Marker {
+    fn drop(&mut self) {
+        print("drop", self.id)
+    }
+}
+
+fn main() -> i32 {
+    let mut o: Option<Marker> = Some(Marker { id: 1 })
+    if o.is_some() {
+        print("some", o.is_none())
+    }
+    match o.as_mut() {
+        Some(m) => { m.id = 7 },
+        None => {},
+    }
+    match o.as_ref() {
+        Some(m) => { print("id", m.id) },
+        None => {},
+    }
+    let r: Result<Marker, i64> = Ok(Marker { id: 2 })
+    print("ok", r.is_ok(), r.is_err())
+    let v: Marker = r.unwrap_or(Marker { id: 3 })
+    print("v", v.id)
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(
+        run.lignes(),
+        vec![
+            "some false",
+            "id 7",
+            "ok true false",
+            "drop 3",
+            "v 2",
+            "drop 2",
+            "drop 7"
+        ]
+    );
+}
+
+// Comparaison de textes (ordre des octets) et vue `&string` → `&str`.
+#[test]
+fn textes_compares_et_vus_comme_str() {
+    let run = compiler_et_executer(
+        r#"
+use std::text::StringBuilder;
+
+fn make(t: &str) -> string {
+    return String.from(t)
+}
+
+fn count(text: &str) -> usize {
+    return mem.str_len(text)
+}
+
+fn main() -> i32 {
+    let a: string = String.from("abc")
+    let b: string = String.from("abd")
+    print(a == "abc", a != "abc", a == b, a < b, b > a, a <= a)
+    print("ab" < "abc", "" < "a", "b" > "abc", "é" > "z")
+    print(make("x") == "x", make("y") < a)
+    let built = StringBuilder::from("ab").to_string()
+    print(built == "ab", count(&built), count(&a))
+    let view: &str = &a
+    print(view == a, view)
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(
+        run.lignes(),
+        vec![
+            "true false false true true true",
+            "true true true true",
+            "true false",
+            "true 2 3",
+            "true abc"
+        ]
+    );
+}
+
+// Motifs imbriqués : tests en cascade, littéraux dans les champs, champs
+// non copiables déplacés puis détruits une seule fois, sujet emprunté.
+#[test]
+fn motifs_imbriques_filtrent_et_detruisent_une_fois() {
+    let run = compiler_et_executer(
+        r#"
+struct Res { id: i64 }
+impl Res {
+    fn drop(&mut self) {
+        print("drop", self.id)
+    }
+}
+enum Paire { Deux(Option<Res>, Option<string>) }
+
+fn lire(r: Result<Option<string>, i64>) {
+    match r {
+        Ok(Some(s)) => print("ligne", s)
+        Ok(None) => print("fin")
+        Err(5) => print("cinq")
+        Err(e) => print("erreur", e)
+    }
+}
+
+fn paire(p: Paire) {
+    match p {
+        Deux(Some(r), Some("x")) => print("r et x", r.id)
+        Deux(Some(r), _) => print("r seul", r.id)
+        Deux(None, Some(t)) => print("texte", t)
+        Deux(None, None) => print("rien")
+    }
+}
+
+fn incr(o: &mut Option<Option<i64>>) {
+    match o {
+        Some(Some(n)) => {
+            *n = *n + 10
+        }
+        _ => {}
+    }
+}
+
+fn main() -> i32 {
+    lire(Ok(Some(String.from("abc"))))
+    lire(Ok(None))
+    lire(Err(5))
+    lire(Err(7))
+    paire(Deux(Some(Res { id: 1 }), Some(String.from("x"))))
+    paire(Deux(Some(Res { id: 2 }), Some(String.from("y"))))
+    paire(Deux(None, Some(String.from("z"))))
+    paire(Deux(None, None))
+    let mut o: Option<Option<i64>> = Some(Some(5))
+    incr(&mut o)
+    match o {
+        Some(Some(n)) => print(n)
+        _ => print(0)
+    }
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(
+        run.lignes(),
+        vec![
+            "ligne abc",
+            "fin",
+            "cinq",
+            "erreur 7",
+            "r et x 1",
+            "drop 1",
+            "r seul 2",
+            "drop 2",
+            "texte z",
+            "rien",
+            "15"
+        ]
+    );
+}
+
+// Motifs de structure, gardes et filtrage à travers une référence : les
+// champs possédés passent une fois aux liaisons, la garde ne déplace rien.
+#[test]
+fn motifs_de_structure_gardes_et_references() {
+    let run = compiler_et_executer(
+        r#"
+struct Point { x: i64, y: i64 }
+struct Res { id: i64 }
+impl Res {
+    fn drop(&mut self) {
+        print("drop", self.id)
+    }
+}
+struct Paquet { r: Res, etiquette: string, n: i64 }
+enum Forme { Cercle(Point, i64), Rien }
+
+fn quadrant(p: Point) -> i64 {
+    match p {
+        Point { x: 0, y: 0 } => {
+            return 0
+        }
+        Point { x, y } if x > 0 && y > 0 => {
+            return 1
+        }
+        Point { .. } => {
+            return 2
+        }
+    }
+}
+
+fn paquet(p: Paquet) {
+    match p {
+        Paquet { r, etiquette, n } if n > 1 => print("gros", r.id, etiquette)
+        Paquet { r, .. } => print("petit", r.id)
+    }
+    print("apres")
+}
+
+fn forme(f: &Forme) {
+    match f {
+        Cercle(Point { x, y }, r) if *r > 5 => print("grand", *x, *y)
+        Cercle(Point { x, .. }, _) => print("cercle", *x)
+        Rien => print("rien")
+    }
+}
+
+fn texte(o: Option<string>) {
+    match o {
+        Some(s) if s == "secret" => print("chut")
+        Some(s) => print("dit", s)
+        None => print("muet")
+    }
+}
+
+fn reference(o: Option<&Option<i64>>) {
+    match o {
+        Some(Some(7)) => print("sept")
+        Some(Some(n)) => print("n", *n)
+        Some(None) => print("vide")
+        None => print("rien")
+    }
+}
+
+fn main() -> i32 {
+    print(quadrant(Point { x: 0, y: 0 }), quadrant(Point { x: 2, y: 3 }), quadrant(Point { x: -1, y: 3 }))
+    paquet(Paquet { r: Res { id: 1 }, etiquette: String.from("e1"), n: 2 })
+    paquet(Paquet { r: Res { id: 2 }, etiquette: String.from("e2"), n: 1 })
+    let f1 = Cercle(Point { x: 1, y: 2 }, 9)
+    let f2 = Cercle(Point { x: 3, y: 4 }, 1)
+    forme(&f1)
+    forme(&f2)
+    texte(Some(String.from("secret")))
+    texte(Some(String.from("bonjour")))
+    let a: Option<i64> = Some(7)
+    let b: Option<i64> = Some(3)
+    let c: Option<i64> = None
+    reference(Some(&a))
+    reference(Some(&b))
+    reference(Some(&c))
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(
+        run.lignes(),
+        vec![
+            "0 1 2",
+            "gros 1 e1",
+            "drop 1",
+            "apres",
+            "petit 2",
+            "drop 2",
+            "apres",
+            "grand 1 2",
+            "cercle 3",
+            "chut",
+            "dit bonjour",
+            "sept",
+            "n 3",
+            "vide"
+        ]
+    );
+}
+
+// ----------------------------------------------------------------------
+// Réemprunt implicite d'un `&mut` (§23.9)
+// ----------------------------------------------------------------------
+
+#[test]
+fn reference_mutable_reempruntee_reste_utilisable_apres_l_appel() {
+    let run = compiler_et_executer(
+        r#"
+struct Acc {
+    n: i64
+}
+
+enum K {
+    A(i64)
+    B
+}
+
+fn add(a: &mut Acc, k: &i64) {
+    a.n = a.n + *k
+}
+
+fn go(a: &mut Acc, k: &K) {
+    match k {
+        A(v) => {
+            a.n = a.n + 1
+            add(a, v)
+            a.n = a.n + 100
+        }
+        B => {
+            a.n = a.n + 1000
+        }
+    }
+    add(a, &10)
+}
+
+fn main() -> i32 {
+    let mut acc = Acc { n: 0 }
+    let k = K::A(5)
+    go(&mut acc, &k)
+    let b = K::B
+    go(&mut acc, &b)
+    print(acc.n)
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(run.lignes(), vec!["1126"]);
+}
+
+#[test]
+fn motif_de_structure_sur_sujet_temporaire_generique() {
+    // `v.pop()` rend `Option<T>` : le MIR doit instancier `T` par le
+    // receveur pour extraire les champs du motif de structure
+    let run = compiler_et_executer(
+        r#"
+use std::collections::vec::Vec;
+
+struct Coupure {
+    index: usize,
+    original: string,
+}
+
+struct Etat {
+    coupures: Vec<Coupure>,
+}
+
+impl Etat {
+    fn vider(&mut self) -> usize {
+        let mut total: usize = 0
+        while self.coupures.len() > 0 {
+            match self.coupures.pop() {
+                Some(Coupure { index, original }) => {
+                    print(index, original)
+                    total = total + index
+                }
+                None => {}
+            }
+        }
+        return total
+    }
+}
+
+fn main() -> i32 {
+    let mut v: Vec<Coupure> = Vec::new()
+    v.push(Coupure { index: 7, original: String.from("a") })
+    match v.pop() {
+        Some(Coupure { index, original }) => print(index, original)
+        None => print("vide")
+    }
+    let mut e = Etat { coupures: Vec::new() }
+    e.coupures.push(Coupure { index: 1, original: String.from("b") })
+    e.coupures.push(Coupure { index: 2, original: String.from("c") })
+    print(e.vider())
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(run.lignes(), vec!["7 a", "2 c", "1 b", "3"]);
+}
+
+#[test]
+fn string_from_sur_une_reference_de_string() {
+    let run = compiler_et_executer(
+        r#"
+struct Mot {
+    texte: string,
+}
+
+fn copier(r: &string) -> string {
+    return String.from(r)
+}
+
+fn main() -> i32 {
+    let s: string = String.from("abc")
+    let m = Mot { texte: String.from("déf") }
+    let r = &m
+    print(copier(&s), String.from(&r.texte), String.from(&s))
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(run.lignes(), vec!["abc déf abc"]);
+}
+
+#[test]
+fn liaison_affectee_dans_un_bras_survit_au_bras() {
+    let run = compiler_et_executer(
+        r#"
+fn choisir(n: i32) -> Option<string> {
+    let mut out: Option<string> = None
+    match n {
+        1 => {
+            out = Some(String.from("un"))
+        }
+        _ => {}
+    }
+    return out
+}
+
+fn main() -> i32 {
+    print(choisir(1).unwrap_or(String.from("?")), choisir(2).unwrap_or(String.from("?")))
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(run.lignes(), vec!["un ?"]);
+}
+
+#[test]
+fn retour_anticipe_par_question_detruit_les_locales() {
+    let run = compiler_et_executer(
+        r#"
+struct Trace {
+    nom: string,
+}
+
+impl Trace {
+    fn drop(&mut self) {
+        print("drop", self.nom)
+    }
+}
+
+fn etape(n: i32) -> Option<i32> {
+    let t = Trace { nom: String.from("t") }
+    let x = if_positif(n)?
+    print("suite", x)
+    return Some(x)
+}
+
+fn if_positif(n: i32) -> Option<i32> {
+    if n > 0 {
+        return Some(n)
+    }
+    return None
+}
+
+fn main() -> i32 {
+    let a = etape(-1)
+    print(a.is_none())
+    let b = etape(4)
+    print(b.is_some())
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(
+        run.lignes(),
+        vec!["drop t", "true", "suite 4", "drop t", "true"]
+    );
+}
+
+#[test]
+fn print_evalue_tous_ses_arguments_avant_d_afficher() {
+    let run = compiler_et_executer(
+        r#"
+fn bruit() -> i32 {
+    print("dedans")
+    return 3
+}
+
+fn main() -> i32 {
+    print("avant", bruit())
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(run.lignes(), vec!["dedans", "avant 3"]);
+}
+
+#[test]
+fn comparaison_de_champs_texte_ne_les_libere_pas() {
+    // `x.a` arrive comme un chemin à deux segments : c'est un champ, pas un
+    // temporaire à détruire après la comparaison
+    let run = compiler_et_executer(
+        r#"
+struct Cle {
+    a: string,
+}
+
+fn avant(x: &Cle, y: &Cle) -> bool {
+    return x.a < y.a
+}
+
+fn main() -> i32 {
+    let p = Cle { a: String.from("b") }
+    let q = Cle { a: String.from("c") }
+    print(avant(&p, &q), avant(&q, &p), p.a == "b", p.a < q.a)
+    print(p.a, q.a)
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(run.lignes(), vec!["true false true true", "b c"]);
+}
+
+#[test]
+fn comparaison_de_champs_texte_lus_par_reference_ne_les_libere_pas() {
+    // `v.get(i).nom` emprunte le texte rangé dans `v` : la comparaison ne
+    // doit pas le détruire (double libération sinon)
+    let run = compiler_et_executer(
+        r#"
+use std::collections::vec::Vec;
+
+struct Entree {
+    nom: string,
+}
+
+fn main() -> i32 {
+    let mut v: Vec<Entree> = Vec::new()
+    v.push(Entree { nom: String.from("b") })
+    v.push(Entree { nom: String.from("a") })
+    let mut n: i64 = 0
+    let mut i: usize = 0
+    while i < 3 {
+        if v.get(1).nom < v.get(0).nom {
+            n += 1
+        }
+        i += 1
+    }
+    print(n, v.get(0).nom == "b", v.get(1).nom)
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(run.lignes(), vec!["3 true a"]);
+}
+
+#[test]
+fn et_ou_logiques_court_circuitent_l_operande_droit() {
+    // `&&`/`||` n'évaluent pas leur droite quand la gauche suffit
+    // (nova.md §22) : sinon `i < n && byte_at(s, i)` lit hors du texte
+    let run = compiler_et_executer(
+        r#"
+use std::collections::vec::Vec;
+
+fn trace(nom: &str, v: bool) -> bool {
+    print(nom)
+    return v
+}
+
+fn lit(v: &Vec<i64>, i: usize) -> bool {
+    return i < v.len() && *v.get(i) == 7
+}
+
+fn echoue(x: i64) -> bool {
+    if x > 0 {
+        raise 3
+    }
+    return true
+}
+
+fn main() -> i32 {
+    let mut v: Vec<i64> = Vec::new()
+    v.push(7)
+    let a = trace("a", false) && trace("b", true) && trace("c", true)
+    let o = trace("d", true) || trace("e", false)
+    let m = trace("f", false) || trace("g", true) && trace("h", false)
+    print(a, o, m, lit(&v, 0), lit(&v, 5))
+    try {
+        let r = false && echoue(1)
+        let s = true && echoue(1)
+        print(r, s)
+    }
+    except i32 as e {
+        print("exception")
+    }
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(
+        run.lignes(),
+        vec![
+            "a",
+            "d",
+            "f",
+            "g",
+            "h",
+            "false true false true false",
+            "exception"
+        ]
+    );
+}
+
+#[test]
+fn resultat_possede_ignore_est_detruit_a_la_fin_de_l_instruction() {
+    // `f()` en instruction, `f` rendant une valeur possédée : le résultat
+    // ignoré est détruit tout de suite (il fuyait)
+    let run = compiler_et_executer(
+        r#"
+use std::collections::vec::Vec;
+struct Bruit {
+    n: i64,
+}
+impl Bruit {
+    fn drop(&mut self) {
+        print("drop", self.n)
+    }
+}
+fn fabrique(n: i64) -> Bruit {
+    return Bruit { n: n }
+}
+fn texte() -> string {
+    return String.from("abc")
+}
+fn main() -> i32 {
+    let mut v: Vec<string> = Vec::new()
+    v.push(String.from("x"))
+    v.push(texte())
+    v.pop()
+    fabrique(1)
+    print("milieu")
+    let mut w: Vec<Bruit> = Vec::new()
+    w.push(fabrique(2))
+    w.pop()
+    print("fin", v.len())
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(run.lignes(), vec!["drop 1", "milieu", "drop 2", "fin 1"]);
+}
+
+#[test]
+fn valeur_sans_reference_sortie_d_un_conteneur_peut_etre_rangee_ailleurs() {
+    // `Some(info)` ← `pending.pop()` : `Info` ne peut contenir aucune
+    // référence, `info` n'hérite donc pas de la provenance de `pending`
+    let run = compiler_et_executer(
+        r#"
+use std::collections::vec::Vec;
+struct Info {
+    name: string,
+}
+struct Table {
+    items: Vec<Info>,
+}
+impl Table {
+    fn absorb(&mut self, extra: Vec<Info>) {
+        let mut pending = extra
+        let mut going = true
+        while going {
+            match pending.pop() {
+                Some(info) => self.items.push(info)
+                None => {
+                    going = false
+                }
+            }
+        }
+    }
+}
+fn main() -> i32 {
+    let mut t = Table { items: Vec::new() }
+    let mut v: Vec<Info> = Vec::new()
+    v.push(Info { name: String.from("a") })
+    t.absorb(v)
+    print(t.items.len())
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(run.lignes(), vec!["1"]);
+}
+
+#[test]
+fn reference_sortie_d_un_conteneur_local_ne_peut_pas_s_echapper() {
+    // le contraire reste refusé : une valeur qui porte une référence
+    // garde la provenance du conteneur
+    let message = doit_etre_refuse(
+        r#"
+use std::collections::vec::Vec;
+
+fn garde(sortie: &mut Vec<&string>) {
+    let s = String.from("x")
+    let mut locale: Vec<&string> = Vec::new()
+    locale.push(&s)
+    match locale.pop() {
+        Some(r) => sortie.push(r)
+        None => {}
+    }
+}
+
+fn main() -> i32 {
+    let mut v: Vec<&string> = Vec::new()
+    garde(&mut v)
+    return 0
+}
+"#,
+    );
+    assert!(
+        message.contains("sort de sa portée") || message.contains("vit moins"),
+        "{message}"
+    );
+}
+
+#[test]
+fn sujet_de_match_sans_reference_libere_ses_emprunts_avant_les_bras() {
+    // `find(&items, &info.name)` rend `Option<usize>` : les bras peuvent
+    // déplacer `info` et modifier `items`
+    let run = compiler_et_executer(
+        r#"
+use std::collections::vec::Vec;
+struct Info {
+    name: string,
+}
+fn find(items: &Vec<Info>, name: &string) -> Option<usize> {
+    let mut i: usize = 0
+    while i < items.len() {
+        if items.get(i).name == *name {
+            return Some(i)
+        }
+        i += 1
+    }
+    return None
+}
+fn main() -> i32 {
+    let mut items: Vec<Info> = Vec::new()
+    let info = Info { name: String.from("a") }
+    match find(&items, &info.name) {
+        Some(k) => items.set(k, info)
+        None => items.push(info)
+    }
+    print(items.len())
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(run.lignes(), vec!["1"]);
+}
+
+#[test]
+fn fonction_homonyme_d_un_symbole_c_ne_heurte_pas_la_libc() {
+    // `strlen`, `abs`, `free` : noms de la libc, déclarés par la std ;
+    // les fonctions NOVA vivent dans l'espace `nova.` du code généré.
+    let run = compiler_et_executer(
+        r#"
+use std::env;
+
+fn strlen(x: i64) -> i64 {
+    return x + 1
+}
+fn free(x: u64) -> u64 {
+    return x * 2
+}
+fn main() -> i32 {
+    let args = env::args()
+    print(strlen(41), free(args.len()))
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(run.lignes(), vec!["42 2"]);
+}
+
+#[test]
+fn std_math_s_appuie_sur_la_libm() {
+    // `std::math::sys` déclare la libm avec `@link("m")` : `-lm` est passé à cc.
+    let run = compiler_et_executer(
+        r#"
+use std::math;
+
+fn main() -> i32 {
+    print(math::sqrt(2.0), math::sin(math::pi() / 2.0), math::cos(0.0))
+    print(math::ln(math::e()), math::log2(8.0), math::log10(1000.0), math::exp(0.0))
+    print(math::pow(2.0, 10.0), math::hypot(3.0, 4.0), math::atan2(1.0, 1.0) * 4.0)
+    print(math::floor(-2.5), math::ceil(-2.5), math::round(-2.5), math::trunc(-2.7), math::fmod(-7.0, 3.0))
+    print(math::is_nan(math::sqrt(-1.0)), math::is_finite(1.0), math::is_finite(math::ln(0.0)), math::cbrt(-27.0))
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(
+        run.lignes(),
+        vec![
+            "1.41421 1 1",
+            "1 3 3 1",
+            "1024 5 3.14159",
+            "-3 -2 -3 -2 -1",
+            "true true false -3"
+        ]
+    );
+}
+
+#[test]
+fn mem_write_d_un_litteral_prend_le_type_pointe() {
+    // `mem.write(p: *mut i64, 0, 42)` écrit 8 octets : sans cela le littéral
+    // (i32) ne remplissait que la moitié de l'élément
+    let run = compiler_et_executer(
+        r#"
+fn main() -> i32 {
+    unsafe {
+        let p = mem.cast<i64>(mem.alloc(16))
+        mem.write(p, 0, -1)
+        mem.write(p, 1, 0)
+        mem.write(p, 0, 42)
+        let q = mem.cast<f32>(mem.alloc(8))
+        mem.write(q, 0, 0.5)
+        mem.write(q, 1, 2.0)
+        print(mem.read<i64>(p, 0), mem.read<i64>(p, 1), mem.read<f32>(q, 0) + mem.read<f32>(q, 1))
+        mem.free(mem.cast<u8>(p))
+        mem.free(mem.cast<u8>(q))
+    }
+    return 0
+}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.sortie());
+    assert_eq!(run.lignes(), vec!["42 0 2.5"]);
+}
+
+#[test]
+fn champ_copiable_lu_sur_un_temporaire_le_detruit() {
+    // `f().n` et `g()?.n` : le champ est copié, le reste du temporaire est
+    // détruit aussitôt (une fois), et non plus refusé comme déplacement partiel
+    let execution = compiler_et_executer(&format!(
+        r#"{RES}
+struct Paire {{
+    res: Res,
+    n: i64,
+}}
+
+fn faire(id: i64) -> Paire {{
+    return Paire {{ res: Res {{ id: id }}, n: id * 10 }}
+}}
+
+fn essayer(id: i64) -> Result<Paire, i64> {{
+    return Ok(faire(id))
+}}
+
+fn lire(id: i64) -> Result<i64, i64> {{
+    let n = essayer(id)?.n
+    print("lu", n)
+    return Ok(n)
+}}
+
+fn main() -> i32 {{
+    let a = faire(1).n
+    print("a", a)
+    let b = lire(2)
+    if faire(3).n == 30 {{
+        print("egal")
+    }}
+    return 0
+}}
+"#
+    ));
+    assert_eq!(execution.code, Some(0), "{}", execution.sortie());
+    assert_eq!(
+        execution.lignes(),
+        vec!["drop 1", "a 10", "drop 2", "lu 20", "drop 3", "egal"]
     );
 }

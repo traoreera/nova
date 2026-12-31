@@ -1,0 +1,821 @@
+// Entrées-sorties asynchrones : sockets non bloquants, minuteries, délais et
+// annulation, au-dessus du réacteur du runtime (`std/mod.c`, nova.md §22.8).
+//
+//   use std::aio;
+//   use std::aio::AsyncListener;
+//   use std::aio::AsyncStream;
+//
+//   async fn echo(fd: i64) -> i64 {
+//       let mut conn: AsyncStream = AsyncStream::adopt(fd)       // possède le socket
+//       conn.set_timeout(5000)                                    // 5 s d'inactivité
+//       let mut octets: i64 = 0
+//       let mut ouvert = true
+//       while ouvert {
+//           match conn.read(4096) {
+//               Ok(morceau) => {
+//                   if mem.str_len(&morceau) == 0 { ouvert = false }       // fin de flux
+//                   else { octets += 1; let envoi = conn.write_all(&morceau) }
+//               },
+//               Err(e) => { ouvert = false },                              // délai, annulation…
+//           }
+//       }
+//       return octets
+//   }
+//
+// Modèle. Une tâche est une `async fn` lancée par `spawn` : elle a sa propre
+// pile (fibre) et s'exécute sur l'un des workers du runtime. Les opérations de
+// ce module qui doivent attendre (`accept`, `read`, `write_all`, `connect`,
+// `pause`…) ne bloquent PAS le fil : elles *garent la tâche* auprès du
+// réacteur (`epoll`) et rendent la main au worker, qui sert une autre tâche ;
+// le réacteur la réveille quand le descripteur est prêt, que la minuterie
+// expire ou que le jeton d'annulation est levé. Des milliers de tâches en
+// attente n'occupent donc aucun fil, et aucune attente ne tourne en boucle.
+// Ces opérations sont des fonctions ordinaires (pas des `async fn`) : elles
+// prennent `&mut self`, ce qu'une `async fn` ne peut pas faire (ses paramètres
+// doivent être transférables, sans référence) et ne créent pas de fibre
+// supplémentaire. Appelées hors d'une tâche (fil principal, fil
+// `std::threading`), elles bloquent simplement le fil appelant, sans boucle
+// non plus.
+//
+// Délais : `set_timeout(ms)` borne chaque attente (inactivité) ;
+// `set_deadline(ms)` fixe une échéance *absolue* (ms à partir de maintenant)
+// pour l'ensemble des attentes suivantes (par exemple « la requête entière en
+// 10 s », contre les clients qui goutte à goutte) ; `Err(IoError::TimedOut)` si
+// l'un des deux est dépassé. Annulation : `CancelToken` ; un flux ou un
+// écouteur qui en porte un (`set_token`) rend `Err` (`is_cancelled`) dès que le
+// jeton est levé, même s'il attendait depuis longtemps.
+//
+// Linux seulement (`epoll`, `accept4`). Résolution de noms dans `connect` :
+// bloquante (instantanée pour une adresse numérique). Un seul attendeur à la
+// fois par descripteur.
+
+mod http_server;
+
+use std::collections::vec::Vec;
+use std::io;
+use std::io::Done;
+use std::io::IoError;
+use std::networking;
+use std::networking::SocketAddr;
+use std::networking::TcpListener;
+use std::networking::TcpStream;
+use std::text;
+use std::text::StringBuilder;
+use std::time;
+
+// ----- fonctions C du compagnon `mod.c` (qui expose aussi le réacteur de `std/mod.c`) -----
+
+@extern("C")
+fn nova_rt_wait(fd: i32, events: i32, timeout_ms: i64, token: i64) -> i32
+
+@extern("C")
+fn nova_rt_token_new() -> i64
+
+@extern("C")
+fn nova_rt_token_fire(token: i64)
+
+@extern("C")
+fn nova_rt_token_reset(token: i64)
+
+@extern("C")
+fn nova_rt_token_free(token: i64)
+
+@extern("C")
+fn nova_rt_reactor_pending() -> i64
+
+@extern("C")
+fn nova_rt_aio_nonblock(fd: i32) -> i32
+
+@extern("C")
+fn nova_rt_aio_blocking(fd: i32) -> i32
+
+@extern("C")
+fn nova_rt_aio_listen(fd: i32, backlog: i32) -> i32
+
+@extern("C")
+fn nova_rt_aio_dup(fd: i32) -> i32
+
+@extern("C")
+fn nova_rt_aio_accept(fd: i32) -> i32
+
+@extern("C")
+fn nova_rt_aio_recv(fd: i32, data: *mut u8, len: i64) -> i64
+
+@extern("C")
+fn nova_rt_aio_ready(fd: i32) -> i32
+
+@extern("C")
+fn nova_rt_aio_send(fd: i32, data: *mut u8, len: i64) -> i64
+
+@extern("C")
+fn nova_rt_aio_connect(host: *mut u8, port: i32) -> i32
+
+@extern("C")
+fn nova_rt_aio_connect_done(fd: i32) -> i32
+
+@extern("C")
+fn nova_rt_aio_ctx_new(size: i64) -> i64
+
+@extern("C")
+fn nova_rt_aio_ctx_ptr(id: i64) -> *mut u8
+
+@extern("C")
+fn nova_rt_aio_ctx_free(id: i64)
+
+@extern("C")
+fn nova_rt_aio_cpu_ns() -> i64
+
+@extern("C")
+fn nova_rt_aio_thread_count() -> i64
+
+@extern("C")
+fn nova_rt_aio_raise_fd_limit() -> i64
+
+// ----- erreurs -----
+
+// Codes `IoError::Other` propres à `std::aio` : « AIO\0 » en ASCII, bien au-delà
+// de tout `errno` (un vrai `ECANCELED` ou `EMSGSIZE` du système ne doit pas
+// passer pour une annulation ou une ligne trop longue).
+fn aio_base() -> i32 {
+    return 1095978752
+}
+
+// Une attente interrompue par un jeton d'annulation.
+fn cancelled() -> IoError {
+    return IoError::Other(aio_base() + 1)
+}
+
+// Vrai si `error` vient d'un jeton d'annulation levé.
+fn is_cancelled(error: &IoError) -> bool {
+    match error {
+        Other(code) => { return *code == aio_base() + 1 },
+        _ => { return false },
+    }
+    return false
+}
+
+// Vrai si `error` est un délai dépassé (`set_timeout`, `set_deadline`).
+fn is_timeout(error: &IoError) -> bool {
+    match error {
+        TimedOut => { return true },
+        _ => { return false },
+    }
+    return false
+}
+
+// Une ligne plus longue que la borne de `read_line_max`.
+fn too_long() -> IoError {
+    return IoError::Other(aio_base() + 2)
+}
+
+// Vrai si `error` est une ligne trop longue (`read_line_max`).
+fn is_too_long(error: &IoError) -> bool {
+    match error {
+        Other(code) => { return *code == aio_base() + 2 },
+        _ => { return false },
+    }
+    return false
+}
+
+fn to_i64(count: usize) -> i64 {
+    match try_as<i64>(count) {
+        Ok(value) => { return value },
+        Err(_) => { return 0 },
+    }
+    return 0
+}
+
+fn to_usize(count: i64) -> usize {
+    match try_as<usize>(count) {
+        Ok(value) => { return value },
+        Err(_) => { return 0 },
+    }
+    return 0
+}
+
+// Millisecondes d'une horloge qui ne recule pas.
+fn now_ms() -> i64 {
+    return time::monotonic_nanos() / 1000000
+}
+
+// ----- attente brute -----
+
+// Attend que `fd` soit lisible (`events` = 1) ou écrivable (2), au plus
+// `limit` ms (négatif : sans délai), sauf annulation par `token` (0 : aucun).
+// `Ok` : prêt (ou erreur/fermeture en attente : l'appel système suivant la
+// dira) ; `Err(TimedOut)` ; `Err` annulé (`is_cancelled`).
+fn wait_fd(fd: i32, events: i32, limit: i64, token: i64) -> Result<Done, IoError> {
+    let mut code: i32 = 0
+    unsafe { code = nova_rt_wait(fd, events, limit, token) }
+    if code == 1 {
+        return Ok(Done { })
+    }
+    if code == 2 {
+        return Err(IoError::TimedOut)
+    }
+    if code == 3 {
+        return Err(cancelled())
+    }
+    return Err(io::last_error())
+}
+
+fn wait_readable(fd: i32, limit: i64, token: i64) -> Result<Done, IoError> {
+    return wait_fd(fd, 1, limit, token)
+}
+
+fn wait_writable(fd: i32, limit: i64, token: i64) -> Result<Done, IoError> {
+    return wait_fd(fd, 2, limit, token)
+}
+
+// ----- minuteries -----
+
+// Suspend la tâche `ms` millisecondes (le fil sert d'autres tâches). Rend
+// `false` si le jeton `token` (0 : aucun) a été levé avant.
+fn pause_with(ms: i64, token: i64) -> bool {
+    if ms <= 0 {
+        return true
+    }
+    let mut code: i32 = 0
+    unsafe { code = nova_rt_wait(-1, 0, ms, token) }
+    return code != 3
+}
+
+fn pause(ms: i64) {
+    let slept = pause_with(ms, 0)
+}
+
+// Version à `await`er : `await aio::sleep(100)`.
+async fn sleep(ms: i64) {
+    let slept = pause_with(ms, 0)
+}
+
+// Comme `sleep`, interrompue par un jeton ; rend `true` si le délai a couru
+// jusqu'au bout.
+async fn sleep_with(ms: i64, token: i64) -> bool {
+    return pause_with(ms, token)
+}
+
+// ----- jeton d'annulation -----
+
+// Jeton partageable par son identifiant (`id`, un `i64` transférable dans une
+// `async fn`) : `fire` réveille toutes les attentes qui le surveillent
+// (`Err` annulé) et fait échouer les suivantes jusqu'à `reset`. Libéré à sa
+// destruction : les attentes qui l'utilisent doivent être terminées.
+struct CancelToken {
+    id: i64,
+}
+
+impl CancelToken {
+    fn new() -> CancelToken {
+        let mut id: i64 = 0
+        unsafe { id = nova_rt_token_new() }
+        return CancelToken { id: id }
+    }
+
+    fn fire(&self) {
+        unsafe { nova_rt_token_fire(self.id) }
+    }
+
+    fn reset(&self) {
+        unsafe { nova_rt_token_reset(self.id) }
+    }
+
+    // Le jeton est-il levé ? (sonde sans attendre)
+    fn is_fired(&self) -> bool {
+        let mut code: i32 = 0
+        unsafe { code = nova_rt_wait(-1, 0, 0, self.id) }
+        return code == 3
+    }
+
+    fn drop(&mut self) {
+        unsafe { nova_rt_token_free(self.id) }
+    }
+}
+
+// Nouveau jeton, désigné par son identifiant (pour les modules qui le rangent
+// dans un état partagé) ; `token_free` le libère.
+fn token_new() -> i64 {
+    let mut id: i64 = 0
+    unsafe { id = nova_rt_token_new() }
+    return id
+}
+
+fn token_free(id: i64) {
+    unsafe { nova_rt_token_free(id) }
+}
+
+// Jeton levé ? (sonde par identifiant)
+fn token_fired(id: i64) -> bool {
+    let mut code: i32 = 0
+    unsafe { code = nova_rt_wait(-1, 0, 0, id) }
+    return code == 3
+}
+
+// Lève le jeton `id`.
+fn token_fire(id: i64) {
+    unsafe { nova_rt_token_fire(id) }
+}
+
+fn token_reset(id: i64) {
+    unsafe { nova_rt_token_reset(id) }
+}
+
+// Attend que le jeton `id` soit levé (au plus `limit` ms ; négatif : sans
+// délai). `true` s'il l'a été.
+fn token_wait(id: i64, limit: i64) -> bool {
+    let mut code: i32 = 0
+    unsafe { code = nova_rt_wait(-1, 0, limit, id) }
+    return code == 3
+}
+
+// ----- écouteur -----
+
+// Socket d'écoute non bloquant.
+struct AsyncListener {
+    inner: TcpListener,
+    token: i64,
+}
+
+impl AsyncListener {
+    // Écoute sur `host:port` (port 0 : port libre, voir `local_addr`), avec une
+    // file d'attente de 1024 connexions (que le noyau borne par `somaxconn`).
+    fn bind(host: &str, port: u16) -> Result<AsyncListener, IoError> {
+        return AsyncListener::bind_backlog(host, port, 1024)
+    }
+
+    // Comme `bind`, avec une file d'attente de `backlog` connexions : celles qui
+    // arrivent par rafales plus vite que la tâche ne les accepte y patientent
+    // (au-delà, le noyau ignore le SYN et le client réessaie une seconde plus tard).
+    fn bind_backlog(host: &str, port: u16, backlog: i32) -> Result<AsyncListener, IoError> {
+        let inner: TcpListener = TcpListener::bind(host, port)?
+        let mut code: i32 = 0
+        unsafe {
+            code = nova_rt_aio_nonblock(inner.fd)
+            if code == 0 {
+                code = nova_rt_aio_listen(inner.fd, backlog)
+            }
+        }
+        if code != 0 {
+            return Err(io::last_error())
+        }
+        return Ok(AsyncListener { inner: inner, token: 0 })
+    }
+
+    // Jeton qui interrompt `accept` (0 : aucun).
+    fn set_token(&mut self, token: i64) {
+        self.token = token
+    }
+
+    // Reprend un descripteur d'écoute rendu par `detach_fd` : une `async fn`
+    // racine ne reçoit que des entiers, c'est ainsi qu'on lui confie l'écouteur.
+    fn from_fd(fd: i64) -> AsyncListener {
+        let descriptor: i32 = try_as<i32>(fd).unwrap_or(-1)
+        return AsyncListener { inner: TcpListener { fd: descriptor }, token: 0 }
+    }
+
+    // Duplique le descripteur d'écoute et le rend sous forme d'entier ; celui qui
+    // le reprend par `from_fd` (ou l'appelant) le ferme à la destruction.
+    fn detach_fd(&self) -> Result<i64, IoError> {
+        let mut copy: i32 = 0
+        unsafe { copy = nova_rt_aio_dup(self.inner.fd) }
+        if copy < 0 {
+            return Err(io::last_error())
+        }
+        return Ok(copy as i64)
+    }
+
+    fn fd(&self) -> i32 {
+        return self.inner.fd
+    }
+
+    fn local_addr(&self) -> Result<SocketAddr, IoError> {
+        return self.inner.local_addr()
+    }
+
+    // Prochaine connexion (la tâche est garée en attendant) ou
+    // `Err` annulé si le jeton est levé.
+    fn accept(&self) -> Result<AsyncStream, IoError> {
+        let fd: i64 = self.accept_fd()?
+        return Ok(AsyncStream::adopt(fd))
+    }
+
+    // Comme `accept`, au plus `limit` ms (`Err(TimedOut)` ensuite).
+    fn accept_within(&self, limit: i64) -> Result<AsyncStream, IoError> {
+        let fd: i64 = self.accept_fd_within(limit)?
+        return Ok(AsyncStream::adopt(fd))
+    }
+
+    // Comme `accept`, mais rend le descripteur (non bloquant), dont l'appelant
+    // devient responsable (`AsyncStream::adopt`) : pour le confier à une tâche
+    // sous la forme d'un entier.
+    fn accept_fd(&self) -> Result<i64, IoError> {
+        return self.accept_fd_within(-1)
+    }
+
+    fn accept_fd_within(&self, limit: i64) -> Result<i64, IoError> {
+        let mut result: i64 = -1
+        let mut waiting = true
+        while waiting {
+            let mut fd: i32 = 0
+            unsafe { fd = nova_rt_aio_accept(self.inner.fd) }
+            if fd >= 0 {
+                result = fd as i64
+                waiting = false
+            } else if fd == -2 {
+                wait_readable(self.inner.fd, limit, self.token)?
+            } else {
+                return Err(io::last_error())
+            }
+        }
+        return Ok(result)
+    }
+
+    // Accepte sans attendre : `Ok(None)` s'il n'y a personne.
+    fn try_accept(&self) -> Result<Option<AsyncStream>, IoError> {
+        let mut fd: i32 = 0
+        unsafe { fd = nova_rt_aio_accept(self.inner.fd) }
+        if fd >= 0 {
+            return Ok(Some(AsyncStream::adopt(fd as i64)))
+        }
+        if fd == -2 {
+            return Ok(None)
+        }
+        return Err(io::last_error())
+    }
+}
+
+// ----- connexion -----
+
+// Connexion TCP non bloquante, avec tampon de lecture (comme `TcpStream`,
+// dont elle réutilise le descripteur, le tampon et la fermeture à la
+// destruction).
+struct AsyncStream {
+    tcp: TcpStream,
+    // délai maximal de chaque attente, en ms (0 : aucun)
+    timeout_ms: i64,
+    // échéance absolue (horloge monotone, ms ; 0 : aucune)
+    deadline_ms: i64,
+    // jeton d'annulation surveillé par chaque attente (0 : aucun)
+    token: i64,
+}
+
+impl AsyncStream {
+    // Prend possession du descripteur `fd` (non bloquant : voir `adopt_blocking`
+    // sinon), fermé à la destruction. `fd` est un `i64` pour pouvoir traverser
+    // la frontière d'une `async fn`.
+    fn adopt(fd: i64) -> AsyncStream {
+        let descriptor: i32 = try_as<i32>(fd).unwrap_or(-1)
+        return AsyncStream { tcp: networking::stream(descriptor), timeout_ms: 0, deadline_ms: 0, token: 0 }
+    }
+
+    // Comme `adopt`, en rendant d'abord le descripteur non bloquant.
+    fn adopt_blocking(fd: i64) -> AsyncStream {
+        let descriptor: i32 = try_as<i32>(fd).unwrap_or(-1)
+        unsafe {
+            let code: i32 = nova_rt_aio_nonblock(descriptor)
+        }
+        return AsyncStream::adopt(fd)
+    }
+
+    // Se connecte à `host:port` sans bloquer le fil ; `timeout_ms` borne
+    // l'établissement (négatif ou nul : aucun). `Err(HostNotFound)`,
+    // `ConnectionRefused`, `TimedOut`…
+    fn connect(host: &str, port: u16, timeout_ms: i64) -> Result<AsyncStream, IoError> {
+        return AsyncStream::connect_with(host, port, timeout_ms, 0)
+    }
+
+    // Comme `connect`, annulable par `token`.
+    fn connect_with(host: &str, port: u16, timeout_ms: i64, token: i64) -> Result<AsyncStream, IoError> {
+        let name = io::c_string(host)
+        let mut fd: i32 = 0
+        unsafe { fd = nova_rt_aio_connect(name.ptr, port as i32) }
+        if fd == -2 {
+            return Err(IoError::HostNotFound)
+        }
+        if fd < 0 {
+            return Err(io::last_error())
+        }
+        let mut stream: AsyncStream = AsyncStream::adopt(fd as i64)
+        let mut limit: i64 = -1
+        if timeout_ms > 0 {
+            limit = timeout_ms
+        }
+        wait_writable(fd, limit, token)?
+        let mut status: i32 = 0
+        unsafe { status = nova_rt_aio_connect_done(fd) }
+        if status != 0 {
+            return Err(io::last_error())
+        }
+        stream.token = token
+        return Ok(stream)
+    }
+
+    fn fd(&self) -> i32 {
+        return self.tcp.fd
+    }
+
+    // Délai maximal de chaque attente (inactivité), en ms ; 0 : aucun.
+    fn set_timeout(&mut self, ms: i64) {
+        self.timeout_ms = ms
+    }
+
+    // Échéance pour l'ensemble des attentes suivantes : `ms` millisecondes à
+    // partir de maintenant ; 0 ou moins : aucune échéance.
+    fn set_deadline(&mut self, ms: i64) {
+        if ms <= 0 {
+            self.deadline_ms = 0
+        } else {
+            self.deadline_ms = now_ms() + ms
+        }
+    }
+
+    fn clear_deadline(&mut self) {
+        self.deadline_ms = 0
+    }
+
+    // Jeton d'annulation (0 : aucun).
+    fn set_token(&mut self, token: i64) {
+        self.token = token
+    }
+
+    // Octets reçus et pas encore lus.
+    fn buffered(&self) -> usize {
+        return self.tcp.pending.len() - self.tcp.start
+    }
+
+    // Libère le tampon de lecture s'il est vide : une connexion qui dort n'en
+    // garde pas (utile avec des milliers de connexions inactives).
+    fn release_buffer(&mut self) {
+        if self.tcp.pending.len() == self.tcp.start && self.tcp.pending.capacity() > 0 {
+            self.tcp.pending = Vec::new()
+            self.tcp.start = 0
+        }
+    }
+
+    // Une attente de `events` (1 lecture, 2 écriture) selon délai, échéance
+    // et jeton du flux.
+    fn wait_for(&self, events: i32) -> Result<Done, IoError> {
+        let mut limit: i64 = -1
+        if self.timeout_ms > 0 {
+            limit = self.timeout_ms
+        }
+        if self.deadline_ms > 0 {
+            let left: i64 = self.deadline_ms - now_ms()
+            if left <= 0 {
+                return Err(IoError::TimedOut)
+            }
+            if limit < 0 || left < limit {
+                limit = left
+            }
+        }
+        return wait_fd(self.tcp.fd, events, limit, self.token)
+    }
+
+    // Attend qu'il y ait quelque chose à lire (octets, fin de flux ou erreur)
+    // sans rien lire ni allouer de tampon ; rend tout de suite si le tampon
+    // contient déjà des octets.
+    fn wait_data(&mut self) -> Result<Done, IoError> {
+        if self.buffered() > 0 {
+            return Ok(Done { })
+        }
+        let mut ready: i32 = 0
+        unsafe { ready = nova_rt_aio_ready(self.tcp.fd) }
+        if ready == 0 {
+            self.wait_for(1)?
+        }
+        return Ok(Done { })
+    }
+
+    // Reçoit au plus `max` octets de plus dans le tampon (la tâche est garée
+    // tant que rien n'arrive) ; 0 en fin de flux.
+    fn fill(&mut self, max: usize) -> Result<usize, IoError> {
+        if self.tcp.pending.capacity() == 0 {
+            // pas de tampon : n'en allouer un qu'une fois quelque chose arrivé
+            let mut ready: i32 = 0
+            unsafe { ready = nova_rt_aio_ready(self.tcp.fd) }
+            if ready == 0 {
+                self.wait_for(1)?
+            }
+        }
+        let mut result: usize = 0
+        let mut waiting = true
+        while waiting {
+            let used: usize = self.tcp.pending.len()
+            self.tcp.pending.reserve(used + max)
+            let mut got: i64 = 0
+            unsafe {
+                let target: *mut u8 = mem.addr<u8>(self.tcp.pending.ptr, used)
+                got = nova_rt_aio_recv(self.tcp.fd, target, to_i64(max))
+            }
+            if got >= 0 {
+                let count: usize = to_usize(got)
+                self.tcp.pending.len = used + count
+                result = count
+                waiting = false
+            } else if got == -2 {
+                self.wait_for(1)?
+            } else {
+                return Err(io::last_error())
+            }
+        }
+        return Ok(result)
+    }
+
+    // Octets disponibles, au plus `max` (attend s'il n'y en a aucun) ; chaîne
+    // vide en fin de flux. Les octets ne sont pas validés en UTF-8.
+    fn read(&mut self, max: usize) -> Result<string, IoError> {
+        if max == 0 {
+            return Ok(String.from(""))
+        }
+        if self.buffered() == 0 {
+            let got = self.fill(max)?
+        }
+        let mut count: usize = self.buffered()
+        if count > max {
+            count = max
+        }
+        return Ok(self.tcp.take(count))
+    }
+
+    // Exactement `count` octets ; `Err(ConnectionReset)` si le pair ferme
+    // avant. Alloue `count` octets : borner `count` avant l'appel.
+    fn read_exact(&mut self, count: usize) -> Result<string, IoError> {
+        let mut out = StringBuilder::with_capacity(count)
+        let mut remaining: usize = count
+        while remaining > 0 {
+            let mut ask: usize = remaining
+            if ask > 8192 {
+                ask = 8192
+            }
+            let piece: string = self.read(ask)?
+            let got: usize = mem.str_len(&piece)
+            if got == 0 {
+                return Err(IoError::ConnectionReset)
+            }
+            out.push_str(&piece)
+            remaining -= got
+        }
+        return Ok(out.to_string())
+    }
+
+    // Ligne suivante sans `\n` (ni `\r\n`), au plus `max` octets avant le `\n` :
+    // `Err(too_long())` (`is_too_long`) au-delà ; `Ok(None)` en fin de flux
+    // propre ; `Err(ConnectionReset)` si le flux s'arrête au milieu d'une ligne.
+    fn read_line_max(&mut self, max: usize) -> Result<Option<string>, IoError> {
+        let mut scanned: usize = self.tcp.start
+        let mut ended = false
+        while !ended {
+            while scanned < self.tcp.pending.len() {
+                if *self.tcp.pending.get(scanned) == 10 {
+                    let mut count: usize = scanned - self.tcp.start
+                    if count > 0 && *self.tcp.pending.get(scanned - 1) == 13 {
+                        count -= 1
+                    }
+                    let line = self.tcp.take(count)
+                    let rest: usize = scanned + 1 - self.tcp.start
+                    let separator = self.tcp.take(rest)
+                    return Ok(Some(line))
+                }
+                scanned += 1
+                if scanned - self.tcp.start > max {
+                    return Err(too_long())
+                }
+            }
+            let got = self.fill(4096)?
+            if got == 0 {
+                ended = true
+            }
+        }
+        if self.buffered() == 0 {
+            return Ok(None)
+        }
+        return Err(IoError::ConnectionReset)
+    }
+
+    // Écrit tout `data` ; les attentes d'écriture (tampon d'envoi plein, client
+    // qui ne lit pas) respectent le délai, l'échéance et le jeton.
+    fn write_all(&mut self, data: &str) -> Result<Done, IoError> {
+        let total: usize = mem.str_len(data)
+        let mut sent: usize = 0
+        while sent < total {
+            let mut wrote: i64 = 0
+            unsafe {
+                let base: *mut u8 = mem.cast<u8>(mem.str_ptr(data))
+                wrote = nova_rt_aio_send(self.tcp.fd, mem.addr<u8>(base, sent), to_i64(total - sent))
+            }
+            if wrote > 0 {
+                sent += to_usize(wrote)
+            } else if wrote == 0 || wrote == -2 {
+                self.wait_for(2)?
+            } else {
+                return Err(io::last_error())
+            }
+        }
+        return Ok(Done { })
+    }
+
+    // Écriture sans attendre : octets acceptés par le noyau (peut être 0),
+    // `Err` si le socket est en erreur.
+    fn try_write(&mut self, data: &str) -> Result<usize, IoError> {
+        let total: usize = mem.str_len(data)
+        if total == 0 {
+            return Ok(0)
+        }
+        let mut wrote: i64 = 0
+        unsafe {
+            let base: *mut u8 = mem.cast<u8>(mem.str_ptr(data))
+            wrote = nova_rt_aio_send(self.tcp.fd, base, to_i64(total))
+        }
+        if wrote >= 0 {
+            return Ok(to_usize(wrote))
+        }
+        if wrote == -2 {
+            return Ok(0)
+        }
+        return Err(io::last_error())
+    }
+
+    // Plus d'écriture : le pair lit la fin de flux.
+    fn shutdown_write(&self) -> Result<Done, IoError> {
+        return self.tcp.shutdown_write()
+    }
+
+    fn local_addr(&self) -> Result<SocketAddr, IoError> {
+        return self.tcp.local_addr()
+    }
+
+    fn peer_addr(&self) -> Result<SocketAddr, IoError> {
+        return self.tcp.peer_addr()
+    }
+
+    // Rend la connexion à du code bloquant (`TcpStream`, gestionnaire
+    // `Server::upgrade`…) : descripteur remis en mode bloquant, octets déjà
+    // reçus conservés.
+    fn into_blocking(self) -> TcpStream {
+        match self {
+            AsyncStream { tcp: tcp, timeout_ms: timeout_ms, deadline_ms: deadline_ms, token: token } => {
+                unsafe {
+                    let code: i32 = nova_rt_aio_blocking(tcp.fd)
+                }
+                return tcp
+            },
+        }
+        panic("AsyncStream::into_blocking")
+    }
+}
+
+// ----- contextes -----
+//
+// Une `async fn` ne reçoit ni pointeur ni référence : un état partagé y entre
+// sous la forme d'un identifiant `i64` que la tâche échange contre un pointeur
+// (`ctx_ptr`). Réservé aux modules qui lancent des tâches (`std::http`).
+
+// Bloc mis à zéro de `size` octets ; rend son identifiant.
+fn ctx_new(size: usize) -> i64 {
+    let mut id: i64 = 0
+    unsafe { id = nova_rt_aio_ctx_new(to_i64(size)) }
+    return id
+}
+
+// Adresse du bloc de `id` (nulle si l'identifiant est inconnu).
+fn ctx_ptr(id: i64) -> *mut u8 {
+    unsafe {
+        return nova_rt_aio_ctx_ptr(id)
+    }
+}
+
+fn ctx_free(id: i64) {
+    unsafe { nova_rt_aio_ctx_free(id) }
+}
+
+// ----- mesures -----
+
+// Attentes actuellement enregistrées auprès du réacteur (tâches garées).
+fn pending_waits() -> i64 {
+    let mut count: i64 = 0
+    unsafe { count = nova_rt_reactor_pending() }
+    return count
+}
+
+// Temps CPU consommé par le processus, en millisecondes.
+fn cpu_time_ms() -> i64 {
+    let mut ns: i64 = 0
+    unsafe { ns = nova_rt_aio_cpu_ns() }
+    return ns / 1000000
+}
+
+// Nombre de fils du processus (`/proc/self/task`) ; -1 si illisible.
+fn thread_count() -> i64 {
+    let mut count: i64 = 0
+    unsafe { count = nova_rt_aio_thread_count() }
+    return count
+}
+
+// Remonte la limite de descripteurs ouverts à son maximum et rend la limite
+// obtenue (-1 sur erreur) : à appeler avant d'accepter des milliers de
+// connexions.
+fn raise_fd_limit() -> i64 {
+    let mut limit: i64 = 0
+    unsafe { limit = nova_rt_aio_raise_fd_limit() }
+    return limit
+}

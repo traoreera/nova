@@ -1,0 +1,133 @@
+// X25519 (RFC 7748 §5 et §6.1, nova.md §23.44) : échange de clés de
+// Diffie-Hellman sur la courbe de Montgomery Curve25519.
+//
+// Échelle de Montgomery en coordonnées projectives (RFC 7748 §5), échange
+// conditionnel par masques (aucune branche ni indice dépendant du secret) sur
+// l'arithmétique de `crypto::field25519`. Code non audité ; pas de garantie de
+// temps constant au-delà de cette construction (le compilateur est libre de
+// réordonner et le compilateur NOVA n'optimise pas).
+//
+// Les clés privées (« scalaires »), publiques et secrets partagés font
+// 32 octets. Coût : environ 255 × 10 multiplications de corps.
+//
+// Usage :
+//   use std::crypto::x25519;
+//   let publique = x25519::public_key(&privee)?
+//   let secret = x25519::shared_secret(&privee, &publique_du_pair)?
+
+use std::collections::vec::Vec;
+use std::crypto::CryptoError;
+use std::crypto::field25519;
+
+// Bit `index` (0 = poids faible) du scalaire bridé de 32 octets.
+fn scalar_bit(k: [u8; 32], index: usize) -> i64 {
+    return ((k[index / 8] >> (try_as<u32>(index % 8).unwrap())) & 1) as i64
+}
+
+// L'échelle sur un scalaire déjà « bridé » (RFC 7748 §5 : bits 0-2 et 255 à
+// zéro, bit 254 à un) et une coordonnée u déjà décodée ; rend u de k·P.
+fn ladder(k: [u8; 32], x1: [i64; 16]) -> [u8; 32] {
+    let mut x2 = field25519::fe_one()
+    let mut z2 = field25519::fe_zero()
+    let mut x3 = x1
+    let mut z3 = field25519::fe_one()
+    let mut swap: i64 = 0
+    let mut t: usize = 255
+    while t > 0 {
+        t -= 1
+        let bit = scalar_bit(k, t)
+        swap = swap ^ bit
+        let nx2 = field25519::fe_select(x2, x3, swap)
+        let nx3 = field25519::fe_select(x3, x2, swap)
+        let nz2 = field25519::fe_select(z2, z3, swap)
+        let nz3 = field25519::fe_select(z3, z2, swap)
+        x2 = nx2
+        x3 = nx3
+        z2 = nz2
+        z3 = nz3
+        swap = bit
+        let a = field25519::fe_add(x2, z2)
+        let aa = field25519::fe_square(a)
+        let b = field25519::fe_sub(x2, z2)
+        let bb = field25519::fe_square(b)
+        let e = field25519::fe_sub(aa, bb)
+        let c = field25519::fe_add(x3, z3)
+        let d = field25519::fe_sub(x3, z3)
+        let da = field25519::fe_mul(d, a)
+        let cb = field25519::fe_mul(c, b)
+        x3 = field25519::fe_square(field25519::fe_add(da, cb))
+        z3 = field25519::fe_mul(x1, field25519::fe_square(field25519::fe_sub(da, cb)))
+        x2 = field25519::fe_mul(aa, bb)
+        z2 = field25519::fe_mul(e, field25519::fe_add(aa, field25519::fe_mul(field25519::fe_a24(), e)))
+    }
+    let sx2 = field25519::fe_select(x2, x3, swap)
+    let sz2 = field25519::fe_select(z2, z3, swap)
+    return field25519::fe_pack(field25519::fe_mul(sx2, field25519::fe_invert(sz2)))
+}
+
+fn to_vec(bytes: [u8; 32]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(32)
+    let mut i: usize = 0
+    while i < 32 {
+        out.push(bytes[i])
+        i += 1
+    }
+    return out
+}
+
+// X25519(k, u) de la RFC 7748 §5 : `k` (32 octets) est bridé, `u` (32 octets,
+// bit 255 ignoré, valeur non réduite acceptée) est une coordonnée de la
+// courbe ; rend la coordonnée u de k·(u, …) sur 32 octets. Erreurs :
+// `InvalidKeyLength` si `k` n'a pas 32 octets, `InvalidInputLength` pour `u`.
+// Le résultat peut valoir 0 pour un `u` d'ordre faible : voir `shared_secret`.
+fn x25519(k: &Vec<u8>, u: &Vec<u8>) -> Result<Vec<u8>, CryptoError> {
+    if k.len() != 32 {
+        return Err(CryptoError::InvalidKeyLength)
+    }
+    if u.len() != 32 {
+        return Err(CryptoError::InvalidInputLength)
+    }
+    let mut clamped = field25519::zero_bytes32()
+    let mut i: usize = 0
+    while i < 32 {
+        clamped[i] = *k.get(i)
+        i += 1
+    }
+    clamped[0] = clamped[0] & 248
+    clamped[31] = (clamped[31] & 127) | 64
+    return Ok(to_vec(ladder(clamped, field25519::fe_unpack(u, 0))))
+}
+
+// Point de base : u = 9.
+fn base_point() -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(32)
+    out.push(9)
+    while out.len() < 32 {
+        out.push(0)
+    }
+    return out
+}
+
+// Clé publique de la clé privée `secret` (32 octets) : X25519(secret, 9).
+fn public_key(secret: &Vec<u8>) -> Result<Vec<u8>, CryptoError> {
+    let base = base_point()
+    return x25519(secret, &base)
+}
+
+// Secret partagé de `secret` (32 octets) et de la clé publique du pair
+// (32 octets). `WeakPublicKey` si le résultat est nul (clé publique d'ordre
+// faible : le secret ne dépendrait pas de la clé privée), RFC 7748 §6.1.
+// Il est prudent de passer ce secret par une KDF (`crypto::kdf::hkdf_sha256`).
+fn shared_secret(secret: &Vec<u8>, peer_public: &Vec<u8>) -> Result<Vec<u8>, CryptoError> {
+    let out = x25519(secret, peer_public)?
+    let mut acc: u8 = 0
+    let mut i: usize = 0
+    while i < out.len() {
+        acc = acc | *out.get(i)
+        i += 1
+    }
+    if acc == 0 {
+        return Err(CryptoError::WeakPublicKey)
+    }
+    return Ok(out)
+}

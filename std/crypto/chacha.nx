@@ -1,0 +1,321 @@
+// ChaCha20 (RFC 8439 §2.1–2.4), HChaCha20 et XChaCha20 (draft-irtf-cfrg-
+// xchacha-03), AEAD ChaCha20-Poly1305 (RFC 8439 §2.8) et XChaCha20-Poly1305
+// (nova.md §23.44).
+//
+// Les clés font 32 octets, les nonces 12 octets (ChaCha20) ou 24 octets
+// (XChaCha20) ; toute autre taille donne `InvalidKeyLength` /
+// `InvalidNonceLength`. `seal` rend le chiffré suivi de l'étiquette de 16
+// octets ; `open` vérifie l'étiquette en temps constant AVANT de déchiffrer
+// et rend `AuthenticationFailed` (message trop court compris) sans rien
+// révéler du clair. Un nonce ne doit JAMAIS servir deux fois avec la même clé
+// (avec un nonce de 12 octets, aléatoire, la limite pratique est ~2^32
+// messages par clé ; XChaCha20 supprime ce souci). Aucune garantie de temps
+// constant en dehors de la comparaison de l'étiquette ; code non audité.
+//
+// Usage :
+//   use std::crypto::chacha;
+//   let scelle = chacha::seal(&cle, &nonce, &donnees_associees, &clair)?
+//   let clair = chacha::open(&cle, &nonce, &donnees_associees, &scelle)?
+
+use std::collections::vec::Vec;
+use std::crypto;
+use std::crypto::CryptoError;
+use std::crypto::poly1305;
+
+// Mot de 32 bits petit-boutiste lu à l'octet `at`.
+fn le32(data: &Vec<u8>, at: usize) -> u32 {
+    let b0: u8 = *data.get(at)
+    let b1: u8 = *data.get(at + 1)
+    let b2: u8 = *data.get(at + 2)
+    let b3: u8 = *data.get(at + 3)
+    return (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | ((b3 as u32) << 24)
+}
+
+// Ajoute `value` en petit-boutiste sur 4 octets.
+fn push_le32(out: &mut Vec<u8>, value: u32) {
+    let mut i: u32 = 0
+    while i < 4 {
+        out.push(crypto::low_byte_u64((value >> (8 * i)) as u64))
+        i += 1
+    }
+}
+
+fn push_le64(out: &mut Vec<u8>, value: u64) {
+    let mut i: u64 = 0
+    while i < 8 {
+        out.push(crypto::low_byte_u64(value >> (8 * i)))
+        i += 1
+    }
+}
+
+// Copie des octets `from..to` de `data` (bornés à sa longueur).
+fn slice_bytes(data: &Vec<u8>, from: usize, to: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new()
+    let mut i: usize = from
+    while i < to && i < data.len() {
+        out.push(*data.get(i))
+        i += 1
+    }
+    return out
+}
+
+// Quart de tour (RFC 8439 §2.1) sur les mots a, b, c, d de l'état.
+fn quarter(s: [u32; 16], a: usize, b: usize, c: usize, d: usize) -> [u32; 16] {
+    let mut x = s
+    x[a] = x[a] + x[b]
+    x[d] = crypto::rotl_u32(x[d] ^ x[a], 16)
+    x[c] = x[c] + x[d]
+    x[b] = crypto::rotl_u32(x[b] ^ x[c], 12)
+    x[a] = x[a] + x[b]
+    x[d] = crypto::rotl_u32(x[d] ^ x[a], 8)
+    x[c] = x[c] + x[d]
+    x[b] = crypto::rotl_u32(x[b] ^ x[c], 7)
+    return x
+}
+
+// Vingt tours (dix doubles tours : colonnes puis diagonales).
+fn rounds(s: [u32; 16]) -> [u32; 16] {
+    let mut x = s
+    let mut i: usize = 0
+    while i < 10 {
+        x = quarter(x, 0, 4, 8, 12)
+        x = quarter(x, 1, 5, 9, 13)
+        x = quarter(x, 2, 6, 10, 14)
+        x = quarter(x, 3, 7, 11, 15)
+        x = quarter(x, 0, 5, 10, 15)
+        x = quarter(x, 1, 6, 11, 12)
+        x = quarter(x, 2, 7, 8, 13)
+        x = quarter(x, 3, 4, 9, 14)
+        i += 1
+    }
+    return x
+}
+
+// État initial : constantes « expand 32-byte k », clé, puis les quatre mots
+// `tail` (compteur et nonce).
+fn initial_state(key: [u32; 8], tail: [u32; 4]) -> [u32; 16] {
+    return [
+        0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
+        key[0], key[1], key[2], key[3],
+        key[4], key[5], key[6], key[7],
+        tail[0], tail[1], tail[2], tail[3],
+    ]
+}
+
+// Bloc de flux de clé : 20 tours puis addition de l'état initial (§2.3).
+fn keystream_block(key: [u32; 8], counter: u32, nonce: [u32; 3]) -> [u32; 16] {
+    let init = initial_state(key, [counter, nonce[0], nonce[1], nonce[2]])
+    let x = rounds(init)
+    let mut out = x
+    let mut i: usize = 0
+    while i < 16 {
+        out[i] = x[i] + init[i]
+        i += 1
+    }
+    return out
+}
+
+fn key_words(key: &Vec<u8>) -> [u32; 8] {
+    return [
+        le32(key, 0), le32(key, 4), le32(key, 8), le32(key, 12),
+        le32(key, 16), le32(key, 20), le32(key, 24), le32(key, 28),
+    ]
+}
+
+fn nonce_words(nonce: &Vec<u8>) -> [u32; 3] {
+    return [le32(nonce, 0), le32(nonce, 4), le32(nonce, 8)]
+}
+
+// Le bloc de flux de clé n° `counter` (64 octets, RFC 8439 §2.3.2).
+fn chacha20_block(key: &Vec<u8>, nonce: &Vec<u8>, counter: u32) -> Result<Vec<u8>, CryptoError> {
+    if key.len() != 32 {
+        return Err(CryptoError::InvalidKeyLength)
+    }
+    if nonce.len() != 12 {
+        return Err(CryptoError::InvalidNonceLength)
+    }
+    let words = keystream_block(key_words(key), counter, nonce_words(nonce))
+    let mut out: Vec<u8> = Vec::with_capacity(64)
+    let mut i: usize = 0
+    while i < 16 {
+        push_le32(&mut out, words[i])
+        i += 1
+    }
+    return Ok(out)
+}
+
+// Chiffre ou déchiffre `data` (même opération) par OU exclusif avec le flux de
+// ChaCha20 à partir du bloc `counter` (RFC 8439 §2.4). `OutputTooLong` si le
+// compteur de 32 bits déborderait.
+fn chacha20_xor(key: &Vec<u8>, nonce: &Vec<u8>, counter: u32, data: &Vec<u8>) -> Result<Vec<u8>, CryptoError> {
+    if key.len() != 32 {
+        return Err(CryptoError::InvalidKeyLength)
+    }
+    if nonce.len() != 12 {
+        return Err(CryptoError::InvalidNonceLength)
+    }
+    let blocks: u64 = ((data.len() as u64) + 63) / 64
+    if (counter as u64) + blocks > 4294967296 {
+        return Err(CryptoError::OutputTooLong)
+    }
+    let kw = key_words(key)
+    let nw = nonce_words(nonce)
+    let mut out: Vec<u8> = Vec::with_capacity(data.len())
+    let mut block_counter: u32 = counter
+    let mut pos: usize = 0
+    while pos < data.len() {
+        let words = keystream_block(kw, block_counter, nw)
+        let mut j: usize = 0
+        while j < 64 && pos + j < data.len() {
+            let word = words[j / 4]
+            let shift: u32 = 8 * (try_as<u32>(j % 4).unwrap())
+            let stream = crypto::low_byte_u64((word >> shift) as u64)
+            let byte: u8 = *data.get(pos + j)
+            out.push(byte ^ stream)
+            j += 1
+        }
+        pos += 64
+        block_counter += 1
+    }
+    return Ok(out)
+}
+
+// HChaCha20 (draft-irtf-cfrg-xchacha-03 §2.2) : sous-clé de 32 octets tirée
+// de la clé (32 octets) et d'un nonce de 16 octets.
+fn hchacha20(key: &Vec<u8>, nonce: &Vec<u8>) -> Result<Vec<u8>, CryptoError> {
+    if key.len() != 32 {
+        return Err(CryptoError::InvalidKeyLength)
+    }
+    if nonce.len() != 16 {
+        return Err(CryptoError::InvalidNonceLength)
+    }
+    let tail: [u32; 4] = [le32(nonce, 0), le32(nonce, 4), le32(nonce, 8), le32(nonce, 12)]
+    let x = rounds(initial_state(key_words(key), tail))
+    let mut out: Vec<u8> = Vec::with_capacity(32)
+    let mut i: usize = 0
+    while i < 4 {
+        push_le32(&mut out, x[i])
+        i += 1
+    }
+    i = 12
+    while i < 16 {
+        push_le32(&mut out, x[i])
+        i += 1
+    }
+    return Ok(out)
+}
+
+// Copie de `data` suivie de zéros jusqu'à un multiple de 16 octets.
+fn push_padded(out: &mut Vec<u8>, data: &Vec<u8>) {
+    let mut i: usize = 0
+    while i < data.len() {
+        out.push(*data.get(i))
+        i += 1
+    }
+    while out.len() % 16 != 0 {
+        out.push(0)
+    }
+}
+
+// Étiquette de l'AEAD (§2.8) : Poly1305 de aad || bourrage || chiffré ||
+// bourrage || longueurs sur 8 octets, sous la clé à usage unique `otk`.
+fn aead_tag(otk: &Vec<u8>, aad: &Vec<u8>, ciphertext: &Vec<u8>) -> Result<Vec<u8>, CryptoError> {
+    let mut data: Vec<u8> = Vec::with_capacity(aad.len() + ciphertext.len() + 48)
+    push_padded(&mut data, aad)
+    push_padded(&mut data, ciphertext)
+    push_le64(&mut data, aad.len() as u64)
+    push_le64(&mut data, ciphertext.len() as u64)
+    return poly1305::mac(otk, &data)
+}
+
+// Clé à usage unique de Poly1305 : les 32 premiers octets du bloc 0.
+fn one_time_key(key: &Vec<u8>, nonce: &Vec<u8>) -> Result<Vec<u8>, CryptoError> {
+    let mut block = chacha20_block(key, nonce, 0)?
+    while block.len() > 32 {
+        block.pop()
+    }
+    return Ok(block)
+}
+
+// ChaCha20-Poly1305 (RFC 8439 §2.8) : chiffre `plaintext`, authentifie
+// `aad` (données associées, en clair) et le chiffré ; rend chiffré || tag
+// (`plaintext.len() + 16` octets). Clé de 32 octets, nonce de 12.
+fn seal(key: &Vec<u8>, nonce: &Vec<u8>, aad: &Vec<u8>, plaintext: &Vec<u8>) -> Result<Vec<u8>, CryptoError> {
+    let otk = one_time_key(key, nonce)?
+    let mut out = chacha20_xor(key, nonce, 1, plaintext)?
+    let tag = aead_tag(&otk, aad, &out)?
+    let mut i: usize = 0
+    while i < tag.len() {
+        out.push(*tag.get(i))
+        i += 1
+    }
+    return Ok(out)
+}
+
+// Vérifie puis déchiffre un `seal` : `AuthenticationFailed` si l'étiquette
+// ne correspond pas (clé, nonce, `aad` ou chiffré altérés) ou si `sealed`
+// fait moins de 16 octets.
+fn open(key: &Vec<u8>, nonce: &Vec<u8>, aad: &Vec<u8>, sealed: &Vec<u8>) -> Result<Vec<u8>, CryptoError> {
+    let otk = one_time_key(key, nonce)?
+    if sealed.len() < 16 {
+        return Err(CryptoError::AuthenticationFailed)
+    }
+    let split = sealed.len() - 16
+    let ciphertext = slice_bytes(sealed, 0, split)
+    let tag = slice_bytes(sealed, split, sealed.len())
+    let expected = aead_tag(&otk, aad, &ciphertext)?
+    if !crypto::equal(&expected, &tag) {
+        return Err(CryptoError::AuthenticationFailed)
+    }
+    return chacha20_xor(key, nonce, 1, &ciphertext)
+}
+
+// ----- XChaCha20 -----
+
+// Sous-clé et nonce de 12 octets de XChaCha20 pour un nonce de 24 octets :
+// HChaCha20(clé, nonce[0..16]), puis 4 octets nuls || nonce[16..24].
+fn xchacha_derive(key: &Vec<u8>, nonce: &Vec<u8>) -> Result<Vec<Vec<u8>>, CryptoError> {
+    if key.len() != 32 {
+        return Err(CryptoError::InvalidKeyLength)
+    }
+    if nonce.len() != 24 {
+        return Err(CryptoError::InvalidNonceLength)
+    }
+    let head = slice_bytes(nonce, 0, 16)
+    let mut tail: Vec<u8> = Vec::with_capacity(12)
+    tail.push(0)
+    tail.push(0)
+    tail.push(0)
+    tail.push(0)
+    let rest = slice_bytes(nonce, 16, 24)
+    let mut i: usize = 0
+    while i < rest.len() {
+        tail.push(*rest.get(i))
+        i += 1
+    }
+    let subkey = hchacha20(key, &head)?
+    let mut out: Vec<Vec<u8>> = Vec::with_capacity(2)
+    out.push(subkey)
+    out.push(tail)
+    return Ok(out)
+}
+
+// XChaCha20 : comme `chacha20_xor` avec un nonce de 24 octets (compteur
+// initial 0 si `counter` vaut 0).
+fn xchacha20_xor(key: &Vec<u8>, nonce: &Vec<u8>, counter: u32, data: &Vec<u8>) -> Result<Vec<u8>, CryptoError> {
+    let derived = xchacha_derive(key, nonce)?
+    return chacha20_xor(derived.get(0), derived.get(1), counter, data)
+}
+
+// XChaCha20-Poly1305 : comme `seal` avec un nonce de 24 octets, assez grand
+// pour être tiré au hasard sans risque de collision.
+fn xseal(key: &Vec<u8>, nonce: &Vec<u8>, aad: &Vec<u8>, plaintext: &Vec<u8>) -> Result<Vec<u8>, CryptoError> {
+    let derived = xchacha_derive(key, nonce)?
+    return seal(derived.get(0), derived.get(1), aad, plaintext)
+}
+
+// Comme `open`, pour un nonce de 24 octets.
+fn xopen(key: &Vec<u8>, nonce: &Vec<u8>, aad: &Vec<u8>, sealed: &Vec<u8>) -> Result<Vec<u8>, CryptoError> {
+    let derived = xchacha_derive(key, nonce)?
+    return open(derived.get(0), derived.get(1), aad, sealed)
+}
