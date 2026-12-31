@@ -117,6 +117,8 @@ struct OwnBinding {
 // `kind` : 1 partagé, 2 mutable
 struct Borrow {
     target: string,
+    // champs depuis la racine, chacun suivi d'un point (`a.b.`) ; vide = toute la liaison
+    path: string,
     kind: i64,
     temp: bool,
     depth: usize,
@@ -1256,6 +1258,19 @@ fn no_root() -> Root {
     return Root { found: false, name: String.from(""), deref: false }
 }
 
+// racine et chemin de champs d'un emplacement (chacun suivi d'un point) ;
+// `closed` : le chemin s'est arrêté à un indice ou un déréférencement
+struct PlacePath {
+    found: bool,
+    root: string,
+    path: string,
+    closed: bool,
+}
+
+fn no_place_path() -> PlacePath {
+    return PlacePath { found: false, root: String.from(""), path: String.from(""), closed: false }
+}
+
 // méthode résolue : propriétaire (type ou interface) et slot
 struct Resolved {
     found: bool,
@@ -1276,11 +1291,12 @@ fn resolved(owner: &str, slot: &str) -> Resolved {
 struct RecvInfo {
     found: bool,
     root: string,
+    path: string,
     self_ref: i64,
 }
 
 fn no_recv() -> RecvInfo {
-    return RecvInfo { found: false, root: String.from(""), self_ref: 0 }
+    return RecvInfo { found: false, root: String.from(""), path: String.from(""), self_ref: 0 }
 }
 
 struct MethodRecv {
@@ -1755,11 +1771,11 @@ impl Owner {
         return false
     }
 
-    fn has_mut_borrow(&self, name: &str) -> bool {
+    fn has_mut_borrow(&self, name: &str, path: &str) -> bool {
         let mut b: usize = 0
         while b < self.env.borrows.len() {
             let borrow = self.env.borrows.get(b)
-            if borrow.target == name && borrow.kind == 2 && self.borrow_is_live(b) {
+            if borrow.target == name && borrow.kind == 2 && paths_overlap(&borrow.path, path) && self.borrow_is_live(b) {
                 return true
             }
             b += 1
@@ -1767,11 +1783,11 @@ impl Owner {
         return false
     }
 
-    fn has_any_borrow(&self, name: &str) -> bool {
+    fn has_any_borrow(&self, name: &str, path: &str) -> bool {
         let mut b: usize = 0
         while b < self.env.borrows.len() {
             let borrow = self.env.borrows.get(b)
-            if borrow.target == name && self.borrow_is_live(b) {
+            if borrow.target == name && paths_overlap(&borrow.path, path) && self.borrow_is_live(b) {
                 return true
             }
             b += 1
@@ -1818,18 +1834,18 @@ impl Owner {
         self.retain_borrows(false, depth)
     }
 
-    fn push_borrow(&mut self, target: &str, kind: i64) {
+    fn push_borrow(&mut self, target: &str, path: &str, kind: i64) {
         let depth = self.env.depth
-        self.env.borrows.push(Borrow { target: String.from(target), kind: kind, temp: true, depth: depth, carriers: Vec::new() })
+        self.env.borrows.push(Borrow { target: String.from(target), path: String.from(path), kind: kind, temp: true, depth: depth, carriers: Vec::new() })
     }
 
-    // dernier emprunt temporaire de `root` de nature `kind`
-    fn last_temp_borrow(&self, root: &str, kind: i64) -> usize {
+    // dernier emprunt temporaire de `root`, de chemin `path` et de nature `kind`
+    fn last_temp_borrow(&self, root: &str, path: &str, kind: i64) -> usize {
         let mut b = self.env.borrows.len()
         while b > 0 {
             b -= 1
             let borrow = self.env.borrows.get(b)
-            if borrow.temp && borrow.target == root && borrow.kind == kind {
+            if borrow.temp && borrow.target == root && borrow.path == path && borrow.kind == kind {
                 return b
             }
         }
@@ -1844,6 +1860,12 @@ fn if_keep(b: &Borrow, drop_temp: bool, max_depth: usize) -> bool {
         return !b.temp
     }
     return b.depth <= max_depth || b.temp
+}
+
+// deux chemins de champs (chacun suivi d'un point) se recouvrent quand l'un est
+// un préfixe de l'autre ; le chemin vide couvre toute la liaison
+fn paths_overlap(a: &str, b: &str) -> bool {
+    return resolve::starts_with(a, b) || resolve::starts_with(b, a)
 }
 
 // ----- types des expressions -----
@@ -2222,7 +2244,7 @@ impl Owner {
             let type_name = text::substring(&rp.slot, 0, cut)
             let method = text::substring(&rp.slot, cut + 2, mem.str_len(&rp.slot))
             match self.lookup_method_sig(&type_name, &method) {
-                Some(sig) => { return RecvInfo { found: true, root: String.from(&rp.owner), self_ref: sig.self_ref } },
+                Some(sig) => { return RecvInfo { found: true, root: String.from(&rp.owner), path: String.from(""), self_ref: sig.self_ref } },
                 None => { return no_recv() },
             }
         }
@@ -2237,7 +2259,8 @@ impl Owner {
                     if !mr.has_root {
                         return no_recv()
                     }
-                    return RecvInfo { found: true, root: String.from(&mr.root), self_ref: sig.self_ref }
+                    let pp = self.place_path(nodes, kid(nodes, callee, 0))
+                    return RecvInfo { found: true, root: String.from(&mr.root), path: String.from(&pp.path), self_ref: sig.self_ref }
                 },
                 None => { return no_recv() },
             }
@@ -2319,6 +2342,63 @@ impl Owner {
             return Root { found: true, name: String.from(&inner.name), deref: true }
         }
         return no_root()
+    }
+
+    // `place_path` : `p.a.b` → `p`, `a.b.` ; `p.v[i].x` → `v.` ; `(*p).a` → ``
+    fn place_path(&self, nodes: &Vec<Node>, e: usize) -> PlacePath {
+        if is(nodes, e, "EPath") {
+            let n = seg_count(nodes, e)
+            if n == 0 {
+                return no_place_path()
+            }
+            let mut path = StringBuilder::new()
+            let mut i: usize = 1
+            while i < n {
+                let seg = seg_text(nodes, e, i)
+                path.push_str(&seg)
+                path.push_str(".")
+                i += 1
+            }
+            return PlacePath { found: true, root: seg_text(nodes, e, 0), path: path.to_string(), closed: false }
+        }
+        if is(nodes, e, "Member") {
+            let inner = self.place_path(nodes, kid(nodes, e, 0))
+            if !inner.found || inner.closed {
+                return inner
+            }
+            let field = text_of(nodes, kid(nodes, e, 1))
+            let mut path = StringBuilder::new()
+            path.push_str(&inner.path)
+            path.push_str(&field)
+            path.push_str(".")
+            return PlacePath { found: true, root: String.from(&inner.root), path: path.to_string(), closed: false }
+        }
+        if is(nodes, e, "Index") || is_deref(nodes, e) {
+            let inner = self.place_path(nodes, kid(nodes, e, 0))
+            if !inner.found {
+                return inner
+            }
+            return PlacePath { found: true, root: String.from(&inner.root), path: String.from(&inner.path), closed: true }
+        }
+        if is(nodes, e, "Paren") || is(nodes, e, "Borrow") {
+            return self.place_path(nodes, kid(nodes, e, 0))
+        }
+        return no_place_path()
+    }
+
+    // `is_field_or_index_place` : `p.a`, `v[i]`, `p.v[i]`, pas la racine seule
+    fn is_field_or_index_place(&self, nodes: &Vec<Node>, e: usize) -> bool {
+        return is(nodes, e, "Member") || is(nodes, e, "Index") || (is(nodes, e, "EPath") && seg_count(nodes, e) > 1)
+    }
+
+    // `root_is_mut_ref` : la liaison est une référence ou un pointeur mutable
+    fn root_is_mut_ref(&self, name: &str) -> bool {
+        let loc = self.find(name)
+        if loc.found && self.at(&loc).ref_kind == 2 {
+            return true
+        }
+        let ty = self.fty(name)
+        return self.is_ref_or_raw(ty) && self.c.flag(ty)
     }
 
     // ----- provenance -----
@@ -2729,7 +2809,16 @@ impl Owner {
                 self.use_binding(&root, start_of(nodes, seg), end_of(nodes, seg), consume)
                 return copyable
             }
-            self.check_binding_state(&root, start_of(nodes, seg), end_of(nodes, seg))
+            let mut fields = StringBuilder::new()
+            let mut k: usize = 1
+            while k < n {
+                let field = seg_text(nodes, e, k)
+                fields.push_str(&field)
+                fields.push_str(".")
+                k += 1
+            }
+            let path = fields.to_string()
+            self.check_binding_state_at(&root, &path, start_of(nodes, seg), end_of(nodes, seg))
             return false
         }
         if is(nodes, e, "Call") {
@@ -2753,7 +2842,7 @@ impl Owner {
         }
         if is(nodes, e, "Member") {
             let copyable = self.reject_partial_move(nodes, e, consume)
-            let ignored = self.eval_place(nodes, kid(nodes, e, 0))
+            self.eval_field_chain(nodes, e)
             return copyable
         }
         if is(nodes, e, "Index") {
@@ -2844,7 +2933,7 @@ impl Owner {
         if info.self_ref == 2 {
             kind = 2
         }
-        let at = self.last_temp_borrow(&info.root, kind)
+        let at = self.last_temp_borrow(&info.root, &info.path, kind)
         if at != no_ty() {
             self.remove_borrow(at)
         }
@@ -3056,6 +3145,48 @@ impl Owner {
         }
     }
 
+    // `eval_field_chain` : lecture de `p.a.b` sur son propre chemin (`a.b.`), pas
+    // sur la liaison entière ; une base qui n'est pas une liaison s'évalue
+    // comme avant
+    fn eval_field_chain(&mut self, nodes: &Vec<Node>, e: usize) {
+        let mut fields: Vec<string> = Vec::new()
+        let mut cur = e
+        let mut going = true
+        while going {
+            if is(nodes, cur, "Member") {
+                fields.push(text_of(nodes, kid(nodes, cur, 1)))
+                cur = kid(nodes, cur, 0)
+            } else if is(nodes, cur, "Paren") {
+                cur = kid(nodes, cur, 0)
+            } else {
+                going = false
+            }
+        }
+        if is(nodes, cur, "EPath") && seg_count(nodes, cur) > 0 {
+            let n = seg_count(nodes, cur)
+            let mut path = StringBuilder::new()
+            let mut i: usize = 1
+            while i < n {
+                let seg = seg_text(nodes, cur, i)
+                path.push_str(&seg)
+                path.push_str(".")
+                i += 1
+            }
+            let mut k = fields.len()
+            while k > 0 {
+                k -= 1
+                path.push_str(fields.get(k))
+                path.push_str(".")
+            }
+            let root = seg_text(nodes, cur, 0)
+            let seg = seg_node(nodes, cur, 0)
+            let full = path.to_string()
+            self.check_binding_state_at(&root, &full, start_of(nodes, seg), end_of(nodes, seg))
+            return
+        }
+        let ignored = self.eval_place(nodes, cur)
+    }
+
     fn eval_callee(&mut self, nodes: &Vec<Node>, callee: usize) {
         if is(nodes, callee, "EPath") {
             let n = seg_count(nodes, callee)
@@ -3076,7 +3207,7 @@ impl Owner {
                             Some(sig) => {
                                 let seg = seg_node(nodes, callee, 1)
                                 let own_t12 = resolve::plain_method_name(&method)
-                                self.check_method_receiver(&recv, recv_is_mut_ref, sig.self_ref, start_of(nodes, seg), end_of(nodes, seg), &own_t12)
+                                self.check_method_receiver(&recv, "", recv_is_mut_ref, sig.self_ref, start_of(nodes, seg), end_of(nodes, seg), &own_t12)
                                 return
                             },
                             None => {
@@ -3107,7 +3238,8 @@ impl Owner {
                             return
                         }
                         if mr.has_root {
-                            self.check_method_receiver(&mr.root, mr.recv_mut, sig.self_ref, start_of(nodes, field), end_of(nodes, field), &field_name)
+                            let pp = self.place_path(nodes, base)
+                            self.check_method_receiver(&mr.root, &pp.path, mr.recv_mut, sig.self_ref, start_of(nodes, field), end_of(nodes, field), &field_name)
                         } else {
                             // emplacement atteint à travers la référence que rend
                             // un appel : une méthode `&mut self` exige que tout le
@@ -3133,7 +3265,7 @@ impl Owner {
         let ignored = self.eval_place(nodes, callee)
     }
 
-    fn check_method_receiver(&mut self, recv: &str, recv_is_mut_ref: bool, self_ref: i64, s: usize, t: usize, method: &str) {
+    fn check_method_receiver(&mut self, recv: &str, path: &str, recv_is_mut_ref: bool, self_ref: i64, s: usize, t: usize, method: &str) {
         let loc = self.find(recv)
         if !loc.found {
             return
@@ -3143,7 +3275,7 @@ impl Owner {
         let mutable = b.mutable
         let copyable = b.copyable
         if state != 1 {
-            self.check_binding_state(recv, s, t)
+            self.check_binding_state_at(recv, path, s, t)
             return
         }
         if self_ref == 2 {
@@ -3156,7 +3288,7 @@ impl Owner {
                 cause.push_str("' non mutable")
                 self.diag(s, t, cause.to_string(), Some(String.from("déclarer la variable avec 'let mut' ou passer une référence mutable")))
             }
-            if self.has_any_borrow(recv) {
+            if self.has_any_borrow(recv, path) {
                 let mut cause = StringBuilder::new()
                 cause.push_str("'")
                 cause.push_str(recv)
@@ -3165,10 +3297,10 @@ impl Owner {
                 cause.push_str("'")
                 self.diag(s, t, cause.to_string(), Some(String.from("attendre la fin de l'emprunt")))
             } else {
-                self.push_borrow(recv, 2)
+                self.push_borrow(recv, path, 2)
             }
         } else if self_ref == 1 {
-            if self.has_mut_borrow(recv) {
+            if self.has_mut_borrow(recv, path) {
                 let mut cause = StringBuilder::new()
                 cause.push_str("'")
                 cause.push_str(recv)
@@ -3177,10 +3309,10 @@ impl Owner {
                 cause.push_str("'")
                 self.diag(s, t, cause.to_string(), Some(String.from("attendre la fin de l'emprunt mutable")))
             } else {
-                self.push_borrow(recv, 1)
+                self.push_borrow(recv, path, 1)
             }
         } else if !copyable {
-            if self.has_any_borrow(recv) {
+            if self.has_any_borrow(recv, "") {
                 let mut cause = StringBuilder::new()
                 cause.push_str("'")
                 cause.push_str(recv)
@@ -3195,6 +3327,11 @@ impl Owner {
     }
 
     fn check_binding_state(&mut self, name: &str, s: usize, t: usize) {
+        self.check_binding_state_at(name, "", s, t)
+    }
+
+    // `check_binding_state_at` : lecture limitée au champ `path` de la liaison
+    fn check_binding_state_at(&mut self, name: &str, path: &str, s: usize, t: usize) {
         let loc = self.find(name)
         if !loc.found {
             return
@@ -3210,7 +3347,7 @@ impl Owner {
             let cause = resolve::quoted("utilisation de '", name, "' avant son initialisation")
             self.diag(s, t, cause, None)
         }
-        if self.has_mut_borrow(name) {
+        if self.has_mut_borrow(name, path) {
             let cause = resolve::quoted("'", name, "' est mutablement emprunté")
             self.diag(s, t, cause, Some(String.from("attendre la fin de l'emprunt")))
         }
@@ -3224,7 +3361,7 @@ impl Owner {
         let copyable = self.at(&loc).copyable
         self.check_binding_state(name, s, t)
         if consume && !copyable {
-            if self.has_any_borrow(name) {
+            if self.has_any_borrow(name, "") {
                 let cause = resolve::quoted("déplacement de '", name, "' pendant qu'il est emprunté")
                 self.diag(s, t, cause, Some(String.from("attendre la fin de l'emprunt")))
                 return
@@ -3242,6 +3379,7 @@ impl Owner {
             let ignored = self.eval_place(nodes, inner)
             return
         }
+        let pp = self.place_path(nodes, inner)
         let ignored = self.eval_place(nodes, inner)
         let loc = self.find(&root.name)
         if !loc.found {
@@ -3256,17 +3394,18 @@ impl Owner {
             return
         }
         if mutable {
-            if !is_mutable {
+            // `&mut p.a` / `&mut *p` à travers une `&mut` : la liaison n'a pas à être `mut`
+            if !is_mutable && !root.deref && !(self.is_field_or_index_place(nodes, inner) && self.root_is_mut_ref(&root.name)) {
                 let cause = resolve::quoted("emprunt mutable de '", &root.name, "' qui n'est pas déclaré 'mut'")
                 self.diag(s, t, cause, Some(String.from("déclarer la variable avec 'let mut'")))
                 return
             }
-            if self.has_any_borrow(&root.name) {
+            if self.has_any_borrow(&root.name, &pp.path) {
                 let cause = resolve::quoted("'", &root.name, "' est déjà emprunté")
                 self.diag(s, t, cause, Some(String.from("un seul emprunt mutable à la fois")))
                 return
             }
-        } else if self.has_mut_borrow(&root.name) {
+        } else if self.has_mut_borrow(&root.name, &pp.path) {
             let cause = resolve::quoted("emprunt partagé de '", &root.name, "' pendant un emprunt mutable")
             self.diag(s, t, cause, Some(String.from("attendre la fin de l'emprunt mutable")))
             return
@@ -3275,7 +3414,7 @@ impl Owner {
         if mutable {
             kind = 2
         }
-        self.push_borrow(&root.name, kind)
+        self.push_borrow(&root.name, &pp.path, kind)
     }
 
     // ----- persistance et porteurs des emprunts -----
@@ -3287,8 +3426,8 @@ impl Owner {
     }
 
     // rend persistant le dernier emprunt temporaire de `root`
-    fn persist_temp(&mut self, root: &str, kind: i64, carrier: usize, depth: usize) -> bool {
-        let at = self.last_temp_borrow(root, kind)
+    fn persist_temp(&mut self, root: &str, path: &str, kind: i64, carrier: usize, depth: usize) -> bool {
+        let at = self.last_temp_borrow(root, path, kind)
         if at == no_ty() {
             return false
         }
@@ -3317,7 +3456,7 @@ impl Owner {
                                 if receiver.self_ref == 2 {
                                     kind = 2
                                 }
-                                if self.persist_temp(&receiver.root, kind, carrier, depth) {
+                                if self.persist_temp(&receiver.root, &receiver.path, kind, carrier, depth) {
                                     *count += 1
                                 }
                             }
@@ -3351,7 +3490,8 @@ impl Owner {
                 if borrow_is_mut(nodes, e) {
                     kind = 2
                 }
-                if self.persist_temp(&root.name, kind, carrier, depth) {
+                let pp = self.place_path(nodes, kid(nodes, e, 0))
+                if self.persist_temp(&root.name, &pp.path, kind, carrier, depth) {
                     *count += 1
                 }
             }
@@ -3718,18 +3858,11 @@ impl Owner {
         let root = self.place_root(nodes, target)
         if root.found {
             let mut via_mut_ref = false
-            let shaped = is(nodes, target, "Member") || is(nodes, target, "Index") || (is(nodes, target, "EPath") && seg_count(nodes, target) > 1)
-            if !root.deref && shaped {
-                let loc = self.find(&root.name)
-                if loc.found && self.at(&loc).ref_kind == 2 {
-                    via_mut_ref = true
-                }
-                let ty = self.fty(&root.name)
-                if self.is_ref_or_raw(ty) && self.c.flag(ty) {
-                    via_mut_ref = true
-                }
+            if !root.deref && self.is_field_or_index_place(nodes, target) && self.root_is_mut_ref(&root.name) {
+                via_mut_ref = true
             }
-            self.check_assignable(&root.name, start_of(nodes, target), end_of(nodes, target), root.deref || via_mut_ref)
+            let pp = self.place_path(nodes, target)
+            self.check_assignable(&root.name, &pp.path, start_of(nodes, target), end_of(nodes, target), root.deref || via_mut_ref)
         } else {
             self.diag_node(nodes, target, String.from("cible d'affectation non résoluble"), "variable, champ ou indice")
         }
@@ -3999,7 +4132,7 @@ impl Owner {
         self.merge_states(&exits)
     }
 
-    fn check_assignable(&mut self, name: &str, s: usize, t: usize, skip_mut_check: bool) {
+    fn check_assignable(&mut self, name: &str, path: &str, s: usize, t: usize, skip_mut_check: bool) {
         let loc = self.find(name)
         if !loc.found {
             return
@@ -4015,7 +4148,7 @@ impl Owner {
             let cause = resolve::quoted("affectation de '", name, "' avant son initialisation")
             self.diag(s, t, cause, None)
         }
-        if self.has_any_borrow(name) {
+        if self.has_any_borrow(name, path) {
             let cause = resolve::quoted("affectation de '", name, "' pendant qu'il est emprunté")
             self.diag(s, t, cause, Some(String.from("attendre la fin de l'emprunt")))
         }

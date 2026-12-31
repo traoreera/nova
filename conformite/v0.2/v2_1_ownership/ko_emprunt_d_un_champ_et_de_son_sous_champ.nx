@@ -1,0 +1,21 @@
+// V2.1 — un champ et l'un de ses sous-champs se recouvrent : deux `&mut`
+// vivants sur ce chemin sont rejetés, comme sur la liaison entière.
+// erreur: déjà emprunté
+struct Dedans {
+    n: i64,
+    m: i64,
+}
+
+struct Paire {
+    a: Dedans,
+    b: Dedans,
+}
+
+fn main() -> i32 {
+    let mut p = Paire { a: Dedans { n: 1, m: 2 }, b: Dedans { n: 3, m: 4 } }
+    let x = &mut p.a.n
+    let y = &mut p.a
+    *x = 5
+    y.m = 6
+    return 0
+}

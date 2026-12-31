@@ -1565,6 +1565,230 @@ fn prendre(t: string) -> bool {
 }
 "#,
     ),
+    (
+        "owned_champs_disjoints",
+        r#"struct Dedans {
+    n: i64,
+    m: i64,
+}
+
+struct Pilote {
+    total: i64,
+}
+
+impl Pilote {
+    fn ajoute(&mut self, k: i64) {
+        self.total = self.total + k
+    }
+
+    fn lit(&self) -> i64 {
+        return self.total
+    }
+}
+
+struct Paire {
+    a: Dedans,
+    b: Dedans,
+    c: Pilote,
+    d: Pilote,
+    t: [i64; 4],
+}
+
+fn neuve() -> Paire {
+    return Paire { a: Dedans { n: 1, m: 2 }, b: Dedans { n: 3, m: 4 }, c: Pilote { total: 0 }, d: Pilote { total: 0 }, t: [0, 0, 0, 0] }
+}
+
+fn somme(x: &mut Dedans, y: &mut Dedans) -> i64 {
+    x.n = y.n + 1
+    return x.n
+}
+
+fn locaux() -> i64 {
+    let mut p = neuve()
+    let x = &mut p.a
+    let y = &mut p.b
+    x.n = 10
+    y.n = 20
+    return p.a.n + p.b.n
+}
+
+fn sous_champs(p: &mut Paire) -> i64 {
+    let x = &mut p.a.n
+    let y = &mut p.a.m
+    let z = &mut p.b
+    *x = 1
+    *y = 2
+    z.n = 3
+    return p.b.n
+}
+
+fn lecture_ecriture(p: &mut Paire) -> i64 {
+    let r = &mut p.a
+    let lu = p.b.n
+    p.b.m = 9
+    r.n = lu
+    return p.b.m
+}
+
+fn methodes(p: &mut Paire) -> i64 {
+    let r = &mut p.c
+    p.d.ajoute(4)
+    r.ajoute(5)
+    return p.d.lit() + r.lit()
+}
+
+fn arguments(p: &mut Paire) -> i64 {
+    return somme(&mut p.a, &mut p.b)
+}
+
+fn partage(p: &mut Paire) -> i64 {
+    let r = &p.a
+    p.b.n = 7
+    p.d.ajoute(1)
+    return r.n + p.b.n
+}
+
+fn main() -> i32 {
+    return 0
+}
+"#,
+    ),
+    (
+        "owned_champs_recouverts",
+        r#"struct Dedans {
+    n: i64,
+    m: i64,
+}
+
+struct Pilote {
+    total: i64,
+}
+
+impl Pilote {
+    fn ajoute(&mut self, k: i64) {
+        self.total = self.total + k
+    }
+
+    fn lit(&self) -> i64 {
+        return self.total
+    }
+}
+
+struct Paire {
+    a: Dedans,
+    b: Dedans,
+    c: Pilote,
+    d: Pilote,
+    t: [i64; 4],
+}
+
+fn neuve() -> Paire {
+    return Paire { a: Dedans { n: 1, m: 2 }, b: Dedans { n: 3, m: 4 }, c: Pilote { total: 0 }, d: Pilote { total: 0 }, t: [0, 0, 0, 0] }
+}
+
+fn somme(x: &mut Dedans, y: &mut Dedans) -> i64 {
+    x.n = y.n + 1
+    return x.n
+}
+
+fn deux_fois() -> i64 {
+    let mut p = neuve()
+    let x = &mut p.a
+    let y = &mut p.a
+    x.n = 1
+    y.n = 2
+    return 0
+}
+
+fn partage_pendant_mutable() -> i64 {
+    let mut p = neuve()
+    let x = &mut p.a
+    let y = &p.a
+    x.n = 5
+    return y.n
+}
+
+fn liaison_entiere() -> i64 {
+    let mut p = neuve()
+    let x = &mut p.a
+    let y = &p
+    x.n = 5
+    return y.b.n
+}
+
+fn liaison_entiere_d_abord() -> i64 {
+    let mut p = neuve()
+    let y = &p
+    let x = &mut p.a
+    x.n = 5
+    return y.b.n
+}
+
+fn sous_champ_puis_champ() -> i64 {
+    let mut p = neuve()
+    let x = &mut p.a.n
+    let y = &mut p.a
+    *x = 5
+    y.m = 1
+    return 0
+}
+
+fn ecriture_du_champ_emprunte() -> i64 {
+    let mut p = neuve()
+    let x = &mut p.a
+    p.a.n = 9
+    x.m = 5
+    return 0
+}
+
+fn ecriture_du_champ_entier() -> i64 {
+    let mut p = neuve()
+    let x = &mut p.a.n
+    p.a = Dedans { n: 0, m: 0 }
+    *x = 5
+    return 0
+}
+
+fn ecriture_de_la_liaison() -> i64 {
+    let mut p = neuve()
+    let x = &mut p.a
+    p = neuve()
+    x.n = 5
+    return 0
+}
+
+fn methode_du_champ_emprunte() -> i64 {
+    let mut p = neuve()
+    let r = &mut p.c
+    p.c.ajoute(4)
+    r.ajoute(5)
+    return 0
+}
+
+fn indice() -> i64 {
+    let mut p = neuve()
+    let x = &mut p.t[0]
+    let y = &p.t[1]
+    *x = 5
+    return *y
+}
+
+fn par_reference_partagee(p: &Paire) -> i64 {
+    let x = &mut p.a
+    x.n = 1
+    return 0
+}
+
+fn la_reference_elle_meme(p: &mut Paire) -> i64 {
+    let x = &mut p
+    return 0
+}
+
+fn main() -> i32 {
+    return 0
+}
+"#,
+    ),
 ];
 
 #[test]

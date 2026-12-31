@@ -2319,3 +2319,284 @@ fn lire<'a>(h: Porteur<'a>) -> &'a i64 {
     );
     assert!(errors.is_empty(), "inattendu : {errors:?}");
 }
+
+// ---------------------------------------------------------------------------
+// Emprunts par champ : deux chemins disjoints d'une même liaison ne se gênent
+// pas, un chemin et son préfixe si.
+// ---------------------------------------------------------------------------
+
+const PAIRE: &str = r#"
+struct Dedans {
+    n: i64,
+    m: i64,
+}
+
+struct Pilote {
+    total: i64,
+}
+
+impl Pilote {
+    fn ajoute(&mut self, k: i64) {
+        self.total = self.total + k
+    }
+
+    fn lit(&self) -> i64 {
+        return self.total
+    }
+}
+
+struct Paire {
+    a: Dedans,
+    b: Dedans,
+    c: Pilote,
+    d: Pilote,
+    t: [i64; 4],
+}
+"#;
+
+fn avec_paire(corps: &str) -> String {
+    format!("{PAIRE}\n{corps}\n")
+}
+
+#[test]
+fn deux_champs_peuvent_etre_empruntes_mutablement_ensemble() {
+    let errors = check_typed(&avec_paire(
+        r#"
+fn f() -> i64 {
+    let mut p = Paire { a: Dedans { n: 1, m: 2 }, b: Dedans { n: 3, m: 4 }, c: Pilote { total: 0 }, d: Pilote { total: 0 }, t: [0, 0, 0, 0] }
+    let x = &mut p.a
+    let y = &mut p.b
+    x.n = 10
+    y.n = 20
+    return p.a.n + p.b.n
+}
+"#,
+    ));
+    assert!(errors.is_empty(), "inattendu : {errors:?}");
+}
+
+#[test]
+fn deux_champs_d_un_champ_peuvent_etre_empruntes_ensemble() {
+    let errors = check_typed(&avec_paire(
+        r#"
+fn f(p: &mut Paire) -> i64 {
+    let x = &mut p.a.n
+    let y = &mut p.a.m
+    let z = &mut p.b
+    *x = 1
+    *y = 2
+    z.n = 3
+    return p.b.n
+}
+"#,
+    ));
+    assert!(errors.is_empty(), "inattendu : {errors:?}");
+}
+
+#[test]
+fn lire_ou_ecrire_un_champ_pendant_l_emprunt_mutable_d_un_autre() {
+    let errors = check_typed(&avec_paire(
+        r#"
+fn f() -> i64 {
+    let mut p = Paire { a: Dedans { n: 1, m: 2 }, b: Dedans { n: 3, m: 4 }, c: Pilote { total: 0 }, d: Pilote { total: 0 }, t: [0, 0, 0, 0] }
+    let r = &mut p.a
+    let lu = p.b.n
+    p.b.m = 9
+    r.n = lu
+    return p.b.m
+}
+"#,
+    ));
+    assert!(errors.is_empty(), "inattendu : {errors:?}");
+}
+
+#[test]
+fn methodes_de_champs_distincts_pendant_un_emprunt_de_champ() {
+    let errors = check_typed(&avec_paire(
+        r#"
+fn f() -> i64 {
+    let mut p = Paire { a: Dedans { n: 1, m: 2 }, b: Dedans { n: 3, m: 4 }, c: Pilote { total: 0 }, d: Pilote { total: 0 }, t: [0, 0, 0, 0] }
+    let r = &mut p.c
+    p.d.ajoute(4)
+    r.ajoute(5)
+    return p.d.lit() + r.lit()
+}
+"#,
+    ));
+    assert!(errors.is_empty(), "inattendu : {errors:?}");
+}
+
+#[test]
+fn deux_emprunts_de_champs_dans_les_arguments_d_un_meme_appel() {
+    let errors = check_typed(&avec_paire(
+        r#"
+fn somme(x: &mut Dedans, y: &mut Dedans) -> i64 {
+    x.n = y.n + 1
+    return x.n
+}
+
+fn f(p: &mut Paire) -> i64 {
+    return somme(&mut p.a, &mut p.b)
+}
+"#,
+    ));
+    assert!(errors.is_empty(), "inattendu : {errors:?}");
+}
+
+#[test]
+fn un_emprunt_partage_n_empeche_pas_l_ecriture_d_un_autre_champ() {
+    let errors = check_typed(&avec_paire(
+        r#"
+fn f(p: &mut Paire) -> i64 {
+    let r = &p.a
+    p.b.n = 7
+    p.d.ajoute(1)
+    return r.n + p.b.n
+}
+"#,
+    ));
+    assert!(errors.is_empty(), "inattendu : {errors:?}");
+}
+
+fn refuse(corps: &str, attendu: &str) {
+    for errors in [check(&avec_paire(corps)), check_typed(&avec_paire(corps))] {
+        assert!(
+            errors.iter().any(|e| e.contains(attendu)),
+            "attendu « {attendu} », obtenu {errors:?}"
+        );
+    }
+}
+
+fn refuse_type(corps: &str, attendu: &str) {
+    let errors = check_typed(&avec_paire(corps));
+    assert!(
+        errors.iter().any(|e| e.contains(attendu)),
+        "attendu « {attendu} », obtenu {errors:?}"
+    );
+}
+
+const PAIRE_LOCALE: &str = "let mut p = Paire { a: Dedans { n: 1, m: 2 }, b: Dedans { n: 3, m: 4 }, c: Pilote { total: 0 }, d: Pilote { total: 0 }, t: [0, 0, 0, 0] }";
+
+#[test]
+fn le_meme_champ_ne_s_emprunte_pas_deux_fois_mutablement() {
+    refuse(
+        &format!(
+            "fn f() -> i64 {{\n    {PAIRE_LOCALE}\n    let x = &mut p.a\n    let y = &mut p.a\n    x.n = 1\n    y.n = 2\n    return 0\n}}"
+        ),
+        "'p' est déjà emprunté",
+    );
+}
+
+#[test]
+fn un_champ_emprunte_mutablement_ne_se_lit_pas_par_emprunt_partage() {
+    refuse(
+        &format!(
+            "fn f() -> i64 {{\n    {PAIRE_LOCALE}\n    let x = &mut p.a\n    let y = &p.a\n    x.n = 5\n    return y.n\n}}"
+        ),
+        "emprunt partagé de 'p' pendant un emprunt mutable",
+    );
+}
+
+#[test]
+fn la_liaison_entiere_recouvre_ses_champs() {
+    refuse(
+        &format!(
+            "fn f() -> i64 {{\n    {PAIRE_LOCALE}\n    let x = &mut p.a\n    let y = &p\n    x.n = 5\n    return y.b.n\n}}"
+        ),
+        "emprunt partagé de 'p' pendant un emprunt mutable",
+    );
+    refuse(
+        &format!(
+            "fn f() -> i64 {{\n    {PAIRE_LOCALE}\n    let y = &p\n    let x = &mut p.a\n    x.n = 5\n    return y.b.n\n}}"
+        ),
+        "'p' est déjà emprunté",
+    );
+}
+
+#[test]
+fn un_champ_et_son_sous_champ_se_recouvrent() {
+    refuse(
+        &format!(
+            "fn f() -> i64 {{\n    {PAIRE_LOCALE}\n    let x = &mut p.a.n\n    let y = &mut p.a\n    *x = 5\n    y.m = 1\n    return 0\n}}"
+        ),
+        "'p' est déjà emprunté",
+    );
+}
+
+#[test]
+fn ecrire_un_champ_emprunte_est_refuse_meme_par_son_sous_champ() {
+    refuse(
+        &format!(
+            "fn f() -> i64 {{\n    {PAIRE_LOCALE}\n    let x = &mut p.a\n    p.a.n = 9\n    x.m = 5\n    return 0\n}}"
+        ),
+        "affectation de 'p' pendant qu'il est emprunté",
+    );
+    refuse(
+        &format!(
+            "fn f() -> i64 {{\n    {PAIRE_LOCALE}\n    let x = &mut p.a.n\n    p.a = Dedans {{ n: 0, m: 0 }}\n    *x = 5\n    return 0\n}}"
+        ),
+        "affectation de 'p' pendant qu'il est emprunté",
+    );
+    refuse(
+        &format!(
+            "fn f() -> i64 {{\n    {PAIRE_LOCALE}\n    let x = &mut p.a\n    p = Paire {{ a: Dedans {{ n: 0, m: 0 }}, b: Dedans {{ n: 0, m: 0 }}, c: Pilote {{ total: 0 }}, d: Pilote {{ total: 0 }}, t: [0, 0, 0, 0] }}\n    x.n = 5\n    return 0\n}}"
+        ),
+        "affectation de 'p' pendant qu'il est emprunté",
+    );
+}
+
+#[test]
+fn une_methode_du_champ_emprunte_est_refusee() {
+    refuse_type(
+        &format!(
+            "fn f() -> i64 {{\n    {PAIRE_LOCALE}\n    let r = &mut p.c\n    p.c.ajoute(4)\n    r.ajoute(5)\n    return 0\n}}"
+        ),
+        "'p' est déjà emprunté pour l'appel de 'ajoute'",
+    );
+}
+
+#[test]
+fn un_indice_emprunte_tout_le_tableau() {
+    // `p.t[0]` et `p.t[1]` sont deux emplacements du même tableau : le chemin
+    // s'arrête au tableau, ils se recouvrent
+    refuse(
+        &format!(
+            "fn f() -> i64 {{\n    {PAIRE_LOCALE}\n    let x = &mut p.t[0]\n    let y = &p.t[1]\n    *x = 5\n    return *y\n}}"
+        ),
+        "emprunt partagé de 'p' pendant un emprunt mutable",
+    );
+}
+
+#[test]
+fn emprunt_mutable_d_un_champ_a_travers_une_reference_partagee_est_refuse() {
+    let errors = check_typed(&avec_paire(
+        r#"
+fn f(p: &Paire) -> i64 {
+    let x = &mut p.a
+    x.n = 1
+    return 0
+}
+"#,
+    ));
+    assert!(
+        errors.iter().any(|e| e.contains("n'est pas déclaré 'mut'")),
+        "attendu : emprunt mutable refusé, obtenu {errors:?}"
+    );
+}
+
+#[test]
+fn emprunt_mutable_de_la_reference_elle_meme_exige_mut() {
+    // `&mut p` (la liaison, pas son référent) demande `let mut p`
+    let errors = check_typed(&avec_paire(
+        r#"
+fn f(p: &mut Paire) -> i64 {
+    let x = &mut p
+    return 0
+}
+"#,
+    ));
+    assert!(
+        errors.iter().any(|e| e.contains("n'est pas déclaré 'mut'")),
+        "attendu : emprunt mutable refusé, obtenu {errors:?}"
+    );
+}
