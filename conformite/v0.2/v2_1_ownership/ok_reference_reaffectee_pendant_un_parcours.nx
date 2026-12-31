@@ -1,0 +1,58 @@
+// V2.1 — une référence se réaffecte à ce qu'un appel sur elle a rendu
+// (`node = next` avec `next` issu de `node.apres(g)`) : l'appel emprunte le
+// référent, pas la liaison.
+// sortie: 6
+// sortie: 3
+use std::collections::vec::Vec;
+
+struct Noeud {
+    val: i64,
+    suivant: usize,
+}
+
+struct Graphe {
+    noeuds: Vec<Noeud>,
+}
+
+impl Noeud {
+    fn apres<'a>(&'a self, g: &'a Graphe) -> Option<&'a Noeud> {
+        if self.suivant == 99 {
+            return None
+        }
+        return Some(g.noeuds.get(self.suivant))
+    }
+}
+
+fn somme(g: &Graphe) -> i64 {
+    let mut node = g.noeuds.get(0)
+    let mut total: i64 = 0
+    while true {
+        total += node.val
+        match node.apres(g) {
+            Some(next) => { node = next },
+            None => { break },
+        }
+    }
+    return total
+}
+
+fn dernier(g: &Graphe) -> i64 {
+    let mut node = g.noeuds.get(0)
+    while true {
+        match node.apres(g) {
+            Some(next) => { node = next },
+            None => { break },
+        }
+    }
+    return node.val
+}
+
+fn main() -> i32 {
+    let mut g = Graphe { noeuds: Vec::new() }
+    g.noeuds.push(Noeud { val: 1, suivant: 1 })
+    g.noeuds.push(Noeud { val: 2, suivant: 2 })
+    g.noeuds.push(Noeud { val: 3, suivant: 99 })
+    print(somme(&g))
+    print(dernier(&g))
+    return 0
+}

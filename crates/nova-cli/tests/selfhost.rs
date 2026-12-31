@@ -1931,6 +1931,121 @@ fn main() -> i32 {
 }
 "#,
     ),
+    (
+        "owned_references_reaffectees",
+        r#"struct Noeud {
+    val: i64,
+    fin: bool,
+}
+
+impl Noeud {
+    fn choisit<'a>(&'a self, autre: &'a Noeud) -> Option<&'a Noeud> {
+        if self.fin {
+            return None
+        }
+        return Some(autre)
+    }
+
+    fn lit<'a>(&'a self) -> &'a i64 {
+        return &self.val
+    }
+
+    fn avance<'a>(&'a mut self) -> &'a mut Noeud {
+        return self
+    }
+}
+
+fn parcours(a: &Noeud, b: &Noeud) -> i64 {
+    let mut node = a
+    let mut total: i64 = 0
+    while true {
+        total += node.val
+        match node.choisit(b) {
+            Some(next) => { node = next },
+            None => { break },
+        }
+    }
+    return total
+}
+
+fn prete(a: &Noeud, b: &Noeud) -> i64 {
+    let mut cur = a
+    let r = cur.lit()
+    cur = b
+    return *r + cur.val
+}
+
+fn curseur(a: &mut Noeud) -> i64 {
+    let mut cur = a
+    let mut i: i64 = 0
+    while i < 3 {
+        cur = cur.avance()
+        cur.val = cur.val + 1
+        i += 1
+    }
+    return cur.val
+}
+
+fn main() -> i32 {
+    return 0
+}
+"#,
+    ),
+    (
+        "owned_references_reaffectees_refusees",
+        r#"struct Noeud {
+    val: i64,
+    fin: bool,
+}
+
+impl Noeud {
+    fn choisit<'a>(&'a self, autre: &'a Noeud) -> Option<&'a Noeud> {
+        if self.fin {
+            return None
+        }
+        return Some(autre)
+    }
+
+    fn lit<'a>(&'a self) -> &'a i64 {
+        return &self.val
+    }
+
+    fn avance<'a>(&'a mut self) -> &'a mut Noeud {
+        return self
+    }
+}
+
+fn k1(p: &mut Noeud) -> i64 {
+    let r = p.lit()
+    *p = Noeud { val: 9, fin: true }
+    return *r
+}
+
+fn k2(p: &mut Noeud) -> i64 {
+    let r = p.lit()
+    p.val = 5
+    return *r
+}
+
+fn k3(a: &Noeud, b: &Noeud) -> i64 {
+    let mut cur = a
+    let r = &cur
+    cur = b
+    return (*r).val
+}
+
+fn k4() -> i64 {
+    let mut n = Noeud { val: 1, fin: false }
+    let r = n.lit()
+    n = Noeud { val: 2, fin: false }
+    return *r
+}
+
+fn main() -> i32 {
+    return 0
+}
+"#,
+    ),
 ];
 
 #[test]

@@ -66,6 +66,11 @@ struct Borrow {
     /// l'emprunt (`let r = &x` → `r`). L'emprunt est vivant tant
     /// qu'au moins un porteur est vivant (NLL).
     carriers: Vec<usize>,
+    /// Emprunt pris À TRAVERS une référence (`node.suivant()` avec
+    /// `node: &Node`, `&p.a` avec `p: &mut Paire`) : il porte sur le référent,
+    /// pas sur la liaison. Réaffecter la liaison (`node = next`) ne le
+    /// contredit donc pas, et l'abandonne (`analyze_assignment`).
+    via_ref: bool,
 }
 
 /// Résumé d'origine d'un appel : quels arguments (receveur compris, en
@@ -578,6 +583,18 @@ impl<'a> Analyzer<'a> {
     fn has_any_borrow(&self, env: &Env, name: &str, path: &[String]) -> bool {
         env.borrows.iter().any(|b| {
             b.target == name && paths_overlap(&b.path, path) && self.borrow_is_live(env, b)
+        })
+    }
+
+    /// Comme `has_any_borrow`, sans les emprunts pris à travers la référence
+    /// `name` : ceux-là portent sur son référent, que réaffecter la liaison
+    /// ne touche pas.
+    fn has_own_borrow(&self, env: &Env, name: &str, path: &[String]) -> bool {
+        env.borrows.iter().any(|b| {
+            b.target == name
+                && !b.via_ref
+                && paths_overlap(&b.path, path)
+                && self.borrow_is_live(env, b)
         })
     }
 
@@ -2001,6 +2018,7 @@ impl<'a> Analyzer<'a> {
                         temp: true,
                         depth: env.depth,
                         carriers: Vec::new(),
+                        via_ref: self.root_is_reference(recv),
                     });
                 }
             }
@@ -2019,6 +2037,7 @@ impl<'a> Analyzer<'a> {
                         temp: true,
                         depth: env.depth,
                         carriers: Vec::new(),
+                        via_ref: self.root_is_reference(recv),
                     });
                 }
             }
@@ -2197,6 +2216,14 @@ impl<'a> Analyzer<'a> {
             })
     }
 
+    /// La liaison est-elle une référence (`&T`/`&mut T`) selon le typage ?
+    /// Sans type (analyse non typée) : non, donc rien ne change.
+    fn root_is_reference(&self, root: &str) -> bool {
+        self.fn_env
+            .get(root)
+            .is_some_and(|t| matches!(t, crate::types::Ty::Ref { .. }))
+    }
+
     fn eval_borrow(&mut self, env: &mut Env, mutable: bool, inner: &Expr, amp_span: Span) {
         let Some((root, through_deref)) = self.place_root(inner) else {
             self.eval_place(env, inner);
@@ -2256,6 +2283,8 @@ impl<'a> Analyzer<'a> {
             return;
         }
 
+        let via_ref =
+            (through_deref || self.is_field_or_index_place(inner)) && self.root_is_reference(&root);
         env.borrows.push(Borrow {
             target: root,
             path,
@@ -2263,6 +2292,7 @@ impl<'a> Analyzer<'a> {
             temp: true,
             depth: env.depth,
             carriers: Vec::new(),
+            via_ref,
         });
     }
 
@@ -2799,12 +2829,14 @@ impl<'a> Analyzer<'a> {
                 && self.is_field_or_index_place(target)
                 && self.root_is_mut_ref(env, root_name);
             let path = self.place_path(target).map(|(_, p)| p).unwrap_or_default();
+            let rebind = matches!(&target.kind, ExprKind::Path(p) if p.segments.len() == 1);
             self.check_assignable(
                 env,
                 root_name,
                 &path,
                 target.span,
                 *through_deref || via_mut_ref,
+                rebind,
             );
         } else {
             self.diagnostic(
@@ -2846,6 +2878,16 @@ impl<'a> Analyzer<'a> {
             }
         }
         self.eval_value(env, value);
+        // `node = next` : la liaison désigne un autre référent ; les emprunts
+        // pris à travers l'ancienne référence ne la concernent plus
+        if simple_rebind {
+            if let Some((root_name, _)) = &root {
+                if self.root_is_reference(root_name) {
+                    env.borrows
+                        .retain(|b| !(b.via_ref && &b.target == root_name));
+                }
+            }
+        }
         // les porteurs de références suivent la réaffectation :
         // `x = v` simple remplace tout ce que x détenait ;
         // `x.f = v` / `*p = v` ne touchent qu'au sous-emplacement
@@ -3119,6 +3161,7 @@ impl<'a> Analyzer<'a> {
         path: &[String],
         span: Span,
         skip_mut_check: bool,
+        rebind: bool,
     ) {
         let Some(binding) = env.lookup(name) else {
             return;
@@ -3137,7 +3180,14 @@ impl<'a> Analyzer<'a> {
                 None,
             );
         }
-        if self.has_any_borrow(env, name, path) {
+        // `node = next` sur une référence : seuls comptent les emprunts de la
+        // liaison elle-même, pas ceux de son référent
+        let borrowed = if rebind && self.root_is_reference(name) {
+            self.has_own_borrow(env, name, path)
+        } else {
+            self.has_any_borrow(env, name, path)
+        };
+        if borrowed {
             self.diagnostic(
                 span,
                 format!("affectation de '{name}' pendant qu'il est emprunté"),

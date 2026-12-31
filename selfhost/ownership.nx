@@ -123,6 +123,8 @@ struct Borrow {
     temp: bool,
     depth: usize,
     carriers: Vec<usize>,
+    // emprunt pris à travers une référence : il porte sur le référent, pas sur la liaison
+    via_ref: bool,
 }
 
 struct Env {
@@ -1834,9 +1836,40 @@ impl Owner {
         self.retain_borrows(false, depth)
     }
 
-    fn push_borrow(&mut self, target: &str, path: &str, kind: i64) {
+    fn push_borrow(&mut self, target: &str, path: &str, kind: i64, via_ref: bool) {
         let depth = self.env.depth
-        self.env.borrows.push(Borrow { target: String.from(target), path: String.from(path), kind: kind, temp: true, depth: depth, carriers: Vec::new() })
+        self.env.borrows.push(Borrow { target: String.from(target), path: String.from(path), kind: kind, temp: true, depth: depth, carriers: Vec::new(), via_ref: via_ref })
+    }
+
+    // la liaison est-elle une référence selon le typage ?
+    fn root_is_reference(&self, name: &str) -> bool {
+        return self.is_ref(self.fty(name))
+    }
+
+    // comme `has_any_borrow`, sans les emprunts pris à travers la référence `name`
+    fn has_own_borrow(&self, name: &str, path: &str) -> bool {
+        let mut b: usize = 0
+        while b < self.env.borrows.len() {
+            let borrow = self.env.borrows.get(b)
+            if borrow.target == name && !borrow.via_ref && paths_overlap(&borrow.path, path) && self.borrow_is_live(b) {
+                return true
+            }
+            b += 1
+        }
+        return false
+    }
+
+    // `node = next` : les emprunts pris à travers l'ancienne référence ne concernent plus la liaison
+    fn drop_ref_borrows(&mut self, name: &str) {
+        let mut b = self.env.borrows.len()
+        while b > 0 {
+            b -= 1
+            let borrow = self.env.borrows.get(b)
+            let hit = borrow.via_ref && borrow.target == name
+            if hit {
+                self.remove_borrow(b)
+            }
+        }
     }
 
     // dernier emprunt temporaire de `root`, de chemin `path` et de nature `kind`
@@ -3342,7 +3375,7 @@ impl Owner {
                 cause.push_str("'")
                 self.diag(s, t, cause.to_string(), Some(String.from("attendre la fin de l'emprunt")))
             } else {
-                self.push_borrow(recv, path, 2)
+                self.push_borrow(recv, path, 2, self.root_is_reference(recv))
             }
         } else if self_ref == 1 {
             if self.has_mut_borrow(recv, path) {
@@ -3354,7 +3387,7 @@ impl Owner {
                 cause.push_str("'")
                 self.diag(s, t, cause.to_string(), Some(String.from("attendre la fin de l'emprunt mutable")))
             } else {
-                self.push_borrow(recv, path, 1)
+                self.push_borrow(recv, path, 1, self.root_is_reference(recv))
             }
         } else if !copyable {
             if self.has_any_borrow(recv, "") {
@@ -3459,7 +3492,8 @@ impl Owner {
         if mutable {
             kind = 2
         }
-        self.push_borrow(&root.name, &pp.path, kind)
+        let via_ref = (root.deref || self.is_field_or_index_place(nodes, inner)) && self.root_is_reference(&root.name)
+        self.push_borrow(&root.name, &pp.path, kind, via_ref)
     }
 
     // ----- persistance et porteurs des emprunts -----
@@ -3907,7 +3941,8 @@ impl Owner {
                 via_mut_ref = true
             }
             let pp = self.place_path(nodes, target)
-            self.check_assignable(&root.name, &pp.path, start_of(nodes, target), end_of(nodes, target), root.deref || via_mut_ref)
+            let rebind = is(nodes, target, "EPath") && seg_count(nodes, target) == 1
+            self.check_assignable(&root.name, &pp.path, start_of(nodes, target), end_of(nodes, target), root.deref || via_mut_ref, rebind)
         } else {
             self.diag_node(nodes, target, String.from("cible d'affectation non résoluble"), "variable, champ ou indice")
         }
@@ -3933,6 +3968,9 @@ impl Owner {
             self.check_reference_origin_escape(&value_origins, target_depth, start_of(nodes, value), end_of(nodes, value))
         }
         let ignored = self.eval_value(nodes, value)
+        if simple_rebind && root.found && self.root_is_reference(&root.name) {
+            self.drop_ref_borrows(&root.name)
+        }
         if root.found {
             let loc = self.find(&root.name)
             if loc.found {
@@ -4177,7 +4215,7 @@ impl Owner {
         self.merge_states(&exits)
     }
 
-    fn check_assignable(&mut self, name: &str, path: &str, s: usize, t: usize, skip_mut_check: bool) {
+    fn check_assignable(&mut self, name: &str, path: &str, s: usize, t: usize, skip_mut_check: bool, rebind: bool) {
         let loc = self.find(name)
         if !loc.found {
             return
@@ -4193,7 +4231,11 @@ impl Owner {
             let cause = resolve::quoted("affectation de '", name, "' avant son initialisation")
             self.diag(s, t, cause, None)
         }
-        if self.has_any_borrow(name, path) {
+        let mut borrowed = self.has_any_borrow(name, path)
+        if rebind && self.root_is_reference(name) {
+            borrowed = self.has_own_borrow(name, path)
+        }
+        if borrowed {
             let cause = resolve::quoted("affectation de '", name, "' pendant qu'il est emprunté")
             self.diag(s, t, cause, Some(String.from("attendre la fin de l'emprunt")))
         }

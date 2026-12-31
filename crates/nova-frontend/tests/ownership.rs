@@ -2734,3 +2734,180 @@ fn main() {
         "attendu un refus sur 'a', obtenu {errors:?}"
     );
 }
+
+// `&mut c` dans une expression booléenne : chaque appel rend un `bool`, son
+// emprunt ne dure pas au-delà de l'appel
+
+const COMPTE: &str = r#"
+struct Compte {
+    n: i64,
+}
+
+fn essaie(c: &mut Compte, k: i64) -> bool {
+    c.n = c.n + k
+    return c.n > 2
+}
+"#;
+
+#[test]
+fn les_operandes_d_un_ou_ou_d_un_et_peuvent_emprunter_le_meme_objet() {
+    let errors = check_typed(&format!(
+        "{COMPTE}\nfn f() -> i64 {{\n    let mut c = Compte {{ n: 0 }}\n    if essaie(&mut c, 1) || essaie(&mut c, 2) || essaie(&mut c, 3) {{\n        print(c.n)\n    }}\n    let ok = essaie(&mut c, 4) && essaie(&mut c, 5)\n    print(ok)\n    return c.n\n}}"
+    ));
+    assert!(errors.is_empty(), "inattendu : {errors:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Réaffecter une référence pendant que son référent est emprunté
+// ---------------------------------------------------------------------------
+
+const NOEUD: &str = r#"
+struct Noeud {
+    val: i64,
+    fin: bool,
+}
+
+impl Noeud {
+    fn choisit<'a>(&'a self, autre: &'a Noeud) -> Option<&'a Noeud> {
+        if self.fin {
+            return None
+        }
+        return Some(autre)
+    }
+
+    fn lit<'a>(&'a self) -> &'a i64 {
+        return &self.val
+    }
+
+    fn avance<'a>(&'a mut self) -> &'a mut Noeud {
+        return self
+    }
+}
+"#;
+
+fn verifie_noeud(corps: &str) -> Vec<String> {
+    check_typed(&format!("{NOEUD}\n{corps}\n"))
+}
+
+#[test]
+fn une_reference_se_reaffecte_a_un_noeud_issu_d_un_appel_sur_elle() {
+    // `node = next` : `next` vient de `node.choisit(b)`, qui emprunte `*node`
+    let errors = verifie_noeud(
+        r#"
+fn parcours(a: &Noeud, b: &Noeud) -> i64 {
+    let mut node = a
+    let mut total: i64 = 0
+    while true {
+        total += node.val
+        match node.choisit(b) {
+            Some(next) => { node = next },
+            None => { break },
+        }
+    }
+    return total
+}
+"#,
+    );
+    assert!(errors.is_empty(), "inattendu : {errors:?}");
+}
+
+#[test]
+fn une_reference_reaffectee_laisse_vivre_ce_que_l_ancien_referent_a_prete() {
+    let errors = verifie_noeud(
+        r#"
+fn f(a: &Noeud, b: &Noeud) -> i64 {
+    let mut cur = a
+    let r = cur.lit()
+    cur = b
+    return *r + cur.val
+}
+"#,
+    );
+    assert!(errors.is_empty(), "inattendu : {errors:?}");
+}
+
+#[test]
+fn un_curseur_mutable_avance_en_se_reaffectant() {
+    let errors = verifie_noeud(
+        r#"
+fn f(a: &mut Noeud) -> i64 {
+    let mut cur = a
+    let mut i: i64 = 0
+    while i < 3 {
+        cur = cur.avance()
+        cur.val = cur.val + 1
+        i += 1
+    }
+    return cur.val
+}
+"#,
+    );
+    assert!(errors.is_empty(), "inattendu : {errors:?}");
+}
+
+fn refuse_noeud(corps: &str, attendu: &str) {
+    let errors = verifie_noeud(corps);
+    assert!(
+        errors.iter().any(|e| e.contains(attendu)),
+        "attendu « {attendu} », obtenu {errors:?}"
+    );
+}
+
+#[test]
+fn ecrire_a_travers_la_reference_pendant_un_emprunt_du_referent_reste_refuse() {
+    refuse_noeud(
+        r#"
+fn f(p: &mut Noeud) -> i64 {
+    let r = p.lit()
+    *p = Noeud { val: 9, fin: true }
+    return *r
+}
+"#,
+        "affectation de 'p' pendant qu'il est emprunté",
+    );
+}
+
+#[test]
+fn ecrire_un_champ_pendant_un_emprunt_du_referent_reste_refuse() {
+    refuse_noeud(
+        r#"
+fn f(p: &mut Noeud) -> i64 {
+    let r = p.lit()
+    p.val = 5
+    return *r
+}
+"#,
+        "affectation de 'p' pendant qu'il est emprunté",
+    );
+}
+
+#[test]
+fn reaffecter_une_reference_dont_la_liaison_est_empruntee_reste_refuse() {
+    // `&cur` emprunte la liaison `cur` elle-même, pas son référent
+    refuse_noeud(
+        r#"
+fn f(a: &Noeud, b: &Noeud) -> i64 {
+    let mut cur = a
+    let r = &cur
+    cur = b
+    return (*r).val
+}
+"#,
+        "affectation de 'cur' pendant qu'il est emprunté",
+    );
+}
+
+#[test]
+fn reaffecter_une_valeur_non_reference_empruntee_reste_refuse() {
+    refuse_noeud(
+        r#"
+fn f() -> i64 {
+    let mut n = Noeud { val: 1, fin: false }
+    let r = n.lit()
+    n = Noeud { val: 2, fin: false }
+    return *r
+}
+"#,
+        "affectation de 'n' pendant qu'il est emprunté",
+    );
+}
