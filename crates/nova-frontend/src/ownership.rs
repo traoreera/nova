@@ -1395,6 +1395,7 @@ impl<'a> Analyzer<'a> {
                 self.eval_callee(env, callee);
                 self.store_into_receiver(env, callee, args);
                 self.release_receiver_borrow(env, callee);
+                self.release_argument_borrows(env, expr, callee, args);
                 false
             }
             ExprKind::FieldAccess { .. } => {
@@ -1519,6 +1520,67 @@ impl<'a> Analyzer<'a> {
             .rposition(|b| b.temp && b.target == root && b.path == path && b.kind == kind)
         {
             env.borrows.remove(index);
+        }
+    }
+
+    /// Fin de l'appel `f(&mut p, &q)` : un emprunt écrit directement comme
+    /// argument n'a plus d'objet quand le résultat ne peut contenir aucune
+    /// référence et que l'appel ne range aucun argument dans un autre
+    /// (résumé trouvé, `stored_indices` vide). On le libère sans attendre la
+    /// fin du statement : `print(f(&mut p), p.b.n)` lit `p` après l'appel.
+    /// Type du résultat ou résumé introuvable → l'emprunt reste jusqu'à la
+    /// fin du statement, comme avant.
+    fn release_argument_borrows(
+        &mut self,
+        env: &mut Env,
+        call: &Expr,
+        callee: &Expr,
+        args: &[Expr],
+    ) {
+        let Some(ret) = self.expr_ty(call) else {
+            return;
+        };
+        if ret.is_error() || semantic_ty_contains_reference(&ret, self.program, &mut HashSet::new())
+        {
+            return;
+        }
+        // `is_known` n'entre pas en jeu : il dit d'où vient une *référence
+        // résultat*, et celui-ci n'en porte pas ; seuls les rangements comptent
+        let without_stores = self
+            .call_origin_summary(callee)
+            .is_some_and(|summary| summary.stored_indices.is_empty());
+        if !without_stores {
+            return;
+        }
+        for arg in args {
+            let mut inner = arg;
+            while let ExprKind::Paren(next) = &inner.kind {
+                inner = next;
+            }
+            let ExprKind::Borrow {
+                mutable,
+                expr: place,
+                ..
+            } = &inner.kind
+            else {
+                continue;
+            };
+            let Some((root, _)) = self.place_root(place) else {
+                continue;
+            };
+            let path = self.place_path(place).map(|(_, p)| p).unwrap_or_default();
+            let kind = if *mutable {
+                RefKind::Mut
+            } else {
+                RefKind::Shared
+            };
+            if let Some(index) = env
+                .borrows
+                .iter()
+                .rposition(|b| b.temp && b.target == root && b.path == path && b.kind == kind)
+            {
+                env.borrows.remove(index);
+            }
         }
     }
 

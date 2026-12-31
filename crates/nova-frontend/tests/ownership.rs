@@ -2600,3 +2600,137 @@ fn f(p: &mut Paire) -> i64 {
         "attendu : emprunt mutable refusé, obtenu {errors:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Emprunts écrits comme arguments : relâchés à la fin de l'appel
+// ---------------------------------------------------------------------------
+
+const APPELS: &str = r#"
+struct Cellule {
+    n: i64,
+}
+
+struct Couple {
+    a: Cellule,
+    b: Cellule,
+}
+
+fn cumule(p: &mut Couple) -> i64 {
+    p.a.n = p.a.n + 1
+    return p.a.n + p.b.n
+}
+
+fn lit(p: &Couple) -> i64 {
+    return p.a.n
+}
+
+fn deux(x: &mut Couple, y: &Couple) -> i64 {
+    return x.a.n + y.a.n
+}
+
+fn garde<'a>(p: &'a mut Couple) -> &'a mut Cellule {
+    return &mut p.a
+}
+"#;
+
+fn avec_appels(corps: &str) -> String {
+    format!("{APPELS}\n{corps}\n")
+}
+
+fn accepte_type(corps: &str) {
+    let errors = check_typed(&avec_appels(corps));
+    assert!(errors.is_empty(), "inattendu : {errors:?}");
+}
+
+fn refuse_appels(corps: &str, attendu: &str) {
+    let errors = check_typed(&avec_appels(corps));
+    assert!(
+        errors.iter().any(|e| e.contains(attendu)),
+        "attendu « {attendu} », obtenu {errors:?}"
+    );
+}
+
+const COUPLE_LOCAL: &str = "let mut p = Couple { a: Cellule { n: 1 }, b: Cellule { n: 2 } }";
+
+#[test]
+fn l_emprunt_d_un_argument_est_relache_a_la_fin_d_un_appel_scalaire() {
+    // `p` est relu dans le même statement, après l'appel
+    accepte_type(&format!(
+        "fn f() -> i64 {{\n    {COUPLE_LOCAL}\n    print(cumule(&mut p), p.b.n)\n    return 0\n}}"
+    ));
+}
+
+#[test]
+fn deux_appels_scalaires_se_suivent_dans_une_meme_expression() {
+    accepte_type(&format!(
+        "fn f() -> i64 {{\n    {COUPLE_LOCAL}\n    let x = cumule(&mut p) + lit(&p)\n    let y = lit(&p) + cumule(&mut p)\n    return x + y\n}}"
+    ));
+}
+
+#[test]
+fn une_methode_a_resultat_scalaire_libere_aussi_ses_arguments() {
+    accepte_type(&format!(
+        r#"
+impl Couple {{
+    fn somme(&self, autre: &Couple) -> i64 {{
+        return self.a.n + autre.a.n
+    }}
+}}
+
+fn f() -> i64 {{
+    {COUPLE_LOCAL}
+    let mut q = Couple {{ a: Cellule {{ n: 5 }}, b: Cellule {{ n: 6 }} }}
+    return q.somme(&p) + cumule(&mut p) + q.somme(&p)
+}}"#
+    ));
+}
+
+#[test]
+fn les_deux_arguments_restent_emprunts_pendant_l_appel() {
+    refuse_appels(
+        &format!("fn f() -> i64 {{\n    {COUPLE_LOCAL}\n    return deux(&mut p, &p)\n}}"),
+        "emprunt partagé de 'p' pendant un emprunt mutable",
+    );
+}
+
+#[test]
+fn deux_emprunts_mutables_du_meme_objet_dans_un_appel_restent_refuses() {
+    refuse_appels(
+        &format!(
+            "fn f() -> i64 {{\n    {COUPLE_LOCAL}\n    return cumule(&mut p) + deux(&mut p, &mut p)\n}}"
+        ),
+        "'p' est déjà emprunté",
+    );
+}
+
+#[test]
+fn un_resultat_qui_porte_une_reference_garde_l_emprunt_de_l_argument() {
+    // `garde` rend `&mut Cellule` : l'emprunt de `p` vit tant que `r`
+    refuse_appels(
+        &format!(
+            "fn f() -> i64 {{\n    {COUPLE_LOCAL}\n    let r = garde(&mut p)\n    let k = lit(&p)\n    r.n = 3\n    return k\n}}"
+        ),
+        "emprunt partagé de 'p' pendant un emprunt mutable",
+    );
+}
+
+#[test]
+fn un_argument_range_dans_le_receveur_garde_son_emprunt() {
+    // `bag.put(&a)` range la référence : `a` reste emprunté tant que `bag` vit
+    let errors = check_generic_bag(
+        r#"
+fn main() {
+    let mut a: i64 = 1
+    let b: i64 = 2
+    let mut bag = Bag { first: &b, count: 0 }
+    bag.put(&a)
+    a = 5
+    print(bag.count)
+}
+"#,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("'a'")),
+        "attendu un refus sur 'a', obtenu {errors:?}"
+    );
+}

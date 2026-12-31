@@ -1789,6 +1789,148 @@ fn main() -> i32 {
 }
 "#,
     ),
+    (
+        "owned_arguments_liberes",
+        r#"struct Cellule {
+    n: i64,
+}
+
+struct Couple {
+    a: Cellule,
+    b: Cellule,
+}
+
+impl Couple {
+    fn somme(&self, autre: &Couple) -> i64 {
+        return self.a.n + autre.a.n
+    }
+}
+
+fn cumule(p: &mut Couple) -> i64 {
+    p.a.n = p.a.n + 1
+    return p.a.n + p.b.n
+}
+
+fn lit(p: &Couple) -> i64 {
+    return p.a.n
+}
+
+fn cellule(c: &mut Cellule) -> i64 {
+    c.n = c.n + 1
+    return c.n
+}
+
+fn deux(x: &mut Couple, y: &Couple) -> i64 {
+    return x.a.n + y.a.n
+}
+
+fn deux_mut(x: &mut Couple, y: &mut Couple) -> i64 {
+    return x.a.n + y.a.n
+}
+
+fn garde<'a>(p: &'a mut Couple) -> &'a mut Cellule {
+    return &mut p.a
+}
+
+fn neuf() -> Couple {
+    return Couple { a: Cellule { n: 1 }, b: Cellule { n: 2 } }
+}
+
+fn libere() -> i64 {
+    let mut p = neuf()
+    let mut q = neuf()
+    print(cumule(&mut p), p.b.n)
+    let x = cumule(&mut p) + lit(&p)
+    let y = lit(&p) + cumule(&mut p)
+    let z = q.somme(&p) + cumule(&mut p) + q.somme(&p)
+    let w = cellule(&mut p.a) + p.a.n
+    let v = cumule((&mut p)) + lit(&p)
+    return x + y + z + w + v
+}
+
+fn main() -> i32 {
+    return 0
+}
+"#,
+    ),
+    (
+        "owned_arguments_gardes",
+        r#"struct Cellule {
+    n: i64,
+}
+
+struct Couple {
+    a: Cellule,
+    b: Cellule,
+}
+
+impl Couple {
+    fn somme(&self, autre: &Couple) -> i64 {
+        return self.a.n + autre.a.n
+    }
+}
+
+fn cumule(p: &mut Couple) -> i64 {
+    p.a.n = p.a.n + 1
+    return p.a.n + p.b.n
+}
+
+fn lit(p: &Couple) -> i64 {
+    return p.a.n
+}
+
+fn cellule(c: &mut Cellule) -> i64 {
+    c.n = c.n + 1
+    return c.n
+}
+
+fn deux(x: &mut Couple, y: &Couple) -> i64 {
+    return x.a.n + y.a.n
+}
+
+fn deux_mut(x: &mut Couple, y: &mut Couple) -> i64 {
+    return x.a.n + y.a.n
+}
+
+fn garde<'a>(p: &'a mut Couple) -> &'a mut Cellule {
+    return &mut p.a
+}
+
+fn neuf() -> Couple {
+    return Couple { a: Cellule { n: 1 }, b: Cellule { n: 2 } }
+}
+
+fn r1() -> i64 {
+    let mut p = neuf()
+    return deux(&mut p, &p)
+}
+
+fn r2() -> i64 {
+    let mut p = neuf()
+    return cumule(&mut p) + deux_mut(&mut p, &mut p)
+}
+
+fn r3() -> i64 {
+    let mut p = neuf()
+    let r = garde(&mut p)
+    let k = lit(&p)
+    r.n = 3
+    return k
+}
+
+fn r4() -> i64 {
+    let mut p = neuf()
+    let r = &mut p.a
+    let k = cellule(&mut p.a)
+    r.n = 1
+    return k
+}
+
+fn main() -> i32 {
+    return 0
+}
+"#,
+    ),
 ];
 
 #[test]

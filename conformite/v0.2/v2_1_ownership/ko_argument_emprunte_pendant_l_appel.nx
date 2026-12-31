@@ -1,0 +1,16 @@
+// V2.1 — les deux arguments restent empruntés pendant l'appel : `&mut p` et
+// `&p` dans le même appel se recouvrent.
+// erreur: emprunt partagé de 'p' pendant un emprunt mutable
+struct Couple {
+    a: i64,
+}
+
+fn deux(x: &mut Couple, y: &Couple) -> i64 {
+    return x.a + y.a
+}
+
+fn main() -> i32 {
+    let mut p = Couple { a: 1 }
+    print(deux(&mut p, &p))
+    return 0
+}

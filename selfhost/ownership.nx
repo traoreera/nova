@@ -2838,6 +2838,7 @@ impl Owner {
             self.eval_callee(nodes, callee)
             self.store_into_receiver(nodes, callee, &args)
             self.release_receiver_borrow(nodes, callee)
+            self.release_argument_borrows(nodes, e, callee, &args)
             return false
         }
         if is(nodes, e, "Member") {
@@ -2936,6 +2937,50 @@ impl Owner {
         let at = self.last_temp_borrow(&info.root, &info.path, kind)
         if at != no_ty() {
             self.remove_borrow(at)
+        }
+    }
+
+    // `release_argument_borrows` : un emprunt écrit directement comme argument
+    // n'a plus d'objet quand le résultat ne peut contenir aucune référence et
+    // que l'appel ne range aucun argument (`stored` vide)
+    fn release_argument_borrows(&mut self, nodes: &Vec<Node>, call: usize, callee: usize, args: &Vec<usize>) {
+        let ret = self.expr_ty(nodes, call)
+        if ret == no_ty() {
+            return
+        }
+        if self.c.is_error(ret) || self.contains_ref(ret) {
+            return
+        }
+        let mut without_stores = false
+        match self.call_origin_summary(nodes, callee) {
+            Some(summary) => {
+                without_stores = summary.stored.len() == 0
+            },
+            None => {
+            },
+        }
+        if !without_stores {
+            return
+        }
+        let mut i: usize = 0
+        while i < args.len() {
+            let inner = strip_parens(nodes, *args.get(i))
+            if is(nodes, inner, "Borrow") {
+                let place = kid(nodes, inner, 0)
+                let root = self.place_root(nodes, place)
+                if root.found {
+                    let pp = self.place_path(nodes, place)
+                    let mut kind: i64 = 1
+                    if borrow_is_mut(nodes, inner) {
+                        kind = 2
+                    }
+                    let at = self.last_temp_borrow(&root.name, &pp.path, kind)
+                    if at != no_ty() {
+                        self.remove_borrow(at)
+                    }
+                }
+            }
+            i += 1
         }
     }
 
