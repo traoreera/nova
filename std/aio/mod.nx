@@ -133,15 +133,22 @@ fn nova_rt_aio_raise_fd_limit() -> i64
 
 // ----- erreurs -----
 
-// `ECANCELED` : une attente interrompue par un jeton d'annulation.
+// Codes `IoError::Other` propres à `std::aio` : « AIO\0 » en ASCII, bien au-delà
+// de tout `errno` (un vrai `ECANCELED` ou `EMSGSIZE` du système ne doit pas
+// passer pour une annulation ou une ligne trop longue).
+fn aio_base() -> i32 {
+    return 1095978752
+}
+
+// Une attente interrompue par un jeton d'annulation.
 fn cancelled() -> IoError {
-    return IoError::Other(125)
+    return IoError::Other(aio_base() + 1)
 }
 
 // Vrai si `error` vient d'un jeton d'annulation levé.
 fn is_cancelled(error: &IoError) -> bool {
     match error {
-        Other(code) => { return *code == 125 },
+        Other(code) => { return *code == aio_base() + 1 },
         _ => { return false },
     }
     return false
@@ -156,15 +163,15 @@ fn is_timeout(error: &IoError) -> bool {
     return false
 }
 
-// `EMSGSIZE` : une ligne plus longue que la borne de `read_line_max`.
+// Une ligne plus longue que la borne de `read_line_max`.
 fn too_long() -> IoError {
-    return IoError::Other(90)
+    return IoError::Other(aio_base() + 2)
 }
 
 // Vrai si `error` est une ligne trop longue (`read_line_max`).
 fn is_too_long(error: &IoError) -> bool {
     match error {
-        Other(code) => { return *code == 90 },
+        Other(code) => { return *code == aio_base() + 2 },
         _ => { return false },
     }
     return false

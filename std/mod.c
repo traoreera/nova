@@ -24,8 +24,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#define NOVA_HAVE_REACTOR 1
+#endif
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -320,6 +323,8 @@ static void nova_pool_initialize(void) {
     }
     atomic_store_explicit(&pool_started, true, memory_order_release);
 }
+
+#ifdef NOVA_HAVE_REACTOR
 
 /* ------------------------------------------------------------------------
  * Réacteur d'entrées-sorties (Linux : `epoll`).
@@ -709,33 +714,6 @@ static void nova_reactor_stop(void) {
     pthread_mutex_unlock(&nova_reactor.mutex);
 }
 
-/* Attente sans réacteur (arrêté) : bloque ce fil sur `poll`. */
-static int32_t nova_wait_without_reactor(int32_t fd, int32_t events, int64_t timeout_ms) {
-    int timeout = timeout_ms < 0 || timeout_ms > INT_MAX / 2 ? -1 : (int)timeout_ms;
-    if (fd < 0) {
-        if (timeout < 0) {
-            return NOVA_WAIT_CANCELLED; /* plus de réacteur pour lever un jeton */
-        }
-        poll(NULL, 0, timeout);
-        return NOVA_WAIT_TIMEOUT;
-    }
-    struct pollfd probe = { .fd = fd, .events = 0, .revents = 0 };
-    if (events & NOVA_EVENT_READ) {
-        probe.events |= POLLIN;
-    }
-    if (events & NOVA_EVENT_WRITE) {
-        probe.events |= POLLOUT;
-    }
-    int got;
-    do {
-        got = poll(&probe, 1, timeout);
-    } while (got < 0 && errno == EINTR);
-    if (got < 0) {
-        return -1;
-    }
-    return got == 0 ? NOVA_WAIT_TIMEOUT : NOVA_WAIT_READY;
-}
-
 /* Index du jeton `token` (verrou pris), -1 s'il n'existe plus. */
 static int32_t nova_token_index(int64_t token) {
     if (token <= 0) {
@@ -751,6 +729,64 @@ static int32_t nova_token_index(int64_t token) {
         return -1;
     }
     return (int32_t)(slot - 1);
+}
+
+/* Le jeton `token` est-il levé (ou inconnu : même réponse que le chemin
+ * normal) ? Prend le verrou du réacteur. */
+static bool nova_token_cancelled(int64_t token) {
+    pthread_mutex_lock(&nova_reactor.mutex);
+    int32_t index = nova_token_index(token);
+    bool cancelled = index < 0 || nova_reactor.tokens[index].fired;
+    pthread_mutex_unlock(&nova_reactor.mutex);
+    return cancelled;
+}
+
+/* Attente sans réacteur (arrêté) : bloque ce fil sur `poll`. Plus personne ne
+ * réveille : une attente sur un jeton relit son état toutes les 20 ms (un jeton
+ * levé donne 3), et un délai plus long que `poll` n'accepte est repris par
+ * morceaux au lieu de devenir infini. */
+static int32_t nova_wait_without_reactor(int32_t fd, int32_t events, int64_t timeout_ms,
+                                         int64_t token) {
+    struct pollfd probe = { .fd = fd, .events = 0, .revents = 0 };
+    if (events & NOVA_EVENT_READ) {
+        probe.events |= POLLIN;
+    }
+    if (events & NOVA_EVENT_WRITE) {
+        probe.events |= POLLOUT;
+    }
+    int64_t remaining = timeout_ms; /* < 0 : sans délai */
+    for (;;) {
+        if (token != 0 && nova_token_cancelled(token)) {
+            return NOVA_WAIT_CANCELLED;
+        }
+        int64_t step = remaining;
+        if (token != 0 && (step < 0 || step > 20)) {
+            step = 20;
+        }
+        if (step < 0 || step > INT_MAX / 2) {
+            step = step < 0 ? -1 : INT_MAX / 2;
+        }
+        int got;
+        if (fd < 0) {
+            got = poll(NULL, 0, (int)step);
+        } else {
+            do {
+                got = poll(&probe, 1, (int)step);
+            } while (got < 0 && errno == EINTR);
+            if (got < 0) {
+                return -1;
+            }
+        }
+        if (got > 0) {
+            return NOVA_WAIT_READY;
+        }
+        if (remaining >= 0) {
+            remaining -= step;
+            if (remaining <= 0) {
+                return NOVA_WAIT_TIMEOUT;
+            }
+        }
+    }
 }
 
 /* Attend `fd` (`events` : 1 lecture, 2 écriture ; `fd` < 0 : minuterie seule),
@@ -774,7 +810,7 @@ int32_t nova_reactor_wait(int32_t fd, int32_t events, int64_t timeout_ms, int64_
         return -1;
     }
     if (running == 0) {
-        return nova_wait_without_reactor(fd, events, timeout_ms);
+        return nova_wait_without_reactor(fd, events, timeout_ms, token);
     }
 
     NovaTask *task = nova_current_task;
@@ -794,7 +830,7 @@ int32_t nova_reactor_wait(int32_t fd, int32_t events, int64_t timeout_ms, int64_
             pthread_cond_destroy(&waiter.cond);
             pthread_mutex_destroy(&waiter.mutex);
         }
-        return nova_wait_without_reactor(fd, events, timeout_ms);
+        return nova_wait_without_reactor(fd, events, timeout_ms, token);
     }
     int32_t token_index = -1;
     if (token != 0) {
@@ -815,7 +851,7 @@ int32_t nova_reactor_wait(int32_t fd, int32_t events, int64_t timeout_ms, int64_
             pthread_cond_destroy(&waiter.cond);
             pthread_mutex_destroy(&waiter.mutex);
         }
-        return fd < 0 ? NOVA_WAIT_TIMEOUT : nova_wait_without_reactor(fd, events, 0);
+        return fd < 0 ? NOVA_WAIT_TIMEOUT : nova_wait_without_reactor(fd, events, 0, 0);
     }
 
     int32_t index = nova_wait_alloc();
@@ -983,6 +1019,49 @@ void nova_reactor_token_free(int64_t token) {
     }
     pthread_mutex_unlock(&nova_reactor.mutex);
 }
+
+#else /* !NOVA_HAVE_REACTOR */
+
+/* ------------------------------------------------------------------------
+ * Hors Linux il n'y a pas de réacteur (`epoll`) : les programmes qui
+ * n'utilisent pas `std::aio` se compilent et tournent comme avant ; ceux qui
+ * l'utilisent reçoivent `ENOSYS` (`nova_reactor_wait` rend -1, un jeton n'est
+ * jamais créé).
+ * ------------------------------------------------------------------------ */
+
+static void nova_reactor_stop(void) {}
+
+int32_t nova_reactor_wait(int32_t fd, int32_t events, int64_t timeout_ms, int64_t token) {
+    (void)fd;
+    (void)events;
+    (void)timeout_ms;
+    (void)token;
+    errno = ENOSYS;
+    return -1;
+}
+
+int64_t nova_reactor_pending(void) {
+    return 0;
+}
+
+int64_t nova_reactor_token_new(void) {
+    errno = ENOSYS;
+    return 0;
+}
+
+void nova_reactor_token_fire(int64_t token) {
+    (void)token;
+}
+
+void nova_reactor_token_reset(int64_t token) {
+    (void)token;
+}
+
+void nova_reactor_token_free(int64_t token) {
+    (void)token;
+}
+
+#endif /* NOVA_HAVE_REACTOR */
 
 static bool nova_join_poll(void *opaque, void *out, void *exception_out) {
     NovaJoinFuture *join = opaque;

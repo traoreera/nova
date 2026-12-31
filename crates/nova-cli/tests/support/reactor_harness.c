@@ -416,6 +416,33 @@ static void test_many_fds(void) {
     free(handles);
 }
 
+static void *fire_token_late(void *opaque) {
+    int64_t token = *(int64_t *)opaque;
+    usleep(60 * 1000);
+    nova_reactor_token_fire(token);
+    return NULL;
+}
+
+/* Après l'arrêt du réacteur, l'attente de repli (`poll`) respecte les jetons
+ * et les délais : un jeton levé est vu comme levé, et une attente sans délai
+ * sur un jeton dure jusqu'à ce qu'un autre fil le lève. */
+static void test_after_shutdown(void) {
+    int64_t token = nova_reactor_token_new();
+    CHECK(token != 0, "jeton créé après l'arrêt");
+    CHECK(nova_reactor_wait(-1, 0, 0, token) == 2, "jeton non levé : la sonde rend le délai");
+    int64_t t1 = now_ms();
+    CHECK(nova_reactor_wait(-1, 0, 100, token) == 2, "jeton non levé : l'attente rend le délai");
+    CHECK(now_ms() - t1 >= 90, "jeton non levé : l'attente dure jusqu'au délai");
+    pthread_t thread;
+    pthread_create(&thread, NULL, fire_token_late, &token);
+    int64_t t2 = now_ms();
+    CHECK(nova_reactor_wait(-1, 0, -1, token) == 3, "attente sans délai : réveillée par le jeton");
+    CHECK(now_ms() - t2 >= 40, "attente sans délai : pas avant que le jeton soit levé");
+    pthread_join(thread, NULL);
+    CHECK(nova_reactor_wait(-1, 0, 0, token) == 3, "jeton levé : la sonde le voit");
+    nova_reactor_token_free(token);
+}
+
 int main(void) {
     test_wake_by_fd();
     test_timers_order();
@@ -433,6 +460,7 @@ int main(void) {
     nova_rt_shutdown();
     /* après l'arrêt : l'attente retombe sur `poll` et ne bloque pas indéfiniment */
     CHECK(nova_reactor_wait(-1, 0, 20, 0) == 2, "attente après l'arrêt du réacteur");
+    test_after_shutdown();
     CHECK(threads_now() == 1, "plus aucun fil après l'arrêt");
     if (fails == 0) {
         printf("tout passe\n");

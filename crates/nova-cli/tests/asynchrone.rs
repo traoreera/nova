@@ -299,6 +299,15 @@ fn main() -> i32 {
         Err(e) => { check(&mut failures, false, "accept") },
     }
 
+    // ===== annulation et ligne trop longue : codes hors de la plage des `errno` =====
+    let annule = aio::cancelled()
+    let ecanceled = IoError::Other(125)
+    let longue = aio::too_long()
+    let emsgsize = IoError::Other(90)
+    check(&mut failures, aio::is_cancelled(&annule) && !aio::is_cancelled(&ecanceled), "un vrai ECANCELED du système n'est pas une annulation")
+    check(&mut failures, aio::is_too_long(&longue) && !aio::is_too_long(&emsgsize), "un vrai EMSGSIZE du système n'est pas une ligne trop longue")
+    check(&mut failures, !aio::is_cancelled(&longue) && !aio::is_too_long(&annule), "annulation et ligne trop longue se distinguent")
+
     return finish(failures)
 }
 
