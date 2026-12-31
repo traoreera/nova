@@ -2272,3 +2272,50 @@ fn enregistrer(p: &mut Registre, nom: string) {
     );
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[test]
+fn reference_vers_un_self_par_valeur_generique_est_refusee() {
+    // `self` passé par valeur est détruit au retour : `&self.x` pointerait dans
+    // une pile morte, même quand `T` pourrait porter des références (§22.8)
+    let errors = check_typed(
+        r#"
+struct W<T> {
+    x: T,
+}
+
+impl<T> W<T> {
+    fn mauvais(self) -> &T {
+        return &self.x
+    }
+}
+"#,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("ne provient pas d'une durée de vie liée à la signature")),
+        "attendu : référence retournée refusée, obtenu {errors:?}"
+    );
+}
+
+#[test]
+fn reference_a_travers_un_champ_reference_d_un_self_par_valeur_reste_acceptee() {
+    // `h.r` est une référence : `&h.r.n` emprunte son référent (durée `'a`),
+    // pas le stockage de `h`
+    let errors = check_typed(
+        r#"
+struct Cible {
+    n: i64,
+}
+
+struct Porteur<'a> {
+    r: &'a Cible,
+}
+
+fn lire<'a>(h: Porteur<'a>) -> &'a i64 {
+    return &h.r.n
+}
+"#,
+    );
+    assert!(errors.is_empty(), "inattendu : {errors:?}");
+}

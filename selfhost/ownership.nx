@@ -2438,16 +2438,44 @@ impl Owner {
             }
         }
         if selects && root_is_reference {
+            let mut origins: Vec<Origin> = Vec::new()
             if !loc.found {
-                return one_origin(3, "")
+                origins = one_origin(3, "")
+            } else {
+                let b = self.at(&loc)
+                if b.origins.len() == 0 {
+                    origins = one_origin(3, "")
+                } else {
+                    origins = copy_origins(&b.origins)
+                }
             }
-            let b = self.at(&loc)
-            if b.origins.len() == 0 {
-                return one_origin(3, "")
+            // `&self.x` sur un `self` passé par valeur emprunte le stockage de ce
+            // paramètre, pas son référent : le résultat dépend de la liaison locale
+            if !root.deref && self.place_inline(nodes, inner) {
+                origins.push(origin(1, &root.name))
             }
-            return copy_origins(&b.origins)
+            return origins
         }
         return one_origin(1, &root.name)
+    }
+
+    // `place_inline` : l'emplacement est dans le stockage propre de sa racine
+    // (types de la racine et de chaque base connus, aucun n'est une référence)
+    fn place_inline(&mut self, nodes: &Vec<Node>, e: usize) -> bool {
+        let ty = self.place_ty(nodes, e)
+        if ty == no_ty() {
+            return false
+        }
+        if self.is_ref_or_raw(ty) {
+            return false
+        }
+        if is(nodes, e, "EPath") {
+            return true
+        }
+        if is(nodes, e, "Paren") || is(nodes, e, "Member") || is(nodes, e, "Index") {
+            return self.place_inline(nodes, kid(nodes, e, 0))
+        }
+        return false
     }
 
     // origines d'un argument, ou de sa racine si elles sont vides

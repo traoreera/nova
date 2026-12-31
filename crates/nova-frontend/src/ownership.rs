@@ -822,6 +822,28 @@ impl<'a> Analyzer<'a> {
         Vec::new()
     }
 
+    /// `true` si l'emplacement `expr` (`a.b`, `a[i].c`) est dans le stockage
+    /// propre de sa racine : le type de la racine et celui de chaque base
+    /// traversée sont connus et aucun n'est une référence ni un pointeur.
+    /// Un type inconnu donne `false` (les origines de la racine, comme avant).
+    fn place_inline(&self, expr: &Expr) -> bool {
+        use crate::types::Ty;
+        let Some(ty) = self.place_ty(expr) else {
+            return false;
+        };
+        if matches!(ty, Ty::Ref { .. } | Ty::RawPtr { .. }) {
+            return false;
+        }
+        match &expr.kind {
+            ExprKind::Path(_) => true,
+            ExprKind::Paren(inner) => self.place_inline(inner),
+            ExprKind::FieldAccess { base, .. } | ExprKind::Index { base, .. } => {
+                self.place_inline(base)
+            }
+            _ => false,
+        }
+    }
+
     /// Origines de `&inner` : la racine empruntée, ou les origines de la
     /// référence qu'elle contient quand l'emprunt sélectionne son référent.
     fn borrow_reference_origins(&self, env: &Env, inner: &Expr) -> Vec<ReferenceOrigin> {
@@ -858,7 +880,8 @@ impl<'a> Analyzer<'a> {
                 .lookup(&root)
                 .is_some_and(|binding| !binding.reference_origins.is_empty());
         if selects_referent && root_is_reference {
-            env.lookup(&root)
+            let mut origins = env
+                .lookup(&root)
                 .map(|binding| {
                     if binding.reference_origins.is_empty() {
                         vec![ReferenceOrigin::Unknown]
@@ -866,7 +889,14 @@ impl<'a> Analyzer<'a> {
                         binding.reference_origins.clone()
                     }
                 })
-                .unwrap_or_else(|| vec![ReferenceOrigin::Unknown])
+                .unwrap_or_else(|| vec![ReferenceOrigin::Unknown]);
+            // `&self.x` sur un `self` PASSÉ PAR VALEUR (`self_ty_may_contain_reference`)
+            // emprunte le stockage de ce paramètre, pas son référent : en plus des
+            // références qu'il porte, le résultat dépend de la liaison locale
+            if !through_deref && self.place_inline(inner) {
+                origins.push(ReferenceOrigin::Local(root));
+            }
+            origins
         } else {
             vec![ReferenceOrigin::Local(root)]
         }
