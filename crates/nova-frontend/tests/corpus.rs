@@ -598,3 +598,71 @@ fn format_sans_chaine_litterale_reste_un_appel_ordinaire() {
     // `format` n'est réécrit que si le premier argument est un littéral texte
     assert_accepted("format ordinaire", "fn f(x: i64) { format(x) }");
 }
+
+// ----- `format` déclaré ou importé par l'utilisateur (nova.md §23.48) -----
+
+#[test]
+fn format_avec_chaine_malformee_est_refuse_sans_declaration_utilisateur() {
+    // témoin : sans `fn format` dans le fichier, `{` seul est une erreur de syntaxe
+    assert_rejected(
+        "format malformé",
+        r#"fn main() -> i32 {
+    let s = format("{", 1)
+    return 0
+}
+"#,
+    );
+}
+
+#[test]
+fn format_libre_de_l_utilisateur_n_est_pas_reecrit() {
+    assert_accepted(
+        "fn format libre",
+        r#"fn format(modele: &str, n: i64) -> i64 {
+    return n
+}
+
+fn main() -> i32 {
+    let r: i64 = format("{", 1)
+    return 0
+}
+"#,
+    );
+}
+
+#[test]
+fn format_importe_n_est_pas_reecrit() {
+    assert_accepted(
+        "use …::format",
+        r#"use util::format;
+
+fn main() -> i32 {
+    let r = format("{", 1)
+    return 0
+}
+"#,
+    );
+}
+
+#[test]
+fn methode_nommee_format_ne_desactive_pas_la_reecriture() {
+    // `fn format(&self)` est une méthode : le `format("{", …)` libre reste réécrit
+    assert_rejected(
+        "méthode format",
+        r#"struct S {
+    n: i64,
+}
+
+impl S {
+    fn format(&self) -> i64 {
+        return self.n
+    }
+}
+
+fn main() -> i32 {
+    let s = format("{", 1)
+    return 0
+}
+"#,
+    );
+}

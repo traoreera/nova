@@ -1,0 +1,13 @@
+// §23.48 — un fichier qui déclare sa propre fonction libre `format` garde son
+// sens : l'appel `format("…", n)` n'est pas réécrit en chaîne de `std::fmt`.
+// sortie: 7 5
+fn format(modele: &str, n: i64) -> i64 {
+    return n + 4
+}
+
+fn main() -> i32 {
+    let a: i64 = format("{}", 3)
+    let b: i64 = format("x", 1)
+    print(a, b)
+    return 0
+}

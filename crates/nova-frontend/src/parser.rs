@@ -72,10 +72,55 @@ struct Parser<'a> {
     /// paramètres de type de l'`impl` en cours d'analyse (pour expliquer
     /// qu'une clause `where` de méthode ne peut pas les borner)
     impl_params: Vec<String>,
+    /// le fichier déclare ou importe sa propre fonction `format` : l'appel
+    /// `format("…", …)` n'est alors pas réécrit en chaîne de `std::fmt`
+    format_shadowed: bool,
+}
+
+/// `true` si les jetons déclarent une fonction libre `fn format` ou importent
+/// un nom `format` par `use` (nova.md §23.48). Une méthode (`fn format(&self…)`,
+/// `fn format(self…)`) ne compte pas : elle s'appelle avec un receveur.
+fn shadows_format(tokens: &[Token]) -> bool {
+    let named_format = |token: Option<&Token>| {
+        token.is_some_and(|t| t.kind == TokenKind::Identifier && t.lexeme == "format")
+    };
+    let mut i = 0;
+    while i < tokens.len() {
+        match tokens[i].kind {
+            TokenKind::Keyword(Keyword::Fn) if named_format(tokens.get(i + 1)) => {
+                let method = tokens
+                    .get(i + 2)
+                    .is_some_and(|t| t.kind == TokenKind::Punctuation(Punctuation::LeftParen))
+                    && tokens.get(i + 3).is_some_and(|t| {
+                        t.kind == TokenKind::Punctuation(Punctuation::Ampersand)
+                            || t.kind == TokenKind::Keyword(Keyword::SelfValue)
+                    });
+                if !method {
+                    return true;
+                }
+            }
+            TokenKind::Keyword(Keyword::Use) => {
+                let mut j = i + 1;
+                while j < tokens.len()
+                    && tokens[j].kind != TokenKind::Punctuation(Punctuation::Semicolon)
+                {
+                    if named_format(tokens.get(j)) {
+                        return true;
+                    }
+                    j += 1;
+                }
+                i = j;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 impl<'a> Parser<'a> {
     fn new(source: &'a SourceFile, tokens: Vec<Token>) -> Self {
+        let format_shadowed = shadows_format(&tokens);
         Self {
             source,
             tokens,
@@ -84,6 +129,7 @@ impl<'a> Parser<'a> {
             splits: Vec::new(),
             last_end: 0,
             impl_params: Vec::new(),
+            format_shadowed,
         }
     }
 
@@ -2182,9 +2228,14 @@ impl<'a> Parser<'a> {
     /// appel `fmt_to` (ou `debug_to` pour `{:?}`) qui prolonge la chaîne :
     ///   `y.fmt_to@std.fmt.Display(x.fmt_to@std.fmt.Display(Formatter::new().lit("a"), "").lit("b"), ">5").finish()`
     /// Un appel de méthode déréférence son receveur (`&str`, `&i64`) ; la
-    /// chaîne passe en argument, donc l'ordre d'écriture est celui du texte.
+    /// chaîne passe en argument, donc le texte produit suit l'ordre du format.
+    /// Les expressions des arguments, elles, sont évaluées du dernier au premier
+    /// (un receveur se calcule avant les arguments) : `nova.md` §23.48.
     /// Les noms `{nom}` sont des variables visibles lues à cet endroit.
     fn expand_format(&mut self, call: Expr) -> Expr {
+        if self.format_shadowed {
+            return call;
+        }
         let is_format = match &call.kind {
             ExprKind::Call {
                 callee,
